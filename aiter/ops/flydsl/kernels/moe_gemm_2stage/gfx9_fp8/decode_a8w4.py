@@ -7,9 +7,10 @@
 weight layout, decode MXFP4 to FP8 in registers and run MFMA 16x16x32 FP8 with the activation of one token
 broadcast to all 16 rows of the A operand. One Gate/Up kernel and two Down kernels:
 
-* Gate/Up (``compile_a8w4_gateup_decode_mixed``, kernel ``a8w4_gateup_decode``): grid ``(I / 16, M * SLOTS)``. A
-  workgroup owns 16 channels of one routing column of one token: for a routed expert wave ``w`` reduces 16 gate
-  (``w`` even) or up rows over one half of K. The token row is quantized per row to FP8 inside the workgroup
+* Gate/Up (``compile_a8w4_gateup_decode_mixed``, kernel ``a8w4_gateup_decode``): grid ``(I / (16 * BLOCKS), M *
+  SLOTS)``. A workgroup owns ``BLOCKS`` (1, or 2 without ``SHARED``) blocks of 16 channels of one routing column of
+  one token, 4 waves per block: for a routed expert wave ``w`` reduces 16 gate (``w`` even) or up rows over one half
+  of K. The token row is quantized per row to FP8 inside the workgroup
   (``scale = amax / 240``, round to nearest even, the FP8 bytes of ``quant_a8w4``'s IEEE division: one reciprocal per
   row and one FMA correction per value, ``_quant_fast``) or read pre-quantized (``PREQUANT``, more tokens); the
   per-channel factor and the activation scale are applied in the epilogue, which writes ``SiLU(gate) * up`` as float32
@@ -19,7 +20,8 @@ broadcast to all 16 rows of the A operand. One Gate/Up kernel and two Down kerne
   A workgroup owns 32 output channels (a row-block pair, see below) of one token and sums all its routing columns,
   one wave each: the wave quantizes its intermediate row to FP8 (same bytes, two corrections) and scales by the channel
   factor, the row scale and the routing weight. The waves' partial sums are added in LDS and written as BF16, so the
-  output needs no clearing and no separate reduction. With ``SHARED`` the last wave runs the shared FP8 expert.
+  output needs no clearing and no separate reduction. With ``SHARED`` the last wave runs the shared FP8 expert (the
+  last two, one 16-row block each, where that makes the waves a multiple of 4).
 * Down on pre-quantized rows (``compile_a8w4_down_decode_pq``, kernel ``a8w4_down_decode_pq``, more tokens and the
   folded shared expert): the waves take slot pairs (see below).
 
@@ -387,12 +389,18 @@ def compile_a8w4_down_decode_pq(
         mq_base = fx.recast_iter(fx.Uint8, lds.mq.ptr)
         part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
         lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
-        _lut_table_init(lut_base, tid)
-        if tid < PIECES:
-            # The zero row: A operand of the masked lanes (see "Slot pairs" in the module docstring).
-            _lds_store(
-                mq_base, ROWS * K + tid * 16, fx.full(2, 0, fx.Int64), fx.Int64, 16
-            )
+        # Every wave writes the LUT and the zero row (the A operand of the masked lanes, see "Slot pairs" in the
+        # module docstring) itself, the same bytes to the same place, and reads only those and its own rows: no wave
+        # waits for another before its MFMAs.
+        _lut_table_init(lut_base, lane)
+        for u in range_constexpr((PIECES + 63) // 64):
+            piece = lane + 64 * u
+            zero = fx.full(2, 0, fx.Int64)
+            if const_expr(64 * (u + 1) <= PIECES):
+                _lds_store(mq_base, ROWS * K + piece * 16, zero, fx.Int64, 16)
+            else:
+                if piece < PIECES:
+                    _lds_store(mq_base, ROWS * K + piece * 16, zero, fx.Int64, 16)
 
         ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
         tws = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weight))
@@ -500,7 +508,7 @@ def compile_a8w4_down_decode_pq(
                         _lds_store(
                             mq_base, dst, pieces[r * PIECE_LOADS + u], fx.Int64, 16
                         )
-        gpu.barrier()
+        _wave_fence()
 
         # Lane l holds rows 2 (l % 8) + h, K group b = (l % 32) // 8 of its slot's block. Its A operand
         # is the activation of that slot and K group if l % 2 equals the slot's half, else zero: output
@@ -603,14 +611,22 @@ def compile_a8w4_row_quant(*, COLS, BF16):
     ``-0`` stored as ``+0``; all-zero rows get scale 1): one reciprocal per row and FMA corrections per value
     (``_quant_fast``: one for BF16, two for f32), rows outside ``_fast_div_ok`` divide. One wave per row; lane ``l``
     owns the 16-byte input pieces ``l + 64 m``, so each wave issues a few 16-byte loads and 8- / 4-byte stores
-    instead of one access per element.
+    instead of one access per element. A BF16 row of more than 256 pieces (an activation row of hidden > 2048) takes
+    a workgroup of 4 waves instead (thread ``t`` owns pieces ``t + 256 m``, the waves' abs-maxima meet in LDS): its
+    values are a serial chain of VALU work on one wave otherwise (H 5120: 80 per lane).
     """
     VEC = 8 if BF16 else 4  # elements per 16-byte input piece
     assert COLS % VEC == 0, f"unsupported row quantization COLS={COLS}"
     PIECES = COLS // VEC
-    LOADS = (PIECES + 63) // 64
     ROWS = 4  # waves (rows) per workgroup
+    SPLIT = BF16 and PIECES > 256  # one row per workgroup, over its 4 waves
+    STRIDE = 64 * ROWS if SPLIT else 64  # pieces between a thread's loads
+    LOADS = (PIECES + STRIDE - 1) // STRIDE
     STEPS = 1 if BF16 else 2  # FMA corrections of _quant_fast (exact at the FP8 level)
+
+    @fx.struct
+    class SharedStorage:
+        red: fx.Array[fx.Float32, ROWS, 16]
 
     @flyc.kernel
     def a8w4_row_quant(
@@ -618,15 +634,23 @@ def compile_a8w4_row_quant(*, COLS, BF16):
     ):
         tid = gpu.thread_idx.x
         lane = tid % 64
-        row = gpu.block_idx.x * ROWS + _wave_index(tid)
+        first, writer = lane, lane == 0
+        if const_expr(SPLIT):
+            row = fx.Int32(gpu.block_idx.x)
+            first, writer = tid, tid == 0
+            red_base = fx.recast_iter(
+                fx.Uint8, fx.SharedAllocator().allocate(SharedStorage).peek().red.ptr
+            )
+        else:
+            row = gpu.block_idx.x * ROWS + _wave_index(tid)
         if row < rows:
             src = _global_ptr(p_in, fx.Uint32, 16) + fx.Int64(row) * (
                 COLS * (2 if BF16 else 4) // 4
             )
             pieces, values = [], []
             for m in range_constexpr(LOADS):
-                piece = lane + 64 * m
-                if const_expr(64 * (m + 1) > PIECES):
+                piece = first + STRIDE * m
+                if const_expr(STRIDE * (m + 1) > PIECES):
                     piece = (piece < PIECES).select(
                         piece, fx.Int32(PIECES - 1)
                     )  # duplicates leave amax unchanged
@@ -644,26 +668,38 @@ def compile_a8w4_row_quant(*, COLS, BF16):
                         vals.append(word.bitcast(fx.Float32))
                 values.append(vals)
             amax = _wave_max(_abs_max([v for vals in values for v in vals]))
+            if const_expr(SPLIT):
+                if lane == 0:
+                    _lds_store(
+                        red_base,
+                        _wave_index(tid) * 4,
+                        Vec.from_elements([amax], fx.Float32),
+                        fx.Float32,
+                        4,
+                    )
+                gpu.barrier()
+                red = _lds_load(red_base, 0, fx.Float32, 4, 16)
+                amax = fx.maxnumf(fx.maxnumf(red[0], red[1]), fx.maxnumf(red[2], red[3]))
             scale = _row_scale(amax)
             dst = _global_ptr(p_q, fx.Uint32, VEC) + fx.Int64(row) * (COLS // 4)
             if _fast_div_ok(amax):
                 inv = fx.Float32(1.0) / scale
                 for m in range_constexpr(LOADS):
                     stored = _fp8_words_fast(values[m], scale, inv, STEPS)
-                    if const_expr(64 * (m + 1) <= PIECES):
+                    if const_expr(STRIDE * (m + 1) <= PIECES):
                         fx.ptr_store(stored, dst + pieces[m] * (VEC // 4))
                     else:
-                        if lane + 64 * m < PIECES:
+                        if first + STRIDE * m < PIECES:
                             fx.ptr_store(stored, dst + pieces[m] * (VEC // 4))
             else:
                 for m in range_constexpr(LOADS):
                     stored = _fp8_words(values[m], scale)
-                    if const_expr(64 * (m + 1) <= PIECES):
+                    if const_expr(STRIDE * (m + 1) <= PIECES):
                         fx.ptr_store(stored, dst + pieces[m] * (VEC // 4))
                     else:
-                        if lane + 64 * m < PIECES:
+                        if first + STRIDE * m < PIECES:
                             fx.ptr_store(stored, dst + pieces[m] * (VEC // 4))
-            if lane == 0:
+            if writer:
                 scale_out = fx.make_view(
                     fxh._as_ptr(p_scale, fx.Float32) + fx.Int64(row),
                     fx.make_layout(1, 1),
@@ -680,7 +716,7 @@ def compile_a8w4_row_quant(*, COLS, BF16):
     ):
         CompilationContext.get_current()
         a8w4_row_quant(p_in, p_q, p_scale, rows).launch(
-            grid=((rows + ROWS - 1) // ROWS, 1, 1),
+            grid=(rows if SPLIT else (rows + ROWS - 1) // ROWS, 1, 1),
             block=(64 * ROWS, 1, 1),
             stream=stream,
         )
@@ -819,18 +855,25 @@ def _stage_row_fast(mq_base, base, lane, values, scale, steps):
     )
 
 
-def _stage_x(xq_base, tid, values, quant):
-    """Stores the FP8 bytes of a token row's values (thread ``tid`` holds pairs ``tid + 256 m``) into LDS;
-    ``quant(v)`` gives a value's clamped quotient. Two pairs share a conversion dword (``_fp8_word_q``)."""
+@flyc.jit
+def _lds_store_if(base, byte_off, vec, ok):
+    """``_lds_store`` of a 2-byte ``vec`` where ``ok``."""
+    if ok:
+        _lds_store(base, byte_off, vec, fx.Uint16, 2)
+
+
+def _stage_x(xq_base, tid, values, quant, stride, total):
+    """Stores the FP8 bytes of a token row's values (thread ``tid`` holds pairs ``tid + stride m`` of the row's
+    ``total``) into LDS; ``quant(v)`` gives a value's clamped quotient. Two pairs share a conversion dword
+    (``_fp8_word_q``)."""
 
     def store(m, half):
-        _lds_store(
-            xq_base,
-            (tid + 256 * m) * 2,
-            Vec.from_elements([half.to(fx.Uint16)], fx.Uint16),
-            fx.Uint16,
-            2,
-        )
+        off = (tid + stride * m) * 2
+        vec = Vec.from_elements([half.to(fx.Uint16)], fx.Uint16)
+        if stride * (m + 1) <= total:
+            _lds_store(xq_base, off, vec, fx.Uint16, 2)
+        else:
+            _lds_store_if(xq_base, off, vec, tid + stride * m < total)
 
     q = [quant(v) for v in values]
     pairs = len(values) // 2
@@ -844,15 +887,17 @@ def _stage_x(xq_base, tid, values, quant):
         store(r, _fp8_pair_q(q[2 * r], q[2 * r + 1]))
 
 
-def _stage_x_ieee(xq_base, tid, values, scale):
+def _stage_x_ieee(xq_base, tid, values, scale, stride, total):
     """``_stage_x`` with the IEEE division of the Gate/Up decode kernel (``_quant``)."""
-    _stage_x(xq_base, tid, values, lambda v: _quant(v, scale))
+    _stage_x(xq_base, tid, values, lambda v: _quant(v, scale), stride, total)
 
 
-def _stage_x_fast(xq_base, tid, values, scale, steps):
+def _stage_x_fast(xq_base, tid, values, scale, steps, stride, total):
     """``_stage_x`` with ``_quant_fast`` (``steps`` corrections; the row's abs-max within ``_fast_div_ok``)."""
     inv = fx.Float32(1.0) / scale
-    _stage_x(xq_base, tid, values, lambda v: _quant_fast(v, scale, inv, steps))
+    _stage_x(
+        xq_base, tid, values, lambda v: _quant_fast(v, scale, inv, steps), stride, total
+    )
 
 
 def _wave_fence():
@@ -890,11 +935,12 @@ def compile_a8w4_gateup_decode_mixed(
     SHARED=True,
     PREQUANT=False,
     ID_COLS=None,
+    BLOCKS=1,
 ):
-    """The Gate/Up decode kernel: grid ``(I / 16, M * SLOTS)``, a workgroup per 16 channels of one routing column of
-    one token. ``N`` = 2 * I (padded I, ``I % 16 == 0``; rows ``[0, I)`` gate), ``K`` = hidden (``K % 512 == 0``);
-    w / w_delta in the ``common_a8w4`` layout, w_scale f32 [E, N]; out f32 [M, TOPK, I]. ``SWIGLU_LIMIT`` > 0 clamps
-    gate and up before SiLU (``common_a8w4.swiglu_clamp``).
+    """The Gate/Up decode kernel: grid ``(I / (16 * BLOCKS), M * SLOTS)``, a workgroup per ``BLOCKS`` blocks of 16
+    channels of one routing column of one token (4 waves per block). ``N`` = 2 * I (padded I, ``I % 16 == 0``; rows
+    ``[0, I)`` gate), ``K`` = hidden (``K % 512 == 0``); w / w_delta in the ``common_a8w4`` layout, w_scale f32 [E, N];
+    out f32 [M, TOPK, I]. ``SWIGLU_LIMIT`` > 0 clamps gate and up before SiLU (``common_a8w4.swiglu_clamp``).
 
     Without ``SHARED`` (the per-route Gate/Up) every column is a routed expert's and the launcher is ``(x, x_scale,
     topk_ids, w, w_delta, w_scale, out, M, stream)``, grid rows ``M * TOPK`` (row = route = token * TOPK + slot). x BF16 [M, K] is quantized per row inside every workgroup (``x_scale`` unused), or with ``PREQUANT`` x is
@@ -916,9 +962,11 @@ def compile_a8w4_gateup_decode_mixed(
     shared ones' (the descriptor and offsets selected per workgroup). Grid rows ``M * (TOPK + 1)``: row
     ``t * (TOPK + 1) + s`` is the route ``(t, s)`` for ``s < TOPK - 1``, then the shared expert's halves.
 
-    A routed workgroup: wave ``w`` reduces 16 gate (``w`` even) or up rows over one half of K with 16-byte loads of
-    block pairs (see "Block pairs" in the module docstring). A workgroup that quantizes its token row does it with
-    ``_quant_fast`` (one correction: the FP8 bytes of ``quant_a8w4``'s IEEE division).
+    A routed workgroup: wave ``w`` of block ``w // 4`` reduces 16 gate (``w`` even) or up rows over one half of K
+    with 16-byte loads of block pairs (see "Block pairs" in the module docstring). A workgroup that quantizes its token
+    row does it with ``_quant_fast`` (one correction: the FP8 bytes of ``quant_a8w4``'s IEEE division), its waves
+    sharing the row (``BLOCKS`` = 2, without ``SHARED`` only: one quantization of the row per 32 channels instead of 16;
+    the outputs are the same bits, each channel's sums unchanged).
     """
     from .stream_a8w4 import _address, _load, _rsrc
 
@@ -927,7 +975,8 @@ def compile_a8w4_gateup_decode_mixed(
     assert (
         I % 16 == 0 and K % 512 == 0 and TOPK >= (2 if SHARED else 1)
     ), f"unsupported {'mixed ' if SHARED else ''}Gate/Up decode shape N={N} K={K} TOPK={TOPK}"
-    assert ID_COLS >= TOPK
+    assert ID_COLS >= TOPK and BLOCKS in (1, 2) and (I // 16) % BLOCKS == 0
+    assert not SHARED or BLOCKS == 1
     # The mixed kernel quantizes its token rows itself and reads ids of TOPK columns.
     assert not SHARED or (E is not None and not PREQUANT and ID_COLS == TOPK)
     E = 0 if E is None else E  # traced in the folded-away shared branches only
@@ -939,9 +988,11 @@ def compile_a8w4_gateup_decode_mixed(
     # 16-byte loads per lane: the routed block pairs of a K half, the shared blocks of a K quarter.
     PAIRS = KB_HALF // 2
     NJ = I // 16
-    X_DWORDS = K // 2 // 256  # bf16 pairs per thread
+    THREADS = 256 * BLOCKS
+    X_PAIRS = K // 2  # bf16 pairs of a token row
+    X_DWORDS = (X_PAIRS + THREADS - 1) // THREADS  # of them per thread (pairs tid + THREADS m)
     X_CHUNKS = K // 16  # 16-byte pieces of an FP8 row
-    X_LOADS = (X_CHUNKS + 255) // 256  # of them per thread (pieces tid + 256 u)
+    X_LOADS = (X_CHUNKS + THREADS - 1) // THREADS  # of them per thread (pieces tid + THREADS u)
     W_BYTES = a8w4.weight_bytes(N, K)
     D_BYTES = a8w4.delta_bytes(N, K)
     S_BLOCK = 2 * a8w4.W_BLOCK_BYTES  # one 16-row x 64-K FP8 block
@@ -951,8 +1002,8 @@ def compile_a8w4_gateup_decode_mixed(
     @fx.struct
     class SharedStorage:
         xq: fx.Array[fx.Uint8, K, 16]
-        part: fx.Array[fx.Float32, 128, 16]
-        red: fx.Array[fx.Float32, 4, 16]
+        part: fx.Array[fx.Float32, 128 * BLOCKS, 16]
+        red: fx.Array[fx.Float32, 4 * BLOCKS, 16]
         lut: fx.Array[fx.Uint8, _LUT_BYTES, 16]
 
     # The pointers a variant reads lie at the start of the kernel arguments (one scalar load fetches them): the shared
@@ -984,6 +1035,11 @@ def compile_a8w4_gateup_decode_mixed(
         s = y - token * SLOTS
         shared = (s >= R) if SHARED else _never()
         half = s - R
+        # The wave's 16-channel block jb (of the workgroup's BLOCKS) and its role w4 in it (gate / up, K half).
+        jb, w4 = j, wave
+        if const_expr(BLOCKS > 1):
+            jb = j * BLOCKS + wave // 4
+            w4 = wave % 4
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         xq_base = fx.recast_iter(fx.Uint8, lds.xq.ptr)
@@ -994,14 +1050,14 @@ def compile_a8w4_gateup_decode_mixed(
 
         # The token row does not depend on the ids: issue it first.
         if const_expr(PREQUANT):
-            # Coalesced 16-byte pieces tid + 256 u of the FP8 row, staged in LDS (MFMA operands are broadcast reads);
-            # threads past the row issue no load (whole waves skip it).
+            # Coalesced 16-byte pieces tid + THREADS u of the FP8 row, staged in LDS (MFMA operands are broadcast
+            # reads); threads past the row issue no load (whole waves skip it).
             x_prow = _global_ptr(p_x, fx.Int64, 16) + fx.Int64(token) * (K // 8)
             x_pieces = []
             for u in range_constexpr(X_LOADS):
                 piece = tid
                 if const_expr(u > 0):
-                    piece = tid + 256 * u
+                    piece = tid + THREADS * u
                 x_piece = fx.full(2, 0, fx.Int64)
                 if piece < X_CHUNKS:
                     x_piece = fx.ptr_load(
@@ -1014,9 +1070,16 @@ def compile_a8w4_gateup_decode_mixed(
                 _global_ptr(p_x, fx.Uint32, 4) + fx.Int64(token) * (K // 2),
                 fx.make_layout(K // 2, 1),
             )
-            xbits = [
-                fx.Uint32(x_row[tid + 256 * m]) for m in range_constexpr(X_DWORDS)
-            ]
+            xbits = []
+            for m in range_constexpr(X_DWORDS):
+                if const_expr(THREADS * (m + 1) <= X_PAIRS):
+                    xbits.append(fx.Uint32(x_row[tid + THREADS * m]))
+                else:
+                    # Pairs past the row read as 0 (they lower no abs-max and are not staged).
+                    bits = fx.Uint32(0)
+                    if tid + THREADS * m < X_PAIRS:
+                        bits = fx.Uint32(x_row[tid + THREADS * m])
+                    xbits.append(bits)
         ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
         row = token * TOPK
         # The weight, delta and factor bytes of the workgroup's route: the routed expert's codes (the id zero-extended,
@@ -1045,13 +1108,15 @@ def compile_a8w4_gateup_decode_mixed(
             w_records = ok.select(fx.Int64(W_BYTES), fx.Int64(0))
             d_addr = _address(p_w_delta) + expert64 * D_BYTES
             d_records = ok.select(fx.Int64(D_BYTES), fx.Int64(0))
-            f_addr = _address(p_w_scale) + (expert64 * N + fx.Int64(j * 16)) * 4
+            f_addr = (
+                _address(p_w_scale) + (expert64 * N + fx.Int64(j * (16 * BLOCKS))) * 4
+            )
             alive = ok.select(fx.Int32(1), fx.Int32(0))
         live = alive != 0
         w_rsrc = _rsrc(w_addr, w_records)
         d_rsrc = _rsrc(d_addr, d_records)
-        rb = (wave & 1) * NJ + j
-        kb0 = (wave >> 1) * KB_HALF
+        rb = (w4 & 1) * NJ + jb
+        kb0 = (w4 >> 1) * KB_HALF
         n = lane % 16
         w_voff = shared.select(
             (n >= 8).select(fx.Int32(S_UP), fx.Int32(0))
@@ -1084,11 +1149,11 @@ def compile_a8w4_gateup_decode_mixed(
         for p in range_constexpr(PREFETCH):
             issue(p, raws, deltas)
         rocdl.sched_barrier(0)
-        # Channel factors of the epilogue (thread t < 16 owns channel j * 16 + t), or the shared expert's row scales
-        # (t < 8 owns channel j * 16 + 8 h + t); a masked route skips them (factors 0, its out row 0).
+        # Channel factors of the epilogue (thread t < 16 BLOCKS owns channel 16 BLOCKS j + t), or the shared expert's
+        # row scales (t < 8 owns channel j * 16 + 8 h + t); a masked route skips them (factors 0, its out row 0).
         ws_gate = fx.Float32(0.0)
         ws_up = fx.Float32(0.0)
-        if (fx.Int32(tid) < shared.select(fx.Int32(8), fx.Int32(16))) & live:
+        if (fx.Int32(tid) < shared.select(fx.Int32(8), fx.Int32(16 * BLOCKS))) & live:
             f_rsrc = _rsrc(f_addr, N * 4)
             ws_gate = _load(f_rsrc, tid * 4, 0, 1)[0].bitcast(fx.Float32)
             ws_up = _load(f_rsrc, tid * 4, I * 4, 1)[0].bitcast(fx.Float32)
@@ -1098,12 +1163,12 @@ def compile_a8w4_gateup_decode_mixed(
             for u in range_constexpr(X_LOADS):
                 piece = tid
                 if const_expr(u > 0):
-                    piece = tid + 256 * u
+                    piece = tid + THREADS * u
                 if piece < X_CHUNKS:
                     _lds_store(xq_base, piece * 16, x_pieces[u], fx.Int64, 16)
             gpu.barrier()
         else:
-            # Quantize the token row: thread `tid` owns bf16 pairs tid + 256 * m.
+            # Quantize the token row: thread `tid` owns bf16 pairs tid + THREADS * m.
             values = []
             for bits in xbits:
                 values.append((bits << 16).bitcast(fx.Float32))
@@ -1120,12 +1185,17 @@ def compile_a8w4_gateup_decode_mixed(
             gpu.barrier()
             red = _lds_load(red_base, 0, fx.Float32, 4, 16)
             row_max = fx.maxnumf(fx.maxnumf(red[0], red[1]), fx.maxnumf(red[2], red[3]))
+            for q in range_constexpr(1, BLOCKS):
+                more = _lds_load(red_base, 16 * q, fx.Float32, 4, 16)
+                row_max = fx.maxnumf(
+                    row_max, fx.maxnumf(fx.maxnumf(more[0], more[1]), fx.maxnumf(more[2], more[3]))
+                )
             scale = _row_scale(row_max)
             # One correction: exact at the FP8 level for BF16 values (see _quant_fast).
             if _fast_div_ok(row_max):
-                _stage_x_fast(xq_base, tid, values, scale, 1)
+                _stage_x_fast(xq_base, tid, values, scale, 1, THREADS, X_PAIRS)
             else:
-                _stage_x_ieee(xq_base, tid, values, scale)
+                _stage_x_ieee(xq_base, tid, values, scale, THREADS, X_PAIRS)
             gpu.barrier()
 
         accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
@@ -1211,9 +1281,13 @@ def compile_a8w4_gateup_decode_mixed(
                 )
                 out[j * 16 + half * 8 + tid] = _silu_mul(gate, up)
         else:
-            if tid < 16:
-                # Channel row tid = 2m + h: columns m and m + 8 of accumulator h.
-                pcol = (tid & 1) * 16 + tid // 2
+            if tid < 16 * BLOCKS:
+                # Channel row t = 2m + h of block tid // 16: columns m and m + 8 of accumulator h of its waves.
+                t, base = tid, 0
+                if const_expr(BLOCKS > 1):
+                    t = tid % 16
+                    base = (tid // 16) * 4 * 32
+                pcol = base + (t & 1) * 16 + t // 2
                 parts = [
                     _lds_load(part_base, (w * 32 + pcol) * 4, fx.Float32, 1, 4)[0]
                     + _lds_load(part_base, (w * 32 + pcol + 8) * 4, fx.Float32, 1, 4)[0]
@@ -1226,7 +1300,7 @@ def compile_a8w4_gateup_decode_mixed(
                     fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
                     fx.make_layout(I, 1),
                 )
-                out[j * 16 + tid] = _silu_mul(gate, up)
+                out[j * (16 * BLOCKS) + tid] = _silu_mul(gate, up)
 
     if SHARED:
 
@@ -1281,7 +1355,9 @@ def compile_a8w4_gateup_decode_mixed(
                 p_x_scale,
                 p_out,  # unread
                 M,
-            ).launch(grid=(NJ, M * SLOTS, 1), block=(256, 1, 1), stream=stream)
+            ).launch(
+                grid=(NJ // BLOCKS, M * SLOTS, 1), block=(THREADS, 1, 1), stream=stream
+            )
 
     return launch
 
@@ -1312,6 +1388,11 @@ def compile_a8w4_down_decode_mixed(
     columns), which is written as BF16, so the output needs no clearing and no separate reduction. ``PREFETCH``: the
     64-K blocks whose loads each wave issues before staging its row (default: all with ``SHARED``, else 3), each
     further one as the MFMA loop consumes one.
+
+    With ``SHARED``, where a wave more fits (at most 16 waves, LDS) and makes the waves a multiple of 4 (as many on
+    each SIMD), the shared column takes two waves, one per 16-row block (each staging the shared intermediate row
+    itself): its FP8 weight bytes, twice a routed column's, no longer hold the workgroup's sum back alone. Each 16-row
+    block's sums are the same bits either way.
     """
     from .stream_a8w4 import _address, _load, _rsrc
 
@@ -1340,12 +1421,16 @@ def compile_a8w4_down_decode_mixed(
         # 0.99-1.02x).
         PREFETCH = KB if SHARED else 3
     PREFETCH = min(KB, PREFETCH)
+    # The shared column's two 16-row blocks on waves R and R + 1 where a wave more fits and the waves become a
+    # multiple of 4 (DeepSeek-V4.1's 6 routed experts; 5 waves of 3 routed ones measured 1.04-1.07x the time).
+    SPLIT = SHARED and (TOPK + 1) % 4 == 0 and down_decode_mixed_fits(K, TOPK + 1, SHARED)
+    WAVES = TOPK + 1 if SPLIT else TOPK
 
     @fx.struct
     class SharedStorage:
-        mq: fx.Array[fx.Uint8, TOPK * K, 16]
+        mq: fx.Array[fx.Uint8, WAVES * K, 16]
         part: fx.Array[fx.Float32, TOPK * 32, 16]
-        lut: fx.Array[fx.Uint8, TOPK * _LUT_BYTES, 16]
+        lut: fx.Array[fx.Uint8, WAVES * _LUT_BYTES, 16]
 
     # The pointers the waves read first lie at the start of the kernel arguments (one scalar load fetches them); the
     # output, written last, follows.
@@ -1380,14 +1465,18 @@ def compile_a8w4_down_decode_mixed(
         ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
         tws = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weight))
         row = token * TOPK
-        expert = ids[row + wave]
-        weight = tws[row + wave]
+        # The wave's routing column (the shared column's second wave reads the column too).
+        col = wave
+        if const_expr(SPLIT):
+            col = (wave < R).select(wave, fx.Int32(R))
+        expert = ids[row + col]
+        weight = tws[row + col]
         first = ids[row]
         x_off = (lane // 16) * 16
         # Each branch loads its own intermediate row (first: it does not depend on the expert id) and the shared
         # expert's wave addresses its row with constants: code common to both branches would be hoisted above the
         # branch, where its wait for the intermediate row would hold back the weight loads.
-        shared = (wave == R) if SHARED else _never()
+        shared = ((wave >= R) if SPLIT else (wave == R)) if SHARED else _never()
         if shared:
             mid = fx.make_view(
                 fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + R) * K,
@@ -1401,37 +1490,50 @@ def compile_a8w4_down_decode_mixed(
             s_rsrc = _rsrc(
                 _address(p_shared_scale), live.select(fx.Int64(N * 4), fx.Int64(0))
             )
-            # raws[b][i]: block i of 16-row block 2 j + b; the first PREFETCH blocks of both now, the rest as the MFMA
+            # The wave's 16-row blocks: both (b = 0, 1: blocks 2 j + b) or, split, block b = wave - R; its LDS row.
+            blocks = [0, 1]
+            row_blocks = [2 * j + b for b in blocks]
+            stage = R * K
+            if const_expr(SPLIT):
+                blocks = [wave - R]
+                row_blocks = [fx.Int32(2 * j) + blocks[0]]
+                stage = wave * K
+            # raws[b][i]: block i of the wave's 16-row block b; the first PREFETCH blocks now, the rest as the MFMA
             # loop consumes them.
-            raws = [[], []]
+            raws = [[] for _ in blocks]
 
             def issue_shared(i):
-                for b in range_constexpr(2):
+                for b in range_constexpr(len(blocks)):
                     raws[b].append(
-                        _load(w_rsrc, lane * 16, ((2 * j + b) * KBP + i) * S_BLOCK, 4)
+                        _load(
+                            w_rsrc,
+                            lane * 16,
+                            (row_blocks[b] * KBP + i) * S_BLOCK,
+                            4,
+                        )
                     )
 
             for i in range_constexpr(PREFETCH):
                 issue_shared(i)
             factors = [
-                _load(s_rsrc, (lane % 16) * 4, (2 * j + b) * 64, 1)[0].bitcast(
+                _load(s_rsrc, (lane % 16) * 4, row_blocks[b] * 64, 1)[0].bitcast(
                     fx.Float32
                 )
-                for b in range_constexpr(2)
+                for b in range_constexpr(len(blocks))
             ]
             rocdl.sched_barrier(0)
             amax, row_scale = _row_amax_scale(mids)
             if _fast_div_ok(amax):
-                _stage_row_fast(mq_base, R * K, lane, mids, row_scale, 2)
+                _stage_row_fast(mq_base, stage, lane, mids, row_scale, 2)
             else:
-                _stage_row_ieee(mq_base, R * K, lane, mids, row_scale)
+                _stage_row_ieee(mq_base, stage, lane, mids, row_scale)
             _wave_fence()
-            accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
+            accs = [fx.full(4, 0.0, fx.Float32) for _ in blocks]
             for i in range_constexpr(KB):
                 if const_expr(0 < i and i + PREFETCH - 1 < KB):
                     issue_shared(i + PREFETCH - 1)
-                xop = _lds_load(mq_base, R * K + i * 64 + x_off, fx.Int64, 2, 16)
-                for b in range_constexpr(2):
+                xop = _lds_load(mq_base, stage + i * 64 + x_off, fx.Int64, 2, 16)
+                for b in range_constexpr(len(blocks)):
                     w = Vec.from_elements(raws[b][i], fx.Uint32).bitcast(fx.Int64)
                     for c in range_constexpr(2):
                         accs[b] = _mfma(xop[c], w[c], accs[b])
@@ -1439,13 +1541,13 @@ def compile_a8w4_down_decode_mixed(
                 live.select(
                     Vec(accs[b])[0] * factors[b] * row_scale * weight, fx.Float32(0.0)
                 )
-                for b in range_constexpr(2)
+                for b in range_constexpr(len(blocks))
             ]
             if lane < 16:
-                for b in range_constexpr(2):
+                for b in range_constexpr(len(blocks)):
                     _lds_store(
                         part_base,
-                        (R * 32 + b * 16 + lane) * 4,
+                        (R * 32 + blocks[b] * 16 + lane) * 4,
                         Vec.from_elements([totals[b]], fx.Float32),
                         fx.Float32,
                         4,
@@ -1559,7 +1661,7 @@ def compile_a8w4_down_decode_mixed(
                 p_shared_scale,
                 p_out,
                 M,
-            ).launch(grid=(NB2, M, 1), block=(64 * TOPK, 1, 1), stream=stream)
+            ).launch(grid=(NB2, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
 
     else:
 

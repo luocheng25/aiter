@@ -1278,18 +1278,22 @@ def test_row_quant_bitexact(dtype, cols):
         ("bf16", 1024),
         ("bf16", 2560),
         ("bf16", 4096),
+        ("bf16", 5120),
     ],
 )
 def test_decode_row_quant_bitexact(dtype, cols):
-    """The decode path's row quantization kernel (one wave per row, 16-byte pieces) equals the prefill path's
-    (``_quantize``) and the reference bit for bit (q bytes and scale bits), and writes no row past ``rows``.
+    """The decode path's row quantization kernel (16-byte pieces; one wave per row, or a workgroup of 4 waves per BF16
+    row of more than 256 pieces, their abs-maxima merged in LDS) equals the prefill path's (``_quantize``) and the
+    reference bit for bit (q bytes and scale bits), and writes no row past ``rows``.
 
     Special rows: all zero, amax / 240 underflowing to 0 (scale 1; only f32 holds such an input), a subnormal scale,
-    -0 and negatives rounding to -0 (stored as +0). f32 192 / 320 / 640 columns have 48 / 80 / 160 pieces per row
-    (the last round of 64 lanes not full), bf16 1024 / 2560 / 4096 columns 128 / 320 / 512; 37 rows (the last
-    workgroup has one row, the 3 rows after it must stay unwritten). End to end the tolerance does not show a few
-    flipped FP8 values, and the basic tests and the benchmark only quantize random rows (f32 192 / 256 / 320 / 512 /
-    576 and bf16 2560 / 4096 / 5120 columns).
+    -0 and negatives rounding to -0 (stored as +0). One wave per row: f32 192 / 320 / 640 columns have 48 / 80 / 160
+    pieces per row (the last round of 64 lanes not full), bf16 1024 columns 128; 4 waves per row: bf16 2560 / 4096 /
+    5120 columns 320 / 512 / 640 (5120: the third round of 256 threads only on the first 128). 37 rows (one wave per
+    row: the last workgroup has one row; the 3 rows after the last must stay unwritten). End to end the tolerance does
+    not show a few flipped FP8 values, and the basic tests and the benchmark only quantize random rows (f32 192 / 256 /
+    320 / 512 / 576 and bf16 2560 / 4096 / 5120 columns); test_fast_row_quant_bitexact covers the edges of the fast
+    division at H 5120.
     """
     rows, guard = 37, 3
     gen = torch.Generator(device="cuda").manual_seed(83)
@@ -2108,6 +2112,128 @@ def test_h5120_decode_limit(tokens):
     out, ref = _a8w4_run(w, prepared, x, topk_weight, topk_ids)
     _assert_h5120(tokens, _DEDUP_PATHS["wide"])
     assert_close(out, ref)
+
+
+# The per-route Gate/Up that quantizes x in the kernel, one or two 16-channel blocks per workgroup (BLOCKS; the dispatch
+# takes two where moe_a8w4._gateup_block_pairs holds). case: (weights, topk, M, SwiGLU limit), one per hidden size of
+# the decode tier: H 512 (256 BF16 pairs per row, fewer than the 512 threads of a two-block workgroup), H 2560 (the
+# third round of pairs only on threads < 256), H 4096 and 5120 (whole rounds); topk 1 and 16 at the ends.
+_GATEUP_PAIR_CASES = {
+    "h512_topk1": (lambda: _small_weights(512, 64), 1, 4, 0.0),
+    "h2560_topk16": (lambda: _decode_weights(320), 16, 3, 0.0),
+    "h4096_topk8": (lambda: _mimo_small_weights(256), MIMO_TOPK, 2, 0.0),
+    "h5120_topk6": (_ds_weights, DS_TOPK, 3, SWIGLU_LIMIT),
+}
+
+
+@pytest.mark.parametrize("case", list(_GATEUP_PAIR_CASES))
+def test_decode_gateup_block_pairs_bitexact(case):
+    """The per-route decode Gate/Up quantizing x in the kernel gives the same f32 bits with one or two 16-channel
+    blocks per workgroup (``_decode_kernels(..., blocks=1 / 2)``, launched directly; two blocks share one quantization
+    of the token row over 8 waves, each channel's sums unchanged): on poisoned weights (_GATEUP_PAIR_CASES) with a
+    random 30% of the routes and every route of token 1 masked, every masked route's row is exactly 0 (no weights
+    read) and every other row has the same bits both ways.
+
+    The basic tests and the benchmark take one block count per case (the grid's parity on the GPU's CUs) and grade
+    the output within the tolerance, which hides a changed bit of the intermediate; test_masked_gateup_reads_no_weights
+    checks the masked reads with one block only.
+    """
+    weights, topk, tokens, limit = _GATEUP_PAIR_CASES[case]
+    w, prepared = weights()
+    _, view = poisoned(w, prepared)
+    H, I, device = view.hidden, view.inter_padded, torch.cuda.current_device()
+    x, topk_weight, topk_ids = make_inputs(
+        tokens, H, view.experts, topk, seed=1200 + topk, shared=False
+    )
+    _, ids = mask_routes(topk_weight, topk_ids, seed=1201 + topk, full=(1,))
+    mids = []
+    for blocks in (1, 2):
+        kernel = moe_a8w4._decode_kernels(
+            2 * I, H, I, topk, False, False, limit, device, blocks=blocks
+        )[0]
+        mid = torch.full((tokens, topk, I), float("nan"))
+        moe_a8w4._launch(
+            "a8w4_gateup_decode",
+            kernel,
+            x,
+            topk_weight,
+            ids,
+            view.w1,
+            view.w1_delta,
+            view.w1_scale,
+            mid,
+            tokens,
+        )
+        mids.append(mid)
+    live = ids >= 0
+    assert 0 < int(live.sum()) < live.numel()
+    for mid in mids:
+        assert bool((mid[~live] == 0).all()) and bool(mid[live].isfinite().all())
+        assert bool((mid[live] != 0).any())
+    assert torch.equal(mids[1].view(torch.int32), mids[0].view(torch.int32))
+
+
+def test_decode_gateup_block_pairs_dispatch(monkeypatch):
+    """Where the per-route Gate/Up takes two 16-channel blocks per workgroup: ``_gateup_block_pairs`` holds where the
+    Gate/Up's blocks per CU, rounded up, are even (both sides of 1 to 4 rounds at 80 and 304 CUs, ``_cu_count``
+    patched); the dispatch passes ``blocks=2`` to ``_decode_kernels`` there for the Gate/Up quantizing x (E 5, H 512,
+    I 64, topk 4, M 4: 64 blocks on 32 CUs, int64 topk_ids) and one block on 64 CUs, both calls with the same bits;
+    the pre-quantized Gate/Up beside a folded shared expert (the small layer, M 11: 88 blocks on 44 CUs) and the mixed
+    decode (M 10, built by ``_decode_mixed_kernels``) keep one block. Graded against the references.
+
+    The basic tests and the benchmark run one GPU, where each case's parity is fixed, and assert no block count (the
+    outputs have the same bits either way, test_decode_gateup_block_pairs_bitexact).
+    """
+    cus = [80]
+    monkeypatch.setattr(moe_a8w4, "_cu_count", lambda device: cus[0])
+    for n in (80, 304):
+        cus[0] = n
+        got = [
+            moe_a8w4._gateup_block_pairs(blocks, 0)
+            for blocks in (1, n, n + 1, 2 * n, 2 * n + 1, 3 * n, 3 * n + 1, 4 * n)
+        ]
+        assert got == [False, False, True, True, False, False, True, True], (n, got)
+    built = []
+    original = moe_a8w4._decode_kernels
+
+    def spy(*args, **kwargs):
+        built.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(moe_a8w4, "_decode_kernels", spy)
+    w, prepared = _small_weights(512, 64)
+    x, topk_weight, topk_ids = make_inputs(4, 512, 5, 4, seed=1210, shared=False)
+    outs = []
+    for n, ids, options in ((32, topk_ids.long(), {"blocks": 2}), (64, topk_ids, {})):
+        cus[0], built[:] = n, []
+        out, ref = _a8w4_run(w, prepared, x, topk_weight, ids)
+        _assert_path(_DECODE_PATHS["np"])
+        assert built == [options], built
+        assert_close(out, ref)
+        outs.append(out)
+    assert torch.equal(_bits(outs[0]), _bits(outs[1]))
+    w, shared, prepared = _fold_small_weights()
+    cus[0] = 44
+    for tokens, mixed in ((11, False), (10, True)):
+        built[:] = []
+        x, topk_weight, topk_ids = make_layer_inputs(
+            tokens, 512, 8, 2, seed=1211 + tokens, shared_weight=None
+        )
+        out = flydsl_moe_a8w4_ptpc(
+            x, prepared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
+        )
+        if mixed:
+            _assert_mixed()
+            assert built == [], built
+        else:
+            _assert_folded("decode")
+            assert built == [{"shared": True}], built
+        assert_close(
+            out,
+            reference_layer(
+                x, w, shared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
+            ),
+        )
 
 
 # -- 2.4 streaming and prefill: tier boundaries, grid shrinking, front end, tiles, H 5120 thresholds, variants ----
@@ -5711,18 +5837,23 @@ def test_layer_mixed_decode_work_limit(monkeypatch, case):
         _assert_folded("decode")
 
 
-def test_layer_mixed_decode_masked():
-    """Masks on the mixed decode (the basic masked layer case, main TP4 M 4, folds: DECODE_SHARED_MIXED_MAX_WORK):
-    MTP layer TP8 (4 Down waves, I 288 padded to 320) at M 4,
+@pytest.mark.parametrize(
+    "shape", ["mtp_layer_tp8", "ds_layer_tp8"], ids=["mtp_tp8", "ds_tp8_split"]
+)
+def test_layer_mixed_decode_masked(shape):
+    """Masks on the mixed decode (the basic masked layer case, main TP4 M 4, folds: DECODE_SHARED_MIXED_MAX_WORK) at
+    M 4, I 288 padded to 320: the MTP layer TP8 (4 Down waves) and the main layer TP8 (6 routed columns: the mixed Down
+    splits the shared column's two 16-row blocks over two waves, 8 waves in all);
     a random 30% of the routed ids, every routed id of row 1 and the first id of row 2 masked, row 3's last column
     another expert than E; ATOM's rule drops the shared expert of rows 1 to 3, whose shared weights are NaN (as the
     masked routes' are), and keeps row 0's. Poisoned routed weights, inputs x 10; graded against reference_layer, row 1
     bitwise 0. Then every routed id masked: the output is bitwise 0.
 
-    The mixed Down decides on its own whether a token's shared expert is live: had it taken a dropped one, it would have
-    read the zero row the Gate/Up wrote for it, so only the NaN weight can show it. The benchmark never masks.
+    The mixed Down decides on its own whether a token's shared expert is live (split: on both of its waves): had it
+    taken a dropped one, it would have read the zero row the Gate/Up wrote for it, so only the NaN weight can show it.
+    The benchmark never masks; the basic tests run the split unmasked only (main TP4 M 1, TP8 M 4).
     """
-    experts, topk, inter = LAYER_SHAPES["mtp_layer_tp8"]
+    experts, topk, inter = LAYER_SHAPES[shape]
     w, shared, prepared = _layer_weights(experts, inter, 700)
     w, prepared = poisoned(w, prepared)
     E = prepared.experts

@@ -1042,12 +1042,14 @@ def _decode_fits(H, I, topk, paired):
 
 
 @functools.cache
-def _decode_kernels(N1, H, I, topk, gateup_pq, down_pq, limit, device, *, shared=False):
+def _decode_kernels(
+    N1, H, I, topk, gateup_pq, down_pq, limit, device, *, shared=False, blocks=1
+):
     """Decode Gate/Up and Down launchers of the routed experts: the per-route Gate/Up (x quantized in the kernel, or
-    pre-quantized with ``gateup_pq``) and the slot-pair Down (``down_pq``) or the Down that quantizes its rows.
-    ``device`` (a compiled handle runs on one GPU) keys the cache; with ``shared`` both read routing tensors of
-    topk + 1 columns (the folded shared expert's last, unread) and the slot-pair Down adds the shared expert's output it
-    finds in ``out`` (``_SharedFold``).
+    pre-quantized with ``gateup_pq``; ``blocks`` 16-channel blocks per workgroup) and the slot-pair Down (``down_pq``)
+    or the Down that quantizes its rows. ``device`` (a compiled handle runs on one GPU) keys the cache; with ``shared``
+    both read routing tensors of topk + 1 columns (the folded shared expert's last, unread) and the slot-pair Down adds
+    the shared expert's output it finds in ``out`` (``_SharedFold``).
     """
     extra = {"ID_COLS": topk + 1} if shared else {}
     gateup = decode_a8w4.compile_a8w4_gateup_decode_mixed(
@@ -1057,6 +1059,7 @@ def _decode_kernels(N1, H, I, topk, gateup_pq, down_pq, limit, device, *, shared
         SWIGLU_LIMIT=limit,
         SHARED=False,
         PREQUANT=gateup_pq,
+        BLOCKS=blocks,
         **extra,
     )
     if down_pq:
@@ -1269,6 +1272,11 @@ def _fused_moe_decode(
         return _fused_moe_stream(
             hidden_states, weight, topk_weight, topk_ids, output, limit
         )
+    on = {} if shared is None else {"shared": True}
+    if not gateup_pq and _gateup_block_pairs(
+        M * topk * (I // 16), hidden_states.device.index
+    ):
+        on["blocks"] = 2
     gateup, down = _decode_kernels(
         2 * I,
         H,
@@ -1278,7 +1286,7 @@ def _fused_moe_decode(
         down_pq,
         limit,
         hidden_states.device.index,
-        **({} if shared is None else {"shared": True}),
+        **on,
     )
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=hidden_states.device)
     if gateup_pq:
@@ -2461,6 +2469,19 @@ def _moe_shared(hidden_states, weight, topk_weight, topk_ids, output, limit, til
 def _many_rows(M, H, I, topk, E):
     """Whether the mean rows per expert (M * topk / E) exceed the streaming kernels' limit (``_stream_max_rows``)."""
     return M * topk > _stream_max_rows(H, I, M * topk) * E
+
+
+@functools.cache
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _gateup_block_pairs(blocks, device):
+    """Whether the per-route Gate/Up that quantizes its token row takes two of its ``blocks`` 16-channel blocks per
+    workgroup (8 waves, one quantization of the row per 32 channels): where that keeps the busiest CU's share of the
+    blocks, i.e. where the blocks per CU, rounded up, are even (else the pairs leave one CU a block more). The mixed
+    Gate/Up keeps one block (two measured 0.94-1.16x the time at the DeepSeek-V4.1 layers)."""
+    return -(-blocks // _cu_count(device)) % 2 == 0
 
 
 def _decode_range(M, H, I, topk):
