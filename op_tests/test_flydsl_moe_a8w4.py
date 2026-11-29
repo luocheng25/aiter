@@ -6217,11 +6217,14 @@ def test_mixed_decode_shapes(experts, topk, hidden, inter, tokens, mixed):
 # graded.
 
 # case: (shape, tokens, options, routed tier as _path_tier names it, or the tiers it may take). Shape: a LAYER_SHAPES
-# name, or "small" (_fold_small_weights: E 8, H 512, I 64, routed topk 2). The tiers: the pre-quantized per-route Gate/Up with the slot-pair Down (main TP4 M 6), the wide decode
-# (deduplicated Gate/Up, M 16), streaming with the atomic Down at I 576 (blocks of 16) and at I 320 (blocks of 16, and
-# MTP TP8 M 1365: 32 rows per expert in blocks of 64, below 4096 routes, past 1024 tokens still on the side stream),
-# prefill sorted by the prep (MTP TP4 / TP8 M 1366, I 576 / 320: 4098 routes, 32 rows per expert past the 24 that H 5120
-# streams from 4096 routes on; the small shape at M 2048 with a tile option), prefill with a tile option at M 40.
+# name, or "small" (_fold_small_weights: E 8, H 512, I 64, routed topk 2); tokens None: the shape's first M past the
+# H 5120 streaming limit (_fold_past_limit_tokens). The tiers: the pre-quantized per-route Gate/Up with the slot-pair
+# Down (main TP4 M 6), the wide decode (deduplicated Gate/Up, M 16), streaming with the atomic Down at I 576 (blocks of
+# 16) and at I 320 (blocks of 16, and MTP TP8 M 1365: 32 rows per expert in blocks of 64, below 4096 routes, past 1024
+# tokens still on the side stream), prefill sorted by the prep (MTP TP4 M 1366, I 576: 4098 routes, 32 rows per expert
+# past the STREAM_MAX_ROWS_H5120 rows that H 5120 streams from 4096 routes on; MTP TP8, I 320: the first M past
+# STREAM_MAX_ROWS_H5120_NARROW there, M 1366 with 32 rows, M 2049 with 48; the small shape at M 2048 with a tile
+# option), prefill with a tile option at M 40.
 _FOLD_CASES = {
     "decode_pq_ds_tp4_m6": ("ds_layer_tp4", 6, {}, "decode"),
     "wide_dd_mtp_tp8_m16": ("mtp_layer_tp8", 16, {}, "dedup"),
@@ -6229,7 +6232,7 @@ _FOLD_CASES = {
     "prefill_prep_mtp_tp4_m1366": ("mtp_layer_tp4", 1366, {}, "prefill"),
     "stream_atomic_mtp_tp8_m64": ("mtp_layer_tp8", 64, {}, "stream"),
     "stream_bm64_mtp_tp8_m1365": ("mtp_layer_tp8", 1365, {}, "stream"),
-    "prefill_prep_mtp_tp8_m1366": ("mtp_layer_tp8", 1366, {}, "prefill"),
+    "prefill_prep_mtp_tp8_past_limit": ("mtp_layer_tp8", None, {}, "prefill"),
     "prefill_prep_small_m2048": ("small", 2048, {"block_m": 64}, "prefill"),
     "prefill_tile_small_m40": ("small", 40, {"block_m": 64}, "prefill"),
 }
@@ -6249,6 +6252,17 @@ def _fold_weights(shape):
         return (*_fold_small_weights(), 2, 512)
     experts, topk, inter = LAYER_SHAPES[shape]
     return (*_layer_weights(experts, inter, 700), topk, LAYER_HIDDEN)
+
+
+def _fold_past_limit_tokens(weight, topk):
+    """The fewest tokens of ``weight`` (prepared, H 5120, ``topk`` routed columns) past the H 5120 streaming limit, read
+    from the module's constants when called: more mean rows per expert than ``_stream_max_rows`` allows from
+    STREAM_H5120_MIN_ROUTES routes on, and at least that many routes (fewer keep STREAM_MAX_ROWS_WIDE), i.e. the first
+    M that the dispatch sends to prefill. MTP TP8 (E 128, topk 3, I 320): floor(limit * 128 / 3) + 1, M 1366 with
+    STREAM_MAX_ROWS_H5120_NARROW 32 (4098 routes), M 2049 with 48 (6147 routes)."""
+    routes = moe_a8w4.STREAM_H5120_MIN_ROUTES
+    rows = moe_a8w4._stream_max_rows(weight.hidden, weight.inter_padded, routes)
+    return max(rows * weight.experts // topk + 1, -(-routes // topk))
 
 
 def _fold_routing(tokens, hidden, experts, topk, seed):
@@ -6298,7 +6312,8 @@ def test_layer_fold_tiers(monkeypatch, case):
     other inputs with the masks moved with the bits of an eager call on them; where a Down adds the routes atomically
     (_path_atomic), whose order changes from run to run, both are graded instead. The H 5120 decode limit is pinned to
     pyhip M17's 32 tokens, so that the wide case (M 16) folds into the H 5120 dedup decode whatever the default limit
-    (the other cases run 6 or more than 32 tokens).
+    (the other cases run 6 or more than 32 tokens). The MTP TP8 prefill case runs the first M past the H 5120 streaming
+    limit at I 320 (_fold_past_limit_tokens), so that it stays on the prefill side of that boundary whatever the limit.
 
     The basic tests and the benchmark grade the folded tiers on unmasked routing with E in the last column, eagerly
     (the benchmark replays graphs but grades one replay within the tolerance) into a separate output; the basic tests
@@ -6308,6 +6323,8 @@ def test_layer_fold_tiers(monkeypatch, case):
     monkeypatch.setattr(moe_a8w4, "DECODE_WIDE_MAX_M", 32)
     shape, tokens, options, tier = _FOLD_CASES[case]
     w, shared, prepared, topk, hidden = _fold_weights(shape)
+    if tokens is None:
+        tokens = _fold_past_limit_tokens(prepared, topk)
     w, prepared = poisoned(w, prepared)
     E = prepared.experts
 
