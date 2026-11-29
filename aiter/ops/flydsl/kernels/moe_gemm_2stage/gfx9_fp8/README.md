@@ -1,6 +1,6 @@
 # gfx9_fp8 的 A8W4 MoE（FP8 按 token 激活 × MXFP4 routed + FP8 shared expert）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（11-29 09:00）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 14 个里程碑（含本提交 M16） · 最佳累计 1.035× · 下一步：等你决定
+> 由 mf 生成（11-29 11:01）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 15 个里程碑（含本提交 M17） · 最佳累计 1.035× · 下一步：等你决定
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -53,7 +53,7 @@ flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 
 - prefill：Gate/Up 4 wave 管 TILE_M 行 × 64 gate + 64 up，权重提前 2 tile、x 经 LDS 双缓冲；Down 的 mq 驻留 VGPR，逐 64 列块写 routes
 ## 3. 关键决策
 <!-- 3–6 条；“为什么”给一个关键数字。 -->
-routed 输出除原子加（容差内）外与 M17 逐位相同（只改读取宽度、解码、量化与预取）；shared 小工作量时并进 decode，其余复用 xq、折进末次规约。
+routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同（只改读取宽度、解码、量化与预取）；shared 小工作量时并进 decode，其余复用 xq、折进末次规约。
 | 决策 | 备选 | 为什么 | 代价 / 限制 |
 |---|---|---|---|
 | fp4 按 MFMA K 序预排；每 lane 读 16 B | 解成 bf16；8 B 读 | 流式读指令 226→126；decode VGPR 153→87 | prefill Down 仍 8 B；delta>11 按 0 |
@@ -94,7 +94,7 @@ routed 输出除原子加（容差内）外与 M17 逐位相同（只改读取�
 | shared · mid（串行 21 / 侧流 55） | 带宽 | 4% | 29%（15–40%） | 2.57（1.82–2.95） | 0/0/76 | 串行：VALU 发射 ≈90%（每行 986 / 488 周期） |
 | shared · Down（自写/preshuffle） | 算力 | 37% | 67%（52–77%） | 1.48（1.29–1.76） | 0/0/78 | 串行：收尾与写回不与 MFMA 并行、前序功耗态与层内态 |
 | 链路（墙钟 − kernel 和） | — | shared 增量占墙钟 14% | — | routed 链÷② 1.2–2.4 | — | decode graph 降频 11–15%；流式跨流边（侧流越界 25–67 µs） |
-- 共同硬上限：每 kernel T0 ≥2.3–2.5 µs（搬 B 字节最多到线的 B/(B+T0·4 TB/s)）；冷读 96–97% 线；PTL 下 FP8 持续 ≈450 TF；FP4 解码每 8 值 8 个 VALU 槽。
+- 共同硬上限：每 kernel T0 ≥2.3–2.5 µs（搬 B 字节最多到线的 B/(B+T0·4 TB/s)）；冷读 96–97% 线；PTL 下 FP8 持续 ≈450 TF；FP4 解码每 16 值 ≥14 条 VALU。
 - 对账（±10%）：分解合计 decode 94/94、流式 22/22、prefill 14/14（含 PTL 时钟项）、shared 9/9；族模型主 kernel 401/430（超出多为侧流计时、块近满、层内态）。
 <!-- mf:perf -->
 基线来源（mf 记录）：11-27 18:05 冻结于提交 `1caee9d284`（里程碑 M0，tag `moe-a8w4-roofline-M0`），bench 跑 3 次取中位数，GPU1，噪声 ±0.60%；bench 命令 `/root/.myflow/tasks/moe-a8w4/venv-fly053/bin/python op_tests/test_flydsl_moe_a8w4.py`。对照实现与精度参考的来源见本节手写部分。
@@ -344,9 +344,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 TP8 补零经折叠只按容差判（prepare 的补零逐位另测）；bench 无 MTP TP4 M7、H5120 M9，也不跑回落流式折叠、未对齐输出与 tile 参数（非目标形状或非默认调用）；混合 Down 拆分与不拆不比位（无开关）。
 ## 6. 风险与待定
 <!-- ≤5 条：风险 → 影响 → 打算。 -->
-差距已逐家族量化（第 4 节）；下面 5 项是到不了线的主因与测量风险；余下改法（prefill Down A 块放 LDS、GU 直写 LDS、FP4 私有布局）把握中低，待定。
+差距已逐家族量化（第 4 节），下面 5 项是主因与测量风险；待定：流式块 32 GU 整线激活装载、块 64 的 8 wave Down 降 LDS（把握中），prefill Down A 块放 LDS、GU 直写 LDS（低—中低）。
 - 固定开销 / T0 地板：每 kernel T0 2.3–2.5 µs、每 WG 串行序言 1.5–2.7 µs → decode 差距的 42%、流式 prep / 行量化时长的 38% / 52%；只能少发 kernel 与 WG。
-- FP4 解码 VALU：每 8 值 8 个 VALU 槽（现格式已最少）→ decode 差距的 35%、流式块 16 GU 的 60%（delta 装载全免只快 3–4%）；再省要改私有布局。
+- FP4 解码 VALU：每 16 值 14 条，已到 4 位存储 + v_perm 的下限（改排布 bench 至多 −0.4%）→ decode 差距的 35%、流式块 16 GU 的 60%；只能少解码（复用、分摊）。
 - shared Down 收尾与层内态：收尾已摊进下一对的各 64-K 块，串行档仍 1.29–1.76×①（收尾与写回不与 MFMA 并行）；真并行上界 −22…−34%，把握低。
 - 流式整层的跨流边：侧流越过 routed 行量化 25–67 µs 时 GPU 已满载，join 后移是零和（实测慢 0.4–14%）；每条边约 5 µs，只能少一条边。
 - 时钟与测量：graph 重放 1.57–1.65 GHz（eager 1.84）、流式 Down 链内 1.39–1.57 → kernel 慢 0–14%；DS TP4 M48/64 ÷ split 单次可到 1.014，取多轮中位。
@@ -371,7 +371,8 @@ TP8 补零经折叠只按容差判（prepare 的补零逐位另测）；bench �
 - M13 ✅ 已推送 · 维护 · 目标二：流式参数与交界（B3 第 0 步）——块 64 K≥512 流式 Do… · 1.001× 对 M7（预期 1.005×） · [提交](https://github.com/luocheng25/aiter/commit/d0af2338816ec6fcc8cff65325b31efad05798eb)
 - M14 ✅ 已推送 · 维护 · 目标二第三轮：H5120 流式上限按 I 拆分——H≥5120、≥4096 路… · 1.002× 对 M12（预期 1.002×） · [提交](https://github.com/luocheng25/aiter/commit/5241c649e5b11371e75da396f066ea4abdcd30e6)
 - M15 ✅ 已推送 · 分析 · 目标二收尾分析：最终代码（M14 候选）上的逐 kernel roofline… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/551c44ba6ff4f88825db0922fd564e0ea7956e1c)
-- M16 ✅ 本提交 · 维护 · 目标二第四轮（按 M15 结论）：流式档整层 join 后移（prep 清零输… · 1.002× 对 M15（预期 1.008×）
+- M16 ✅ 已推送 · 维护 · 目标二第四轮（按 M15 结论）：流式档整层 join 后移（prep 清零输… · 1.002× 对 M15（预期 1.008×） · [提交](https://github.com/luocheng25/aiter/commit/e8c47e45b59fd5472266513af8e2e742fedf5997)
+- M17 ✅ 本提交 · 分析 · FP4 私有布局上限原型：在流式块 16 Gate/Up 与 decode G… · 预期 1×
 
 下一步（本提交的承诺）：等你决定
 <!-- /mf:roadmap -->
