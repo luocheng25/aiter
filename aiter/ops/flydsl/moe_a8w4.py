@@ -45,8 +45,8 @@ of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weight
 alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
 in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
 aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
-``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 only where its tile's whole rounds of workgroups
-fill the CUs to 7/8, ``_shared_down``) on the routed path's FP8 input with
+``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 only where one of its two tiles fills whole rounds
+of workgroups on the CUs to 7/8, ``_shared_down``) on the routed path's FP8 input with
 ``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
 tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
 one more route (prefill), or into the output that the routed Down then adds onto (the decode tier's slot-pair Down,
@@ -277,16 +277,23 @@ SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 # MTP M1024 / 1152 / 2048 / 8192 / 32768 0.999 / 0.997 / 1.029 / 1.022 / 1.041x, main M1024 / 1536 / 4096 1.011 /
 # 1.019 / 1.012x; K 576 main M1536 / 2048 / 4096 / 8192 / 16384 0.998 / 1.009 / 1.000 / 1.006 / 1.008x, MTP M1152 /
 # 2048 / 32768 0.980 / 0.993 / 1.025x; the kernel alone in the layers (bench INFO, eager) at K 576: M4096 92 -> 103 us,
-# M8192 177 -> 175, so its 4-wave tiles take K 576 from 8192 rows on. Below that K 576 takes the 8-wave tile (1024
-# columns per workgroup, the rows of a read from LDS; ``_shared_down_kernel``) from SHARED_DOWN_MIN_M rows on where
-# its workgroups fill at least 7/8 of whole rounds of the CUs (workgroups >= 7/8 x rounds x CUs, not the last round
-# alone; ``_shared_down_config``): alone, preshuffle GEMM -> it, M1024 24.6 -> 18.7, M2048 44.0 -> 33.8, M3072 62.7
-# -> 49.7, M4096 80.3 -> 65.8, M6144 120.1 -> 97.7 us; a row block past a full round (M1088 / 1152 / 1365: two
-# rounds, 56-69% full) 28.0 / 28.4 / 32.5 -> 33.1-33.3 us; with the tile's later schedule (shared_a8w4 pipeline rules
-# 2, 5 and 6), where the rounds are 7/8 full or more but the last one only 50-75% (M1792 / 2816 / 3584 / 6656), 39.7 /
-# 58.4 / 71.6 / 131.2 -> 31.1 / 44.8 / 59.7 / 102.4 us. In the main / MTP TP4 layers at M1024 / 2048 / 4096 (frozen
-# benchmark, same-GPU ABBA): the kernel (eager) 0.84-0.86x the preshuffle GEMM's time, the whole layer (CUDA graph)
-# 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x.
+# M8192 177 -> 175, so its 4-wave tiles take K 576 from 8192 rows on. Below that K 576 takes from SHARED_DOWN_MIN_M
+# rows on the 8-wave tile (1024 columns per workgroup, the rows of a read from LDS; ``_shared_down_kernel``) or the
+# 4-wave tile of 10 pairs (1280 columns), whichever fills the larger share of whole rounds of the CUs, where that
+# share is at least 7/8 (workgroups >= 7/8 x rounds x CUs, not the last round alone; ``_shared_down_config``), else
+# the preshuffle GEMM. Either tile takes a fixed time per round of workgroups (alone, eager, cold operands, PTL on:
+# about 14.7 / 18.5 us, 0.7-0.75x the preshuffle GEMM's time for the rows of a full round; 0.8x for the 8-wave tile
+# when it came, before shared_a8w4's pipeline rules 2, 5 and 6), so the fuller rounds win. Alone, us, preshuffle GEMM
+# -> 8-wave / 4-wave tile: M1024 24.6 -> 16.9 / 20.2, M1152 27.6 -> 29.7 / 20.1, M1280 29.7 -> 29.8 / 20.6, M1536
+# 34.4 -> 30.0 / 37.3, M1792 39.2 -> 30.3 / 37.4, M2048 43.8 -> 31.1 / 37.6, M2560 53.7 -> 44.4 / 38.4, M3584 71.2 ->
+# 58.8 / 56.3, M4096 80.4 -> 59.4 / 73.7, M7680 149.4 -> 117.4 / 111.5. The 4-wave tile of 4 pairs, the fastest at
+# M1365-1536 (0.83-0.88x), is not used: with 4 pairs K 576 builds the 8-wave tile. In the main / MTP TP4 layers at
+# M1024 / 2048 / 4096 (frozen benchmark, same-GPU ABBA, the 8-wave tile when it came): the kernel (eager) 0.84-0.86x
+# the preshuffle GEMM's time, the whole layer (CUDA graph) 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x. The
+# 4-wave tile where its rounds are the fuller ones, the whole layer against the 8-wave tile or the preshuffle GEMM
+# there: MTP TP4 M1152 / 1280 (frozen benchmark, same-GPU ABBA; the shared chain beside the routed one) 0.999 /
+# 0.997x; in one process under CUDA graph replay, MTP TP4 M1216 0.997x, main TP4 M2304 / 2560 / 3584 / 3840 / 7680
+# 0.997 / 0.994 / 0.999 / 0.998 / 0.998x.
 SHARED_DOWN_MIN_M_SHORT_K = 769
 SHARED_DOWN_MIN_M = 1024
 # Rows from which its stores carry the non-temporal bit (whole layer, without / with it: K 320 MTP M2048 / 8192 /
@@ -2220,23 +2227,29 @@ def _shared_down_config(M, N, K):
     built for (K % 64 or K > 576: its rows of a stay in VGPRs and LDS; N % 512). PAIRS (pairs of 16-row weight
     blocks per wave, 128 * PAIRS columns per workgroup) by M:
     measured alone (eager, cold, PTL on) at the DeepSeek-V4.1 shapes, a workgroup's fixed cost (its activations, the
-    first weights) wants many pairs, the grid wants enough workgroups for 80 CUs. Below 8192 rows K > 384 takes the
-    8-wave tile of 1024 columns (4 pairs, ``_shared_down_kernel``; one workgroup per CU, non-temporal stores) only
-    where N % 1024 == 0 and its workgroups fill at least 7/8 of whole rounds of the CUs (workgroups >= 7/8 x rounds x
-    CUs), else the preshuffle GEMM: a round of the tile takes about 0.8x the preshuffle GEMM's time for its rows, so
-    the tile's time follows its rounds and the preshuffle GEMM's (finer tiles) its rows, and the GEMM wins where the
-    rounds are emptier on average."""
+    first weights) wants many pairs, the grid wants enough workgroups for 80 CUs. Below 8192 rows K > 384 takes, of
+    the 8-wave tile of 1024 columns (4 pairs, ``_shared_down_kernel``; N % 1024 == 0) and the 4-wave tile of 1280
+    (10 pairs; N % 1280 == 0), both one workgroup per CU, the one whose workgroups fill the larger share of whole
+    rounds of the CUs (the 8-wave tile on a tie), where that share is at least 7/8 (workgroups >= 7/8 x rounds x CUs),
+    with non-temporal stores, else the preshuffle GEMM: a round of either tile takes about 0.7-0.75x the preshuffle
+    GEMM's time for its rows, so a tile's time follows its rounds and the preshuffle GEMM's (finer tiles) its rows,
+    and the GEMM wins where both tiles' rounds are emptier on average."""
     if K % 64 or K > 576 or N % 512:
         return None
     short = K <= 384
     if M < (SHARED_DOWN_MIN_M_SHORT_K if short else SHARED_DOWN_MIN_M):
         return None
     if not short and M < 8192:
-        blocks = -(-M // 64) * (N // 1024)
         cus = _cu_count(torch.cuda.current_device())
-        if N % 1024 or blocks * 8 < -(-blocks // cus) * cus * 7:
-            return None
-        return 4, 2
+        best = None
+        for pairs, cols in ((4, 1024), (10, 1280)):
+            if N % cols:
+                continue
+            blocks = -(-M // 64) * (N // cols)
+            slots = -(-blocks // cus) * cus
+            if blocks * 8 >= slots * 7 and (best is None or blocks * best[2] > best[1] * slots):
+                best = (pairs, blocks, slots)
+        return None if best is None else (best[0], 2)
     if short and M <= 4096:
         pairs = 4
     elif M <= 16384:
