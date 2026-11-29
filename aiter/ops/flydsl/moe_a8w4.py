@@ -45,8 +45,8 @@ of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weight
 alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
 in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
 aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
-``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 only where its tile's last round fills the CUs,
-``_shared_down``) on the routed path's FP8 input with
+``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 only where its tile's whole rounds of workgroups
+fill the CUs to 7/8, ``_shared_down``) on the routed path's FP8 input with
 ``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
 tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
 one more route (prefill), or into the output that the routed Down then adds onto (the decode tier's slot-pair Down,
@@ -165,10 +165,13 @@ STREAM_MAX_ROWS_FUSED_QUANT = 56
 # faster (about 1.03x). Below padded I 512 blocks of 64 stream with the atomic Down (MiMo TP8, Qwen TP2, Qwen TP4, the
 # MTP TP8 layer up to M1365: the prefill kernels instead 1.02-1.04x / 1.07x / 1.10x / 1.05x the time).
 STREAM_BM32_ROWS = 28
-# 16-row weight blocks the streaming Down keeps in flight (it loads them in pairs: half as many block pairs) with
-# sorting blocks of 64 rows, and with smaller sorting blocks (STREAM_DOWN_PREFETCH_SMALL: one pair ahead, fewer VGPRs;
-# measured against 4 in one process: Qwen TP2 M48 0.81x, MiMo TP8 M512 0.91x, DeepSeek TP4 M64-256 0.98x the Down's
-# time, MiMo TP8 M1024 with blocks of 64 1.05x).
+# 16-row weight blocks the streaming Down issues ahead of the pair it multiplies, with sorting blocks of 64 rows and
+# with smaller ones (STREAM_DOWN_PREFETCH_SMALL: one pair ahead, fewer VGPRs; measured against 4 in one process: Qwen
+# TP2 M48 0.81x, MiMo TP8 M512 0.91x, DeepSeek TP4 M64-256 0.98x the Down's time, MiMo TP8 M1024 with blocks of 64
+# 1.05x). The blocks go in pairs, PREFETCH / 2 pairs ahead (the first ones at the start, pair u + PREFETCH / 2 during
+# pair u, one 64-K step at a time), but at most a wave's pairs less one (``stream_a8w4.compile_a8w4_down_stream``'s
+# PP): the eight-wave tile of blocks of 64 from K 512 on, two pairs per wave, keeps one pair ahead and issues its
+# second pair during its first (both at the start queued 16-18 weight loads per wave behind its activation loads).
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
 # The shared streaming Down reads the activations from LDS at every 64-K step instead of holding them in VGPRs where
@@ -276,11 +279,14 @@ SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 # 2048 / 32768 0.980 / 0.993 / 1.025x; the kernel alone in the layers (bench INFO, eager) at K 576: M4096 92 -> 103 us,
 # M8192 177 -> 175, so its 4-wave tiles take K 576 from 8192 rows on. Below that K 576 takes the 8-wave tile (1024
 # columns per workgroup, the rows of a read from LDS; ``_shared_down_kernel``) from SHARED_DOWN_MIN_M rows on where
-# its last round of workgroups fills at least 7/8 of the CUs (``_shared_down_config``): alone, preshuffle GEMM -> it,
-# M1024 24.6 -> 18.7, M2048 44.0 -> 33.8, M3072 62.7 -> 49.7, M4096 80.3 -> 65.8, M6144 120.1 -> 97.7 us; a row block
-# past a full round (M1088 / 1152 / 1365: two rounds, 56-69% full) 28.0 / 28.4 / 32.5 -> 33.1-33.3 us. In the main /
-# MTP TP4 layers at M1024 / 2048 / 4096 (frozen benchmark, same-GPU ABBA): the kernel (eager) 0.84-0.86x the
-# preshuffle GEMM's time, the whole layer (CUDA graph) 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x.
+# its workgroups fill at least 7/8 of whole rounds of the CUs (workgroups >= 7/8 x rounds x CUs, not the last round
+# alone; ``_shared_down_config``): alone, preshuffle GEMM -> it, M1024 24.6 -> 18.7, M2048 44.0 -> 33.8, M3072 62.7
+# -> 49.7, M4096 80.3 -> 65.8, M6144 120.1 -> 97.7 us; a row block past a full round (M1088 / 1152 / 1365: two
+# rounds, 56-69% full) 28.0 / 28.4 / 32.5 -> 33.1-33.3 us; with the tile's later schedule (shared_a8w4 pipeline rules
+# 2, 5 and 6), where the rounds are 7/8 full or more but the last one only 50-75% (M1792 / 2816 / 3584 / 6656), 39.7 /
+# 58.4 / 71.6 / 131.2 -> 31.1 / 44.8 / 59.7 / 102.4 us. In the main / MTP TP4 layers at M1024 / 2048 / 4096 (frozen
+# benchmark, same-GPU ABBA): the kernel (eager) 0.84-0.86x the preshuffle GEMM's time, the whole layer (CUDA graph)
+# 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x.
 SHARED_DOWN_MIN_M_SHORT_K = 769
 SHARED_DOWN_MIN_M = 1024
 # Rows from which its stores carry the non-temporal bit (whole layer, without / with it: K 320 MTP M2048 / 8192 /
@@ -2216,9 +2222,10 @@ def _shared_down_config(M, N, K):
     measured alone (eager, cold, PTL on) at the DeepSeek-V4.1 shapes, a workgroup's fixed cost (its activations, the
     first weights) wants many pairs, the grid wants enough workgroups for 80 CUs. Below 8192 rows K > 384 takes the
     8-wave tile of 1024 columns (4 pairs, ``_shared_down_kernel``; one workgroup per CU, non-temporal stores) only
-    where N % 1024 == 0 and its workgroups fill at least 7/8 of the CUs' last round, else the preshuffle GEMM: a
-    round of the tile takes about 0.8x the preshuffle GEMM's time for its rows, whose finer tiles win where the
-    tile's last round is emptier."""
+    where N % 1024 == 0 and its workgroups fill at least 7/8 of whole rounds of the CUs (workgroups >= 7/8 x rounds x
+    CUs), else the preshuffle GEMM: a round of the tile takes about 0.8x the preshuffle GEMM's time for its rows, so
+    the tile's time follows its rounds and the preshuffle GEMM's (finer tiles) its rows, and the GEMM wins where the
+    rounds are emptier on average."""
     if K % 64 or K > 576 or N % 512:
         return None
     short = K <= 384

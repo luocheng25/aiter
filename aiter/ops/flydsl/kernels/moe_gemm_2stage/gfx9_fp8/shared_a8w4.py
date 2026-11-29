@@ -286,27 +286,38 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
     stay in VGPRs, or with ``LDS_ACTS`` in LDS, read at every 64-K step (the VGPRs this frees let 8 waves share a
     workgroup at K 576: 2 waves per SIMD instead of 1). LDS: the block's 64 rows of a (row stride K + 16) and the
     workgroup's NG channel factors, both loaded once per workgroup in the prologue (64 (K + 16) + 4 NG bytes: K 320 /
-    NG 2560 31 KiB, two workgroups per CU; K 576 47 KiB, one, as its 324 VGPRs allow anyway; K 576 with 8 waves and
+    NG 2560 31 KiB, two workgroups per CU; K 576 47 KiB, one, as its 292 VGPRs allow anyway; K 576 with 8 waves and
     NG 1024 41 KiB, one).
     Schedule: grid (N / NG, ceil(M / 64)), the column groups of a row block adjacent.
     Prologue: global -> LDS of the rows and factors (16-byte loads spread over the workgroup's lanes), the row scales
-    and pair 0's weights from global, a barrier, then (without LDS_ACTS) the rows from LDS into VGPRs.
-    K step (64-K block kb of pair u; no DMA):
+    and the weights of the wave's first LOOK 64-K blocks from global, a barrier, then the rows from LDS into VGPRs
+    (with LDS_ACTS those of block 0).
+    K step (64-K block g = KB u + kb of the wave: block kb of pair u, KB = K / 64; no DMA):
 
         step    MFMA                         VMEM                      LDS
-        kb      C_t[s] += W_t(u, kb) A_s(kb) W_0 / W_1(u + 1, kb)      A_s(kb) with LDS_ACTS (4 x 16 bytes)
+        g       C_t[s] += W_t(g) A_s(g)      W_0 / W_1(g + LOOK)       A_s(g + 1) with LDS_ACTS (4 x 16 bytes)
                 (2 chains x 2 MMAs x 4 sub-blocks)
-        start                                                          factors of pair u + 1 (two 16-byte reads)
-        1 .. 4  (after the MFMAs) epilogue of pair u - 1's sub-block kb - 1: (C * a_scale) * w_scale -> BF16 -> 1 store
+        kb 0                                                           factors of pair u + 1 (two 16-byte reads)
+        kb 1..4 (after the MFMAs) epilogue of pair u - 1's sub-block kb - 1: (C * a_scale) * w_scale -> BF16 -> 1 store,
+                its VALU between the block's MFMAs at K > 384 (rule 5)
                 (K / 64 < 5: the sub-blocks past the last block there)
     Naming: q = lane >> 4 (K group / column octet), j = lane & 15 (row of a sub-block, MFMA row of the A operand),
-    s = sub-block, t = chain, u = pair, kb = 64-K block; ``rb_wave`` = the wave's first 16-row weight block.
+    s = sub-block, t = chain, u = pair, kb = 64-K block of a pair, g = KB u + kb the wave's 64-K block (NB = PAIRS KB
+    of them); ``rb_wave`` = the wave's first 16-row weight block; LOOK = 64-K blocks of weights issued ahead (rule 2),
+    EPI_VALU = VALU instructions of one epilogue sub-block (rule 5).
     Pipeline rules, to keep when editing the kernel body:
     1. Every accumulator chain runs kb = 0 .. K / 64 - 1 and the two MMAs of a block in order, as the preshuffle GEMM
        does (its zero K tail adds +0), and the epilogue multiplies by a_scale first: the output bits equal its output.
-    2. Pair u + 1's weights are issued during pair u, block by block, so each load has a whole pair of MFMAs to land;
-       VMEM loads and stores share one counter on gfx942, so pair u - 1's stores come after pair u + 1's first loads
-       and a wait for weights never waits for the stores just issued.
+    2. Block g's weights are issued LOOK blocks ahead, in block g - LOOK (the first LOOK in the prologue), so each load
+       has LOOK blocks of MFMAs to land: a whole pair (LOOK = KB) at K <= 384 (two workgroups of 4 waves per CU), 4
+       blocks at K > 384 (one workgroup of 4 waves), 3 with LDS_ACTS (one of 8). A wave then has its 2 LOOK weight
+       loads and its last epilogue stores in flight, about 48 per CU (ATT of one CU, cold operands, mean / p90 per CU,
+       a whole pair ahead -> LOOK): K 576 M32768 80 / 94 -> 37 / 47, M8192 71 / 94 -> 34 / 47, 8 waves M4096 106 /
+       169 -> 43 / 62. Alone, the same bits: K 576 4 waves M8192-32768 0.98-0.99x the time, 8 waves M1024-6144
+       0.95-0.97x; 2 blocks with 8 waves (p90 48) 2.5% slower than 3. K 320 is bound by VMEM issue, not by loads in
+       flight (ATT M32768, 2 blocks ahead: 101 -> 47 per CU, issue stall per load 78 -> 111 cycles): 2-4 blocks
+       1.00-1.01x. VMEM loads and stores share one counter on gfx942, so pair u - 1's stores come after the loads
+       ahead of them and a wait for weights never waits for the stores just issued.
     3. A sched_barrier closes every 64-K block: its weight loads, MFMAs and epilogue sub-block stay in that block (left
        free, the scheduler sank 16 of the 18 next-pair loads of K 576 below the epilogue's stores, and the next pair's
        first waits for weights also waited for those stores; alone, eager, cold operands, PTL on, us: K 576 M8192 145
@@ -316,6 +327,21 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
        K 576: 194 of the 256 multiplies in 97 of them). Alone, the same bits, 0-5% faster at every tile, us: K 576 8
        waves M2048 34.9 -> 33.8, 4 waves 10 pairs M8192 142.0 -> 139.8; K 320 4 pairs M8192 80.0 -> 76.1; in the TP8
        layers (K 320, bench INFO, eager) M1024 / 2048 / 4096 0.95-0.96x.
+    5. At K > 384 every 64-K block that carries an epilogue sub-block orders that sub-block's EPI_VALU VALU
+       instructions between the block's 16 MFMAs with sched_group_barrier (3 after each of the first EPI_VALU - 2 x 16
+       MFMAs, 2 after each of the others), so that they issue under the MFMAs instead of in a cluster between two of
+       them, where the matrix pipe idles (left to the scheduler, K 576 with 20 pairs had 145 of its 2879 MFMA gaps
+       holding 4-28 VALU; now 5). ATT, K 576 M32768: VALU issued under an MFMA (within 16 cycles of one on its SIMD)
+       28% -> 89%, MFMA busy 71.5% -> 78.2%, MFMA gaps at an s_nop 5.0% -> 0.3% of the time. On top of rule 2, the
+       same bits: 0.93-0.95x the time at K 576 with 4 waves (1 MFMA : 3 VALU, the 37 behind the first 13 MFMAs: 1.5%
+       slower), 0.99x with 8; at K <= 384 two waves per SIMD fill each other's clusters and the order made no
+       difference (0.99-1.01x), so the scheduler keeps its own there.
+    6. With LDS_ACTS block g + 1's rows are read from LDS in block g (16 VGPRs more), so that no block's MFMAs wait for
+       its own LDS reads: alone 0.95-0.97x the time (8 waves, M1024-6144).
+    Rules 2, 5 and 6 together, alone (eager, cold operands, PTL on), us: K 576 4 waves M8192 / 16384 / 32768 140.2 /
+    263.0 / 495.4 -> 129.1 / 244.1 / 466.0 (374 / 396 / 415 TFLOPS), 8 waves M1024 / 2048 / 4096 / 6144 18.5 / 33.9 /
+    65.8 / 97.8 -> 16.9 / 30.7 / 60.6 / 88.7; in the main / MTP TP4 layers (frozen benchmark, same-GPU ABBA) the
+    kernel (eager) M2048-32768 0.92-0.96x, the whole layer (CUDA graph) M1024-32768 0.995-0.999x.
     """
     assert K % 64 == 0 and KP % 64 == 0 and 0 < K <= KP, f"unsupported K={K} KP={KP}"
     S = 4  # 16-row sub-blocks of the workgroup's 64 rows
@@ -324,7 +350,12 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
     BLOCK_BYTES = 16 * KP  # one 16-row block of the shuffled weight
     NG = 32 * WAVES * PAIRS
     assert N % NG == 0, f"N={N} must be a multiple of {NG}"
-    PP = 1  # pairs of weights in flight
+    PP = 1  # pairs of channel factors in flight
+    NB = PAIRS * KB  # 64-K blocks of a wave
+    LOOK = KB if K <= 384 else 3 if LDS_ACTS else 4  # 64-K blocks of weights issued ahead (pipeline rule 2)
+    # VALU instructions of one epilogue sub-block in the ISA (pipeline rule 5): 2 multiplies per value, 5 per pair of
+    # values for the BF16 rounding and packing, 1 for the store's address.
+    EPI_VALU = 8 * 2 + 4 * 5 + 1
     THREADS = 64 * WAVES
     # LDS: the block's 64 rows of a (row stride K + 16: the 16-byte reads of 16 rows spread over the banks), then the
     # workgroup's NG channel factors.
@@ -414,7 +445,7 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
         row_scale = [
             _f32(_load(as_rsrc, (s * 16 + j) * 4, 0, 1)[0]) for s in range_constexpr(S)
         ]
-        weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
+        weights = {g: load_w(*divmod(g, KB)) for g in range(min(LOOK, NB))}  # W(0 .. LOOK - 1)
         for i in range_constexpr(len(staged)):
             _lds_store(staged[i][0], staged[i][1])
         for i in range_constexpr(len(ws_tail)):
@@ -458,27 +489,35 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
         # matrix pipe is busy, and each block's barrier keeps them behind that block's weight loads.
         epi_at = [min(s + 1, KB - 1) for s in range(S)]
         pending = None
+        if const_expr(LDS_ACTS):
+            b_next = [read_act(s, 0) for s in range_constexpr(S)]  # LR A(0)
         for u in range_constexpr(PAIRS):
-            ahead = u + PP < PAIRS
-            if const_expr(ahead):
+            if const_expr(u + PP < PAIRS):
                 factors[u + PP] = load_ws(u + PP)
-                weights[u + PP] = []
-            w = weights.pop(u)
             acc = [[_zeros() for _ in range(S)] for _ in range(2)]
             for kb in range_constexpr(KB):
-                if const_expr(ahead):
-                    weights[u + PP].append(load_w(u + PP, kb))  # weights of pair u + PP
-                ops = [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in w[kb]]
+                g = u * KB + kb
+                if const_expr(g + LOOK < NB):
+                    weights[g + LOOK] = load_w(*divmod(g + LOOK, KB))  # W(g + LOOK)
+                ops = [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in weights.pop(g)]
                 if const_expr(LDS_ACTS):
-                    b = [read_act(s, kb) for s in range_constexpr(S)]
+                    b = b_next
+                    if const_expr(g + 1 < NB):
+                        b_next = [read_act(s, (g + 1) % KB) for s in range_constexpr(S)]  # LR A(g + 1)
                 else:
                     b = [acts[s][kb] for s in range_constexpr(S)]
                 for c in range_constexpr(2):
                     for t in range_constexpr(2):
                         for s in range_constexpr(S):
                             acc[t][s] = _mfma(ops[t][c], b[s][c], acc[t][s])
-                if const_expr(pending is not None):
-                    epilogue(*pending, [s for s in range(S) if epi_at[s] == kb])  # pair u - 1
+                subs = [s for s in range(S) if epi_at[s] == kb] if pending is not None else []
+                if const_expr(subs):
+                    epilogue(*pending, subs)  # pair u - 1
+                    if const_expr(K > 384):
+                        # Pipeline rule 5: the sub-block's VALU between the block's 4 S MFMAs.
+                        for i in range_constexpr(4 * S):
+                            rocdl.sched_group_barrier(0x008, 1, 0)  # one MFMA
+                            rocdl.sched_group_barrier(0x002, 3 if i < EPI_VALU - 2 * 4 * S else 2, 0)  # then VALU
                 rocdl.sched_barrier(0)
             pending = (acc, factors.pop(u), u)
         # ======== Epilogue of the last pair ========

@@ -42,6 +42,27 @@ row with BF16x2 atomics. ``compile_stream_prep`` (sorting, input quantization an
 is the sorting front end of the streaming and the prefill tiers; ``compile_route_sum``
 (sum of a token's routes) replaces the base's ``sorted_sum`` behind the prefill Down.
 
+Schedule per wave (S = the block's live 16-row sub-blocks, one compiled body per S; W(k) / D(k) = the wave's weight /
+delta loads of 64-K step k, B(k) = the rows' activations, u = the Down's block pair):
+
+    kernel    per 64-K step k                                    in flight
+    Gate/Up   issue W(k+P), D(k+P) every 4th step, the shared   P = PREFETCH steps of weights; activations two
+              activations' group two ahead at a group's first   groups of ACT_STEPS steps ahead (ACT_STEPS 1:
+              step; LR B(k); decode W(k) (S = 4 with one gate   P steps)
+              / up pair: W(k+1)); 4S MFMA per pair; write the
+              next group at a group's last step
+    Down      issue W(u+PP, k); LR B(k) (LDS_ACTS); decode        PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
+              W(u, k); 4S MFMA; after the pair its epilogue      wave of two pairs issues the second during the
+              (BF16 rounding, atomics)                           first, not with it at the start)
+
+Pipeline rules: (1) every Gate/Up step and every Down pair is one scheduling region (``sched_barrier``), which keeps
+the loads, the ring's writes and the barriers in their step; (2) with four sub-blocks (and one gate / up pair per wave)
+the Gate/Up decodes step k + 1 during step k's MFMAs, three VALU after each MFMA (``sched_group_barrier``): 16 MFMAs
+per step cover the two rows' 36 decode VALU there, while fewer sub-blocks are VALU-bound and decode in their own step
+(decoding ahead holds 8 more VGPRs); (3) the Down is built without packed FP32 VALU (``-packed-fp32-ops``, as
+gemm2_8x1): its epilogue's products are the same IEEE multiplies as v_mul_f32, which issue beside another wave's MFMA
+where v_pk_mul_f32 does not.
+
 Raw operations: these kernels address global memory through raw buffer descriptors built from 64-bit addresses
 (``_rsrc`` / ``_load`` / ``_store``: per-lane byte offsets, ``_DROP`` past every buffer instead of a branch), run
 MFMA on register operands built in the kernel and keep LDS as a flat byte array; each raw ``rocdl`` / ``llvm`` /
@@ -220,6 +241,18 @@ def _mfma(a, b, acc):
 
 def _zeros():
     return Vec.filled(4, 0.0, fx.Float32)
+
+
+def _no_packed_fp32():
+    """Kernel attributes of the streaming Down (as gemm2_8x1's): no packed FP32 VALU. gfx942 otherwise pairs the
+    epilogue's f32 multiplies into v_pk_mul_f32, which does not issue beside an MFMA; two v_mul_f32 give the same IEEE
+    products."""
+    # Raw llvm.target_features attribute of the kernel function: FlyDSL 0.5.3 has no typed per-kernel target feature.
+    return {
+        "llvm.target_features": ir.Attribute.parse(
+            '#llvm.target_features<["-packed-fp32-ops"]>'
+        )
+    }
 
 
 def _lds(address):
@@ -799,6 +832,23 @@ def compile_a8w4_gateup_stream(
             _lds_barrier()
         acc = [[[_zeros() for _ in range(S)] for _ in range(2)] for _ in rbs]
         deltas = None
+
+        def decode(kb, j, p):
+            """The two MFMA operands of row p of every lane's pair (dwords 2p, 2p + 1 of its load) in step kb."""
+            w, d = stages[kb]
+            lut_deltas = (d if d is not None else deltas)[j][p]
+            if LUT_LDS:
+                lut = _lut_at(lut_lds, lut_deltas, kb % 4)
+            else:
+                lut = a8w4.fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
+            return _decode_row(w[j][2 * p : 2 * p + 2], lut)
+
+        # With four sub-blocks (16 MMAs per 64-K step for the 36 decode VALU of its two rows) step k + 1 is decoded
+        # during step k's MMAs, three VALU after each MFMA (MiMo TP8 M2048-8192 0.97-0.98x the Gate/Up's time, VALU
+        # issued beside an MFMA 46% -> 70%); with fewer the step's decode VALU outnumber its MMAs three to one and
+        # decoding ahead only costs VGPRs (every body: 1.00-1.03x, blocks of 32 with 8 waves 6 -> 4 waves per SIMD).
+        AHEAD = S == 4 and len(rbs) == 1
+        ahead = None
         for kb in range(KB):
             if ACT_STEPS > 1:
                 if kb % ACT_STEPS == 0 and kb + 2 * ACT_STEPS < KB:
@@ -808,10 +858,13 @@ def compile_a8w4_gateup_stream(
             elif kb + P < KB:
                 acts[kb + P] = load_a(kb + P)
                 stages.append(load_w(kb + P))
-            w, d = stages[kb]
-            stages[kb] = None
+            d = stages[kb][1]
             if d is not None:
                 deltas = d
+            if AHEAD:
+                ops = ahead if kb else [decode(kb, 0, p) for p in range(2)]
+                if kb + 1 < KB:
+                    ahead = [decode(kb + 1, 0, p) for p in range(2)]
             if SHARE:
                 # Step k + SYNC goes into the slot of step k - SYNC, read before the last barrier.
                 if ACT_STEPS == 1 and kb + SYNC < KB:
@@ -820,23 +873,22 @@ def compile_a8w4_gateup_stream(
             else:
                 b = [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in acts.pop(kb)]
             for j in range(len(rbs)):
-                # Chain p takes row p of every lane's pair (dwords 2p, 2p + 1 of its load).
+                # Chain p takes row p of every lane's pair.
                 for p in range(2):
-                    if LUT_LDS:
-                        lut = _lut_at(lut_lds, deltas[j][p], kb % 4)
-                    else:
-                        lut = a8w4.fp8_lut(
-                            deltas[j][p], fx.Uint32((kb % 4) * 0x01010101)
-                        )
-                    ops = _decode_row(w[j][2 * p : 2 * p + 2], lut)
+                    row = ops[p] if AHEAD else decode(kb, j, p)
                     for s in range(S):
                         for c in range(2):
-                            acc[j][p][s] = _mfma(ops[c], b[s][c], acc[j][p][s])
+                            acc[j][p][s] = _mfma(row[c], b[s][c], acc[j][p][s])
+            stages[kb] = None
             if ACT_STEPS > 1 and (kb + 1) % ACT_STEPS == 0 and kb + 1 < KB:
                 # The next group goes into the slots of the previous one, read before the last barrier.
                 write_a(kb + 1, acts.pop(kb + 1))
             if SHARE and kb + 1 < KB and (kb + 1) % SYNC == 0:
                 _lds_barrier()
+            if AHEAD:
+                for _ in range(4 * S):
+                    rocdl.sched_group_barrier(0x008, 1, 0)
+                    rocdl.sched_group_barrier(0x002, 3, 0)
             rocdl.sched_barrier(0)
 
         # MFMA row R of chain p is channel 2(R & 7) + p of the gate (R < 8) or up block: lane 16q + t holds 8 gate
@@ -1470,8 +1522,12 @@ def compile_a8w4_down_stream(
     assert R % 2 == 0, "the 16-byte weight loads cover pairs of 16-row blocks"
     KB, KQ = K // 64, a8w4.delta_dwords(K)
     P = min(PREFETCH, R)
-    # Block pairs of the wave and pairs in flight (P blocks).
-    PAIRS, PP = R // 2, max(P // 2, 1)
+    # Block pairs of the wave and pairs in flight (P blocks), never all of them at once: with R = 4 (two pairs) the
+    # second pair goes out block by block during the first instead of with it at the start, where each wave queued 16-18
+    # weight loads behind its activation loads (MiMo TP4 M1024, MTP TP4 M1280 / 1365: 0.91-0.93x the Down's time, VMEM
+    # loads in flight per CU 71-74 -> 44-45 on average, VMEM issue stalls 15-17% -> 6-8% of a wave's life).
+    PAIRS = R // 2
+    PP = max(min(P // 2, PAIRS - 1), 1)
     W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
     SHARE = SHARE and W > 1
     # The swap of the next pair's delta dwords across 16 lanes runs one pair ahead, which hides its latency, except in
@@ -1905,8 +1961,10 @@ def compile_a8w4_down_stream(
             p_x_scale,
             M,
             rows,
+            value_attrs=_no_packed_fp32(),
         ).launch(
             grid=(N // (16 * R * W), task_num, 1), block=(64 * W, 1, 1), stream=stream
         )
 
+    launch.compile_hints["target_features"] = "-packed-fp32-ops"
     return launch

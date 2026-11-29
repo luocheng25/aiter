@@ -2597,6 +2597,66 @@ def test_prefill_down_split(monkeypatch, min_wgs, nsplit):
     assert_close(out, ref)
 
 
+@pytest.mark.parametrize("inter", [256, 448, 512], ids=["k256", "k448", "k512"])
+def test_prefill_down_schedule_bitexact(inter):
+    """The prefill Down's block schedule (gemm2_a8w4 pipeline rules: the next 64-column block's loads spread over the
+    64-K steps, the BF16 tile through the C double buffer, from K 512 on the previous block's epilogue inside the
+    next block's steps) gives the same route bits whatever the number of 64-column blocks a workgroup walks: the
+    hidden dimension in 1 part (8 blocks: prologue block, three main-loop iterations, last block) and in 4 parts (2
+    blocks: no main-loop iteration, the late epilogue of the prologue block inside the last one) on one sort and one
+    input. K 256 / 448 without the late epilogue (448: the largest such K), K 512 with it (the smallest); the routes of
+    _ATOMIC_DOWN_COUNTS (E 8, topk 2, sorting blocks of 64) give half blocks (bm 32: 8, 16, 17, 32 rows) and full ones
+    (33, 48, 50, 64), whose epilogue tiles the late epilogue spreads differently. The routes, summed by a8w4_route_sum,
+    match the f32 reference of the Down alone.
+
+    The basic tests and the benchmark run H >= 2560 (at least 10 blocks per part) with the dispatch's split and grade
+    end to end, which does not show a few differing elements; K 448 is no target shape.
+    """
+    H = 512
+    w, prepared = _weights(len(_ATOMIC_DOWN_COUNTS), H, inter, 520)
+    assert prepared.inter_padded == inter
+    x, topk_weight, topk_ids, mq, ms, ref = _atomic_down_case(w, prepared, seed=525)
+    E, M = prepared.experts, x.shape[0]
+    sorted_ids, sorted_weights, sorted_experts, num_valid, _, _, _ = (
+        moe_a8w4._stream_prep(
+            x, topk_weight, topk_ids, E, 64, torch.empty_like(x), zero=False
+        )
+    )
+    task_num = sorted_experts.numel()
+    device, constants = x.device.index, moe_a8w4._trace_constants()
+    results = []
+    for nsplit in (1, 4):
+        routes = torch.full((task_num * 64, H), float("nan"), dtype=torch.bfloat16)
+        loc = torch.full((M, 2), -1, dtype=torch.int32)
+        kernel = moe_a8w4._down_kernel(
+            H, inter, 2, 64, E, nsplit, False, 0, device, constants
+        )
+        moe_a8w4._launch(
+            "down",
+            kernel,
+            mq,
+            prepared.w2,
+            prepared.w2_delta,
+            routes,
+            sorted_ids,
+            sorted_weights,
+            sorted_experts,
+            num_valid,
+            prepared.w2_scale,
+            ms,
+            loc,
+            M,
+            task_num,
+        )
+        results.append((routes, loc))
+    (routes, loc), (other_routes, other_loc) = results
+    assert bool((loc >= 0).all())
+    assert not bool(routes[loc.flatten().long()].isnan().any())
+    assert torch.equal(_bits(other_routes), _bits(routes))
+    assert torch.equal(other_loc, loc)
+    assert_close(_route_sum(loc, routes), ref)
+
+
 def _route_sum(loc_ids, routes):
     """One ``a8w4_route_sum`` launch (the prefill tier's sum, ``_stream_sum_kernel``) of ``routes`` [rows, H] by
     ``loc_ids`` [M, columns] into a NaN-filled BF16 [M, H]."""
@@ -3198,9 +3258,11 @@ def test_stream_gateup_tiles_bitexact(monkeypatch, tokens, block_m):
     8-15) with one 16-byte load, MFMA chain p takes row p of the pair, and the epilogue swaps the pairs back between
     lanes l and l ^ 32 (ds_bpermute) into 4 channels of gate and up per lane. H 4096 with I 256 (E 5, topk 2): M 62 /
     120 sort in blocks of 32 / 64 and take the dispatch's 8 waves (I % 128 == 0, asserted), compared with 4 waves and
-    the unshared tile; up to 2 / 4 live sub-blocks. With blocks of 64 also the launcher the dispatch builds from one
-    block of rows per expert on (``reuse``: the weights loaded cached, W_AUX 0 instead of STREAM_GATEUP_W_AUX, all
-    other options the same, asserted): the load policy does not change the bits.
+    the unshared tile; blocks with all 2 / 4 sub-blocks live occur, with blocks of 64 also blocks with fewer
+    (asserted): with four, the light waves decode a 64-K step one step ahead, between the previous step's MFMAs
+    (``AHEAD``), the unshared tile and fewer sub-blocks in the step itself. With blocks of 64 also the launcher the
+    dispatch builds from one block of rows per expert on (``reuse``: the weights loaded cached, W_AUX 0 instead of
+    STREAM_GATEUP_W_AUX, all other options the same, asserted): the load policy does not change the bits.
 
     The 4-wave tile of H 5120 is compared with ACT_STEPS 1 by test_stream_act_steps_bitexact, the tail-quantizing tile
     of 5 gate blocks per wave (TP2, activations not shared) with the unshared tile by test_stream_fused_quant_bitexact;
@@ -3230,6 +3292,10 @@ def test_stream_gateup_tiles_bitexact(monkeypatch, tokens, block_m):
     x, topk_weight, topk_ids = make_inputs(
         tokens, 4096, E, 2, seed=490 + tokens, shared=False
     )
+    counts = torch.bincount(topk_ids.flatten().long(), minlength=E)
+    tail = counts % block_m
+    assert bool(((counts >= block_m) | (tail > block_m - 16)).any()), counts
+    assert block_m == 32 or bool(((tail > 0) & (tail <= block_m - 16)).any()), counts
     sorted_ids, _, sorted_experts, num_valid, _, xq, xs = moe_a8w4._stream_prep(
         x, topk_weight, topk_ids, E, block_m, torch.empty_like(x), zero=False
     )
