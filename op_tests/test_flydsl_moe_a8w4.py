@@ -3342,6 +3342,47 @@ def test_h5120_dispatch_limits(monkeypatch, case):
         assert torch.equal(_bits(outs[0][0]), _bits(outs[1][0]))
 
 
+# The H 5120 streaming limit below padded I 512 (STREAM_MAX_ROWS_H5120_NARROW): E 5, topk 2, I 320, the last streaming
+# M = limit * E / topk and the first prefill M one above it.
+_H5120_NARROW_M = moe_a8w4.STREAM_MAX_ROWS_H5120_NARROW * 5 // 2
+
+
+@pytest.mark.parametrize(
+    "tokens, path",
+    [
+        (_H5120_NARROW_M, _stream_path(64, False)),
+        (_H5120_NARROW_M + 1, _prefill_path(128)),
+    ],
+    ids=["rows_limit_stream", "rows_over_limit_prefill"],
+)
+def test_h5120_narrow_stream_limit(monkeypatch, tokens, path):
+    """From STREAM_H5120_MIN_ROUTES routes on, the H 5120 streaming limit follows the padded I (``_stream_max_rows``):
+    STREAM_MAX_ROWS_H5120 rows per expert from I 512 on (the TP4 layers' I 576), STREAM_MAX_ROWS_H5120_NARROW below
+    it (the TP8 layers' I 288 padded to 320); fewer routes keep STREAM_MAX_ROWS_WIDE. With the route threshold moved
+    onto the last streaming M's routes (E 5, topk 2, I 320; 32 rows by default: M 80, 160 routes), M 80 with exactly
+    32 rows per expert still streams in blocks of 64, the Down adding the routes atomically, and M 81 with 32.4 rows
+    takes prefill, the Down writing the routes for a8w4_route_sum; both graded.
+
+    At the real threshold (4096 routes) the boundary needs E >= 128 (the main TP8 layer: M 2048 / 2049): the
+    benchmark's ds_layer_tp8_m2048 sits exactly on its streaming side without asserting kernels and has no case at
+    M 2049; test_h5120_dispatch_limits covers the I 576 limit only and the basic tests are not on this boundary.
+    """
+    routes, rows = moe_a8w4.STREAM_H5120_MIN_ROUTES, moe_a8w4._stream_max_rows
+    assert rows(5120, 320, routes) == moe_a8w4.STREAM_MAX_ROWS_H5120_NARROW
+    assert rows(5120, 576, routes) == moe_a8w4.STREAM_MAX_ROWS_H5120
+    assert rows(5120, 320, routes - 1) == moe_a8w4.STREAM_MAX_ROWS_WIDE
+    monkeypatch.setattr(moe_a8w4, "STREAM_H5120_MIN_ROUTES", _H5120_NARROW_M * 2)
+    w, prepared = _small_weights(5120, 320)
+    x, topk_weight, topk_ids = make_inputs(
+        tokens, 5120, 5, 2, seed=450 + tokens, shared=False
+    )
+    out, ref = _a8w4_run(w, prepared, x, topk_weight, topk_ids)
+    _assert_path(["a8w4_stream_prep"] + path)
+    sums = "a8w4_route_sum" in moe_a8w4.last_path
+    assert sums == (_path_tier(moe_a8w4.last_path) == "prefill"), moe_a8w4.last_path
+    assert_close(out, ref)
+
+
 def test_gateup_few_waves_grid(monkeypatch):
     """The prefill Gate/Up keeps GATEUP_FEW_WAVES workgroups per CU (gemm1_a8w4 WGS_PER_CU) and deals XCD chunks of
     GATEUP_FEW_WAVES_XCD_CHUNK sorted blocks (``_gateup_grid``) only from hidden 5120 on with at least

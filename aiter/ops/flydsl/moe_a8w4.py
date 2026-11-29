@@ -12,7 +12,8 @@ sizes up to ``DECODE_MAX_M`` tokens, the ``DECODE_WIDE_HIDDEN`` sizes up to ``DE
 each expert's weights once per pair of its routes from ``DECODE_WIDE_DEDUP_MIN_M`` tokens on,
 ``gfx9_fp8/decode_dedup_a8w4.py``). Larger token
 counts with at most ``STREAM_MAX_ROWS`` rows per expert (M * topk / E; ``STREAM_MAX_ROWS_WIDE`` for hidden >= 4096,
-``STREAM_MAX_ROWS_H5120`` for hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of
+``STREAM_MAX_ROWS_H5120`` for hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_H5120_NARROW`` there below padded I
+512, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of
 blocks of 64 quantizes the intermediate; from padded I 512 on at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS``
 where the Down's tile of blocks of 64 does not fit in LDS) use the
 weight-streaming kernels of ``gfx9_fp8/stream_a8w4.py``: one prep launch sorts the routes into small blocks,
@@ -193,15 +194,23 @@ DOWN_MIN_WGS = 1000
 # DeepSeek-V4.1-Flash TP4 (hidden 5120, E384, topk 6, I576, swiglu_limit 10), measured in one process against the rules
 # above; they apply from hidden 5120 on:
 # - the streaming kernels run up to STREAM_MAX_ROWS_H5120 mean rows per expert once M * topk reaches
-#   STREAM_H5120_MIN_ROUTES; streaming (16-byte weight loads) / prefill (the two-pass Down of gemm2_a8w4): the routed
-#   experts alone by summed kernel times at 17 / 20 / 24 / 26 / 28 / 32 rows, M1088 / 1280 / 1536 / 1664 / 1792 /
-#   2048, 0.92 / 0.94 / 0.97 / 0.99 / 1.04 / 1.03x the time; the main TP4 / TP8 layers (CUDA graph, the shared expert
-#   folded on both paths) at 17 / 24 / 26 / 28 / 30 rows 0.92 / 0.97 / 1.00 / 1.04 / 1.04x and 0.87 / 0.92 / 0.94 /
-#   0.97 / 1.10x; fewer routes keep STREAM_MAX_ROWS_WIDE (the MTP layer, E128 topk 3, up to M1365; TP4's padded I
-#   576 at most STREAM_MAX_ROWS, see STREAM_BM32_ROWS; at 24 / 27 / 30 / 32 rows 0.94 / 0.93 / 1.07 / 1.06x at TP8);
+#   STREAM_H5120_MIN_ROUTES (padded I >= 512; below it STREAM_MAX_ROWS_H5120_NARROW); streaming (16-byte weight
+#   loads) / prefill (the two-pass Down of gemm2_a8w4): the routed experts alone by summed kernel times at 17 / 20 /
+#   24 / 26 / 28 / 32 rows, M1088 / 1280 / 1536 / 1664 / 1792 / 2048, 0.92 / 0.94 / 0.97 / 0.99 / 1.04 / 1.03x the
+#   time; the main TP4 layer (CUDA graph, the shared expert folded on both paths) at 17 / 24 / 26 / 28 / 30 rows
+#   0.92 / 0.97 / 1.00 / 1.04 / 1.04x; fewer routes keep STREAM_MAX_ROWS_WIDE (the MTP layers, E128 topk 3, up to
+#   M1365; TP4's padded I 576 at most STREAM_MAX_ROWS, see STREAM_BM32_ROWS);
 # - the streaming Down's weight loads are non-temporal (M48-1536 2-4% faster).
 STREAM_MAX_ROWS_H5120 = 24
 STREAM_H5120_MIN_ROUTES = 4096
+# The same limit below padded I 512 (the main / MTP TP8 layers, I 288 padded to 320), measured in one process under
+# CUDA graph replay of the layer (the shared expert folded), streaming / prefill: the main TP8 layer at 28 / 32 / 36 /
+# 40 / 44 / 48 / 56 / 64 rows (M1792 / 2048 / 2304 / 2560 / 2816 / 3072 / 3584 / 4096) 0.92 / 0.94 / 0.92 / 0.92 /
+# 0.94 / 0.96 / 1.00 / 1.04x the time, the MTP TP8 layer from 4096 routes at 32 / 36 / 44 / 48 / 56 / 64 rows (M1366 /
+# 1536 / 1877 / 2048 / 2389 / 2731) 0.91 / 0.91 / 0.92 / 0.94 / 0.97 / 1.00x. 32 keeps the MTP TP8 layer's first M
+# past STREAM_H5120_MIN_ROUTES (M1366: 4098 routes, 32.02 rows) on prefill, as the tests pin it; up to 48 would stream
+# it too.
+STREAM_MAX_ROWS_H5120_NARROW = 32
 STREAM_DOWN_W_AUX_H5120 = 2
 # Activation bytes per lane and load of the light-wave streaming Gate/Up from hidden 5120 on (16: one load every 4 /
 # 2 steps with blocks of 16 / 32 instead of 4 / 8 bytes every step).
@@ -1673,11 +1682,12 @@ def _stream_down_kernel(N, K, topk, block_m, experts, atomic, device, constants)
 
 
 def _stream_max_rows(hidden, inter, routes=0):
-    """Most mean rows per expert (M * topk / E) for the streaming kernels (``routes`` = M * topk): from padded I 512
-    on at most STREAM_MAX_ROWS (blocks of 64 with the eight-wave Down of ``_stream_down_kernel``), or STREAM_BM32_ROWS
-    where that Down's tile does not fit in LDS (I_pad > 960)."""
+    """Most mean rows per expert (M * topk / E) for the streaming kernels (``routes`` = M * topk): from hidden 5120 on
+    with STREAM_H5120_MIN_ROUTES routes STREAM_MAX_ROWS_H5120 (STREAM_MAX_ROWS_H5120_NARROW below padded I 512); from
+    padded I 512 on at most STREAM_MAX_ROWS (blocks of 64 with the eight-wave Down of ``_stream_down_kernel``), or
+    STREAM_BM32_ROWS where that Down's tile does not fit in LDS (I_pad > 960)."""
     if hidden >= 5120 and hidden % 512 == 0 and routes >= STREAM_H5120_MIN_ROUTES:
-        rows = STREAM_MAX_ROWS_H5120
+        rows = STREAM_MAX_ROWS_H5120 if inter >= 512 else STREAM_MAX_ROWS_H5120_NARROW
     elif hidden >= 4096 and hidden % 512 == 0:
         rows = STREAM_MAX_ROWS_WIDE
     # Measured at hidden 2560 only; smaller hidden sizes keep STREAM_MAX_ROWS.
@@ -1999,7 +2009,8 @@ def flydsl_moe_a8w4_ptpc(
     I_padded / 16 stays below ``DECODE_MAX_WGS``, other hidden sizes up to ``DECODE_MAX_M`` tokens
     (``DECODE_WIDE_MAX_M`` for the ``DECODE_WIDE_HIDDEN`` sizes); other calls with at most
     ``STREAM_MAX_ROWS`` rows per expert (``STREAM_MAX_ROWS_WIDE`` for hidden >= 4096, ``STREAM_MAX_ROWS_H5120`` for
-    hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of blocks of 64 quantizes the
+    hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_H5120_NARROW`` there below padded I 512,
+    ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of blocks of 64 quantizes the
     intermediate; from padded I 512 on at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS`` where the Down's tile of
     blocks of 64 does not fit in LDS) the streaming kernels and the
     rest the prefill kernels (TILE_K 128 when chosen for having more
