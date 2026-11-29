@@ -3373,13 +3373,14 @@ def test_h5120_narrow_stream_limit(monkeypatch, tokens, path):
     """From STREAM_H5120_MIN_ROUTES routes on, the H 5120 streaming limit follows the padded I (``_stream_max_rows``):
     STREAM_MAX_ROWS_H5120 rows per expert from I 512 on (the TP4 layers' I 576), STREAM_MAX_ROWS_H5120_NARROW below
     it (the TP8 layers' I 288 padded to 320); fewer routes keep STREAM_MAX_ROWS_WIDE. With the route threshold moved
-    onto the last streaming M's routes (E 5, topk 2, I 320; 32 rows by default: M 80, 160 routes), M 80 with exactly
-    32 rows per expert still streams in blocks of 64, the Down adding the routes atomically, and M 81 with 32.4 rows
+    onto the last streaming M's routes (E 5, topk 2, I 320; 48 rows by default: M 120, 240 routes), M 120 with exactly
+    48 rows per expert still streams in blocks of 64, the Down adding the routes atomically, and M 121 with 48.4 rows
     takes prefill, the Down writing the routes for a8w4_route_sum; both graded.
 
-    At the real threshold (4096 routes) the boundary needs E >= 128 (the main TP8 layer: M 2048 / 2049): the
-    benchmark's ds_layer_tp8_m2048 sits exactly on its streaming side without asserting kernels and has no case at
-    M 2049; test_h5120_dispatch_limits covers the I 576 limit only and the basic tests are not on this boundary.
+    At the real threshold (4096 routes) the boundary is M 2048 / 2049 of the MTP TP8 layer (E 128, topk 3) and M 3072
+    / 3073 of the main TP8 layer: the benchmark's mtp_layer_tp8_m2048 sits exactly on its streaming side without
+    asserting kernels and has no case past it; test_h5120_dispatch_limits covers the I 576 limit only and the basic
+    tests are not on this boundary.
     """
     routes, rows = moe_a8w4.STREAM_H5120_MIN_ROUTES, moe_a8w4._stream_max_rows
     assert rows(5120, 320, routes) == moe_a8w4.STREAM_MAX_ROWS_H5120_NARROW
@@ -6601,8 +6602,8 @@ def test_layer_fold_prefill_tile(over):
     test_layer_fold_tiers runs M 40 with a tile option in place and under graph replay.
 
     The default dispatch of the layer shapes first reaches prefill above M 1024 (MTP M 1366, DeepSeek M 1537), so the
-    benchmark (M 1024-1536 stream, M 2048 prefill) and the basic tests (prefill M 2048) never run the prefill tier at
-    or below M 1024, and neither passes a tile option.
+    benchmark (M 1024-1536 stream; M 2048 prefill at TP4, streaming at TP8) and the basic tests (prefill M 2048) never
+    run the prefill tier at or below M 1024, and neither passes a tile option.
     """
     tokens = 1024 + over
     w, shared, prepared = _fold_small_weights()
@@ -6848,13 +6849,17 @@ def test_shared_mid_lanes_bitexact(inter):
         assert bool((loc[:, :-1] == -7).all())
 
 
-# case: (shared I (prepare pads TP8's 288 to 320), H, M (a number, or a moe_a8w4 constant and an offset), whether every
-# PAIRS / OUT_AUX of the kernel is forced instead of _shared_down_config's, launches of shared_a8w4's Down kernel). The
-# dispatch on both sides of its thresholds (I 320: SHARED_DOWN_MIN_M_SHORT_K rows, I 576: SHARED_DOWN_MIN_M) and past
-# the preshuffle GEMM's 65536 rows (H 512, I 64: chunks of 65536 and SHARED_DOWN_MIN_M_SHORT_K rows, both on the
-# kernel); the forced tiles PAIRS 4 / 10 / 20 (with the non-temporal stores on 4 and 20) at M 1000, a tail of 40 rows,
-# at I 320 / 576 (the previous pair's epilogue spread over 64-K blocks 1-4) and I 128 (all of it after block 1, the
-# last; I 64 puts it after block 0).
+# case: (shared I (prepare pads TP8's 288 to 320), H, M (a number, or a moe_a8w4 constant and an offset), the tiles
+# (False: _shared_down_config's; True: every PAIRS / OUT_AUX forced; "w8": the 8-wave tile of 4 pairs forced at any K),
+# launches of shared_a8w4's Down kernel). The dispatch of 80 CUs on both sides of its thresholds (I 320:
+# SHARED_DOWN_MIN_M_SHORT_K rows, I 576: SHARED_DOWN_MIN_M, there the 8-wave tile) and past the preshuffle GEMM's 65536
+# rows (H 512, I 64: chunks of 65536 and SHARED_DOWN_MIN_M_SHORT_K rows, both on the kernel); the forced tiles PAIRS 4
+# / 10 / 20 (with the non-temporal stores on 4 and 20; PAIRS 4 at I 576 builds the 8-wave tile) at M 1000, a tail of
+# 40 rows, at I 320 / 576 (the previous pair's epilogue spread over 64-K blocks 1-4) and I 128 (all of it after block
+# 1, the last; I 64 puts it after block 0); the 8-wave tile (the dispatch builds it from K 448 on: its rows of a read
+# from LDS at every 64-K block, their staging ending in a partial pass of its 512 lanes where K % 128 != 0) at I 576
+# and I 64 (one 64-K block, half a pass) with M 40 (one block of 40 rows), at I 320 (a partial last pass) and I 128
+# (whole passes) with M 1000.
 _SHARED_DOWN_CASES = {
     "i320_below": (288, LAYER_HIDDEN, ("SHARED_DOWN_MIN_M_SHORT_K", -1), False, 0),
     "i320_at": (288, LAYER_HIDDEN, ("SHARED_DOWN_MIN_M_SHORT_K", 0), False, 1),
@@ -6864,25 +6869,33 @@ _SHARED_DOWN_CASES = {
     "i320_tiles": (288, LAYER_HIDDEN, 1000, True, 3),
     "i576_tiles": (576, LAYER_HIDDEN, 1000, True, 3),
     "i128_tiles": (128, LAYER_HIDDEN, 1000, True, 3),
+    "i576_w8_m40": (576, LAYER_HIDDEN, 40, "w8", 1),
+    "i320_w8": (288, LAYER_HIDDEN, 1000, "w8", 1),
+    "i128_w8": (128, LAYER_HIDDEN, 1000, "w8", 1),
+    "i64_w8_m40": (64, LAYER_HIDDEN, 40, "w8", 1),
 }
 
 
 @pytest.mark.parametrize("case", list(_SHARED_DOWN_CASES))
 def test_shared_down_bitexact(monkeypatch, case):
     """The folded shared expert's Down (moe_a8w4._shared_down: shared_a8w4's own kernel where _shared_down_config
-    picks it, else aiter's preshuffle GEMM) writes the preshuffle GEMM's output bit for bit (_SHARED_DOWN_CASES: both
-    sides of the thresholds, every tile, row chunks, K of one, two, five and nine 64-K blocks, over which the kernel
-    spreads the previous pair's epilogue), reading only the useful K (the columns past the padded shared I
+    picks it, here for 80 CUs, else aiter's preshuffle GEMM) writes the preshuffle GEMM's output bit for bit
+    (_SHARED_DOWN_CASES: both sides of the thresholds, every tile of 4 and of 8 waves, row chunks, K of one, two, five
+    and nine 64-K blocks, over which the kernel spreads the previous pair's epilogue, a block of 40 rows), reading only
+    the useful K (the columns past the padded shared I
     are 0, as shared_fold_mid writes them) and never writing rows past M (64 NaN rows after the output stay NaN); rows
     of a dropped shared expert (q 0, scale 0) give +0. The kernel's launches are counted; shapes it is not built for
     (K past 576 or not a multiple of 64, N not a multiple of 512) take the preshuffle GEMM.
 
     The basic tests and the benchmark run the dispatch's tile at a few M and grade end to end, where a few differing
-    elements stay within the tolerance; neither writes next to the output nor runs the other tiles.
+    elements stay within the tolerance; neither writes next to the output nor runs the other tiles, nor the 8-wave
+    tile at another K than 576 or on fewer than 64 rows.
     """
     from aiter.ops.flydsl import gemm_kernels
 
     inter, hidden, tokens, tiles, launches = _SHARED_DOWN_CASES[case]
+    # The I 576 dispatch at SHARED_DOWN_MIN_M takes the 8-wave tile only where its workgroups fill the CUs.
+    monkeypatch.setattr(moe_a8w4, "_cu_count", lambda device: 80)
     if isinstance(tokens, tuple):
         tokens = getattr(moe_a8w4, tokens[0]) + tokens[1]
     if hidden == 512:
@@ -6914,10 +6927,15 @@ def test_shared_down_bitexact(monkeypatch, case):
 
     def spy(*args):
         built.append(args)
+        if tiles == "w8":
+            n, kk, kpp, pairs, aux, _ = args
+            return moe_a8w4.shared_a8w4.compile_shared_down(
+                N=n, K=kk, KP=kpp, PAIRS=pairs, OUT_AUX=aux, WAVES=8, LDS_ACTS=True
+            )
         return original(*args)
 
     monkeypatch.setattr(moe_a8w4, "_shared_down_kernel", spy)
-    configs = [(4, 2), (10, 0), (20, 2)] if tiles else [None]
+    configs = {False: [None], True: [(4, 2), (10, 0), (20, 2)], "w8": [(4, 2)]}[tiles]
     chunks = [min(big, tokens - r) for r in range(0, tokens, big)]
     for config in configs:
         if config is not None:
@@ -6932,6 +6950,57 @@ def test_shared_down_bitexact(monkeypatch, case):
     assert len(built) == launches, built
     if tiles:
         assert [args[3:5] for args in built] == configs, built
+
+
+# (CUs, M, N) -> _shared_down_config(M, N, 576): the 8-wave tile (4 pairs, the non-temporal stores; N / 1024
+# workgroups per 64 rows) where its workgroups fill at least 7/8 of whole rounds of the CUs (one round at 304 CUs on
+# both sides of 7/8), else the preshuffle GEMM (None), and N % 1024 == 0 (the same 80 workgroups at N 4096 / 4608);
+# the 4-wave tiles from 8192 rows on.
+_SHARED_DOWN_W8_CONFIGS = {
+    (80, 1024, LAYER_HIDDEN): (4, 2),  # 80 workgroups: one round
+    (80, 1088, LAYER_HIDDEN): None,  # 85: two rounds, 53%
+    (80, 1536, LAYER_HIDDEN): None,  # 120: 75%
+    (80, 2048, LAYER_HIDDEN): (4, 2),  # 160: two whole rounds
+    (80, 8191, LAYER_HIDDEN): (4, 2),  # 640: eight
+    (80, 8192, LAYER_HIDDEN): (10, 2),
+    (80, 1280, 4096): (4, 2),
+    (80, 1280, 4608): None,
+    (304, 1024, LAYER_HIDDEN): None,  # 80 of 304
+    (304, 3392, LAYER_HIDDEN): None,  # 265: 87.2%
+    (304, 3456, LAYER_HIDDEN): (4, 2),  # 270: 88.8%
+    (304, 8191, LAYER_HIDDEN): None,  # 640: three rounds, 70%
+}
+
+
+def test_shared_down_w8_rule(monkeypatch):
+    """The shared Down's tile at padded I 576 (K > 384) below 8192 rows (``_shared_down_config``,
+    _SHARED_DOWN_W8_CONFIGS with ``_cu_count`` patched to 80 and 304): the 8-wave tile of 4 pairs where N % 1024 == 0
+    and its workgroups fill at least 7/8 of whole rounds of the CUs, else the preshuffle GEMM; the 4-wave tiles from
+    8192 rows on. ``_shared_down_kernel`` builds 8 waves with the rows of a in LDS only for K > 384, 4 pairs and
+    N % 1024 == 0 (its build arguments, the compilation stubbed).
+
+    The benchmark's I 576 layer cases on the 80 CUs it runs on sit at whole rounds (M 1024 / 2048 / 4096) or below 7/8
+    (M 1152 / 1280 / 1365 / 1536: 56-75%), and neither it nor the basic tests assert the tile.
+    """
+    cus = [80]
+    monkeypatch.setattr(moe_a8w4, "_cu_count", lambda device: cus[0])
+    for (n_cus, M, N), want in _SHARED_DOWN_W8_CONFIGS.items():
+        cus[0] = n_cus
+        assert moe_a8w4._shared_down_config(M, N, 576) == want, (n_cus, M, N)
+    built = []
+    monkeypatch.setattr(
+        moe_a8w4.shared_a8w4, "compile_shared_down", lambda **kw: built.append(kw)
+    )
+    build = moe_a8w4._shared_down_kernel.__wrapped__
+    for n, k, kp, pairs in (
+        (LAYER_HIDDEN, 576, 640, 4),
+        (4608, 576, 640, 4),
+        (LAYER_HIDDEN, 320, 384, 4),
+        (LAYER_HIDDEN, 576, 640, 10),
+    ):
+        build(n, k, kp, pairs, 2, 0)
+    got = [(kw.get("WAVES", 4), kw.get("LDS_ACTS", False), kw["PAIRS"]) for kw in built]
+    assert got == [(8, True, 4), (4, False, 4), (4, False, 4), (4, False, 10)], built
 
 
 # -- 2.14 launch records: the bytes and FLOPs of each kernel behind the benchmark's roofline lines -------------------
@@ -6949,9 +7018,10 @@ def test_shared_down_bitexact(monkeypatch, case):
 # case: (weights, tokens, options, module constants, routing). Weights: "layer:<shape>" (_layer_weights of a
 # LAYER_SHAPES shape, with the shared expert), "routed:<shape>" (its routed experts alone), "small" (_fold_small_weights:
 # E 8, H 512, I 64, routed topk 2, with the shared expert), "mimo"
-# (_mimo_small_weights(256): E 12, H 4096, topk 8). Routing "converted": int64 ids and strided weights (the copies
+# (_mimo_small_weights(256): E 12, H 4096, topk 8). Tokens None: the layer shape's first M past the H 5120 streaming
+# limit (_fold_past_limit_tokens). Routing "converted": int64 ids and strided weights (the copies
 # into contiguous int32 / float32 are kernels too); "unaligned": an output 8 bytes past a 16-byte boundary; "odd": 2
-# bytes past a 4-byte boundary.
+# bytes past a 4-byte boundary. The cases named prefill run the prefill tier (asserted).
 _LAUNCH_CASES = {
     # Per-route decode: Gate/Up reading x and the Down that quantizes its rows.
     "decode_route": ("routed:mtp_layer_tp8", 2, {}, {}, "converted"),
@@ -6974,11 +7044,12 @@ _LAUNCH_CASES = {
     "fold_decode_unaligned": ("layer:ds_layer_tp4", 6, {}, {}, "unaligned"),
     # Into an output 2 bytes past a 4-byte boundary: the call writes an aligned buffer, then output_copy.
     "decode_dedup_two_odd": ("mimo", 5, {}, {}, "odd"),
-    # Folded, serial (the prefill tier, sorted by the prep): I 576 and I 320 from 4096 routes (32 rows per expert), and
-    # past the GEMM's 65536 rows each shared GEMM in two chunks (one launch each, the weight's bytes counted on the
-    # first).
+    # Folded, serial (the prefill tier, sorted by the prep): I 576 from 4096 routes (MTP TP4 M 1366: 32 rows per expert,
+    # past STREAM_MAX_ROWS_H5120), I 320 at the first M past STREAM_MAX_ROWS_H5120_NARROW there (tokens None:
+    # _fold_past_limit_tokens, M 2049 with 48 rows), and past the GEMM's 65536 rows each shared GEMM in two chunks (one
+    # launch each, the weight's bytes counted on the first).
     "fold_prefill_prep_i576": ("layer:mtp_layer_tp4", 1366, {}, {}, None),
-    "fold_prefill_prep": ("layer:mtp_layer_tp8", 1366, {}, {}, None),
+    "fold_prefill_prep": ("layer:mtp_layer_tp8", None, {}, {}, None),
     "fold_prefill_chunks": ("small", 65537, {}, {}, None),
     # Folded, serial: prefill with a tile option at few tokens.
     "tile_prefill": ("small", 40, {"block_m": 64}, {}, None),
@@ -7005,6 +7076,8 @@ def _launch_call(monkeypatch, case):
         else:
             experts, topk, inter = LAYER_SHAPES[shape]
             weight, hidden = _layer_weights(experts, inter, 700)[2], LAYER_HIDDEN
+            if tokens is None:
+                tokens = _fold_past_limit_tokens(weight, topk)
             if kind == "routed":
                 weight = dataclasses.replace(
                     weight,
@@ -7079,7 +7152,8 @@ def test_launch_records(monkeypatch, case):
     """``moe_a8w4.last_launches`` of one call of each kind (_LAUNCH_CASES: every tier, both streaming Gate/Up kernels
     and the three streaming Downs, the mixed and the folded shared expert on and off the side stream, the fold's GEMMs
     in row chunks and the copies into unaligned outputs, prefill with a tile option, routing tensors converted
-    first) inside ``moe_a8w4.recording_launches()`` holds exactly the device kernels the profiler sees per call on
+    first; the prefill cases asserted on that tier) inside ``moe_a8w4.recording_launches()`` holds exactly the device
+    kernels the profiler sees per call on
     each stream when calls run outside it (the main / side labels onto the profiler's streams); its FLOPs sum to
     6 * M * H * (topk * I_pad + I_shared); every kernel moves bytes, the shared expert's weights count once and the
     kernels' minimal bytes cover the op's (the distinct experts' weights, the shared expert's, x read and the output
@@ -7093,6 +7167,8 @@ def test_launch_records(monkeypatch, case):
     with moe_a8w4.recording_launches() as recorded:
         call()
     assert recorded is moe_a8w4.last_launches
+    if "prefill" in case:
+        assert _path_tier(moe_a8w4.last_path) == "prefill", moe_a8w4.last_path
     launches = list(recorded)
     assert launches
     # Off by default: a call outside the recording clears the record and adds nothing.

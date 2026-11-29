@@ -45,7 +45,8 @@ of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weight
 alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
 in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
 aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
-``gfx9_fp8/shared_a8w4.py``'s own, ``_shared_down``) on the routed path's FP8 input with
+``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 only where its tile's last round fills the CUs,
+``_shared_down``) on the routed path's FP8 input with
 ``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
 tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
 one more route (prefill), or into the output that the routed Down then adds onto (the decode tier's slot-pair Down,
@@ -208,10 +209,11 @@ STREAM_H5120_MIN_ROUTES = 4096
 # CUDA graph replay of the layer (the shared expert folded), streaming / prefill: the main TP8 layer at 28 / 32 / 36 /
 # 40 / 44 / 48 / 56 / 64 rows (M1792 / 2048 / 2304 / 2560 / 2816 / 3072 / 3584 / 4096) 0.92 / 0.94 / 0.92 / 0.92 /
 # 0.94 / 0.96 / 1.00 / 1.04x the time, the MTP TP8 layer from 4096 routes at 32 / 36 / 44 / 48 / 56 / 64 rows (M1366 /
-# 1536 / 1877 / 2048 / 2389 / 2731) 0.91 / 0.91 / 0.92 / 0.94 / 0.97 / 1.00x. 32 keeps the MTP TP8 layer's first M
-# past STREAM_H5120_MIN_ROUTES (M1366: 4098 routes, 32.02 rows) on prefill, as the tests pin it; up to 48 would stream
-# it too.
-STREAM_MAX_ROWS_H5120_NARROW = 32
+# 1536 / 1877 / 2048 / 2389 / 2731) 0.91 / 0.91 / 0.92 / 0.94 / 0.97 / 1.00x: 48 is the most rows measured faster on
+# both (the main TP8 layer's crossing near 55 rows, the MTP TP8 layer's near 66). The frozen benchmark against 32
+# (same-GPU ABBA): the MTP TP8 layer M2048 (48 rows, streamed in blocks of 64 with the atomic Down) 0.94x, the others
+# 0.993-1.003x.
+STREAM_MAX_ROWS_H5120_NARROW = 48
 STREAM_DOWN_W_AUX_H5120 = 2
 # Activation bytes per lane and load of the light-wave streaming Gate/Up from hidden 5120 on (16: one load every 4 /
 # 2 steps with blocks of 16 / 32 instead of 4 / 8 bytes every step).
@@ -272,9 +274,15 @@ SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 # MTP M1024 / 1152 / 2048 / 8192 / 32768 0.999 / 0.997 / 1.029 / 1.022 / 1.041x, main M1024 / 1536 / 4096 1.011 /
 # 1.019 / 1.012x; K 576 main M1536 / 2048 / 4096 / 8192 / 16384 0.998 / 1.009 / 1.000 / 1.006 / 1.008x, MTP M1152 /
 # 2048 / 32768 0.980 / 0.993 / 1.025x; the kernel alone in the layers (bench INFO, eager) at K 576: M4096 92 -> 103 us,
-# M8192 177 -> 175, so K 576 takes it from 8192 rows on.
+# M8192 177 -> 175, so its 4-wave tiles take K 576 from 8192 rows on. Below that K 576 takes the 8-wave tile (1024
+# columns per workgroup, the rows of a read from LDS; ``_shared_down_kernel``) from SHARED_DOWN_MIN_M rows on where
+# its last round of workgroups fills at least 7/8 of the CUs (``_shared_down_config``): alone, preshuffle GEMM -> it,
+# M1024 24.6 -> 18.7, M2048 44.0 -> 33.8, M3072 62.7 -> 49.7, M4096 80.3 -> 65.8, M6144 120.1 -> 97.7 us; a row block
+# past a full round (M1088 / 1152 / 1365: two rounds, 56-69% full) 28.0 / 28.4 / 32.5 -> 33.1-33.3 us. In the main /
+# MTP TP4 layers at M1024 / 2048 / 4096 (frozen benchmark, same-GPU ABBA): the kernel (eager) 0.84-0.86x the
+# preshuffle GEMM's time, the whole layer (CUDA graph) 0.995 / 0.995 / 0.995x and 0.984 / 0.989 / 0.991x.
 SHARED_DOWN_MIN_M_SHORT_K = 769
-SHARED_DOWN_MIN_M = 8192
+SHARED_DOWN_MIN_M = 1024
 # Rows from which its stores carry the non-temporal bit (whole layer, without / with it: K 320 MTP M2048 / 8192 /
 # 32768 1.002 / 0.996 / 1.008x, main M1536 / 4096 1.008 / 1.001x; at M1024 MTP 0.981x, main 1.016x).
 SHARED_DOWN_NT_MIN_M = 2048
@@ -2206,15 +2214,25 @@ def _shared_down_config(M, N, K):
     built for (K % 64 or K > 576: its rows of a stay in VGPRs and LDS; N % 512). PAIRS (pairs of 16-row weight
     blocks per wave, 128 * PAIRS columns per workgroup) by M:
     measured alone (eager, cold, PTL on) at the DeepSeek-V4.1 shapes, a workgroup's fixed cost (its activations, the
-    first weights) wants many pairs, the grid wants enough workgroups for 80 CUs."""
+    first weights) wants many pairs, the grid wants enough workgroups for 80 CUs. Below 8192 rows K > 384 takes the
+    8-wave tile of 1024 columns (4 pairs, ``_shared_down_kernel``; one workgroup per CU, non-temporal stores) only
+    where N % 1024 == 0 and its workgroups fill at least 7/8 of the CUs' last round, else the preshuffle GEMM: a
+    round of the tile takes about 0.8x the preshuffle GEMM's time for its rows, whose finer tiles win where the
+    tile's last round is emptier."""
     if K % 64 or K > 576 or N % 512:
         return None
     short = K <= 384
     if M < (SHARED_DOWN_MIN_M_SHORT_K if short else SHARED_DOWN_MIN_M):
         return None
-    if M <= (4096 if short else 1536):
+    if not short and M < 8192:
+        blocks = -(-M // 64) * (N // 1024)
+        cus = _cu_count(torch.cuda.current_device())
+        if N % 1024 or blocks * 8 < -(-blocks // cus) * cus * 7:
+            return None
+        return 4, 2
+    if short and M <= 4096:
         pairs = 4
-    elif M <= 16384 and (short or M > 4096):
+    elif M <= 16384:
         pairs = 10
     else:
         pairs = 20
@@ -2225,7 +2243,13 @@ def _shared_down_config(M, N, K):
 
 @functools.cache
 def _shared_down_kernel(n, k, kp, pairs, aux, device):
-    """``shared_a8w4.compile_shared_down`` launcher. ``device`` only keys the cache."""
+    """``shared_a8w4.compile_shared_down`` launcher. ``device`` only keys the cache. K > 384 with 4 pairs (the tile of
+    ``_shared_down_config`` below 8192 rows) takes 8 waves reading the rows of a from LDS (2 waves per SIMD instead
+    of 1) where N % 1024 == 0."""
+    if k > 384 and pairs == 4 and n % (256 * pairs) == 0:
+        return shared_a8w4.compile_shared_down(
+            N=n, K=k, KP=kp, PAIRS=pairs, OUT_AUX=aux, WAVES=8, LDS_ACTS=True
+        )
     return shared_a8w4.compile_shared_down(N=n, K=k, KP=kp, PAIRS=pairs, OUT_AUX=aux)
 
 

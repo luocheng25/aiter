@@ -16,9 +16,9 @@ so the Down GEMM writes +0. Optionally it also sets the shared expert's column o
 buffer that ``a8w4_route_sum`` adds for the prefill tier).
 
 Raw operations: the Down kernel addresses global memory through the raw buffer descriptors of ``stream_a8w4``
-(``_rsrc`` / ``_load``, a raw store with cache-policy bits here) and runs MFMA on register operands; the mid kernel's
-row maximum uses raw DPP moves and its quantization a raw wave vote; each names the stable FlyDSL 0.5.3 API it lacks at
-the call (``aiter/ops/flydsl/AGENTS.md``).
+(``_rsrc`` / ``_load``, a raw store with cache-policy bits here), runs MFMA on register operands and turns off packed
+FP32 through an LLVM function attribute; the mid kernel's row maximum uses raw DPP moves and its quantization a raw
+wave vote; each names the stable FlyDSL 0.5.3 API it lacks at the call (``aiter/ops/flydsl/AGENTS.md``).
 """
 
 import flydsl.compiler as flyc
@@ -264,7 +264,7 @@ def _store_dwordx4(rsrc, words, voffset, aux):
     )
 
 
-def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
+def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False):
     """Launcher ``(a, a_scale, w, w_scale, out, M, stream)`` of the shared expert's Down GEMM:
     out BF16 [M, N] = (a[:, :K] @ w[:, :K].T) * a_scale * w_scale.T, each value rounded once (RNE) from
     ``(acc * a_scale[m]) * w_scale[n]``: bit for bit the preshuffle GEMM's output on the same operands.
@@ -272,27 +272,30 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
     a FP8 E4M3FNUZ [M, KP] (row stride KP; columns [K, KP) are not read), a_scale f32 [M], w FP8 [N, KP] in
     ``shuffle_weight(layout=(16, 16))`` (16-row blocks of 16 * KP bytes; in each, 64-K blocks of 1 KiB: K group q of
     the 16 rows at 256 q, 16 bytes per row), w_scale f32 [N], out BF16 [M, N] (16-byte aligned). ``K`` (the useful
-    reduction) and ``KP`` (the weight's padded K and the row stride of a) are multiples of 64; ``N % (128 * PAIRS)
-    == 0``. Rows past M are neither read (0) nor written (dropped by the buffer range checks). ``OUT_AUX``: the cache
-    policy bits of the output stores (2: non-temporal).
+    reduction) and ``KP`` (the weight's padded K and the row stride of a) are multiples of 64; ``N % (32 * WAVES *
+    PAIRS) == 0``. Rows past M are neither read (0) nor written (dropped by the buffer range checks). ``OUT_AUX``: the
+    cache policy bits of the output stores (2: non-temporal).
 
-    Tile: a workgroup (4 waves) takes BM = 64 rows of a (S = 4 sub-blocks of 16) and NG = 128 * PAIRS output
-    columns; wave w owns PAIRS pairs of 16-row weight blocks (32 columns each). MFMA 16x16x32 FP8, the weights as A,
-    16 rows of a as B. A pair runs two chains t: MFMA row R of chain t is column 8 (R >> 2) + 4 t + (R & 3) of the
-    pair (block R >> 3), so the C layout gives lane 16 q + j the eight consecutive columns 8 q .. 8 q + 7 of the pair
-    for row j of a sub-block: one 16-byte BF16 store per sub-block and pair. Accumulators: 2 chains x S x 4 f32 per
-    lane (two sets: a pair's epilogue overlaps the next pair). The activations of all of K stay in VGPRs (S x K / 64
-    x 16 bytes per lane: lane 16 q + j holds bytes 16 q .. 16 q + 15 of each 64-K block of row j, the weight
-    layout's K order). LDS: the block's 64 rows of a (row stride K + 16) and the workgroup's NG channel factors, both
-    loaded once per workgroup in the prologue (64 (K + 16) + 4 NG bytes: K 320 / NG 2560 31 KiB, two workgroups per
-    CU; K 576 47 KiB, one, as its 324 VGPRs allow anyway).
+    Tile: a workgroup (WAVES waves) takes BM = 64 rows of a (S = 4 sub-blocks of 16) and NG = 32 * WAVES * PAIRS
+    output columns; wave w owns PAIRS pairs of 16-row weight blocks (32 columns each). MFMA 16x16x32 FP8, the weights
+    as A, 16 rows of a as B. A pair runs two chains t: MFMA row R of chain t is column 8 (R >> 2) + 4 t + (R & 3) of
+    the pair (block R >> 3), so the C layout gives lane 16 q + j the eight consecutive columns 8 q .. 8 q + 7 of the
+    pair for row j of a sub-block: one 16-byte BF16 store per sub-block and pair. Accumulators: 2 chains x S x 4 f32
+    per lane (two sets: a pair's epilogue overlaps the next pair). The activations of all of K (S x K / 64 x 16 bytes
+    per lane: lane 16 q + j holds bytes 16 q .. 16 q + 15 of each 64-K block of row j, the weight layout's K order)
+    stay in VGPRs, or with ``LDS_ACTS`` in LDS, read at every 64-K step (the VGPRs this frees let 8 waves share a
+    workgroup at K 576: 2 waves per SIMD instead of 1). LDS: the block's 64 rows of a (row stride K + 16) and the
+    workgroup's NG channel factors, both loaded once per workgroup in the prologue (64 (K + 16) + 4 NG bytes: K 320 /
+    NG 2560 31 KiB, two workgroups per CU; K 576 47 KiB, one, as its 324 VGPRs allow anyway; K 576 with 8 waves and
+    NG 1024 41 KiB, one).
     Schedule: grid (N / NG, ceil(M / 64)), the column groups of a row block adjacent.
-    Prologue: global -> LDS of the rows and factors (16-byte loads spread over the 256 lanes), the row scales and
-    pair 0's weights from global, a barrier, then the rows from LDS into VGPRs.
+    Prologue: global -> LDS of the rows and factors (16-byte loads spread over the workgroup's lanes), the row scales
+    and pair 0's weights from global, a barrier, then (without LDS_ACTS) the rows from LDS into VGPRs.
     K step (64-K block kb of pair u; no DMA):
 
         step    MFMA                         VMEM                      LDS
-        kb      C_t[s] += W_t(u, kb) A_s(kb) W_0 / W_1(u + 1, kb)                (2 chains x 2 MMAs x 4 sub-blocks)
+        kb      C_t[s] += W_t(u, kb) A_s(kb) W_0 / W_1(u + 1, kb)      A_s(kb) with LDS_ACTS (4 x 16 bytes)
+                (2 chains x 2 MMAs x 4 sub-blocks)
         start                                                          factors of pair u + 1 (two 16-byte reads)
         1 .. 4  (after the MFMAs) epilogue of pair u - 1's sub-block kb - 1: (C * a_scale) * w_scale -> BF16 -> 1 store
                 (K / 64 < 5: the sub-blocks past the last block there)
@@ -308,9 +311,13 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
        free, the scheduler sank 16 of the 18 next-pair loads of K 576 below the epilogue's stores, and the next pair's
        first waits for weights also waited for those stores; alone, eager, cold operands, PTL on, us: K 576 M8192 145
        -> 141, M32768 527 -> 504; K 320 M4096 43.0 -> 41.3, M16384 156 -> 149).
+    4. No packed FP32 (the kernel's target feature -packed-fp32-ops): the epilogue's multiplies stay v_mul_f32, which
+       co-issue with the MFMAs; the compiler otherwise packs most of them into v_pk_mul_f32, which do not (8 waves,
+       K 576: 194 of the 256 multiplies in 97 of them). Alone, the same bits, 0-5% faster at every tile, us: K 576 8
+       waves M2048 34.9 -> 33.8, 4 waves 10 pairs M8192 142.0 -> 139.8; K 320 4 pairs M8192 80.0 -> 76.1; in the TP8
+       layers (K 320, bench INFO, eager) M1024 / 2048 / 4096 0.95-0.96x.
     """
     assert K % 64 == 0 and KP % 64 == 0 and 0 < K <= KP, f"unsupported K={K} KP={KP}"
-    WAVES = 4
     S = 4  # 16-row sub-blocks of the workgroup's 64 rows
     BM = 16 * S
     KB = K // 64
@@ -318,13 +325,17 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
     NG = 32 * WAVES * PAIRS
     assert N % NG == 0, f"N={N} must be a multiple of {NG}"
     PP = 1  # pairs of weights in flight
+    THREADS = 64 * WAVES
     # LDS: the block's 64 rows of a (row stride K + 16: the 16-byte reads of 16 rows spread over the banks), then the
     # workgroup's NG channel factors.
     A_STRIDE = K + 16
     ACT_LDS = BM * A_STRIDE
     WCH = NG // 4  # 16-byte chunks of the workgroup's channel factors
+    CH = K // 16  # 16-byte chunks of a row
+    TOTAL = BM * CH  # 16-byte chunks of the block's rows
+    assert ACT_LDS + WCH * 16 <= a8w4.LDS_BYTES, f"Down needs {ACT_LDS + WCH * 16} B of LDS"
 
-    @flyc.kernel(known_block_size=[64 * WAVES, 1, 1])
+    @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def a8w4_shared_down(
         p_a: fx.Pointer,
         p_a_scale: fx.Pointer,
@@ -373,19 +384,28 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
         lds = _lds_base(ACT_LDS + WCH * 16)
         ws_lds = lds + ACT_LDS
         wsg_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(group) * (NG * 4), NG * 4)
-        CH = K // 16  # 16-byte chunks of a row
         staged = []
-        for i in range_constexpr(BM * CH // 256):
-            c = tid + 256 * i
+        for i in range_constexpr((TOTAL + THREADS - 1) // THREADS):
+            c = tid + THREADS * i
             r = c // CH
             col = c - r * CH
-            staged.append(
-                (lds + r * A_STRIDE + col * 16, _load(a_rsrc, r * KP + col * 16, 0, 4))
-            )
+            if const_expr(THREADS * (i + 1) <= TOTAL):
+                staged.append(
+                    (lds + r * A_STRIDE + col * 16, _load(a_rsrc, r * KP + col * 16, 0, 4))
+                )
+            else:
+                # Lanes past the rows load nothing (offset past the range) and write the unread 16 bytes at the end
+                # of a row.
+                live = c < TOTAL
+                off = live.select(r * KP + col * 16, fx.Int32(_DROP))
+                pad = lds + (c & (BM - 1)) * A_STRIDE + K
+                staged.append(
+                    (live.select(lds + r * A_STRIDE + col * 16, pad), _load(a_rsrc, off, 0, 4))
+                )
         ws_tail = []
-        for i in range_constexpr((WCH + 255) // 256):
-            c = tid + 256 * i
-            if const_expr(256 * (i + 1) <= WCH):
+        for i in range_constexpr((WCH + THREADS - 1) // THREADS):
+            c = tid + THREADS * i
+            if const_expr(THREADS * (i + 1) <= WCH):
                 staged.append((ws_lds + c * 16, _load(wsg_rsrc, c * 16, 0, 4)))
             else:
                 # Lanes past the factors load nothing (offset past the range) and store nothing.
@@ -403,13 +423,16 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
                 _lds_store(ws_lds + c * 16, words)
         _lds_barrier()
         a_rd = lds + j * A_STRIDE + quad * 16
+
+        def read_act(s, kb):
+            """Sub-block s's 16 bytes of 64-K block kb (lane 16 q + j: row j, K group q) from LDS."""
+            x = _lds_load4(a_rd + s * (16 * A_STRIDE) + kb * 64)
+            return (_pack64(x[0], x[1]), _pack64(x[2], x[3]))
+
         acts = []
-        for s in range_constexpr(S):
-            blocks = []
-            for kb in range_constexpr(KB):
-                x = _lds_load4(a_rd + s * (16 * A_STRIDE) + kb * 64)
-                blocks.append((_pack64(x[0], x[1]), _pack64(x[2], x[3])))
-            acts.append(blocks)
+        if const_expr(not LDS_ACTS):
+            for s in range_constexpr(S):
+                acts.append([read_act(s, kb) for kb in range_constexpr(KB)])
         factors = {u: load_ws(u) for u in range(PP)}
         out_voff = j * (2 * N) + quad * 16
 
@@ -446,10 +469,14 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
                 if const_expr(ahead):
                     weights[u + PP].append(load_w(u + PP, kb))  # weights of pair u + PP
                 ops = [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in w[kb]]
+                if const_expr(LDS_ACTS):
+                    b = [read_act(s, kb) for s in range_constexpr(S)]
+                else:
+                    b = [acts[s][kb] for s in range_constexpr(S)]
                 for c in range_constexpr(2):
                     for t in range_constexpr(2):
                         for s in range_constexpr(S):
-                            acc[t][s] = _mfma(ops[t][c], acts[s][kb][c], acc[t][s])
+                            acc[t][s] = _mfma(ops[t][c], b[s][c], acc[t][s])
                 if const_expr(pending is not None):
                     epilogue(*pending, [s for s in range(S) if epi_at[s] == kb])  # pair u - 1
                 rocdl.sched_barrier(0)
@@ -468,9 +495,19 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_shared_down(p_a, p_a_scale, p_w, p_w_scale, p_out, M).launch(
+        # Pipeline rule 4. FlyDSL 0.5.3 has no typed per-kernel target-feature option: the LLVM function attribute
+        # goes through the kernel's value_attrs.
+        a8w4_shared_down(
+            p_a,
+            p_a_scale,
+            p_w,
+            p_w_scale,
+            p_out,
+            M,
+            value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
+        ).launch(
             grid=(N // NG, (M + BM - 1) // BM, 1),
-            block=(64 * WAVES, 1, 1),
+            block=(THREADS, 1, 1),
             stream=stream,
         )
 
