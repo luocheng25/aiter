@@ -43,8 +43,9 @@ holds E. Up to ``DECODE_SHARED_MIXED_MAX_M`` tokens, while tokens times routed t
 of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights feed the MFMA directly,
 ``_fused_moe_decode_mixed``). Otherwise the routed experts run as above on the other columns (the tier decided on them
 alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
-in chunks of at most 65536 rows (aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K /
-SHARED_DOWN_MIN_M rows on ``gfx9_fp8/shared_a8w4.py``'s own, ``_shared_down``) on the routed path's FP8 input with
+in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
+aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
+``gfx9_fp8/shared_a8w4.py``'s own, ``_shared_down``) on the routed path's FP8 input with
 ``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
 tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
 one more route (prefill), or into the output that the routed Down then adds onto (the decode tier's slot-pair Down,
@@ -251,6 +252,15 @@ DECODE_SHARED_MIXED_MAX_M = 10
 # 0.61-0.94x, MTP TP4 M5 / 6 0.85-0.86x / 0.90-0.96x, main TP8 M5 0.92-0.93x the time), main TP8 M6 (11520) and MTP
 # TP4 M7 (12096) take about the same time (0.99-1.04x), main TP4 M4 (13824) and more fold faster (mixed 1.05-1.22x).
 DECODE_SHARED_MIXED_MAX_WORK = 10368
+# The folded shared expert's Gate/Up GEMM runs in row chunks (``_shared_chunk``): the fewest chunks of equal rows whose
+# input (rows x hidden FP8 bytes) stays within SHARED_GEMM_CHUNK_BYTES, at most the preshuffle GEMM's 65536 rows
+# (gemm_kernels.PRESHUFFLE_M_MAX) each. A larger input no longer stays in the 256 MB MALL: measured alone (eager, cold
+# operands, PTL on) at hidden 5120, shared I 576, it took 26.3 us per 1000 rows up to 40960 rows, 26.7 at 45056, 27.9
+# at 49152 and 32.2-32.5 from 57344 on; at M98304, 3 x 32768 rows instead of 65536 + 32768: alone 3009-3027 ->
+# 2614-2669 us (I 576), 1707-1724 -> 1537-1540 (I 320), in the layers (bench, eager) 3189-3281 -> 3008-3018 and
+# 1792-1804 -> 1707-1716. The Down keeps chunks of 65536 rows: on the Gate/Up's chunks it took the same time in those
+# layers (1713 / 1116 us either way, the whole layer under CUDA graph replay 1.000x / 0.998x).
+SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 # The shared expert's Down GEMM (N = hidden, K = padded shared I, short) runs shared_a8w4.compile_shared_down from
 # these token counts on (``_shared_down_config``): SHARED_DOWN_MIN_M_SHORT_K rows where K <= 384, SHARED_DOWN_MIN_M
 # above; fewer rows take aiter's preshuffle GEMM (``_shared_gemm``). The kernel stores 16 bytes per lane interleaved
@@ -2149,23 +2159,35 @@ def _shared_gemm_tiles(M, N, K):
     return (32, 64, 128) if M <= 192 else (64, 128, 128)
 
 
-def _shared_gemm(xq, wq, x_scale, w_scale, out):
+def _shared_chunk(M, hidden):
+    """Rows per launch of the folded shared expert's Gate/Up GEMM over M rows of ``hidden`` FP8 bytes (the ``chunk`` of
+    ``_shared_gemm``; SHARED_GEMM_CHUNK_BYTES): the fewest chunks whose input fits that many bytes, of equal rows, at
+    most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows."""
+    from .gemm_kernels import PRESHUFFLE_M_MAX
+
+    chunks = -(-M // max(1, SHARED_GEMM_CHUNK_BYTES // hidden))
+    return min(PRESHUFFLE_M_MAX, -(-M // max(1, chunks)))
+
+
+def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None):
     """``out`` = BF16 (xq @ wq.T) * x_scale * w_scale.T with aiter's FlyDSL preshuffle FP8 GEMM (the operands of
     ``gemm_a8w8_bpreshuffle``: wq in ``shuffle_weight(layout=(16, 16))``, scales [M, 1] / [N, 1]; tiles of
     ``_shared_gemm_tiles``, no split-K) on the current stream; returns the rows of each launch. The GEMM views A and C
     through a layout of at most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows (``kernels/preshuffle_gemm.py``), so
-    more rows take one GEMM per chunk of that many rows (row views of xq, x_scale and out, the last chunk shorter).
+    more than ``chunk`` rows (default and at most that many; the fold's Gate/Up: ``_shared_chunk``) take one GEMM per
+    chunk of that many rows (row views of xq, x_scale and out, the last chunk shorter).
     Measured at the DeepSeek-V4.1 layers' M 65537-131072 (CUDA graph, PTL on, one process): the fold with chunked
     GEMMs took 0.82-0.94x the layer time of ATOM's split (aiter's per-token quantization, CK GEMMs, a final add).
     """
     from .gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
 
     M, K = xq.shape
-    if M > PRESHUFFLE_M_MAX:
+    chunk = chunk or PRESHUFFLE_M_MAX
+    if M > chunk:
         rows = []
-        for r in range(0, M, PRESHUFFLE_M_MAX):
-            chunk = slice(r, min(r + PRESHUFFLE_M_MAX, M))
-            rows += _shared_gemm(xq[chunk], wq, x_scale[chunk], w_scale, out[chunk])
+        for r in range(0, M, chunk):
+            part = slice(r, min(r + chunk, M))
+            rows += _shared_gemm(xq[part], wq, x_scale[part], w_scale, out[part])
         return rows
     tile_m, tile_n, tile_k = _shared_gemm_tiles(M, wq.shape[0], K)
     # The GEMM stages each A tile in LDS with one tiled copy of 16-byte loads, one per thread (128 threads with
@@ -2288,7 +2310,14 @@ class _SharedFold:
         gate_up = torch.empty(
             (M, w.shared_w1.shape[0]), dtype=torch.bfloat16, device=device
         )
-        rows = _shared_gemm(xq, w.shared_w1, xs.view(M, 1), w.shared_w1_scale, gate_up)
+        rows = _shared_gemm(
+            xq,
+            w.shared_w1,
+            xs.view(M, 1),
+            w.shared_w1_scale,
+            gate_up,
+            _shared_chunk(M, xq.shape[1]),
+        )
         last_path.append("shared_fold_gemm_gateup")
         if _recording:
             _record_shared_gemm(

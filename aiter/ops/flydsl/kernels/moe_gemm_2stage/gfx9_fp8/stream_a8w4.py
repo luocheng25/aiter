@@ -1474,6 +1474,11 @@ def compile_a8w4_down_stream(
     PAIRS, PP = R // 2, max(P // 2, 1)
     W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
     SHARE = SHARE and W > 1
+    # The swap of the next pair's delta dwords across 16 lanes runs one pair ahead, which hides its latency, except in
+    # an unshared tile (its activation rows held in VGPRs) with three or more 256-K groups (K > 512): there its six or
+    # more swapped dwords, live across this pair's MMAs, cost a wave, and it runs after them instead (K 576 R16W1:
+    # 124 VGPRs and 4 waves per SIMD instead of 130 and 3; the delta loads still go out a pair ahead).
+    LATE_SWAP = KQ >= 3 and not SHARE
     # Channel factors of a wave in LDS: R * 16 f32 (with SHARE; else a whole 1 KiB, one 16-byte slot per lane).
     REGION = R * 64 if SHARE else 1024
     LDS_ACTS = LDS_ACTS and SHARE
@@ -1710,7 +1715,7 @@ def compile_a8w4_down_stream(
             if ahead:
                 delta_loads[u + PP] = load_d(u + PP)
                 weights[u + PP] = []
-            if u + 1 < PAIRS:
+            if u + 1 < PAIRS and not LATE_SWAP:
                 # One pair ahead: the swap's latency stays hidden.
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))
             w = weights.pop(u)
@@ -1749,6 +1754,9 @@ def compile_a8w4_down_stream(
                     for c in range(2):
                         for s in range(S):
                             acc[p][c][s] = _mfma(ops[c], b[s][c], acc[p][c][s])
+            if u + 1 < PAIRS and LATE_SWAP:
+                # The next pair's swap after this pair's MMAs (see LATE_SWAP); the epilogue covers its latency.
+                deltas[u + 1] = resolve(delta_loads.pop(u + 1))
             if ATOMIC:
                 # Lane 16b + j holds channels 2j and 2j + 1 of the pair (chains 0 and 1) for rows 4b .. 4b + 3: one
                 # BF16x2 atomic per row adds a channel pair, 64 contiguous bytes of four rows per instruction.

@@ -2864,31 +2864,47 @@ def _spy_build(monkeypatch, name):
 
 
 @pytest.mark.parametrize(
-    "tokens, block_m, tile",
-    [(64, 32, (8, 4)), (40, 16, (16, 1))],
-    ids=["m64_bm32", "m40_bm16"],
+    "hidden, inter, tokens, block_m, tile",
+    [
+        (DS_HIDDEN, DS_INTER, 64, 32, (8, 4)),
+        (DS_HIDDEN, DS_INTER, 40, 16, (16, 1)),
+        (4096, 512, 30, 16, (16, 1)),
+        (512, 1024, 30, 16, (16, 1)),
+    ],
+    ids=["m64_bm32", "m40_bm16", "i512_m30_bm16", "i1024_m30_bm16"],
 )
-def test_stream_down_tiles_bitexact(monkeypatch, tokens, block_m, tile):
+def test_stream_down_tiles_bitexact(monkeypatch, hidden, inter, tokens, block_m, tile):
     """The streaming Down without atomics writes the same route bits with every tile on one sort and input: a wave takes
     its 16-channel weight blocks in pairs (one 16-byte load per lane and 64-K step covers two adjacent rows of either
     block of a pair, four MFMA chains per sub-block), so the pairs per wave (R 16 x W 1, or R 8 x W 4 sharing the
     block's activation rows through LDS) and the pairs in flight (PREFETCH 2: one pair, STREAM_DOWN_PREFETCH_SMALL for
-    blocks of up to 32 rows; 4: two pairs) change only the order of the loads. DeepSeek H 5120 (E 24, I 576) with
+    blocks of up to 32 rows; 4: two pairs) change only the order of the loads, and the tile only where a wave swaps
+    the next pair's delta dwords across 16 lanes: a pair ahead, or, in a tile that does not share the activation rows
+    past K 512, after this pair's MMAs (compile_a8w4_down_stream's LATE_SWAP). DeepSeek H 5120 (E 24, I 576) with
     M 64 / 40, which the dispatch sorts in blocks of 32 / 16 with the tiles R8W4 / R16W1 and STREAM_DOWN_PREFETCH_SMALL
     (asserted; the launcher built without atomics, whatever the dispatch picks for the shape: with atomics the order
     of the adds, and with it the bits, changes from run to run), compared with the other tile and the other prefetch
-    (2 or 4); with blocks of 32 both one and two live sub-blocks occur (asserted). An odd R fails when the launcher is
+    (2 or 4); with blocks of 32 both one and two live sub-blocks occur (asserted). E 5, topk 2, M 30 at H 4096 with
+    I 512 and at H 512 with I 1024 (blocks of 16, R16W1 against R8W4): the unshared tile on both sides of K 512, with
+    two and four 256-K delta groups (I 576 has three, the last one unpaired). An odd R fails when the launcher is
     built (the loads cover block pairs).
 
     The basic DeepSeek M 64 and the benchmark run one tile per shape and grade end to end, which does not show a few
-    differing elements; no dispatch runs the other tile or prefetch of a shape.
+    differing elements, and run no padded I past 576 in blocks of 16; no dispatch runs the other tile or prefetch of a
+    shape.
     """
     compile_down, seen = _spy_build(monkeypatch, "compile_a8w4_down_stream")
-    _, prepared = _ds_weights()
-    E, inter = prepared.experts, prepared.inter_padded
-    assert moe_a8w4._stream_block_m(tokens, DS_TOPK, E, DS_HIDDEN) == block_m
+    if hidden == DS_HIDDEN:
+        _, prepared = _ds_weights()
+        topk = DS_TOPK
+    else:
+        _, prepared = _small_weights(hidden, inter)
+        topk = 2
+    E = prepared.experts
+    assert prepared.inter_padded == inter
+    assert moe_a8w4._stream_block_m(tokens, topk, E, hidden) == block_m
     device, constants = torch.cuda.current_device(), moe_a8w4._stream_down_constants()
-    args = (DS_HIDDEN, inter, DS_TOPK, block_m, E, False, device, constants)
+    args = (hidden, inter, topk, block_m, E, False, device, constants)
     # Builds the dispatch's launcher uncached, only to read its tile (nothing is launched with it).
     moe_a8w4._stream_down_kernel.__wrapped__(*args)
     base = dict(seen)
@@ -2903,9 +2919,9 @@ def test_stream_down_tiles_bitexact(monkeypatch, tokens, block_m, tile):
         compile_down(**{**base, **other}),
     ]
     with pytest.raises(AssertionError, match="pairs of 16-row blocks"):
-        compile_down(**{**base, "R": 5, "W": 1})
+        compile_down(**{**base, "N": DS_HIDDEN, "R": 5, "W": 1})
     x, topk_weight, topk_ids = make_inputs(
-        tokens, DS_HIDDEN, E, DS_TOPK, seed=470 + tokens, shared=False
+        tokens, hidden, E, topk, seed=470 + tokens, shared=False
     )
     tail = torch.bincount(topk_ids.flatten().long(), minlength=E) % block_m
     assert block_m == 16 or (
@@ -2917,15 +2933,13 @@ def test_stream_down_tiles_bitexact(monkeypatch, tokens, block_m, tile):
         )
     )
     gen = torch.Generator(device="cuda").manual_seed(480 + tokens)
-    mid = torch.randn((tokens * DS_TOPK, inter), generator=gen)
-    mq, ms = moe_a8w4._quantize(mid, tokens * DS_TOPK, inter, "f32")
+    mid = torch.randn((tokens * topk, inter), generator=gen)
+    mq, ms = moe_a8w4._quantize(mid, tokens * topk, inter, "f32")
     task_num = sorted_experts.numel()
     routes = []
     for kernel in kernels:
         routes.append(
-            torch.full(
-                (task_num * block_m, DS_HIDDEN), float("nan"), dtype=torch.bfloat16
-            )
+            torch.full((task_num * block_m, hidden), float("nan"), dtype=torch.bfloat16)
         )
         moe_a8w4._launch(
             "down",
@@ -6184,9 +6198,10 @@ def test_mixed_decode_shapes(experts, topk, hidden, inter, tokens, mixed):
 # -- 2.13 shared fold: the shared expert in the routed experts' last reduction --------------------------------------
 # Every layer call the mixed decode does not take folds the shared expert into the routed experts' last reduction
 # (moe_a8w4._SharedFold on the routed tier of moe_a8w4._fold_tier): two FP8 GEMMs (aiter's FlyDSL preshuffle GEMM, in
-# chunks of at most 65536 rows) on the routed path's quantized input with shared_a8w4's mid kernel between them write
-# the output (the decode tier's slot-pair Down, at any M, then adds the routes in f32, the streaming atomic Down in
-# BF16; an output off a 16-byte boundary gets the GEMM's output through a copy) or M more rows of the prefill tier's
+# chunks of at most 65536 rows, the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input) on the routed path's
+# quantized input with shared_a8w4's mid kernel between them write the output (the decode tier's slot-pair Down, at any
+# M, then adds the routes in f32, the streaming atomic Down in BF16; an output off a 16-byte boundary gets the GEMM's
+# output through a copy) or M more rows of the prefill tier's
 # routes buffer that a8w4_route_sum adds as one more column; on a side stream beside the decode and streaming tiers,
 # on the current stream behind the prefill tier. Where the slot-pair Down cannot run (w2 past 4 GiB, or a shape past
 # its limits) the decode tier's calls stream instead. The basic layer tests (streaming M 64, prefill M 2048, the wide
@@ -6195,7 +6210,7 @@ def test_mixed_decode_shapes(experts, topk, hidden, inter, tokens, mixed):
 # it without asserting how the shared expert runs. Here: every folded tier with masks and with rows whose last column
 # is a routed expert instead of E, in place and under graph replay; the GEMM tiles' LDS race; an output that is not
 # 16-byte aligned; the fallback to streaming; small M with a tile option and both sides of the GEMMs' row limit; the
-# compile-cache keys; shared_a8w4's own Down kernel against the preshuffle GEMM and its mid kernel's lanes per row
+# Gate/Up's byte chunks; the compile-cache keys; shared_a8w4's own Down kernel against the preshuffle GEMM and its mid
 # against one row per wave, bit for bit. The cases pin the routed tier, the side stream by tier, a8w4_route_sum
 # exactly behind the prefill Down, no mixed kernels, the copy exactly where the shared Down GEMM writes an unaligned
 # output, the streaming Down of the fallback; bits are compared where no Down adds atomically (_path_atomic), else
@@ -6500,6 +6515,67 @@ def test_layer_fold_max_m(over):
     assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
 
 
+def test_layer_fold_gateup_chunks(monkeypatch):
+    """The fold's Gate/Up GEMM runs in the fewest chunks of equal rows whose FP8 input stays within
+    SHARED_GEMM_CHUNK_BYTES (moe_a8w4._shared_chunk; the last chunk shorter by less than a row per chunk, none past the
+    preshuffle GEMM's 65536 rows), its Down in chunks of 65536 rows whatever the bytes. Through _shared_gemm with the
+    GEMM stubbed on meta tensors: at hidden 5120 40960 rows take one launch, 40961 two, 65536 two of 32768 and the
+    benchmark's 98304 three of 32768; at hidden 512 the 65536 rows bind first (65537: 65536 and 1). Then, with the
+    limit cut to 1000 rows of the small shape (E 8, H 512, I 64, routed topk 2), a prefill call of M 2500 runs the
+    Gate/Up in chunks of 834, 834 and 832 rows (row views of the input, its scales and the Gate/Up output) and the
+    Down in one launch, graded against reference_layer.
+
+    The benchmark runs M 98304 without asserting the chunks (a wrong split only costs time) and the basic tests stay
+    within one chunk; test_layer_fold_max_m and test_launch_records[fold_prefill_chunks] cover the 65536-row chunks of
+    both GEMMs.
+    """
+    from aiter.ops.flydsl import gemm_kernels
+
+    def chunks(tokens, hidden):
+        meta = functools.partial(torch.empty, device="meta")
+        return moe_a8w4._shared_gemm(
+            meta((tokens, hidden), dtype=torch.float8_e4m3fnuz),
+            meta((1152, hidden), dtype=torch.float8_e4m3fnuz),
+            meta((tokens, 1)),
+            meta((1152, 1)),
+            meta((tokens, 1152), dtype=torch.bfloat16),
+            moe_a8w4._shared_chunk(tokens, hidden),
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", lambda *args: None)
+        assert chunks(40960, LAYER_HIDDEN) == [40960]
+        assert chunks(40961, LAYER_HIDDEN) == [20481, 20480]
+        assert chunks(65536, LAYER_HIDDEN) == [32768] * 2
+        assert chunks(98304, LAYER_HIDDEN) == [32768] * 3
+        assert chunks(65537, 512) == [65536, 1]
+
+    gemms, downs = [], []
+    gemm, down = gemm_kernels.flydsl_preshuffle_gemm_a8, moe_a8w4._shared_down
+
+    def gemm_spy(xq, wq, *args):
+        gemms.append((wq.shape[0], xq.shape[0]))
+        return gemm(xq, wq, *args)
+
+    def down_spy(*args):
+        downs.append(down(*args))
+        return downs[-1]
+
+    monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", gemm_spy)
+    monkeypatch.setattr(moe_a8w4, "_shared_down", down_spy)
+    monkeypatch.setattr(moe_a8w4, "SHARED_GEMM_CHUNK_BYTES", 1000 * 512)
+    w, shared, prepared = _fold_small_weights()
+    x, topk_weight, topk_ids = make_layer_inputs(
+        2500, 512, 8, 2, seed=915, shared_weight=None
+    )
+    out = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids)
+    _assert_folded("prefill")
+    gate_up = prepared.shared_w1.shape[0]
+    assert [m for n, m in gemms if n == gate_up] == [834, 834, 832], gemms
+    assert downs == [[2500]], downs
+    assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
+
+
 @pytest.mark.parametrize("over", [0, 1], ids=["m1024", "m1025"])
 def test_layer_fold_prefill_tile(over):
     """With a tile option (block_m 64: the prefill kernels at any M) the prefill tier folds the shared expert at any M
@@ -6759,7 +6835,9 @@ def test_shared_mid_lanes_bitexact(inter):
 # PAIRS / OUT_AUX of the kernel is forced instead of _shared_down_config's, launches of shared_a8w4's Down kernel). The
 # dispatch on both sides of its thresholds (I 320: SHARED_DOWN_MIN_M_SHORT_K rows, I 576: SHARED_DOWN_MIN_M) and past
 # the preshuffle GEMM's 65536 rows (H 512, I 64: chunks of 65536 and SHARED_DOWN_MIN_M_SHORT_K rows, both on the
-# kernel); the forced tiles PAIRS 4 / 10 / 20 (with the non-temporal stores on 4 and 20) at M 1000, a tail of 40 rows.
+# kernel); the forced tiles PAIRS 4 / 10 / 20 (with the non-temporal stores on 4 and 20) at M 1000, a tail of 40 rows,
+# at I 320 / 576 (the previous pair's epilogue spread over 64-K blocks 1-4) and I 128 (all of it after block 1, the
+# last; I 64 puts it after block 0).
 _SHARED_DOWN_CASES = {
     "i320_below": (288, LAYER_HIDDEN, ("SHARED_DOWN_MIN_M_SHORT_K", -1), False, 0),
     "i320_at": (288, LAYER_HIDDEN, ("SHARED_DOWN_MIN_M_SHORT_K", 0), False, 1),
@@ -6768,6 +6846,7 @@ _SHARED_DOWN_CASES = {
     "small_chunks": (64, 512, ("SHARED_DOWN_MIN_M_SHORT_K", 65536), False, 2),
     "i320_tiles": (288, LAYER_HIDDEN, 1000, True, 3),
     "i576_tiles": (576, LAYER_HIDDEN, 1000, True, 3),
+    "i128_tiles": (128, LAYER_HIDDEN, 1000, True, 3),
 }
 
 
@@ -6775,7 +6854,8 @@ _SHARED_DOWN_CASES = {
 def test_shared_down_bitexact(monkeypatch, case):
     """The folded shared expert's Down (moe_a8w4._shared_down: shared_a8w4's own kernel where _shared_down_config
     picks it, else aiter's preshuffle GEMM) writes the preshuffle GEMM's output bit for bit (_SHARED_DOWN_CASES: both
-    sides of the thresholds, every tile, row chunks), reading only the useful K (the columns past the padded shared I
+    sides of the thresholds, every tile, row chunks, K of one, two, five and nine 64-K blocks, over which the kernel
+    spreads the previous pair's epilogue), reading only the useful K (the columns past the padded shared I
     are 0, as shared_fold_mid writes them) and never writing rows past M (64 NaN rows after the output stay NaN); rows
     of a dropped shared expert (q 0, scale 0) give +0. The kernel's launches are counted; shapes it is not built for
     (K past 576 or not a multiple of 64, N not a multiple of 512) take the preshuffle GEMM.

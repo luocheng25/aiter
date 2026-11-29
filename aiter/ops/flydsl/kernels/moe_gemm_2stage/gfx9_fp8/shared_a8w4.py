@@ -294,7 +294,8 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
         step    MFMA                         VMEM                      LDS
         kb      C_t[s] += W_t(u, kb) A_s(kb) W_0 / W_1(u + 1, kb)                (2 chains x 2 MMAs x 4 sub-blocks)
         start                                                          factors of pair u + 1 (two 16-byte reads)
-        0       (after the MFMAs) epilogue of pair u - 1: (C * a_scale) * w_scale -> BF16 -> 4 stores
+        1 .. 4  (after the MFMAs) epilogue of pair u - 1's sub-block kb - 1: (C * a_scale) * w_scale -> BF16 -> 1 store
+                (K / 64 < 5: the sub-blocks past the last block there)
     Naming: q = lane >> 4 (K group / column octet), j = lane & 15 (row of a sub-block, MFMA row of the A operand),
     s = sub-block, t = chain, u = pair, kb = 64-K block; ``rb_wave`` = the wave's first 16-row weight block.
     Pipeline rules, to keep when editing the kernel body:
@@ -303,7 +304,10 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
     2. Pair u + 1's weights are issued during pair u, block by block, so each load has a whole pair of MFMAs to land;
        VMEM loads and stores share one counter on gfx942, so pair u - 1's stores come after pair u + 1's first loads
        and a wait for weights never waits for the stores just issued.
-    3. A sched_barrier closes every pair: the scheduler keeps the pair's loads and MFMAs together.
+    3. A sched_barrier closes every 64-K block: its weight loads, MFMAs and epilogue sub-block stay in that block (left
+       free, the scheduler sank 16 of the 18 next-pair loads of K 576 below the epilogue's stores, and the next pair's
+       first waits for weights also waited for those stores; alone, eager, cold operands, PTL on, us: K 576 M8192 145
+       -> 141, M32768 527 -> 504; K 320 M4096 43.0 -> 41.3, M16384 156 -> 149).
     """
     assert K % 64 == 0 and KP % 64 == 0 and 0 < K <= KP, f"unsupported K={K} KP={KP}"
     WAVES = 4
@@ -409,10 +413,10 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
         factors = {u: load_ws(u) for u in range(PP)}
         out_voff = j * (2 * N) + quad * 16
 
-        def epilogue(acc, ws, u):
-            """Scale, BF16 and one 16-byte store per sub-block of pair u."""
+        def epilogue(acc, ws, u, subs):
+            """Scale, BF16 and one 16-byte store per sub-block of pair u (the sub-blocks ``subs``)."""
             col = (rb_wave + 2 * u) * 32
-            for s in range_constexpr(S):
+            for s in subs:
                 vals = [
                     (acc[t][s][v] * row_scale[s]) * ws[4 * t + v]
                     for t in range_constexpr(2)
@@ -426,8 +430,10 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
                 )
 
         # ======== Main loop over the wave's pairs (unrolled) ========
-        # The epilogue of pair u - 1 runs inside pair u's MFMA stream (after its first 64-K block), on the previous
-        # pair's accumulators: its VALU work and stores issue while the matrix pipe is busy.
+        # The epilogue of pair u - 1 runs inside pair u's MFMA stream, sub-block s after the MFMAs of 64-K block
+        # epi_at[s] (blocks 1 .. 4), on the previous pair's accumulators: its VALU work and stores issue while the
+        # matrix pipe is busy, and each block's barrier keeps them behind that block's weight loads.
+        epi_at = [min(s + 1, KB - 1) for s in range(S)]
         pending = None
         for u in range_constexpr(PAIRS):
             ahead = u + PP < PAIRS
@@ -444,13 +450,12 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0):
                     for t in range_constexpr(2):
                         for s in range_constexpr(S):
                             acc[t][s] = _mfma(ops[t][c], acts[s][kb][c], acc[t][s])
-                if const_expr(pending is not None and kb == 0):
-                    epilogue(*pending)  # pair u - 1
-                    pending = None
+                if const_expr(pending is not None):
+                    epilogue(*pending, [s for s in range(S) if epi_at[s] == kb])  # pair u - 1
+                rocdl.sched_barrier(0)
             pending = (acc, factors.pop(u), u)
-            rocdl.sched_barrier(0)
         # ======== Epilogue of the last pair ========
-        epilogue(*pending)
+        epilogue(*pending, range(S))
 
     @flyc.jit
     def launch(
