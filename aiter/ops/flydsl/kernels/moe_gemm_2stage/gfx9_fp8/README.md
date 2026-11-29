@@ -1,7 +1,6 @@
 # gfx9_fp8 的 A8W4 MoE（FP8 按 token 激活 × MXFP4 routed + FP8 shared expert）：设计说明
-
 <!-- mf:summary -->
-> 由 mf 生成（11-29 03:50）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 12 个里程碑（含本提交 M14） · 最佳累计 1.035× · 下一步：M15 目标二收尾分析：最终代码（M14 候选）上的逐 kernel roofline 与差距分解（对账 ±10%）与可达上限 ①，逐 kernel 达成表写进入口文档第 4 节与 kernels.md
+> 由 mf 生成（11-29 05:37）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 13 个里程碑（含本提交 M15） · 最佳累计 1.035× · 下一步：M16 目标二第四轮（按 M15 结论）：流式档整层 join 后移（prep 清零输出 + shared Down 原子加，routed Down 不再等侧流）、流式块 16 Gate/Up 的 delta 并进权重装载、shared GEMM 按 ≤40960 行分块与 shared Down 固定权重 load 位置
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -17,7 +16,6 @@
 - 精度验收：对独立 FP32 参考 err ≤ 4.5%·max|ref|、calc_diff ≤ 1e-3；shared 真实权重的误差 ≤ 模型参考的 1.5 倍。
 - shared 权重：收 FP4PTPC 的每行 F32 scale 或官方 32×32 E8M0 块（prepare 折叠，与 FP4PTPC@97cc9b32 逐字节同）；@main 的 MTP 有损，MTP 用块格式。
 - 不做：同目录的 FP8 / BF16 底座；EP / expert_mask、bias、SiLU 以外的激活、预量化输入、gfx950、非 MXFP4 的 Qwen shared；经 fused_moe 时这些与指定 tile 报错。
-
 ## 2. 总体设计
 <!-- ≤35 行：数据流图（≤12 行）；分档表；每个核心 kernel ≤8 行伪代码（tile 划分与流水线的骨架，不写寄存器与偏移）。 -->
 权重经 LUT 解成 fp8 走 fp8 MFMA；激活按行量化（与参考逐位一致）；按 M 与每 expert 行数分四档，排序只用 prep；shared 只有混合与折叠两种；骨架见下，全文见 [kernels.md](kernels.md)。
@@ -25,7 +23,7 @@
 加载时 prepare_moe_a8w4_ptpc_weight：mxfp4 → 私有布局（按 MFMA K 序排的 fp4、每 32-K 组 delta、每通道因子），I 补零到 64 的倍数
   [shared FP8：块 scale 先折叠成每行 2 的幂 → e4m3fn 转 fnuz（scale ×2）→ I 补零 → shuffle(16,16)，作 expert E]
 aiter.fused_moe(x, w.w1, w.w2, …, Silu, per_1x32, per_Token)：首行见 w1 / w2 的标记 → _fused_moe_route（门禁、配对、查参数）→ ↓
-flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 graph 捕获；out 未 4 B 对齐时写对齐缓冲再拷回）：
+flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 graph 捕获；out 未 4 B 对齐时写对齐缓冲再拷回；id −1 的路由不读权重、不计入 out）：
   decode：[行量化(x)] → Gate/Up decode（WG 管一条路由）→ mid f32 → [行量化(mid) → 槽对版] Down decode（WG 管一个 token）→ out
     混合（带 shared、M·topk·I ≤ 10368）：同两个 kernel 的 SHARED 变体，shared 作末路（FP8 直读；GU 每通道块 2 WG，Down 末 wave，DS 末 2 wave）
   H5120 去重（M8–10）：计划 + 行量化(x) → Gate/Up 去重（组首 WG 算同 expert 的 2 条路由）→ 行量化(mid) → 槽对 Down → out
@@ -33,7 +31,7 @@ flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 
   prefill：prep（64 行的块，不清零；≤64 个排序 WG，路由多时每个按段处理）→ Gate/Up prefill（gather xq 行）→ mid f32 → 行量化(mid)
     → Down prefill（× 通道因子 × ms × 路由权重，写 loc_ids）→ routes bf16 → route_sum（64 位寻址，可超 4 GiB）→ out
   折叠（带 shared 的其余调用）：routed 跳过末列；shared GU GEMM(xq，每块 ≤ 65536 行) → shared_mid（SiLU(L)·up、行量化、× 权重；M > 512 每行 8/16 lane）
-    → shared Down → 写 out（槽对 / 原子 Down 加在其上；未 16 B 对齐时经临时缓冲拷入）或 routes 末尾 M 行；prefill 档外在侧流
+    → shared Down → 写 out（槽对 / 原子 Down 加在其上；未 16 B 对齐时经临时缓冲拷入）或 routes 末尾 M 行；prefill 档外在侧流；首列 −1 或末列非 E 时丢 shared
 ```
 | 输入范围 | 路径 | 为什么 |
 |---|---|---|
@@ -50,11 +48,9 @@ flydsl_moe_a8w4_ptpc（bf16 x[M,H] → bf16 out[M,H]；无 host 同步，可被 
 | 带 shared：decode 档、M ≤ 10、M·topk·I ≤ 10368、≤ 16 列 | 混合：shared 作末路 | 不另起 kernel；MTP TP8 M5 为折叠的 0.63 |
 | 带 shared 的其余调用（decode 档一律槽对 Down，用不了时改流式） | 折叠进末次规约，GEMM 按 65536 行分块；prefill 档不用侧流 | 省 x 量化与相加；÷ split 0.78–1.01 |
 | （折叠）每块 M ≥ 769（I ≤ 384）/ 8192（I576） | shared Down 自写：权重作 A、16 B 写回藏进下一对 MFMA | 只读真实 K；整层快至 4% |
-- 屏蔽（id −1，ATOM 的 padding 行）：decode 经越界 buffer 视图读 0（不访存）、Down 用 select 丢弃，去重计划与排序不收；首列 −1 或末列非 E 时 shared 也丢。
 - decode：GU 每 WG 管一条路由的 16 通道（核内量化版 ⌈块数/CU⌉ 为偶数时 2 块、共用一次 x 量化；去重时组首连算组员）；Down 每 WG 管一 token 的 32 通道、每列一 wave（≤16 列）
 - 流式：Gate/Up 每 wave 管 G 对 gate / up 块，权重直读 VGPR（每 expert 满一块行时缓存读）、提前 P 步，激活经 LDS 环共享；Down 激活留 VGPR / LDS，权重提前 1–2 对
 - prefill：Gate/Up 4 wave 管 TILE_M 行 × 64 gate + 64 up，权重提前 2 tile、x 经 LDS 双缓冲；Down 的 mq 驻留 VGPR，逐 64 列块写 routes
-
 ## 3. 关键决策
 <!-- 3–6 条；“为什么”给一个关键数字。 -->
 routed 输出除原子加（容差内）外与 M17 逐位相同（只改读取宽度、解码、量化与预取）；shared 小工作量时并进 decode，其余复用 xq、折进末次规约。
@@ -66,10 +62,9 @@ routed 输出除原子加（容差内）外与 M17 逐位相同（只改读取�
 | decode 档不排序、按 GU 网格划界；行少时小块流式、原子 Down | 全走 BM64；按 M 划界；MiMo 去重 | BM64 在 M128 时约 95% 是填充 | 四套 kernel；原子加不逐位确定 |
 | fused_moe 按 w1 / w2 的标记转调，tile 自动 | 内部转换缓存；按 block_size_M 钉 tile | 内部转换要双份权重；钉 tile 时 DS M=1 慢 3.5 倍 | 标记是 Python 属性 |
 | shared 作 expert E：混合（decode 的 SHARED 版）或折叠（大 M 自写 Down） | split 后相加；按 M 划界 | 省量化与相加；混合 wave 随 topk·I 增 | 末列；未对齐多拷贝一次 |
-
 ## 4. 性能与精度
 <!-- ≤15 行，写在生成块前面。 -->
-整层 95 例逐例 ≤ 0.90× 融合 FP8；÷ split 除 DS TP4 M48（1.012）外 ≤ 0.998（4 次中位数）；routed-only 85 例对冻结基线 0.98–1.47×。
+整层 95 例逐例 ≤ 0.90× 融合 FP8；÷ split 除 DS TP4 M48（1.012，同卡单例复测 0.973）外 ≤ 0.998（4 次中位数）；routed-only 85 例对冻结基线 0.98–1.47×。
 目标三（bench 的 kernel 序列 / 家族 / 模块常量）：冻结 30 / 20 / 53 → 16 / 15 / 41，达到修订后的目标（不含 B3 的可达值），已结束。
 | 档（整层 4 形状，含交界例） | ÷ 融合 FP8 | ÷ split | 本实现 TB/s（占 4 TB/s） | FP8 TB/s | 本实现 / FP8 TFLOPS（占 450） | 结论 |
 |---|---|---|---|---|---|---|
@@ -80,18 +75,27 @@ routed 输出除原子加（容差内）外与 M17 逐位相同（只改读取�
 - aiter_fp8_ptpc 对照：同 worktree（aiter 基线 ab0223ec4e）的 `aiter.fused_moe` per_Token，主干 E385/K7、MTP E129/K4，TP8 的 I 补零到 320；
   无 H5120 调优行，都是 `impl__flydsl_gfx942__` 默认：M ≤ 256 为 BF16 激活的 16_16_16 / 16_128_64，≥ 512 为 64_128_128。
 - a8w4_split 对照（ATOM 的 split 臂，测试文件自带）：routed-only A8W4 + aiter CK `gemm_a8w8_bpreshuffle` 链，M ≤ 1024 双流，不计最后相加。
-- 计时：整层例的四个实现同进程、CUDA graph 重放墙钟（计入双流并发）；原 85 例 `run_perftest`；都过 PTL 门禁。
+- 计时：整层例的四个实现同进程、CUDA graph 重放墙钟（计入双流并发）；原 85 例 `run_perftest`；都过 PTL 门禁；贴线例另做同卡单例 ABBA（M48 12 次 1 次 >1.0，按噪声接受）。
 - 精度参考：独立 FP32 参考（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8）；整层 ≤ 3.2%·max|ref|、calc_diff ≤ 1.3e-4；真实权重为模型参考的 0.69–0.99 倍。
-
-逐 kernel roofline（冻结基线；本机冷读 3.83–3.88 TB/s，每 kernel ≥2.3 µs；见 [kernels.md](kernels.md)）：到 95% 线的只有 route_sum 与 shared GU GEMM 大 M 例。
-核对（对官方 ≤10%）：代表例 decode 18/24、流式 27/27、prefill 13/14（M4096 Down 时钟差）；模型 decode 146/176、流式链 71/76；整层 92/95（decode 27/28）。
-| 档 | 主要 kernel 占线 | 主瓶颈 | Σ①（单 kernel 上限）÷ 同组实测 | ②（合并后的链路上限）÷ 实测 |
-|---|---|---|---|---|
-| 混合 decode（基线的 M ≤ 4） | GU / Down 28–58%（带宽） | 固定开销 44–60%，VALU / shared 列等待 | 0.57–0.79 | 0.51–0.69（÷ bench 计时） |
-| decode（M1–48、基线折叠 M4–10） | GU / Down 17–70%，行量化 ≤5% | VALU 发射（至 81%）、固定开销 17–66% | 0.49–0.79 | 0.34–0.66（÷ bench 计时） |
-| 流式（M11–2048） | GU 44–73%、Down 20–64%（族中位） | 解码 8–24%、激活半线装载 17%、收尾 ≤56% | 0.42–0.79 | 0.40–0.77（÷ routed kernel 和） |
-| prefill（M ≥ 2048） | GU 50–94.8%、Down 28–75%（算力） | GU 读没藏住，Down VALU 与占用 | 0.55–0.89 | 0.50–0.75（÷ routed kernel 和） |
-| shared 链（串行；基线含 split） | GEMM 29–99%（算力），mid ≤16% | Down 收尾不重叠 + K 补零，mid VALU | 0.46–0.78 | 0.27–0.71（÷ shared 增量） |
+#### 逐家族达成（最终代码；① = 单 kernel 可达上限，见 [kernels.md](kernels.md)）：922 次 launch 到线 10、≤1.10×① 126、都不到 786，Σ(实测 − ①) 占 kernel 时间 26%
+| 档 · 家族（shared 按串行档） | bound | 占档内时间 | 占线 中位（范围） | 实测÷① 中位（范围） | 到线/≤1.1①/次数 | 不到 ① 的主因（占 实测−①；prefill 为空闲内占比） |
+|---|---|---|---|---|---|---|
+| decode · GU（逐路由/预量化/混合/去重） | 带宽 | 60% | 52%（25–71%） | 1.53（1.29–1.89） | 0/0/47 | FP4 解码 38%、固定开销 37%、MFMA+A 读 15% |
+| decode · Down（逐路由/混合/槽对） | 带宽 | 36% | 44%（18–67%） | 1.46（1.07–1.82） | 0/2/47 | 固定开销 52%、FP4 解码 29%、MFMA+A 读 20% |
+| decode · 行量化 / plan | 带宽 | 5% | 0.9%（0.4–1.7%） | 1.13（0.94–1.59） | 0/13/26 | T0 地板；慢峰是前一个大 GU 的收尾 0.6–1.5 µs |
+| 流式 · GU 块 16/32/64 | 带宽/算力 | 56% | 71%（44–83%） | 1.35（1.20–2.20） | 0/0/92 | 块 16 解码 60%；块 32/64 余量 22–54%、激活环 12–53% |
+| 流式 · Down（原子） | 带宽 | 39% | 60%（25–74%） | 1.56（1.32–3.82） | 0/0/92 | 块 16 解码 5–44%、原子 23–62%；块 32/64 原子 22–68% |
+| prefill · GU | 算力 | 53% | 74%（50–91%） | 1.30（1.10–1.62） | 0/0/41 | MFMA 空闲：访存 30%、LDS+barrier 27%、VALU 19% |
+| prefill · Down | 算力 | 35% | 51%（33–75%） | 1.66（1.30–2.29） | 0/0/41 | MFMA 空闲：VALU 39%、访存 28%（K≥512 每 SIMD 2 wave） |
+| 流式 / prefill · prep | 带宽 | 3% / 2% | 9% / 56% | 1.28 / 1.37（0.89–1.95） | 0/24/133 | 流式是 T0；prefill 排序与量化交叠 +2–32% |
+| 流式 / prefill · 行量化 mid | 带宽 | 2% / 2% | 8% / 82% | 1.47 / 1.02（0.69–4.31） | 0/46/130 | 流式：T0 与侧流并发；prefill 已在读写包络 |
+| prefill · route_sum | 带宽 | 8% | 92%（81–102%） | 1.01（0.84–1.16） | 6/33/41 | 已在读写包络（未到的 2 例在 256 MiB–1 GiB 双峰档） |
+| shared · GU（串行 24 / 侧流 54） | 算力 | 58% | 89%（73–98%） | 1.10（1.02–1.33） | 4/8/78 | 串行：MALL 溢出 42%、余为层内态；侧流时长含竞争 |
+| shared · mid（串行 22 / 侧流 54） | 带宽 | 4% | 29%（13–41%） | 2.54（1.76–3.17） | 0/0/76 | 串行：VALU 发射 ≈90%（每行 986 / 488 周期） |
+| shared · Down（自写/preshuffle） | 算力 | 38% | 63%（50–72%） | 1.52（1.39–1.85） | 0/0/78 | 串行：收尾 40%、写回 28–45%、前序功耗态 3–27% |
+| 链路（墙钟 − kernel 和） | — | shared 增量占墙钟 14% | — | routed 链÷② 1.2–2.4 | — | decode graph 降频 11–15%；流式侧流越界 25–67 µs |
+- 共同硬上限：每 kernel T0 ≥2.3–2.5 µs（搬 B 字节最多到线的 B/(B+T0·4 TB/s)）；冷读 96–97% 线；PTL 下 FP8 持续 ≈450 TF；FP4 解码每 8 值 8 个 VALU 槽。
+- 对账（±10%）：分解合计 decode 94/94、流式 22/22、prefill 14/14（含 PTL 时钟项）、shared 9/9；族模型主 kernel 401/430（超出多为侧流计时、块近满、层内态）。
 <!-- mf:perf -->
 基线来源（mf 记录）：11-27 18:05 冻结于提交 `1caee9d284`（里程碑 M0，tag `moe-a8w4-roofline-M0`），bench 跑 3 次取中位数，GPU1，噪声 ±0.60%；bench 命令 `/root/.myflow/tasks/moe-a8w4/venv-fly053/bin/python op_tests/test_flydsl_moe_a8w4.py`。对照实现与精度参考的来源见本节手写部分。
 
@@ -289,8 +293,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 
 ## 5. 测试覆盖
 三类用例都在 [op_tests/test_flydsl_moe_a8w4.py](../../../../../../op_tests/test_flydsl_moe_a8w4.py)（参考、基本、其他、bench 四个注释区），分派断言跟随 moe_a8w4.py 的分派常量。
-
-**基本功能测试**（每次改动先跑：`pytest op_tests/test_flydsl_moe_a8w4.py -m basic`，19 例，约 1 分钟）
+#### 基本功能测试（每次改动先跑：`pytest op_tests/test_flydsl_moe_a8w4.py -m basic`，19 例，约 1 分钟）
 | 覆盖什么（每例断言误差与所走的档 / kernel；整层只断言 routed 档与 shared 已跑） | 用例 | 结果 |
 |---|---|---|
 | Qwen TP2 / TP4（E33，I160 补零到 192）：M3 逐路由 decode、M64 流式、M1031 / 257 prefill | `test_tp2` ×3、`test_tp4_padded` | 通过 |
@@ -298,8 +301,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | DeepSeek TP4 + swiglu_limit=10（截断大量触发）：M8 只去重 Gate/Up、M64 流式 | `test_deepseek_swiglu` ×2 | 通过 |
 | `aiter.fused_moe`：Qwen M3、整层 E385/K7（`shared_expert_id`=E，M8）与直接调用同 kernel、逐位相同 | `test_fused_moe_entry` 等 2 例 | 通过 |
 | 整层 + shared（全 E、截断）：主干 TP4 M1/64/2048、TP8 M4（补零）/ M1024（自写 Down）、MTP 块格式 M8；TP4 M4 屏蔽 | `test_layer` ×6 等 7 例 | 通过 |
-
-**性能测试**（`python op_tests/test_flydsl_moe_a8w4.py`，原 85 + 整层 95 = 180 例；`--quick` 只跑整层 24 例；每例校验输出并打印[逐 kernel INFO](kernels.md)）
+#### 性能测试（`python op_tests/test_flydsl_moe_a8w4.py`，原 85 + 整层 95 = 180 例；`--quick` 只跑整层 24 例；每例校验输出并打印[逐 kernel INFO](kernels.md)）
 | 覆盖什么（分档 / 形状） | case | 结果 |
 |---|---|---|
 | decode：Qwen TP2 M1–8、TP4 M1–16，MiMo M1–4，DS M1–8（逐路由；19 例） | `tp2_m1` 等 | Qwen ÷ aiter 0.67–0.78；≤2.55 TB/s |
@@ -307,8 +309,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | prefill：M ≥ 4096（DS、MiMo TP4 自 2048，MiMo TP8 自 16384）（20 例） | `tp2_m4096` 等 | Qwen ÷ aiter 0.78–0.93；≤323 TFLOPS |
 | 整层 + shared：4 形状 × 17 个 M、M6 与 MTP TP4 M1280 | `ds_layer_tp4_m1` 等 73 例 | ÷FP8 ≤ 0.88、÷split ≤ 1.012；≤2.64 TB/s |
 | 分派交界（权重 0）：混合末 M3/5/10、decode↔流式 M10/11、流式末段、M98304 分块 | `ds_layer_tp4_m3` 等 22 例 | ÷FP8 0.55–0.90；≤2.34 TB/s |
-
-**其他覆盖测试**（只测前两类覆盖不了的；`-m "not basic"`，282 例，4–11 分钟，视编译缓存）
+#### 其他覆盖测试（只测前两类覆盖不了的；`-m "not basic"`，282 例，4–11 分钟，视编译缓存）
 | 覆盖什么 | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | decode 2560 WG 两侧（TP2 M11/12、TP4 19/20、H512 319/320）、M4、topk、Down 不接 | 不在交界 | `test_decode_topk_variants` 等 4 个 | 通过 |
@@ -341,15 +342,14 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 未覆盖 / 跳过：端到端精度（本任务不做）；真实权重缺数据目录时跳过；快速除法只抽样；CK 排序的 −1；逐 kernel 字节只查合计下界；I 640–960 的 8 wave Down 只构建不运行（无目标形状）；
 `STREAM_*` 开关；原子 Down 的 W1 行表（无分派）；Down 一遍 / 两遍的交界；多卡、gfx950；fused_moe 的 torch.compile 与其余用例；预量化 GU 2 块（无分派）；
 TP8 补零经折叠只按容差判（prepare 的补零逐位另测）；bench 无 MTP TP4 M7、H5120 M9，也不跑回落流式折叠、未对齐输出与 tile 参数（非目标形状或非默认调用）；混合 Down 拆分与不拆不比位（无开关）。
-
 ## 6. 风险与待定
 <!-- ≤5 条：风险 → 影响 → 打算。 -->
-测量噪声比逐例 1.02 线还大（同代码臂同卡交替差到 3.9%，混合 M4 例 graph 双峰），逐例按多轮中位数判；差距拆解见第 4 节。
-- 测量：450 TF 即 PTL 下 FP8 的持续上限（短时 577、降频 410 TF），层内 kernel 比隔离慢 0–25%；reset 后 PTL 变 Disabled、他人占卡 → 门禁拒绝。
-- 固定开销：每 kernel ≥2.3–3 µs，decode M ≤ 2 占 45–65%、行量化几乎全是它；fork/join 层内中位 4–5 µs → 少 kernel、少跨流只能靠合并。
-- shared 链与接口：自写 Down 大 M 仍是 ① 的 1.4–1.5×（VMEM 发射、层内功耗态）；GEMM 偶发 LDS 块错（已限 tile）；fused_moe 认 Python 属性；登记开关非线程安全。
-- 未对齐输出：2 B 偏移的 output（含原地）整次写对齐缓冲再拷回 → 多一个拷贝 kernel（读写 4·M·H B）→ 少见调用，不再优化。
-- I320 流式上限 32：MTP TP8 M1366–2048、主干 TP8 M2049–3072 流式仍快 6–9% / 4–8% → 放到 48 要改把 MTP TP8 M1366 钉在 prefill 的用例，待定。
+离线的差距已逐家族量化（第 4 节）；下面 5 项是到不了线的主因与测量风险；标“已计划”的是下一轮的改法，整层流式的侧流越界改 join 后移也已计划。
+- 固定开销 / T0 地板：每 kernel T0 2.3–2.5 µs、每 WG 串行序言 1.5–2.7 µs → decode 差距的 42%、流式 prep / 行量化时长的 38% / 52%；只能少发 kernel 与 WG。
+- FP4 解码 VALU：每 8 值 8 个 VALU 槽（现格式已最少）→ decode 差距的 35%、流式块 16 GU 的 60%；块 16 先把 delta 并进权重装载（已计划），槽数再省要改私有布局。
+- shared Down 收尾与层内态：收尾 + 写回占自写 Down 单独时长 23–34%，前序 GU 功耗态 +2–11%、层内再 +4–25% → 串行档超出 ① 共 2.1 ms；固定 load 位置可省 3–9%（已计划）。
+- 大 M 的 MALL 溢出：shared GU 的 65536 行块 A = 335 MB > 256 MB → 主循环 448 → 363 TF（TP4），M98304 两例多 0.6 ms；改 ≤40960 行分块（已计划）。
+- 时钟与测量：graph 重放 1.57–1.65 GHz（eager 1.84–1.85）、流式 Down 链内 1.39–1.57、prefill 连发比停顿 → kernel 慢 0–14%；同卡交替差到 3.9%，逐例取多轮中位。
 ## 7. 进一步阅读
 - 代码入口：[moe_a8w4.py](../../../moe_a8w4.py)（各入口的 docstring 写明接口、报错与数值约定，`recording_launches` 为逐 kernel 登记）、[fused_moe.py](../../../../../fused_moe.py)（首行按标记转调）。
 - kernel（任务划分见 [kernels.md](kernels.md)）：[gemm1_a8w4.py](gemm1_a8w4.py)、[gemm2_a8w4.py](gemm2_a8w4.py)、[decode_a8w4.py](decode_a8w4.py)（含混合）、[decode_dedup_a8w4.py](decode_dedup_a8w4.py)（H5120 去重）、
@@ -369,8 +369,9 @@ TP8 补零经折叠只按容差判（prepare 的补零逐位另测）；bench �
 - M11 ✖ 放弃 · 维护 · 目标二：流式 Gate/Up 激活环结构重写（块 32/64） · 预期 1.005×
 - M12 ✅ 已推送 · 维护 · 目标二：decode 固定开销——逐路由 Gate/Up 每 WG 2 个通道… · 1.000× 对 M13（预期 1.003×） · [提交](https://github.com/luocheng25/aiter/commit/83433ac814c2df65fd9f761ff97790faa0077fcd)
 - M13 ✅ 已推送 · 维护 · 目标二：流式参数与交界（B3 第 0 步）——块 64 K≥512 流式 Do… · 1.001× 对 M7（预期 1.005×） · [提交](https://github.com/luocheng25/aiter/commit/d0af2338816ec6fcc8cff65325b31efad05798eb)
-- M14 ✅ 本提交 · 维护 · 目标二第三轮：H5120 流式上限按 I 拆分——H≥5120、≥4096 路… · 1.002× 对 M12（预期 1.002×）
-- M15 ⏳ 承诺 · 分析 · 目标二收尾分析：最终代码（M14 候选）上的逐 kernel roofline… · 预期 1×
+- M14 ✅ 已推送 · 维护 · 目标二第三轮：H5120 流式上限按 I 拆分——H≥5120、≥4096 路… · 1.002× 对 M12（预期 1.002×） · [提交](https://github.com/luocheng25/aiter/commit/5241c649e5b11371e75da396f066ea4abdcd30e6)
+- M15 ✅ 本提交 · 分析 · 目标二收尾分析：最终代码（M14 候选）上的逐 kernel roofline… · 预期 1×
+- M16 ⏳ 承诺 · 维护 · 目标二第四轮（按 M15 结论）：流式档整层 join 后移（prep 清零输… · 预期 1.008×
 
-下一步（本提交的承诺）：M15 目标二收尾分析：最终代码（M14 候选）上的逐 kernel roofline 与差距分解（对账 ±10%）与可达上限 ①，逐 kernel 达成表写进入口文档第 4 节与 kernels.md
+下一步（本提交的承诺）：M16 目标二第四轮（按 M15 结论）：流式档整层 join 后移（prep 清零输出 + shared Down 原子加，routed Down 不再等侧流）、流式块 16 Gate/Up 的 delta 并进权重装载、shared GEMM 按 ≤40960 行分块与 shared Down 固定权重 load 位置
 <!-- /mf:roadmap -->
