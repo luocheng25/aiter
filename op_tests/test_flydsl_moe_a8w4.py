@@ -3636,11 +3636,11 @@ def test_gateup_persist_h5120_grid(monkeypatch):
     """From hidden 5120 on the dispatch runs the prefill Gate/Up persistent (``_gateup_kernel(persist=True)``,
     gemm1_a8w4 PERSIST) only with at least GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes and
     the default tile (64, 128, 128): the DeepSeek-V4.1 main layer (E 384, topk 6) from M 16384 on, not the MTP layer
-    (E 128); a call that does not runs the 4-wave Gate/Up with the XCD chunk of ``_xcd_chunk``. With the thresholds
-    moved onto DeepSeek E 24 (24 routes = M 4; XCD chunks from 24 routes on as well; the tile given), M 4 runs
-    persistent, while M 3 (18 routes), M 4 with one expert more required, M 4 with the K tile 256 and H 4096 (E 5,
-    I 256, M 40: 80 routes, the expert threshold at 5) do not: the experts, the routes, the tile and the hidden size
-    each on both sides; every call graded.
+    (E 128); such a call passes no XCD chunk (0: PERSIST deals its own), a call that does not runs the 4-wave Gate/Up
+    with the XCD chunk of ``_xcd_chunk``. With the thresholds moved onto DeepSeek E 24 (24 routes = M 4; XCD chunks
+    from 24 routes on as well; the tile given), M 4 runs persistent, while M 3 (18 routes), M 4 with one expert more
+    required, M 4 with the K tile 256 and H 4096 (E 5, I 256, M 40: 80 routes, the expert threshold at 5) do not: the
+    experts, the routes, the tile and the hidden size each on both sides; every call graded.
 
     The benchmark runs the persistent Gate/Up at H 5120 only from ds_tp4 / ds_layer M 16384 on and checks neither the
     boundary nor the build parameters; the basic tests and the other cases never reach 98304 routes.
@@ -3676,11 +3676,10 @@ def test_gateup_persist_h5120_grid(monkeypatch):
         )
         _assert_path(_prefill_path(tile_k))
         assert [options[0] for options in built] == [persist], (tokens, built)
-        if not persist:
-            chunk = moe_a8w4._xcd_chunk(
-                moe_a8w4.GATEUP_XCD_CHUNK_H5120, hidden, tokens * topk
-            )
-            assert built[0][1] == chunk, (tokens, built)
+        chunk = moe_a8w4._xcd_chunk(
+            moe_a8w4.GATEUP_XCD_CHUNK_H5120, hidden, tokens * topk
+        )
+        assert built[0][1] == (0 if persist else chunk), (tokens, built)
         built.clear()
         assert_close(out, ref)
 
@@ -3700,29 +3699,41 @@ _GATEUP_PERSIST_COUNTS = {
     [
         (DS_HIDDEN, DS_INTER, SWIGLU_LIMIT, (1, 2, 8)),
         (DS_HIDDEN, 320, SWIGLU_LIMIT, ()),
+        (MIMO_HIDDEN, 512, 0.0, (1, 2, 8)),
+        (MIMO_HIDDEN, 256, 0.0, ()),
         (HIDDEN, 192, 0.0, ()),
         (HIDDEN, 320, 0.0, ()),
     ],
-    ids=["h5120_i576", "h5120_i320", "h2560_i192", "h2560_i320"],
+    ids=[
+        "h5120_i576",
+        "h5120_i320",
+        "h4096_i512",
+        "h4096_i256",
+        "h2560_i192",
+        "h2560_i320",
+    ],
 )
 def test_gateup_persist_bitexact(monkeypatch, hidden, inter, limit, chunks):
     """The persistent prefill Gate/Up (``_gateup_kernel(persist=True)``, gemm1_a8w4 PERSIST: one workgroup per CU
     whose two 4-wave groups each run a stream of (sorted block, N tile) items) writes the intermediate bits of the
     4-wave kernel on one sort and input and nothing outside it (NaN sentinels before and after the intermediate stay
     NaN), on each routed shape the dispatch runs it on: DeepSeek TP4 (I 576) and the TP8 layer (I 320) at H 5120 with
-    the SwiGLU limit, Qwen TP4 (I 192) and TP2 (I 320) at H 2560 without (K 5120 loops over body steps, K 2560 has no
-    loop and orders the MFMAs K halves first; 9 and 3 N tiles wrap the item stride over N tiles, 5 do not); on
-    DeepSeek TP4 also with chunks of 1, 2 and 8 sorted blocks per XCD instead of PT_CHUNK (4). The routings of E 24,
-    topk 6 (_GATEUP_PERSIST_COUNTS) give item streams of none, one, two and many items: "few" (fewer items than
-    workgroups: most workgroups and some single groups get none; on MI308X a workgroup's group 0 one item while its
-    group 1 exits), "edges" (partial blocks of 1-33 valid rows, an expert without routes, a group one item ahead of
-    the other in its workgroup) and "many" (4-16 items per stream on MI308X, groups again one item apart).
+    the SwiGLU limit, MiMo TP4 (I 512) at H 4096, Qwen TP4 (I 192) and TP2 (I 320) at H 2560 without (K 5120 / 4096
+    loop over 5 / 3 iterations of body steps, K 2560 has no loop and orders the MFMAs K halves first; 9 and 3 N tiles
+    wrap the item stride over N tiles, 5 and 8 do not); on DeepSeek TP4 and MiMo TP4 also with chunks of 1, 2 and 8
+    sorted blocks per XCD instead of PT_CHUNK (4); and on MiMo TP8 (I 256, 4 N tiles), which the dispatch keeps on the
+    4-wave kernel only for its speed at large M. The routings of E 24, topk 6 (_GATEUP_PERSIST_COUNTS) give item
+    streams of none, one, two and many items: "few" (fewer items than workgroups: most workgroups and some single
+    groups get none), "edges" (partial blocks of 1-33 valid rows, an expert without routes) and "many" (4-16 items per
+    stream on MI308X); with an odd number of N tiles some XCD gets an odd number of items, so that on MI308X a
+    workgroup's group 0 runs one item more than its group 1 (in "few" one item while its group 1 exits), which the
+    even counts of H 4096 (8 and 4 N tiles) never give.
 
     The basic tests and the benchmark grade end to end within tolerance, where an element computed twice, a few
     differing bits or a write past the intermediate can pass; the benchmark runs the persistent kernel only from 65536 /
-    98304 routes on (calls that never run the 4-wave kernel), its random routings fix neither the partial blocks, an
-    expert without routes nor the lengths of the item streams, and PT_CHUNK is a module constant the dispatch does not
-    vary (not part of the launcher cache key: those launchers are built uncached).
+    262144 / 98304 routes on (calls that never run the 4-wave kernel), its random routings fix neither the partial
+    blocks, an expert without routes nor the lengths of the item streams, and PT_CHUNK is a module constant the dispatch
+    does not vary (not part of the launcher cache key: those launchers are built uncached).
     """
     from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import gemm1_a8w4
 
@@ -3786,16 +3797,29 @@ def test_gateup_persist_bitexact(monkeypatch, hidden, inter, limit, chunks):
 
 def test_gateup_persist_dispatch(monkeypatch):
     """The dispatch runs the prefill Gate/Up persistent (``_gateup_kernel(persist=True)``) with the tile (64, 128, 128)
-    from hidden 2560 up to 4095 once M * topk reaches GATEUP_PERSIST_MIN_ROUTES (65536), besides its rule from hidden
-    5120 on (test_gateup_persist_h5120_grid). With the threshold moved onto the routes of a Qwen-like H 2560 call (E 5,
-    topk 2, I 192, M 40: 80 routes, the tile given), the call at exactly the threshold takes it and the call with the
-    threshold one route above does not, with the same output bits and launch names; with the threshold at the routes
-    the K tile 256, H 4096 and H 512 do not take it; each call graded.
+    from hidden 2560 up to 4095 once M * topk reaches GATEUP_PERSIST_MIN_ROUTES (65536) and from hidden 4096 up to 5119
+    with padded I >= 512 once it reaches GATEUP_PERSIST_H4096_MIN_ROUTES (262144: MiMo TP4 from M 32768 on), besides
+    its rule from hidden 5120 on (test_gateup_persist_h5120_grid). With a threshold moved onto the routes of a small
+    call (E 5, topk 2, M 40: 80 routes, the tile given), a Qwen-like H 2560 (I 192) and a MiMo TP4-like H 4096 (I 512)
+    call at exactly their threshold take it and with the threshold one route above do not, with the same output bits
+    and launch names; at the threshold the K tile 256 does not take it, nor H 4096 with I 256 (MiMo TP8) or H 512 with
+    both thresholds there; either threshold leaves the other hidden range alone; each call graded. The hidden and I
+    edges of the H 4096 rule (H 3584 / 4608 / 5120, I 448) are asserted on ``_gateup_persist`` itself.
 
-    The benchmark reaches 65536 routes at H 2560 only from tp2 / tp4 M 8192 on (M 4096: 45056) and asserts neither
-    the kernel nor its build parameters; the basic tests stay far below (at most 12288 routes). The H % 512 == 0 term of
-    the rule is not tested: prepare refuses other hidden sizes.
+    The benchmark reaches 65536 routes at H 2560 only from tp2 / tp4 M 8192 on (M 4096: 45056) and 262144 at H 4096
+    only at M 32768 (mimo_tp4 takes it, mimo_tp8 with I 256 does not), and asserts neither the kernel nor its build
+    parameters; the basic tests stay far below (at most 12288 routes). The H % 512 == 0 term of the rule is not tested:
+    prepare refuses other hidden sizes.
     """
+    rule, tile = moe_a8w4._gateup_persist, (64, 128, 128)
+    h2560_min = moe_a8w4.GATEUP_PERSIST_MIN_ROUTES
+    h4096_min = moe_a8w4.GATEUP_PERSIST_H4096_MIN_ROUTES
+    assert 32767 * MIMO_TOPK < h4096_min <= 32768 * MIMO_TOPK
+    assert rule(4608, 512, 5, h4096_min, tile)
+    assert not rule(4096, 448, 5, h4096_min, tile)
+    assert not rule(5120, 512, 5, h4096_min, tile)
+    assert rule(3584, 256, 5, h2560_min, tile)
+    assert not rule(4096, 512, 5, h2560_min, tile)
     original, built = moe_a8w4._gateup_kernel, []
 
     def spy(*args, **options):
@@ -3804,27 +3828,39 @@ def test_gateup_persist_dispatch(monkeypatch):
 
     monkeypatch.setattr(moe_a8w4, "_gateup_kernel", spy)
     tokens, outs = 40, []
-    for hidden, inter, over, tile_k, persist in (
-        (HIDDEN, 192, 0, 128, True),
-        (HIDDEN, 192, 1, 128, False),
-        (HIDDEN, 192, 0, 256, False),
-        (MIMO_HIDDEN, 256, 0, 128, False),
-        (512, 64, 0, 128, False),
+    routes = 2 * tokens
+    # (H, padded I, GATEUP_PERSIST_MIN_ROUTES, GATEUP_PERSIST_H4096_MIN_ROUTES (None: unchanged), K tile, persistent)
+    for hidden, inter, h2560_at, h4096_at, tile_k, persist in (
+        (HIDDEN, 192, routes, None, 128, True),
+        (HIDDEN, 192, routes + 1, None, 128, False),
+        (HIDDEN, 192, routes, None, 256, False),
+        (HIDDEN, 192, None, routes, 128, False),
+        (MIMO_HIDDEN, 512, None, routes, 128, True),
+        (MIMO_HIDDEN, 512, None, routes + 1, 128, False),
+        (MIMO_HIDDEN, 512, None, routes, 256, False),
+        (MIMO_HIDDEN, 512, routes, None, 128, False),
+        (MIMO_HIDDEN, 256, routes, routes, 128, False),
+        (512, 64, routes, routes, 128, False),
     ):
-        monkeypatch.setattr(moe_a8w4, "GATEUP_PERSIST_MIN_ROUTES", 2 * tokens + over)
-        w, prepared = _small_weights(hidden, inter)
-        x, topk_weight, topk_ids = make_inputs(
-            tokens, hidden, 5, 2, seed=470 + hidden // 512, shared=False
-        )
-        out, ref = _a8w4_run(
-            w, prepared, x, topk_weight, topk_ids, block_m=64, tile_k=tile_k
-        )
+        with monkeypatch.context() as patch:
+            if h2560_at is not None:
+                patch.setattr(moe_a8w4, "GATEUP_PERSIST_MIN_ROUTES", h2560_at)
+            if h4096_at is not None:
+                patch.setattr(moe_a8w4, "GATEUP_PERSIST_H4096_MIN_ROUTES", h4096_at)
+            w, prepared = _small_weights(hidden, inter)
+            x, topk_weight, topk_ids = make_inputs(
+                tokens, hidden, 5, 2, seed=470 + hidden // 512, shared=False
+            )
+            out, ref = _a8w4_run(
+                w, prepared, x, topk_weight, topk_ids, block_m=64, tile_k=tile_k
+            )
         _assert_path(_prefill_path(tile_k))
-        assert built == [persist], (hidden, over, tile_k, built)
+        assert built == [persist], (hidden, inter, h2560_at, h4096_at, tile_k, built)
         built.clear()
         assert_close(out, ref)
         outs.append(out)
     assert torch.equal(_bits(outs[0]), _bits(outs[1]))
+    assert torch.equal(_bits(outs[4]), _bits(outs[5]))
 
 
 @pytest.mark.parametrize(

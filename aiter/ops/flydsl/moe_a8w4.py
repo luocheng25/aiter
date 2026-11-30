@@ -231,29 +231,23 @@ STREAM_GATEUP_ACT_BYTES_H5120 = 16
 GATEUP_XCD_CHUNK_H5120 = 1
 DOWN_XCD_CHUNK_H5120 = 4
 XCD_MIN_ROUTES_H5120 = 16384
-# From hidden 5120 on with at least GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes (the
-# DeepSeek-V4.1 main layer from M 16384 on) the prefill Gate/Up keeps GATEUP_FEW_WAVES workgroups of 4 waves per CU
-# (gemm1_a8w4 WGS_PER_CU: its LDS padded, and the VGPRs this frees hold a second staged activation tile; 0: as many
-# as its LDS and VGPRs allow, 4) and deals XCD chunks of GATEUP_FEW_WAVES_XCD_CHUNK sorted blocks: with fewer tiles in
-# flight per XCD the experts' weights stay in its L2. Measured in one process against 4 workgroups and chunks of 1
-# (Gate/Up time): DeepSeek TP4 M8192 / 16384 / 32768 1.04x / 0.97x / 0.92x, the main TP8 layer's routed experts M8192 /
-# 16384 / 32768 1.04x / 0.96x / 0.88x, the main TP4 layer's M16384 0.96x (chunks of 2 alone: 0.99x / 0.98-0.99x /
-# 0.93-0.95x); the second activation tile then 0.96-0.97x again (M8192 with both still 1.01x); latency-bound shapes
-# are slower with 12 waves per CU (M1: MiMo H4096 M16384 / 32768 1.06x / 1.05x, the MTP layer (E128) M32768 1.03x,
-# DeepSeek M4096 1.06x).
-GATEUP_FEW_WAVES = 3
-GATEUP_FEW_WAVES_XCD_CHUNK = 2
+# The prefill Gate/Up runs persistent (gemm1_a8w4 PERSIST: one workgroup per CU whose two 4-wave groups ping-pong
+# memory and MFMA stages over (sorted block, N tile) items; the same bits) with the tile (64, 128, 128): below hidden
+# 4096 from GATEUP_PERSIST_MIN_ROUTES routes on; at hidden 4096 with padded I >= 512 from
+# GATEUP_PERSIST_H4096_MIN_ROUTES routes on (MiMo TP4 from M 32768 on); from hidden 5120 on with at least
+# GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes (the DeepSeek-V4.1 main layer from M 16384 on;
+# the names are those of the 4-wave Gate/Up limited to 3 workgroups per CU that ran there before it). Measured in one
+# process against the 4-wave kernel (Gate/Up time; the whole call by its summed kernel times): TP2 / TP4 M8192 0.95x /
+# 0.97x, M16384 0.91x / 0.92x, M32768 0.91x / 0.92x (M4096 1.06x / 1.07x: each expert's partial block costs a whole
+# 64-row tile); DeepSeek TP4 M16384 / 32768 0.94x / 0.94x, the main TP8 layer's routed experts 0.95x / 0.94x (M8192
+# 1.02x / 1.01x); MiMo TP4 M8192 / 16384 / 24576 1.02x / 1.00x / 0.99x, M32768-98304 0.977-0.982x (the whole call
+# 0.983-0.987x, by the benchmark's protocol M32768 / 65536 0.983x / 0.985x). Not taken: MiMo TP8 (I 256)
+# M24576-49152 0.977-0.983x but M57344 / 65536 / 81920 / 98304 0.99x / 1.01-1.04x / 1.08x / 1.09x (the whole call up
+# to 1.03x); the MTP layer (E128) M16384 / 32768 1.01-1.02x / 0.99-1.00x.
+GATEUP_PERSIST_MIN_ROUTES = 65536
+GATEUP_PERSIST_H4096_MIN_ROUTES = 262144
 GATEUP_FEW_WAVES_MIN_E = 256
 GATEUP_FEW_WAVES_MIN_ROUTES = 98304
-# The prefill Gate/Up runs persistent (gemm1_a8w4 PERSIST: one workgroup per CU whose two 4-wave groups ping-pong
-# memory and MFMA stages over (sorted block, N tile) items; the same bits) with the tile (64, 128, 128) below hidden
-# 4096 from GATEUP_PERSIST_MIN_ROUTES routes on and wherever it would keep GATEUP_FEW_WAVES workgroups per CU.
-# Measured in one process against the 4-wave kernel (Gate/Up time): TP2 / TP4 M8192 0.95x / 0.97x, M16384 0.91x /
-# 0.92x, M32768 0.91x / 0.92x (M4096 1.06x / 1.07x: each expert's partial block costs a whole 64-row tile); DeepSeek
-# TP4 M16384 / 32768 0.94x / 0.94x, the main TP8 layer's routed experts 0.95x / 0.94x (M8192 1.02x / 1.01x). Not
-# taken: MiMo H4096 M8192 / 16384 / 32768 1.02x / 1.00x / 0.98x, the MTP layer (E128) M16384 / 32768 1.01-1.02x /
-# 0.99-1.00x.
-GATEUP_PERSIST_MIN_ROUTES = 65536
 # The prefill Down stages a large activation tile in two passes (gemm2_a8w4 TWO_PASS) only for grids of more
 # workgroups (estimated blocks times the split) than one per CU.
 DOWN_TWO_PASS_MIN_WGS = 80
@@ -981,13 +975,11 @@ def _gateup_kernel(
     device,
     constants,
     *,
-    wgs_per_cu=0,
     persist=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
-    (``_trace_constants()``) only key the cache; ``wgs_per_cu``: gemm1_a8w4's WGS_PER_CU (``_gateup_grid``);
-    ``persist``: its PERSIST (``GATEUP_PERSIST_MIN_ROUTES``), which takes neither XCD_CHUNK nor
-    WGS_PER_CU."""
+    (``_trace_constants()``) only key the cache; ``persist``: gemm1_a8w4's PERSIST (``_gateup_persist``), which
+    takes no XCD_CHUNK."""
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -998,7 +990,6 @@ def _gateup_kernel(
         E=experts,
         SWIGLU_LIMIT=limit,
         XCD_CHUNK=xcd_chunk,
-        WGS_PER_CU=wgs_per_cu,
         PERSIST=int(persist),
     )
 
@@ -1070,17 +1061,24 @@ def _xcd_chunk(chunk, hidden, routes):
     return chunk if hidden >= 5120 and routes >= XCD_MIN_ROUTES_H5120 else 0
 
 
-def _gateup_grid(hidden, experts, routes, tile):
-    """(XCD_CHUNK, WGS_PER_CU) of the prefill Gate/Up (see ``GATEUP_FEW_WAVES``; ``tile`` = (block_m, block_n,
-    tile_k), the measured (64, 128, 128) only)."""
-    if (
-        hidden >= 5120
-        and experts >= GATEUP_FEW_WAVES_MIN_E
-        and routes >= GATEUP_FEW_WAVES_MIN_ROUTES
-        and tile == (64, 128, 128)
-    ):
-        return GATEUP_FEW_WAVES_XCD_CHUNK, GATEUP_FEW_WAVES
-    return _xcd_chunk(GATEUP_XCD_CHUNK_H5120, hidden, routes), 0
+def _gateup_persist(hidden, inter, experts, routes, tile):
+    """Whether the prefill Gate/Up runs persistent (see ``GATEUP_PERSIST_MIN_ROUTES``; ``inter``: the padded I;
+    ``tile`` = (block_m, block_n, tile_k), the measured (64, 128, 128) only; gemm1_a8w4 PERSIST needs
+    K % 512 == 0)."""
+    return (
+        tile == (64, 128, 128)
+        and hidden % 512 == 0
+        and (
+            hidden >= 5120
+            and experts >= GATEUP_FEW_WAVES_MIN_E
+            and routes >= GATEUP_FEW_WAVES_MIN_ROUTES
+            or 4096 <= hidden < 5120
+            and inter >= 512
+            and routes >= GATEUP_PERSIST_H4096_MIN_ROUTES
+            or 2560 <= hidden < 4096
+            and routes >= GATEUP_PERSIST_MIN_ROUTES
+        )
+    )
 
 
 def _down_split(tokens, topk, experts, hidden, inter, block_m):
@@ -2770,16 +2768,7 @@ def _moe_routed(
 
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
     tile = (block_m, block_n, tile_k)
-    xcd_chunk, wgs_per_cu = _gateup_grid(H, E, M * topk, tile)
-    persist = (
-        tile == (64, 128, 128)
-        and H % 512 == 0
-        and (
-            wgs_per_cu == GATEUP_FEW_WAVES
-            or 2560 <= H < 4096
-            and M * topk >= GATEUP_PERSIST_MIN_ROUTES
-        )
-    )
+    persist = _gateup_persist(H, I, E, M * topk, tile)
     gateup = _gateup_kernel(
         2 * I,
         H,
@@ -2789,10 +2778,9 @@ def _moe_routed(
         tile_k,
         E,
         limit,
-        xcd_chunk,
+        0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk),
         device.index,
         _trace_constants(),
-        **({"wgs_per_cu": wgs_per_cu} if wgs_per_cu else {}),
         **({"persist": True} if persist else {}),
     )
     _launch(
