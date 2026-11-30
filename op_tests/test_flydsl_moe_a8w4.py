@@ -2430,44 +2430,38 @@ def test_prefill_half_block_boundary(filler, options, block_m, tile_k):
 
 
 @pytest.mark.parametrize(
-    "kernel, nsplit, two_pass, xcd, wgs",
+    "kernel, nsplit, two_pass, xcd, out_aux",
     [
         ("gateup", None, None, moe_a8w4.GATEUP_XCD_CHUNK_H5120, 0),
-        (
-            "gateup",
-            None,
-            None,
-            moe_a8w4.GATEUP_FEW_WAVES_XCD_CHUNK,
-            moe_a8w4.GATEUP_FEW_WAVES,
-        ),
         ("down", 4, True, 0, 0),
         ("down", 4, True, moe_a8w4.DOWN_XCD_CHUNK_H5120, 0),
         ("down", 1, True, moe_a8w4.DOWN_XCD_CHUNK_H5120, 0),
+        ("down", 4, True, moe_a8w4.DOWN_XCD_CHUNK_H5120, 2),
     ],
     ids=[
         "gateup_xcd",
-        "gateup_xcd_few_waves",
         "down_two_pass",
         "down_two_pass_xcd_split4",
         "down_two_pass_xcd_split1",
+        "down_two_pass_xcd_split4_nt",
     ],
 )
-def test_prefill_xcd_two_pass_bitexact(kernel, nsplit, two_pass, xcd, wgs):
+def test_prefill_xcd_two_pass_bitexact(kernel, nsplit, two_pass, xcd, out_aux):
     """The H5120 prefill grid variants equal the plain kernels bit for bit on one sort and one input: the
     XCD-chunked 1-D grid (XCD_CHUNK > 0: Gate/Up chunks of one sorted block's 9 N tiles, Down chunks of 4
     neighbouring sorted blocks with their hidden parts, dealt to the 4 XCDs in turn) for mid, routes and loc_ids,
-    the Gate/Up kept to GATEUP_FEW_WAVES workgroups per CU (WGS_PER_CU: LDS padded, the activation tile staged two
-    tiles ahead at K 5120) with chunks of GATEUP_FEW_WAVES_XCD_CHUNK blocks, and Down's activation tile staged in two
-    passes through LDS (TWO_PASS: K = 576 as 5 + 4 blocks of 64). The baseline is the 2-D grid with one pass, as many
-    workgroups per CU as fit and the hidden dimension split in 4.
+    Down's activation tile staged in two passes through LDS (TWO_PASS: K = 576 as 5 + 4 blocks of 64), and with
+    both of them Down's routes stored non-temporal (OUT_AUX 2, ``_down_kernel(out_aux=2)``: only the stores' cache
+    policy bits differ; at K 576 the stores of the late epilogue). The baseline is the 2-D grid with one pass, cached
+    stores and the hidden dimension split in 4.
 
     The routes are built per expert (E 24 with 32, 33, 64, 65, 96, 97, 1, 20 and 16 x 12 rows, M = 100): both
     sides of Down's half-block branch and every valid-row count of Gate/Up occur; the Opus sort's 34 tasks are no
     multiple of 4, 8 or 16, so workgroups the chunked grid maps past the task count must exit; Down runs split in 4
     and unsplit. The basic tests and the benchmark only grade errors, so a chunk computed twice, skipped or
     missing its loc_ids may go unnoticed (XCD chunking only starts at 16384 routes, the benchmark's ds_tp4
-    M >= 4096, the few-waves Gate/Up at 98304, M >= 16384); the one-pass K = 576 tile only runs below 81 estimated
-    workgroups.
+    M >= 4096; the non-temporal stores at DOWN_NT_MIN_BYTES of routes, M >= 16384 there); the one-pass K = 576 tile
+    only runs below 81 estimated workgroups.
     """
     from aiter.fused_moe import moe_sorting
 
@@ -2493,21 +2487,10 @@ def test_prefill_xcd_two_pass_bitexact(kernel, nsplit, two_pass, xcd, wgs):
     xq, xs = moe_a8w4._quantize(x, M, H, "bf16")
     device, constants = x.device.index, moe_a8w4._trace_constants()
 
-    def gateup(chunk, wgs=0):
+    def gateup(chunk):
         mid = torch.full((M, topk, inter), float("nan"))
         kernel = moe_a8w4._gateup_kernel(
-            2 * inter,
-            H,
-            topk,
-            64,
-            128,
-            128,
-            E,
-            0.0,
-            chunk,
-            device,
-            constants,
-            **({"wgs_per_cu": wgs} if wgs else {}),
+            2 * inter, H, topk, 64, 128, 128, E, 0.0, chunk, device, constants
         )
         moe_a8w4._launch(
             "gateup",
@@ -2524,11 +2507,22 @@ def test_prefill_xcd_two_pass_bitexact(kernel, nsplit, two_pass, xcd, wgs):
         )
         return mid
 
-    def down(split, two, chunk):
+    def down(split, two, chunk, aux=0):
         routes = torch.full((task_num * 64, H), float("nan"), dtype=torch.bfloat16)
         loc = torch.full((M, topk), -1, dtype=torch.int32)
+        # Like the dispatch, out_aux only when set (the cached-store launcher is shared with the other cases).
         kernel = moe_a8w4._down_kernel(
-            H, inter, topk, 64, E, split, two, chunk, device, constants
+            H,
+            inter,
+            topk,
+            64,
+            E,
+            split,
+            two,
+            chunk,
+            device,
+            constants,
+            **({"out_aux": aux} if aux else {}),
         )
         moe_a8w4._launch(
             "down",
@@ -2549,12 +2543,12 @@ def test_prefill_xcd_two_pass_bitexact(kernel, nsplit, two_pass, xcd, wgs):
     mid = gateup(0)
     assert not bool(mid.isnan().any())
     if kernel == "gateup":
-        assert torch.equal(gateup(xcd, wgs).view(torch.int32), mid.view(torch.int32))
+        assert torch.equal(gateup(xcd).view(torch.int32), mid.view(torch.int32))
         return
     mq, ms = moe_a8w4._quantize(mid, M * topk, inter, "f32")
     routes, loc = down(4, False, 0)
     assert bool((loc >= 0).all())
-    other_routes, other_loc = down(nsplit, two_pass, xcd)
+    other_routes, other_loc = down(nsplit, two_pass, xcd, out_aux)
     assert torch.equal(other_routes, routes) and torch.equal(other_loc, loc)
 
 
@@ -2595,6 +2589,49 @@ def test_prefill_down_split(monkeypatch, min_wgs, nsplit):
     _assert_path(["a8w4_stream_prep"] + _prefill_path(256))
     assert any(name in _ROUTE_SUMS for name in path), path
     assert_close(out, ref)
+
+
+def test_prefill_down_nt_threshold(monkeypatch):
+    """The prefill Down stores the routes non-temporal (``_down_kernel(out_aux=2)``: gemm2_a8w4 OUT_AUX, only the
+    stores' cache policy bits) once their M * topk * hidden * 2 bytes reach DOWN_NT_MIN_BYTES (three times the MALL:
+    smaller routes stay in the MALL for a8w4_route_sum, which non-temporal stores would make miss it). With the
+    threshold moved onto the routes of a small prefill call (E 5, topk 2, H 512, I 64, M 100: 200 KiB; block_m=64
+    selects the prefill tier), the call at exactly the threshold passes out_aux=2, while the same call with the
+    threshold one byte higher and the call of its first 99 tokens pass none; the two calls of M 100 give the same
+    output bits; every call graded. Experts of 32, 33, 64, 65 and 6 rows give tail blocks on both sides of Down's
+    half-block branch, and K 64 stores each block's routes right after its epilogue (no late epilogue).
+
+    The benchmark reaches DOWN_NT_MIN_BYTES only from M 16384 on (its 18 cases there), graded within the tolerance,
+    and asserts neither the stores' cache policy nor where it changes; the basic tests stay below 130 MB of routes.
+    """
+    original, built = moe_a8w4._down_kernel, []
+
+    def spy(*args, **options):
+        built.append(options.get("out_aux", 0))
+        return original(*args, **options)
+
+    monkeypatch.setattr(moe_a8w4, "_down_kernel", spy)
+    hidden, topk, tokens, outs = 512, 2, 100, []
+    w, prepared = _small_weights(hidden, 64)
+    flat = torch.repeat_interleave(torch.arange(5), torch.tensor([32, 33, 64, 65, 6]))
+    # The routes sorted by expert, folded into two columns: no expert has more than ``tokens`` rows, so the two
+    # experts of a token differ.
+    ids = flat.view(topk, tokens).T.to(torch.int32).contiguous()
+    x, topk_weight, _ = make_inputs(tokens, hidden, 5, topk, seed=312, shared=False)
+    for run, over, aux in ((tokens, 0, 2), (tokens, 1, 0), (tokens - 1, 0, 0)):
+        monkeypatch.setattr(
+            moe_a8w4, "DOWN_NT_MIN_BYTES", tokens * topk * hidden * 2 + over
+        )
+        out, ref = _a8w4_run(
+            w, prepared, x[:run], topk_weight[:run], ids[:run], block_m=64
+        )
+        _assert_path(["a8w4_stream_prep"] + _prefill_path(256))
+        assert "a8w4_route_sum" in moe_a8w4.last_path, moe_a8w4.last_path
+        assert built == [aux], (run, over, built)
+        built.clear()
+        assert_close(out, ref)
+        outs.append(out)
+    assert torch.equal(_bits(outs[0]), _bits(outs[1]))
 
 
 @pytest.mark.parametrize("inter", [256, 448, 512], ids=["k256", "k448", "k512"])
@@ -3595,54 +3632,55 @@ def test_h5120_narrow_stream_limit(monkeypatch, tokens, path):
     assert_close(out, ref)
 
 
-def test_gateup_few_waves_grid(monkeypatch):
-    """The prefill Gate/Up keeps GATEUP_FEW_WAVES workgroups per CU (gemm1_a8w4 WGS_PER_CU) and deals XCD chunks of
-    GATEUP_FEW_WAVES_XCD_CHUNK sorted blocks (``_gateup_grid``) only from hidden 5120 on with at least
-    GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes and the default tile (64, 128, 128), each on
-    both sides: the DeepSeek-V4.1 main layer (E 384, topk 6) from M 16384 on, not the MTP layer (E 128); elsewhere
-    the XCD chunk of ``_xcd_chunk`` and no limit. Where the limit holds, the dispatch runs the Gate/Up persistent
-    (``persist``: gemm1_a8w4 PERSIST, which takes neither the limit nor the XCD chunks). A call passes all three to the
-    Gate/Up's launcher: with the thresholds moved onto DeepSeek E 24 (24 routes, the tile given), M 4 builds the
-    persistent Gate/Up and M 3 (18 routes) the plain one, both graded.
+def test_gateup_persist_h5120_grid(monkeypatch):
+    """From hidden 5120 on the dispatch runs the prefill Gate/Up persistent (``_gateup_kernel(persist=True)``,
+    gemm1_a8w4 PERSIST) only with at least GATEUP_FEW_WAVES_MIN_E experts and GATEUP_FEW_WAVES_MIN_ROUTES routes and
+    the default tile (64, 128, 128): the DeepSeek-V4.1 main layer (E 384, topk 6) from M 16384 on, not the MTP layer
+    (E 128); a call that does not runs the 4-wave Gate/Up with the XCD chunk of ``_xcd_chunk``. With the thresholds
+    moved onto DeepSeek E 24 (24 routes = M 4; XCD chunks from 24 routes on as well; the tile given), M 4 runs
+    persistent, while M 3 (18 routes), M 4 with one expert more required, M 4 with the K tile 256 and H 4096 (E 5,
+    I 256, M 40: 80 routes, the expert threshold at 5) do not: the experts, the routes, the tile and the hidden size
+    each on both sides; every call graded.
 
     The benchmark runs the persistent Gate/Up at H 5120 only from ds_tp4 / ds_layer M 16384 on and checks neither the
     boundary nor the build parameters; the basic tests and the other cases never reach 98304 routes.
     """
-    few = (moe_a8w4.GATEUP_FEW_WAVES_XCD_CHUNK, moe_a8w4.GATEUP_FEW_WAVES)
-    tile, grid = (64, 128, 128), moe_a8w4._gateup_grid
-    experts = moe_a8w4.GATEUP_FEW_WAVES_MIN_E
-    routes = moe_a8w4.GATEUP_FEW_WAVES_MIN_ROUTES
-    plain = (moe_a8w4._xcd_chunk(moe_a8w4.GATEUP_XCD_CHUNK_H5120, 5120, routes), 0)
-    assert grid(5120, experts, routes, tile) == few
-    assert grid(5120, experts - 1, routes, tile) == plain
-    assert grid(5120, experts, routes - 1, tile) == plain
-    for other in ((64, 128, 256), (128, 128, 128), (64, 256, 128)):
-        assert grid(5120, experts, routes, other) == plain, other
-    assert grid(4096, experts, routes, tile) == (0, 0)
-    assert grid(5120, 384, 16384 * 6, tile) == few
-    assert grid(5120, 384, 16383 * 6, tile) == plain
-    assert grid(5120, 128, 65536 * 3, tile) == plain
-    monkeypatch.setattr(moe_a8w4, "GATEUP_FEW_WAVES_MIN_E", DS_EXPERTS)
-    monkeypatch.setattr(moe_a8w4, "GATEUP_FEW_WAVES_MIN_ROUTES", 4 * DS_TOPK)
+    assert 16383 * DS_TOPK < moe_a8w4.GATEUP_FEW_WAVES_MIN_ROUTES <= 16384 * DS_TOPK
+    assert 128 < moe_a8w4.GATEUP_FEW_WAVES_MIN_E <= 384
+    routes = 4 * DS_TOPK
+    monkeypatch.setattr(moe_a8w4, "GATEUP_FEW_WAVES_MIN_ROUTES", routes)
+    monkeypatch.setattr(moe_a8w4, "XCD_MIN_ROUTES_H5120", routes)
+    assert moe_a8w4._xcd_chunk(moe_a8w4.GATEUP_XCD_CHUNK_H5120, DS_HIDDEN, routes)
     original, built = moe_a8w4._gateup_kernel, []
 
     def spy(*args, **options):
-        built.append(
-            (args[8], options.get("wgs_per_cu", 0), options.get("persist", False))
-        )
+        built.append((options.get("persist", False), args[8]))
         return original(*args, **options)
 
     monkeypatch.setattr(moe_a8w4, "_gateup_kernel", spy)
-    w, prepared = _ds_weights()
-    for tokens, expected in ((4, (*few, True)), (3, (0, 0, False))):
+    ds, small = _ds_weights(), _small_weights(MIMO_HIDDEN, 256)
+    for (w, prepared), topk, tokens, min_e, tile_k, persist in (
+        (ds, DS_TOPK, 4, DS_EXPERTS, 128, True),
+        (ds, DS_TOPK, 3, DS_EXPERTS, 128, False),
+        (ds, DS_TOPK, 4, DS_EXPERTS + 1, 128, False),
+        (ds, DS_TOPK, 4, DS_EXPERTS, 256, False),
+        (small, 2, 40, 5, 128, False),
+    ):
+        monkeypatch.setattr(moe_a8w4, "GATEUP_FEW_WAVES_MIN_E", min_e)
+        hidden, experts = prepared.hidden, prepared.experts
         x, topk_weight, topk_ids = make_inputs(
-            tokens, DS_HIDDEN, DS_EXPERTS, DS_TOPK, seed=460 + tokens, shared=False
+            tokens, hidden, experts, topk, seed=460 + tokens, shared=False
         )
         out, ref = _a8w4_run(
-            w, prepared, x, topk_weight, topk_ids, block_m=64, tile_k=128
+            w, prepared, x, topk_weight, topk_ids, block_m=64, tile_k=tile_k
         )
-        _assert_path(_prefill_path(128))
-        assert built == [expected], (tokens, built)
+        _assert_path(_prefill_path(tile_k))
+        assert [options[0] for options in built] == [persist], (tokens, built)
+        if not persist:
+            chunk = moe_a8w4._xcd_chunk(
+                moe_a8w4.GATEUP_XCD_CHUNK_H5120, hidden, tokens * topk
+            )
+            assert built[0][1] == chunk, (tokens, built)
         built.clear()
         assert_close(out, ref)
 
@@ -3748,8 +3786,8 @@ def test_gateup_persist_bitexact(monkeypatch, hidden, inter, limit, chunks):
 
 def test_gateup_persist_dispatch(monkeypatch):
     """The dispatch runs the prefill Gate/Up persistent (``_gateup_kernel(persist=True)``) with the tile (64, 128, 128)
-    from hidden 2560 up to 4095 once M * topk reaches GATEUP_PERSIST_MIN_ROUTES (65536), besides where the few-wave
-    limit holds (test_gateup_few_waves_grid). With the threshold moved onto the routes of a Qwen-like H 2560 call (E 5,
+    from hidden 2560 up to 4095 once M * topk reaches GATEUP_PERSIST_MIN_ROUTES (65536), besides its rule from hidden
+    5120 on (test_gateup_persist_h5120_grid). With the threshold moved onto the routes of a Qwen-like H 2560 call (E 5,
     topk 2, I 192, M 40: 80 routes, the tile given), the call at exactly the threshold takes it and the call with the
     threshold one route above does not, with the same output bits and launch names; with the threshold at the routes
     the K tile 256, H 4096 and H 512 do not take it; each call graded.
@@ -4098,15 +4136,16 @@ def test_compile_cache_keys(monkeypatch):
     """The launcher caches are keyed by the device (a compiled FlyDSL handle runs on one GPU only) and, for the GEMM
     kernels, by the kernel-module constants read while building and tracing (``common_a8w4.XCDS``,
     ``gemm2_a8w4.A_TWO_PASS_MIN_K``): another device or another constant gets its own launcher, and a call passes
-    its inputs' device and the current constants. The Gate/Up limited to GATEUP_FEW_WAVES workgroups per CU
-    (``wgs_per_cu``, ``_gateup_grid``) has a launcher of its own too, and so has the persistent one (``persist``, at K
-    2560). Building a launcher does not trace it, so the other device need not exist. The call passes block_m=64 to run
-    the prefill launchers (pyhip M17 decodes M 16 by default), a8w4_route_sum's (``_stream_sum_kernel``, keyed by the
-    device too: test_stream_compile_cache_keys) included.
+    its inputs' device and the current constants. The persistent Gate/Up (``persist``, at K 2560) has a launcher of its
+    own too, and so has the Down storing its routes non-temporal (``out_aux``). Building a launcher does not trace it,
+    so the other device need not exist. The call passes block_m=64 to run the prefill launchers (pyhip M17 decodes
+    M 16 by default), a8w4_route_sum's (``_stream_sum_kernel``, keyed by the device too: test_stream_compile_cache_keys)
+    included.
 
     The basic tests and the benchmark run one GPU with the default constants, where a cache keyed by shape alone
     passes as well; the benchmark builds the persistent Gate/Up only for its shapes and M where the dispatch takes it,
-    never the 4-wave one of the same shape and M.
+    never the 4-wave one of the same shape and M, and the non-temporal Down only from DOWN_NT_MIN_BYTES of routes on,
+    whose output bits do not show which stores ran.
     """
     constants = moe_a8w4._trace_constants()
     gateup = (512, 512, 2, 64, 128, 256, 5, 0.0, 0)
@@ -4114,19 +4153,14 @@ def test_compile_cache_keys(monkeypatch):
     first = moe_a8w4._gateup_kernel(*gateup, 0, constants)
     assert moe_a8w4._gateup_kernel(*gateup, 0, constants) is first
     assert moe_a8w4._gateup_kernel(*gateup, 1, constants) is not first
-    # The K tile 128: three workgroups' LDS fit a CU.
-    few_args = (*gateup[:5], 128, *gateup[6:], 0, constants)
-    few = {"wgs_per_cu": moe_a8w4.GATEUP_FEW_WAVES}
-    limited = moe_a8w4._gateup_kernel(*few_args, **few)
-    assert moe_a8w4._gateup_kernel(*few_args, **few) is limited
-    assert moe_a8w4._gateup_kernel(*few_args) is not limited
-    wide_args = (gateup[0], 2560, *few_args[2:])
+    # K 2560 with the K tile 128: a shape the persistent Gate/Up builds.
+    wide_args = (gateup[0], 2560, *gateup[2:5], 128, *gateup[6:], 0, constants)
     persistent = moe_a8w4._gateup_kernel(*wide_args, persist=True)
     assert moe_a8w4._gateup_kernel(*wide_args, persist=True) is persistent
     assert moe_a8w4._gateup_kernel(*wide_args) is not persistent
-    assert moe_a8w4._down_kernel(*down, 1, constants) is not moe_a8w4._down_kernel(
-        *down, 0, constants
-    )
+    cached = moe_a8w4._down_kernel(*down, 0, constants)
+    assert moe_a8w4._down_kernel(*down, 1, constants) is not cached
+    assert moe_a8w4._down_kernel(*down, 0, constants, out_aux=2) is not cached
     assert moe_a8w4._row_quant_kernel(512, "bf16", 1) is not moe_a8w4._row_quant_kernel(
         512, "bf16", 0
     )

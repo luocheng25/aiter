@@ -40,10 +40,10 @@ share of the step's VALU::
     tail   -                        acc(n) x S(n)                            -                      -
 
 then (s_setprio 0) without late epilogue the epilogue of acc(n) -> C[s]; s_barrier; store stage: C -> routes of
-block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4). Prologue: gather A, all loads of block 0. Late
-epilogue (K >= 512, 10-12% faster there than right after the block): acc(n-1) lives one block longer (+15-21 VGPRs);
-at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured 1-1.5% slower and at K = 192 the same, so
-smaller K keep the epilogue right after the block.
+block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``OUT_AUX``). Prologue: gather
+A, all loads of block 0. Late epilogue (K >= 512, 10-12% faster there than right after the block): acc(n-1) lives one
+block longer (+15-21 VGPRs); at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured 1-1.5% slower and
+at K = 192 the same, so smaller K keep the epilogue right after the block.
 
 Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / kb = 64-K step / block, s = slot;
 ``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes); LOAD_ORDER / LOAD_AT,
@@ -94,6 +94,7 @@ def compile_a8w4_gemm2(
     TWO_PASS=True,
     XCD_CHUNK=0,
     LOC_TOPK=None,
+    OUT_AUX=0,
 ):
     """Build the A8W4 Down launcher.
 
@@ -108,6 +109,7 @@ def compile_a8w4_gemm2(
     all their hidden-dimension parts, dealt to the XCDs in turn, so blocks of one expert share its weights in L2).
     ``LOC_TOPK`` (default ``TOPK``): the columns of ``loc``, [M, LOC_TOPK] (a fused shared expert's column after the
     routed ones, which this kernel leaves alone).
+    ``OUT_AUX``: the cache policy bits of the BF16 output stores (0: the default policy; 2: non-temporal).
     Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
     """
     BM = BLOCK_TILE_SIZE_M
@@ -463,7 +465,9 @@ def compile_a8w4_gemm2(
                     fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, buf])
 
                 out_tiles = fx.flat_divide(arg_p_output, (bm, BLOCK_N))
-                cp_atom_out_128b = ops.get_buffer_copy_atom(fx.BFloat16, 128)
+                cp_atom_out_128b = fx.make_copy_atom(
+                    fx.rocdl.BufferCopy(128, OUT_AUX), fx.BFloat16
+                )
                 thrv_out = tcopyLDS.partition_D(out_tiles)
                 fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
 

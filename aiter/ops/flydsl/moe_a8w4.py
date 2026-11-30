@@ -257,6 +257,16 @@ GATEUP_PERSIST_MIN_ROUTES = 65536
 # The prefill Down stages a large activation tile in two passes (gemm2_a8w4 TWO_PASS) only for grids of more
 # workgroups (estimated blocks times the split) than one per CU.
 DOWN_TWO_PASS_MIN_WGS = 80
+# From this many bytes of routes (M * topk * hidden * 2, which a8w4_route_sum reads back) on, three times the 256 MiB
+# MALL, the prefill Down stores them non-temporal (gemm2_a8w4 OUT_AUX 2; the same bits). Measured in one process
+# against cached stores (lane LNT28): Down + route_sum (eager device times, route_sum itself 2-5% faster) TP4 (K192)
+# M16384 / 32768 0.976-0.981x / 0.968-0.969x, MiMo TP8 (K256) M12288-32768 0.971-0.980x, TP2 (K320) M16384 / 32768
+# 0.984-0.990x, the main / MTP TP8 layers (K320) 0.979-0.983x, K512 / K576 0.988-0.995x; the whole call by the
+# benchmark's summed kernel times (cold copies) 0.987-0.996x at M16384 / 32768, the layers under CUDA graph replay
+# 0.992-0.998x at M16384 / 32768. Near 512 MiB (MiMo TP4 M8192, TP8 M8193) the gain is within the noise (Down +
+# route_sum 0.982-1.004x); smaller routes stay cached and nt makes route_sum miss the MALL (TP2 M2053, TP4 M2612 /
+# M4096: route_sum 1.20x, 1.23x / 1.09x; Down + route_sum 1.02-1.04x).
+DOWN_NT_MIN_BYTES = 768 << 20
 # Token counts up to this, while M * routed topk * padded I stays within DECODE_SHARED_MIXED_MAX_WORK, run the shared
 # expert as one more route of the per-route decode kernels (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights
 # feed the MFMA directly; two launches, no side stream, no final add) when the routed experts take the decode tier
@@ -1007,9 +1017,11 @@ def _down_kernel(
     constants,
     *,
     loc_topk=None,
+    out_aux=0,
 ):
     """Prefill Down launcher. ``device`` and ``constants`` (``_trace_constants()``) only key the cache; ``loc_topk``:
-    the columns of loc_ids (default topk; one more with a folded shared expert)."""
+    the columns of loc_ids (default topk; one more with a folded shared expert); ``out_aux``: the routes stores'
+    cache policy bits (``DOWN_NT_MIN_BYTES``)."""
     return gemm2_a8w4.compile_a8w4_gemm2(
         N=N,
         K=K,
@@ -1020,6 +1032,7 @@ def _down_kernel(
         TWO_PASS=two_pass,
         XCD_CHUNK=xcd_chunk,
         LOC_TOPK=loc_topk,
+        OUT_AUX=out_aux,
     )
 
 
@@ -1030,11 +1043,13 @@ def _row_quant_kernel(cols, dtype, device):
 
 
 def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None):
-    """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120 (``loc_topk``: the
-    columns of loc_ids when a folded shared expert adds one)."""
+    """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120, DOWN_NT_MIN_BYTES
+    (``loc_topk``: the columns of loc_ids when a folded shared expert adds one)."""
     nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
     blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
     extra = {} if loc_topk is None else {"loc_topk": loc_topk}
+    if tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
+        extra["out_aux"] = 2
     return _down_kernel(
         hidden,
         inter,
