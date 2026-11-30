@@ -20,7 +20,7 @@ the block's rows by sorted position (``sorted_sum`` adds a token's routes). Each
 row of every valid route of its block into ``loc`` [M, LOC_TOPK] (the sort's own inverse output costs more). When
 row BM/2 of the block is padding the body runs on bm = BM/2 rows (a second specialization of the same schedule).
 Packed FP32 VALU ops are disabled (``-packed-fp32-ops``, as in ``gemm2_8x1``): a v_pk_* op never issues beside an
-MFMA (CB-pdn ATT at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
+MFMA (thread trace at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
 one VGPR per tile instead of a C fragment.
 
 Schedule: grid (NSPLIT, sorted blocks): NSPLIT > 1 splits the hidden dimension over NSPLIT workgroups per sorted
@@ -54,7 +54,7 @@ Pipeline rules, to keep when editing the kernel body:
 1. Prefetch distance one block: block n+1's loads go into slot 1 - s during block n's steps, in LOAD_ORDER (each
    delta dword ahead of the weights it decodes, the channel factors last) spread over the KB steps, so the waits of
    block n+1 retire loads issued 0.7-1 block of MFMAs earlier. Issuing them batched at the stage head (all waves at
-   once) brought the memory stalls back (CB-pdn ATT at K = 576: 2.4% -> 12.8% of the span).
+   once) brought the memory stalls back (thread trace at K = 576: 2.4% -> 12.8% of a wave's span).
 2. The sched_barrier of every step keeps LLVM from hoisting the next block's decode and MFMAs across the stage and
    sinking its loads to the stage end (the tree before M20: waits 1-4 MFMAs after a load, VMEM stall 8.9%).
 3. C[2]: a block's BF16 tile is written before an s_barrier and read (store stage) after it; C[b] is written again

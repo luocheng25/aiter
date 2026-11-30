@@ -7,18 +7,19 @@
 token) as two FP8 GEMMs on the routed path's quantized input and folds the second one's BF16 output into the routed
 path's last reduction (``_SharedFold``): the Gate/Up GEMM is aiter's preshuffle GEMM (``moe_a8w4._shared_gemm``), the
 Down GEMM ``compile_shared_down`` from enough rows on (else the preshuffle GEMM, ``moe_a8w4._shared_down``; the same
-values bit for bit). ``compile_shared_mid`` sits between them: it
-reads the Gate/Up GEMM's BF16 [M, 2I], computes SiLU(gate) * up in f32 (with DeepSeek-V4.1's SwiGLU limit), quantizes
-each row to FP8 for the Down GEMM (zero-padded to the K of its weight, so the GEMM needs no padding copy) and folds the
-shared expert's routing weight into the row scale: the Down GEMM then writes ``weight * shared(x)`` directly. A token
-whose shared expert is dropped (ATOM's rule: first routed id -1, or the last id not E) gets an all-zero row and scale 0,
-so the Down GEMM writes +0. Optionally it also sets the shared expert's column of ``loc_ids`` (the row of the routes
-buffer that ``a8w4_route_sum`` adds for the prefill tier).
+values bit for bit), for many rows its persistent 8-wave ping-pong tile ``compile_shared_down_pp``.
+``compile_shared_mid`` sits between them: it reads the Gate/Up GEMM's BF16 [M, 2I], computes SiLU(gate) * up in f32
+(with DeepSeek-V4.1's SwiGLU limit), quantizes each row to FP8 for the Down GEMM (zero-padded to the K of its weight,
+so the GEMM needs no padding copy) and folds the shared expert's routing weight into the row scale: the Down GEMM
+then writes ``weight * shared(x)`` directly. A token whose shared expert is dropped (ATOM's rule: first routed id -1,
+or the last id not E) gets an all-zero row and scale 0, so the Down GEMM writes +0. Optionally it also sets the shared
+expert's column of ``loc_ids`` (the row of the routes buffer that ``a8w4_route_sum`` adds for the prefill tier).
 
-Raw operations: the Down kernel addresses global memory through the raw buffer descriptors of ``stream_a8w4``
-(``_rsrc`` / ``_load``, a raw store with cache-policy bits here), runs MFMA on register operands and turns off packed
-FP32 through an LLVM function attribute; the mid kernel's row maximum uses raw DPP moves and its quantization a raw
-wave vote; each names the stable FlyDSL 0.5.3 API it lacks at the call (``aiter/ops/flydsl/AGENTS.md``).
+Raw operations: the Down kernels address global memory through the raw buffer descriptors of ``stream_a8w4``
+(``_rsrc`` / ``_load``, a raw store with cache-policy bits here), run MFMA on register operands and turn off packed
+FP32 through an LLVM function attribute, the ping-pong tile's phases end in raw barriers with raw wave priorities; the
+mid kernel's row maximum uses raw DPP moves and its quantization a raw wave vote; each names the stable FlyDSL 0.5.3
+API it lacks at the call (``aiter/ops/flydsl/AGENTS.md``).
 """
 
 import flydsl.compiler as flyc
@@ -250,8 +251,9 @@ def compile_shared_mid(*, I, KP, COLS, E, SWIGLU_LIMIT=0.0, LOC=False, LANES=0):
     return launch
 
 
-def _store_dwordx4(rsrc, words, voffset, aux):
-    """Raw 16-byte buffer store of four dwords at a per-lane byte offset (``aux``: cache policy bits)."""
+def _store_dwordx4(rsrc, words, voffset, aux, soffset=0):
+    """Raw 16-byte buffer store of four dwords at a per-lane byte offset plus a uniform one (``aux``: cache policy
+    bits)."""
     # Raw buffer store: the typed fx.copy store takes its offset from a view layout and has no cache-policy bits; here
     # a per-lane byte offset (rows past the token count land past the descriptor's range, where the hardware range
     # check drops them, no branch) and the policy bits.
@@ -259,7 +261,7 @@ def _store_dwordx4(rsrc, words, voffset, aux):
         Vec.from_elements(list(words), fx.Uint32).bitcast(fx.Int32).ir_value(),
         rsrc,
         fx.Int32(voffset).ir_value(),
-        fx.Int32(0).ir_value(),
+        fx.Int32(soffset).ir_value(),
         aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     )
 
@@ -274,7 +276,8 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
     the 16 rows at 256 q, 16 bytes per row), w_scale f32 [N], out BF16 [M, N] (16-byte aligned). ``K`` (the useful
     reduction) and ``KP`` (the weight's padded K and the row stride of a) are multiples of 64; ``N % (32 * WAVES *
     PAIRS) == 0``. Rows past M are neither read (0) nor written (dropped by the buffer range checks). ``OUT_AUX``: the
-    cache policy bits of the output stores (2: non-temporal).
+    cache policy bits of the output stores (2: non-temporal). PAIRS 0 builds the persistent 8-wave ping-pong tile
+    instead (``compile_shared_down_pp``; N % 1024 == 0).
 
     Tile: a workgroup (WAVES waves) takes BM = 64 rows of a (S = 4 sub-blocks of 16) and NG = 32 * WAVES * PAIRS
     output columns; wave w owns PAIRS pairs of 16-row weight blocks (32 columns each). MFMA 16x16x32 FP8, the weights
@@ -343,6 +346,8 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
     65.8 / 97.8 -> 16.9 / 30.7 / 60.6 / 88.7; in the main / MTP TP4 layers (frozen benchmark, same-GPU ABBA) the
     kernel (eager) M2048-32768 0.92-0.96x, the whole layer (CUDA graph) M1024-32768 0.995-0.999x.
     """
+    if PAIRS == 0:
+        return compile_shared_down_pp(N=N, K=K, KP=KP, OUT_AUX=OUT_AUX)
     assert K % 64 == 0 and KP % 64 == 0 and 0 < K <= KP, f"unsupported K={K} KP={KP}"
     S = 4  # 16-row sub-blocks of the workgroup's 64 rows
     BM = 16 * S
@@ -546,6 +551,444 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
             value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
         ).launch(
             grid=(N // NG, (M + BM - 1) // BM, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def _stage_end():
+    """Close a ping-pong phase: a workgroup barrier no instruction is scheduled across."""
+    rocdl.sched_barrier(0)
+    # Raw s_barrier (as _lds_barrier): FlyDSL 0.5.3's gpu.barrier adds workgroup fences over every address space,
+    # which would also wait for the weight loads issued two stages ahead.
+    rocdl.s_barrier()
+    rocdl.sched_barrier(0)
+
+
+def _priority(value):
+    """Wave issue priority (s_setprio) at a point no instruction is scheduled across."""
+    rocdl.sched_barrier(0)
+    # Raw s_setprio (as gemm2_8x1.priority): FlyDSL 0.5.3 has no typed wave priority.
+    rocdl.s_setprio(value)
+    rocdl.sched_barrier(0)
+
+
+def _interleave(mfma, valu):
+    """Order ``valu`` VALU instructions between ``mfma`` MFMAs of the current scheduling region: after each MFMA 3
+    of them while more than 2 per remaining MFMA are left, else 2 (sched_group_barrier)."""
+    for i in range_constexpr(mfma):
+        rocdl.sched_group_barrier(0x008, 1, 0)
+        n = 3 if i < valu - 2 * mfma else 2
+        if const_expr(n > 0 and 2 * i < valu):
+            rocdl.sched_group_barrier(0x002, n, 0)
+
+
+
+
+def shared_down_pp_plan(K, NG=1024):
+    """Static plan of one tile of ``compile_shared_down_pp`` (pure Python; also the CPU model of its indices): KB, NH,
+    NS (stages per tile), ``blocks[i]`` = the 64-K blocks (h, kb) of stage i, ``epi[i]`` / ``wrap[i]`` = the (h, p, s)
+    of this tile / of the previous tile (its last column tile) whose epilogue compute phase i runs (pipeline rule 6),
+    ``acts[i]`` = the activation loads of memory phase i as (kb, s, next): next = the next tile's, else this tile's
+    (not carried, the prologue skips them; rule 5), or None where the schedule does not hold for K (``_pp_plan_ok``).
+    """
+    KB = K // 64
+    NH = NG // 64
+    NS = NH * KB // 2
+    blocks = [[divmod(2 * i + g, KB) for g in range(2)] for i in range(NS)]
+    # Epilogue sub-blocks per stage (rule 6): one at K > 384 where the four fit before the column tile's accumulator
+    # set is reused (not at K 448), else two.
+    for per_stage in (1, 2) if K > 384 else (2,):
+        epi, wrap = {}, {}
+        for h in range(NH):
+            done = (KB * h + KB - 1) // 2  # stage of the column tile's last block
+            for n, (p, s) in enumerate((p, s) for p in range(2) for s in range(2)):
+                st = done + 1 + n // per_stage
+                (epi if st < NS else wrap).setdefault(st % NS, []).append((h, p, s))
+        if _pp_plan_ok(KB, NH, NS, epi, wrap):
+            break
+    else:
+        return None
+    acts = {}
+    act_db = KB if K <= 384 else 4  # 64-K blocks of the next tile's activations in registers of their own (rule 5)
+    db = [(kb, s) for kb in range(act_db) for s in range(2)]
+    for n, (kb, s) in enumerate(db):
+        acts.setdefault(NS - 3 - len(db) + n, []).append((kb, s, True))
+    at = None
+    for kb in range(act_db, KB):
+        free = ((NH - 1) * KB + kb) // 2 + 1 - NS  # the memory phase after the last MFMA that reads kb (- NS)
+        at = free if at is None else max(free, at + 1)
+        if at > kb // 2 - 1:
+            at = free
+        for s in range(2):
+            acts.setdefault(at % NS, []).append((kb, s, at < 0))
+    return KB, NH, NS, blocks, epi, wrap, acts
+
+
+def _pp_plan_ok(KB, NH, NS, epi, wrap):
+    """The epilogue schedule of ``shared_down_pp_plan`` fits the kernel: only the last column tile's epilogue wraps
+    into the next tile (its accumulators are carried) and ends a stage before the tile's end, and a column tile's
+    accumulators are read before column tile h + 2 starts (two sets)."""
+    return (
+        NS % 2 == 0
+        and all(h == NH - 1 for v in wrap.values() for h, _, _ in v)
+        and max(wrap) + 1 < NS
+        and all(st < (KB * (h + 2)) // 2 for st, v in epi.items() for h, _, _ in v if h + 2 < NH)
+    )
+
+
+def shared_down_pp_supported(N, K):
+    """Whether ``compile_shared_down_pp`` is built for hidden N and useful K (multiples of 1024 / 64 up to 576, K from
+    256 on: shorter K wraps several column tiles' epilogues into the next tile)."""
+    return N % 1024 == 0 and K % 64 == 0 and 0 < K <= 576 and shared_down_pp_plan(K) is not None
+
+
+def compile_shared_down_pp(*, N, K, KP, OUT_AUX=0, CUS=None):
+    """Launcher ``(a, a_scale, w, w_scale, out, M, stream)``: the Down GEMM of ``compile_shared_down`` (same operands,
+    same output bits) on eight waves in two ping-pong groups, persistent, the weights shared by 256 rows through LDS.
+    ``CUS``: the CUs to fill (default: the device's).
+
+    Tile: 256 rows of a (row block) x NG = 1024 output columns (column group), walked as NH = 16 column tiles h of 64
+    columns (two pairs p of 32 = four 16-row weight blocks). Wave w owns rows 32 w .. 32 w + 31 (two 16-row
+    sub-blocks s); their activations of all of K stay in VGPRs (2 x K / 64 x 16 bytes per lane, the layout of
+    ``compile_shared_down``). The weights of a 64-K block b = KB h + kb of the column group (64 columns x 64 K, 4 KiB)
+    go global -> VGPR -> LDS once per workgroup and feed all 8 waves (``compile_shared_down`` loads them per 64 rows).
+    Per block a wave runs 16 MFMA 16x16x32 FP8 (weights as A; 2 pairs x 2 chains t x 2 MMAs c x 2 sub-blocks; chains,
+    K order and store layout of ``compile_shared_down``). Accumulators: 2 pairs x 2 chains x 2 sub-blocks x 4 f32 per
+    lane in two sets, column tile h in set h % 2, its epilogue during column tile h + 1 (the last one's during the
+    next tile). VGPRs (CPU compile): 229 at K 576, 209 at K 320, so two waves per SIMD: one workgroup per CU. LDS: two
+    slots of a stage's two weight blocks (16 KiB; a block's MFMA operand of pair p, chain t at (2 p + t) KiB, lane L's
+    16 bytes at 16 L) and the column group's 4 KiB of channel factors.
+    Schedule: persistent, G = min(tiles, CUS rounded down to a multiple of N / NG) workgroups; workgroup c runs the
+    tiles c, c + G, ... (tile = row block x N / NG + column group): one column group (weights, factors), row blocks
+    G / (N / NG) apart. The pipeline runs on across tiles (the next tile's weights are this tile's).
+    K step: stage i of a tile holds blocks 2 i (loaded by group 0) and 2 i + 1 (group 1). Every wave runs, per stage,
+    a memory phase then a compute phase, each closed by a workgroup barrier; group 1 starts one phase late, so one
+    group computes while the other moves data, and the two waves of each SIMD (w, w + 4) alternate:
+
+        phase     work of a wave in stage i                                                  priority
+        memory    stores of stage i - 1's epilogue words, W(i + 1) r->s (its group's block),  0
+                  DMA W(i + 3) g->r, row scales (stage 0), activation loads acts[i],
+                  LR W(i) (8 x 16 bytes), LR factors of epi[i] / wrap[i]; lgkmcnt(0)
+        compute   32 MFMA of blocks 2 i, 2 i + 1, the epilogue VALU of epi[i] / wrap[i]         3
+                  (2 or 3 after each MFMA)
+
+    Prologue: factors, W(0) .. W(2), the first tile's activations (but this tile's late ones); W(0) and the factors
+    r->s; barrier; group 1 one extra barrier. Epilogue: the last tile's last column tile; group 0 one extra barrier.
+    Naming: q = lane >> 4 (K group / column octet), j = lane & 15, gw = wave & 3 (wave in its group), s = sub-block,
+    p = pair of a column tile, t = chain, c = MMA of a 64-K block; W(i) = the two weight blocks of stage i.
+    Pipeline rules, to keep when editing the kernel body:
+    1. Every accumulator chain runs kb = 0 .. K / 64 - 1 and the two MMAs of a block in order, and the epilogue
+       multiplies by a_scale first: the output bits equal ``compile_shared_down``'s and the preshuffle GEMM's.
+    2. Slot i % 2 holds W(i) (NS even: the slots alternate across tiles too): written in memory phase i - 1 (group 0
+       one phase before group 1), read in memory phase i. A memory phase ends with lgkmcnt(0): W(i + 1)'s write is
+       visible to the next memory phase of either group, and W(i)'s reads are done before the other group writes
+       W(i + 2) to the slot in the next phase (waiting for the write alone raced: wrong outputs).
+    3. Rows past M read 0 and are not stored: the row part of every activation / scale / store offset is in the VGPR
+       offset (range-checked against the descriptor's exact byte count: rows x bytes per row), only static K /
+       column offsets in the SGPR offset (a row < M stays in range with it, a row >= M is out of range without it);
+       the previous tile's stores in the first tile and the next tile's loads in the last go to empty descriptors.
+    4. The tile loop carries the next tile's activations, the last column tile's accumulators and row scales (its
+       epilogue runs in the next tile's first stages with the previous tile's descriptor), W(1), W(2) and the words
+       of the last compute phase; one workgroup per CU keeps the pipeline full across tiles (one workgroup per tile
+       spent 10-12% of each tile before its first MFMA and 2-7% after its last).
+    5. The next tile's activations: the first ``act_db`` 64-K blocks (all at K <= 384, 4 above: VGPRs) into
+       registers of their own, one 16-byte load per memory phase ending 3 stages before the tile's end; the others
+       into the registers the last column tile no longer reads, one 64-K block per memory phase, at least a stage
+       before their first MFMA (2-4 per phase stalled the VMEM issue ~1.6k cycles at every tile boundary: ATT).
+    6. The words of the previous compute phase are stored first in a memory phase. K 512 / 576: one epilogue
+       sub-block per compute phase (2 VALU after each of 18 MFMAs), so every memory phase stores once (alone, K 576
+       M32768 445 -> 432 us, M16384 210 -> 202); else a pair per compute phase (at K <= 448 sub-blocks spread over 4
+       stages would outlive the two accumulator sets).
+    7. No packed FP32 (target feature -packed-fp32-ops, ``compile_shared_down``'s rule 4); non-temporal stores
+       (plain ones: K 576 M32768 445 -> 475 us, K 320 M16384 136 -> 171).
+    """
+    assert K % 64 == 0 and KP % 64 == 0 and 0 < K <= KP, f"unsupported K={K} KP={KP}"
+    NG = 1024  # columns per tile
+    AHEAD = 2  # stages a weight load is issued ahead of its LDS write
+    BM = 256
+    THREADS = 512
+    NCG = N // NG  # column groups
+    CUS = CUS or fxh.get_cu_num()
+    CUSF = max(NCG, CUS - CUS % NCG)  # most persistent workgroups
+    # VALU instructions of one epilogue sub-block: 2 multiplies per value, 5 per pair of values (rounding, packing).
+    VALU_EPI = 8 * 2 + 4 * 5
+    assert shared_down_pp_supported(N, K), f"unsupported N={N} K={K}"
+    KB, NH, NS, blocks, epi, wrap, act_plan = shared_down_pp_plan(K, NG)
+    assert NS > AHEAD + 1
+    # Epilogue words of the tile's last compute phase: stored in the next tile's first memory phase (carried).
+    tail = list(epi.get(NS - 1, []))
+    late = [(kb, s) for v in act_plan.values() for kb, s, nxt in v if not nxt]
+    assert all(i <= kb // 2 for i, v in act_plan.items() for kb, _, nxt in v if not nxt)
+    carried = [(kb, s) for kb in range(KB) for s in range(2) if (kb, s) not in late]
+    BLOCK_BYTES = 16 * KP
+    TILE = 4096
+    SLOT = 2 * TILE
+    W_LDS = 2 * SLOT
+    WCH = NG // 4  # 16-byte chunks of the column group's channel factors
+    assert W_LDS + 16 * WCH <= a8w4.LDS_BYTES
+    # The prologue's loads in the order of first use (loads retire in order): W(0) before the prologue barrier, W(s)
+    # in memory phase s - 1 (phase 2 (s - 1) of group 0), the activations of block kb in compute phase kb // 2.
+    first_need = [(-1 if s == 0 else 2 * (s - 1), 0, "w", s) for s in range(AHEAD + 1)]
+    first_need += [(2 * (kb // 2) + 1, 1, "a", kb) for kb in sorted({kb for kb, _ in carried})]
+    first_need = [x[2:] for x in sorted(first_need)]
+
+    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    def a8w4_shared_down_pp(
+        p_a: fx.Pointer,
+        p_a_scale: fx.Pointer,
+        p_w: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_out: fx.Pointer,
+        M: fx.Int32,
+        G: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        wave = _uniform(tid >> 6)
+        group = _uniform(tid >> 8)
+        gw = wave & 3
+        wg = fx.Int32(gpu.block_id("x"))
+        cg = wg % NCG
+        n0 = cg * NG
+        row_step = (G // NCG) * BM  # rows between the workgroup's tiles
+        n_tiles = ((M + BM - 1) // BM) * NCG
+        q = lane >> 4
+        j = lane & 15
+        w_rsrc = _rsrc(_address(p_w) + fx.Int64(cg) * (NG // 16 * BLOCK_BYTES), NG // 16 * BLOCK_BYTES)
+        ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(n0) * 4, NG * 4)
+
+        def rows_of(row0):
+            rows = M - row0
+            return (rows > 0).select(rows, fx.Int32(0))
+
+        def a_rsrc_of(row0):
+            return _rsrc(_address(p_a) + fx.Int64(row0) * KP, fx.Int64(rows_of(row0)) * KP)
+
+        def out_rsrc_of(row0, live):
+            # Starts at the tile's first row and column; empty unless ``live`` (then row0 < M).
+            nbytes = fx.Int64(rows_of(row0)) * (2 * N) - fx.Int64(n0) * 2
+            return _rsrc(
+                _address(p_out) + fx.Int64(row0) * (2 * N) + fx.Int64(n0) * 2,
+                live.select(nbytes, fx.Int64(0)),
+            )
+
+        lds = _lds_base(W_LDS + 16 * WCH)
+        ws_lds = lds + W_LDS
+        # Lane 16 q + j of wave gw loads row j, K group q of the 16-row weight block 4 h + gw of its group's block ...
+        w_voff = gw * BLOCK_BYTES + lane * 16
+        # ... which is MFMA row 8 (gw & 1) + 4 (j >> 3) + (j & 3) of chain (j >> 2) & 1 of pair gw >> 1.
+        w_wr = (
+            lds
+            + group * TILE
+            + (2 * (gw >> 1) + ((j >> 2) & 1)) * 1024
+            + (16 * q + 8 * (gw & 1) + 4 * (j >> 3) + (j & 3)) * 16
+        )
+        w_rd = lds + lane * 16
+        a_voff = [(32 * wave + 16 * s + j) * KP + q * 16 for s in range(2)]
+        out_voff = [(32 * wave + 16 * s + j) * (2 * N) + q * 16 for s in range(2)]
+        rs_voff = [(32 * wave + 16 * s + j) * 4 for s in range(2)]
+
+        def load_w(i):
+            """DMA (global -> VGPR) of this group's block of stage i % NS (block 2 i + group): 16 bytes per lane."""
+            (h0, kb0), (h1, kb1) = blocks[i % NS]
+            off0 = 4 * h0 * BLOCK_BYTES + kb0 * 1024
+            off1 = 4 * h1 * BLOCK_BYTES + kb1 * 1024
+            return Vec.from_elements(_load(w_rsrc, w_voff, off0 + group * (off1 - off0), 4), fx.Uint32)
+
+        def load_act(rsrc, s, kb):
+            # Rule 3: the row in the VGPR offset, the static K offset in the SGPR offset.
+            return Vec.from_elements(_load(rsrc, a_voff[s], kb * 64, 4), fx.Uint32)
+
+        def read_w(i):
+            """LR of both blocks of stage i: per block, pair, chain the 16 bytes of the lane's MFMA row."""
+            out = []
+            for g in range_constexpr(2):
+                base = w_rd + (i % 2) * SLOT + g * TILE
+                words = [[_lds_load4(base + (2 * p + t) * 1024) for t in range(2)] for p in range(2)]
+                out.append([[(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in w2] for w2 in words])
+            return out
+
+        def read_factors(h, p):
+            """Channel factors of columns 8 q .. 8 q + 7 of pair p of column tile h (LDS)."""
+            at = ws_lds + (64 * h + 32 * p + 8 * q) * 4
+            words = [_lds_load4(at + 16 * e) for e in range(2)]
+            return [_f32(x[i]) for x in words for i in range(4)]
+
+        def epilogue_words(acc, ws, s, row_scale):
+            vals = [
+                (acc[t][s][v] * row_scale[s]) * ws[4 * t + v]
+                for t in range(2)
+                for v in range(4)
+            ]
+            return [_bf16_pair(vals[2 * i], vals[2 * i + 1]) for i in range(4)]
+
+        def store(rsrc, words, h, p, s):
+            # Rule 3: the row in the VGPR offset, the static column offset in the SGPR offset.
+            _store_dwordx4(rsrc, words, out_voff[s], OUT_AUX, (64 * h + 32 * p) * 2)
+
+        # ======== Prologue: factors, W(0 .. AHEAD), the first tile's activations ========
+        row0_first = (wg // NCG) * BM
+        a_first = a_rsrc_of(row0_first)
+        ws_staged = []
+        for i in range_constexpr((WCH + THREADS - 1) // THREADS):
+            c = tid + THREADS * i
+            if const_expr(THREADS * (i + 1) > WCH):
+                # Lanes past the factors repeat the last chunk (the same bytes to the same LDS address).
+                c = (c < WCH).select(c, fx.Int32(WCH - 1))
+            ws_staged.append((ws_lds + c * 16, _load(ws_rsrc, c * 16, 0, 4)))
+        staged = {}
+        acts0 = {}
+        for n in range_constexpr(len(first_need)):
+            kind, idx = first_need[n]
+            if const_expr(kind == "w"):
+                staged[idx] = load_w(idx)  # DMA W(idx)
+            else:
+                for s in range_constexpr(2):
+                    if const_expr((idx, s) in carried):
+                        acts0[(s, idx)] = load_act(a_first, s, idx)
+        _lds_store(w_wr, staged.pop(0))  # W(0) r->s
+        for i in range_constexpr(len(ws_staged)):
+            _lds_store(ws_staged[i][0], ws_staged[i][1])
+        _lds_barrier()
+        if group == 1:
+            _stage_end()
+
+        # Loop-carried state: the tile's early activations, the previous tile's last column tile (accumulators,
+        # row scales), W(1 .. AHEAD).
+        state = [acts0[(s, kb)] for kb, s in carried]
+        state += [_zeros() for _ in range(8)]
+        state += [fx.Float32(0.0), fx.Float32(0.0)]
+        state += [staged[s] for s in range(1, AHEAD + 1)]
+        state += [_zeros().bitcast(fx.Uint32) for _ in tail]
+
+        # ======== Main loop over the workgroup's tiles (stages unrolled) ========
+        for tile_, st in range(wg, n_tiles, G, init=state):
+            tile = fx.Int32(tile_)
+            row0 = (tile // NCG) * BM
+            first = tile < G
+            a_cur = a_rsrc_of(row0)
+            a_next = a_rsrc_of(row0 + row_step)
+            as_cur = _rsrc(_address(p_a_scale) + fx.Int64(row0) * 4, fx.Int64(rows_of(row0)) * 4)
+            out_cur = out_rsrc_of(row0, tile >= 0)
+            out_prev = out_rsrc_of(first.select(row0, row0 - row_step), tile >= G)
+            n_ear = len(carried)
+            acts = {}
+            for n in range_constexpr(len(carried)):
+                kb, s = carried[n]
+                acts[(s, kb)] = Vec(st[n]).bitcast(fx.Uint32)
+            prev_acc = [
+                [[Vec(st[n_ear + 4 * p + 2 * t + s]) for s in range(2)] for t in range(2)] for p in range(2)
+            ]
+            prev_rs = [fx.Float32(st[n_ear + 8 + s]) for s in range(2)]
+            staged = {s: Vec(st[n_ear + 10 + s - 1]).bitcast(fx.Uint32) for s in range(1, AHEAD + 1)}
+            acts_next = {}
+            row_scale = None
+            acc = [None, None]
+            done = {}
+            # The previous tile's last compute phase's words (empty descriptor in the first tile).
+            pending = []
+            for n in range_constexpr(len(tail)):
+                x = Vec(st[n_ear + 10 + AHEAD + n]).bitcast(fx.Uint32)
+                pending.append((out_prev, [x[e] for e in range(4)], *tail[n]))
+            for i in range_constexpr(NS):
+                # -------- memory phase of stage i --------
+                for n in range_constexpr(len(pending)):
+                    rsrc, words, h, p, s = pending[n]
+                    store(rsrc, words, h, p, s)  # rule 6
+                pending = []
+                _lds_store(w_wr + ((i + 1) % 2) * SLOT, staged.pop(i + 1))  # W(i+1) r->s
+                staged[i + 1 + AHEAD] = load_w(i + 1 + AHEAD)  # DMA W(i+1+AHEAD)
+                if const_expr(i == 0):
+                    row_scale = [_f32(_load(as_cur, rs_voff[s], 0, 1)[0]) for s in range(2)]
+                for kb, s, nxt in act_plan.get(i, []):
+                    if const_expr(nxt):
+                        acts_next[(s, kb)] = load_act(a_next, s, kb)  # the next tile's activations
+                    else:
+                        acts[(s, kb)] = load_act(a_cur, s, kb)  # this tile's late activations
+                bw = read_w(i)  # LR W(i)
+                hps = epi.get(i, []) + wrap.get(i, [])
+                factors = {(h, p): read_factors(h, p) for h, p in sorted({(h, p) for h, p, _ in hps})}  # LR factors
+                rocdl.s_waitcnt(lgkmcnt=0)  # rule 2
+                _stage_end()
+                # -------- compute phase of stage i --------
+                _priority(3)
+                for g in range_constexpr(2):
+                    h, kb = blocks[i][g]
+                    if const_expr(kb == 0):
+                        acc[h % 2] = [[[_zeros() for _ in range(2)] for _ in range(2)] for _ in range(2)]
+                    cur = acc[h % 2]
+                    for c in range_constexpr(2):
+                        for p in range_constexpr(2):
+                            for t in range_constexpr(2):
+                                for s in range_constexpr(2):
+                                    x = acts[(s, kb)]
+                                    b = _pack64(x[2 * c], x[2 * c + 1])
+                                    cur[p][t][s] = _mfma(bw[g][p][t][c], b, cur[p][t][s])
+                    if const_expr(kb == KB - 1):
+                        done[h] = cur
+                for n in range_constexpr(len(epi.get(i, []))):
+                    h, p, s = epi[i][n]
+                    words = epilogue_words(done[h][p], factors[(h, p)], s, row_scale)
+                    pending.append((out_cur, words, h, p, s))
+                for n in range_constexpr(len(wrap.get(i, []))):
+                    h, p, s = wrap[i][n]
+                    words = epilogue_words(prev_acc[p], factors[(h, p)], s, prev_rs)
+                    pending.append((out_prev, words, h, p, s))
+                if const_expr(hps):
+                    _interleave(32, VALU_EPI * len(hps))
+                _priority(0)
+                _stage_end()
+            last = done[NH - 1]
+            new_state = [acts_next[(s, kb)] for kb, s in carried]
+            new_state += [last[p][t][s] for p in range(2) for t in range(2) for s in range(2)]
+            new_state += row_scale
+            new_state += [staged[NS + s] for s in range(1, AHEAD + 1)]
+            new_state += [Vec.from_elements(pending[n][1], fx.Uint32) for n in range(len(tail))]
+            results = yield new_state
+
+        # ======== Epilogue: the last tile's last column tile ========
+        n_ear = len(carried)
+        last_tile = wg + ((n_tiles - 1 - wg) // G) * G
+        out_last = out_rsrc_of((last_tile // NCG) * BM, last_tile >= 0)
+        fin_acc = [[[Vec(results[n_ear + 4 * p + 2 * t + s]) for s in range(2)] for t in range(2)] for p in range(2)]
+        fin_rs = [fx.Float32(results[n_ear + 8 + s]) for s in range(2)]
+        for n in range_constexpr(len(tail)):
+            x = Vec(results[n_ear + 10 + AHEAD + n]).bitcast(fx.Uint32)
+            store(out_last, [x[e] for e in range(4)], *tail[n])
+        for p in range_constexpr(2):
+            ws = read_factors(NH - 1, p)
+            for s in range_constexpr(2):
+                store(out_last, epilogue_words(fin_acc[p], ws, s, fin_rs), NH - 1, p, s)
+        if group == 0:
+            _stage_end()
+
+    @flyc.jit
+    def launch(
+        p_a: fx.Pointer,
+        p_a_scale: fx.Pointer,
+        p_w: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_out: fx.Pointer,
+        M: fx.Int32,
+        stream: fx.Stream,
+    ):
+        CompilationContext.get_current()
+        n_tiles = ((M + BM - 1) // BM) * NCG
+        G = (n_tiles < CUSF).select(n_tiles, fx.Int32(CUSF))
+        a8w4_shared_down_pp(
+            p_a,
+            p_a_scale,
+            p_w,
+            p_w_scale,
+            p_out,
+            M,
+            G,
+            value_attrs={"llvm.passthrough": [["target-features", "-packed-fp32-ops"]]},
+        ).launch(
+            grid=(G, 1, 1),
             block=(THREADS, 1, 1),
             stream=stream,
         )

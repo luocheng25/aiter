@@ -3057,7 +3057,9 @@ def _atomic_down_case(w, prepared, seed):
 def test_stream_atomic_down_epilogue(monkeypatch, hidden, inter):
     """The atomic streaming Down adds a sub-block's rows without predicates when its last row, and so every row, is a
     real one, else with them; blocks of 64 at K 256 keep the rows' output offsets and factors in an LDS table
-    (ROWS_LDS) and read the activations from LDS. The routes of _ATOMIC_DOWN_COUNTS give, for blocks of 16, 32 and
+    (ROWS_LDS) and read the activations from LDS (with the occupancy layout of ``stream_a8w4._LAYOUTS`` the dispatch
+    builds there and for blocks of 32 / 64 at K 320: all but the last sub-block's rows from LDS, the last one's from
+    VGPRs; _STREAM_DOWN_LAYOUT_CASES). The routes of _ATOMIC_DOWN_COUNTS give, for blocks of 16, 32 and
     64, blocks of every live sub-block count with and without padding in the last one; with topk 2 a token's BF16x2
     atomics are two adds onto zero, whose sum does not depend on their order, so the dispatch's atomic launchers of
     the three block sizes (H 5120 with I 320: the DeepSeek and MTP TP8 layers' routed shape; H 4096 with I 256: MiMo
@@ -3246,6 +3248,135 @@ def test_stream_down_eight_waves_bitexact(monkeypatch, hidden, inter):
             live = outs[0][loc_ids.flatten().long()]
             assert not bool(live.isnan().any()) and bool((live != 0).any())
         assert torch.equal(_bits(outs[0]), _bits(outs[1])), atomic
+
+
+# The occupancy layouts of the atomic streaming Down (stream_a8w4._LAYOUTS: (BLOCK_M, W, K, rows) -> layout) -> the
+# hidden size whose dispatch builds the tile (K = the padded I) and the case that compares the layout's bits with
+# another layout's on the routes of _ATOMIC_DOWN_COUNTS: test_stream_down_layouts_bitexact with the plain layout of the
+# same tile, test_stream_down_eight_waves_bitexact with R8W4 holding the rows in VGPRs, test_stream_atomic_down_epilogue
+# with the tile without the rows' table (K 256) or with blocks of 16 (K 320).
+_STREAM_DOWN_LAYOUT_CASES = {
+    (64, 8, 512, "lds"): (4096, "test_stream_down_eight_waves_bitexact"),
+    (64, 8, 576, "lds"): (5120, "test_stream_down_eight_waves_bitexact"),
+    (64, 4, 320, "vgprs"): (5120, "test_stream_atomic_down_epilogue"),
+    (64, 4, 256, "table"): (4096, "test_stream_atomic_down_epilogue"),
+    (64, 4, 192, "lds"): (2560, "test_stream_down_layouts_bitexact"),
+    (32, 4, 320, "vgprs"): (5120, "test_stream_atomic_down_epilogue"),
+    (32, 4, 576, "lds"): (5120, "test_stream_down_layouts_bitexact"),
+    (32, 4, 512, "lds"): (4096, "test_stream_down_layouts_bitexact"),
+    (32, 4, 192, "lds"): (2560, "test_stream_down_layouts_bitexact"),
+}
+
+
+def _dispatch_down_layout(seen):
+    """The ``stream_a8w4._LAYOUTS`` entry (or None) of the streaming Down whose build options are ``seen``."""
+    return stream_a8w4._down_layout(
+        seen["K"],
+        seen["BLOCK_M"],
+        seen.get("W", 1),
+        seen.get("SHARE", True),
+        seen.get("ATOMIC", False),
+        seen.get("LDS_ACTS", False),
+        seen.get("ROWS_LDS", False),
+    )
+
+
+def test_stream_down_layouts_dispatch(monkeypatch):
+    """Every occupancy layout of the atomic streaming Down (``stream_a8w4._LAYOUTS``) is the one the dispatch's
+    launcher (``moe_a8w4._stream_down_kernel``: atomic, topk 2, E 8) takes at the block size, K and hidden size of
+    _STREAM_DOWN_LAYOUT_CASES, and each names an existing case that compares the layout's bits with another layout's;
+    the launcher's LDS bytes equal ``down_stream_lds`` with the tile's LDS_ACTS (the builder asserts it). Building a
+    launcher does not trace it.
+
+    Neither the basic tests nor the benchmark check which layout a tile takes, and a layout the dispatch no longer
+    reaches would leave its bit-exact case comparing two plain tiles.
+    """
+    assert set(_STREAM_DOWN_LAYOUT_CASES) == set(stream_a8w4._LAYOUTS)
+    _, seen = _spy_build(monkeypatch, "compile_a8w4_down_stream")
+    device, constants = torch.cuda.current_device(), moe_a8w4._stream_down_constants()
+    for key, (hidden, test) in _STREAM_DOWN_LAYOUT_CASES.items():
+        block_m, waves, K, _ = key
+        assert callable(globals().get(test)), test
+        # Builds the dispatch's launcher uncached, only to read its tile (nothing is launched with it).
+        moe_a8w4._stream_down_kernel.__wrapped__(
+            hidden, K, 2, block_m, 8, True, device, constants
+        )
+        assert seen.get("W", 1) == waves, (key, seen)
+        assert _dispatch_down_layout(seen) == stream_a8w4._LAYOUTS[key], (key, seen)
+
+
+@pytest.mark.parametrize(
+    "hidden, inter, blocks",
+    [(2560, 192, (32, 64)), (4096, 512, (32,)), (5120, 576, (32,))],
+    ids=["h2560_i192", "h4096_i512", "h5120_i576"],
+)
+def test_stream_down_layouts_bitexact(monkeypatch, hidden, inter, blocks):
+    """The occupancy layouts of the atomic streaming Down that no other case compares (_STREAM_DOWN_LAYOUT_CASES)
+    add the same bits as the plain layout of the same tile (``stream_a8w4._LAYOUTS`` emptied while building it): R8W4
+    with LDS_ACTS reading every sub-block's rows from LDS with the rows' table there ("table": blocks of 32 and 64 at
+    K 192, the latter one pair of weights ahead), or all but the last sub-block's and holding the last one's rows in
+    VGPRs ("vgprs": blocks of 32 at K 512, and at K 576 with the weights four 64-K steps ahead across the pairs). On
+    one sort of the routes of _ATOMIC_DOWN_COUNTS (E 8, topk 2: blocks of every live sub-block count, with and without
+    padding in the last one) the dispatch's launcher (asserted: it takes the layout) and the plain one add each route
+    into zeros (two adds per token, whose sum does not depend on their order); the first is graded against the f32
+    reference of the Down. H 2560 with I 192, H 4096 with I 512 and H 5120 with I 576: the routed shapes of Qwen TP4,
+    MiMo TP4 and the DeepSeek TP4 layers.
+
+    The benchmark runs these tiles graded end to end only, which does not show a few differing elements, and no
+    dispatch runs their plain layout.
+    """
+    compile_down, seen = _spy_build(monkeypatch, "compile_a8w4_down_stream")
+    w, prepared = _weights(len(_ATOMIC_DOWN_COUNTS), hidden, inter, 510)
+    assert prepared.inter_padded == inter
+    x, topk_weight, topk_ids, mq, ms, ref = _atomic_down_case(w, prepared, seed=515)
+    E, tokens = prepared.experts, x.shape[0]
+    device, constants = torch.cuda.current_device(), moe_a8w4._stream_down_constants()
+    layouts = stream_a8w4._LAYOUTS
+    for block_m in blocks:
+        (key,) = [
+            k
+            for k, (h, test) in _STREAM_DOWN_LAYOUT_CASES.items()
+            if (k[0], k[2], h) == (block_m, inter, hidden)
+        ]
+        assert _STREAM_DOWN_LAYOUT_CASES[key][1] == "test_stream_down_layouts_bitexact"
+        args = (hidden, inter, 2, block_m, E, True, device, constants)
+        # Builds the dispatch's launcher uncached, only to read its tile (nothing is launched with it).
+        moe_a8w4._stream_down_kernel.__wrapped__(*args)
+        base = dict(seen)
+        assert _dispatch_down_layout(base) == layouts[key], (key, base)
+        options = {k: base[k] for k in ("W", "R", "ATOMIC", "ROWS_LDS", "LDS_ACTS")}
+        lds = stream_a8w4.down_stream_lds(inter, block_m, **options)
+        monkeypatch.setattr(stream_a8w4, "_LAYOUTS", {})
+        # The plain tile lays out LDS otherwise (rows of every sub-block, the table only with ROWS_LDS).
+        assert stream_a8w4.down_stream_lds(inter, block_m, **options) != lds, key
+        plain = compile_down(**base)
+        monkeypatch.setattr(stream_a8w4, "_LAYOUTS", layouts)
+        sorted_ids, sorted_weights, sorted_experts, num_valid, _, _, _ = (
+            moe_a8w4._stream_prep(
+                x, topk_weight, topk_ids, E, block_m, torch.empty_like(x), zero=False
+            )
+        )
+        outs = []
+        for kernel in (moe_a8w4._stream_down_kernel(*args), plain):
+            outs.append(torch.zeros_like(x))
+            moe_a8w4._launch(
+                "down",
+                kernel,
+                mq,
+                prepared.w2,
+                prepared.w2_delta,
+                outs[-1],
+                sorted_ids,
+                sorted_weights,
+                sorted_experts,
+                num_valid,
+                prepared.w2_scale,
+                ms,
+                tokens,
+                sorted_experts.numel(),
+            )
+        assert_close(outs[0], ref)
+        assert torch.equal(_bits(outs[0]), _bits(outs[1])), block_m
 
 
 @pytest.mark.parametrize(
@@ -6949,7 +7080,8 @@ _SHARED_DOWN_CASES = {
 def test_shared_down_bitexact(monkeypatch, case):
     """The folded shared expert's Down (moe_a8w4._shared_down: shared_a8w4's own kernel where _shared_down_config
     picks it, here for 80 CUs, else aiter's preshuffle GEMM) writes the preshuffle GEMM's output bit for bit
-    (_SHARED_DOWN_CASES: both sides of the thresholds, every tile of 4 and of 8 waves, row chunks, K of one, two, five
+    (_SHARED_DOWN_CASES: both sides of the thresholds, every tile of 4 and of 8 waves but the persistent one
+    (test_shared_down_pp_bitexact), row chunks, K of one, two, five
     and nine 64-K blocks, over which the kernel spreads the previous pair's epilogue, a block of 40 rows), reading only
     the useful K (the columns past the padded shared I
     are 0, as shared_fold_mid writes them) and never writing rows past M (64 NaN rows after the output stay NaN); rows
@@ -7031,7 +7163,8 @@ def test_shared_down_bitexact(monkeypatch, case):
 # whose workgroups fill the larger share of whole rounds of the CUs, the 8-wave tile on a tie (M 4608), where that
 # share is at least 7/8 (both sides of it, M 1792 / 2240 exactly at it), both with the non-temporal stores, else the
 # preshuffle GEMM (None); a tile whose columns do not divide N stays out (N 4096 / 6144: the 8-wave tile alone, N 2560:
-# the 4-wave one, N 4608: neither). The 4-wave tiles from 8192 rows on. Comments: 8-wave / 4-wave workgroups of the
+# the 4-wave one, N 4608: neither). From 8192 rows on the 4-wave tiles (past 8192 rows or the persistent tile:
+# _SHARED_DOWN_PP_CONFIGS). Comments: 8-wave / 4-wave workgroups of the
 # slots of their whole rounds.
 _SHARED_DOWN_W8_CONFIGS = {
     (80, 1024, LAYER_HIDDEN): (4, 2),  # 80 of 80 / 64 of 80
@@ -7063,7 +7196,8 @@ def test_shared_down_w8_rule(monkeypatch):
     _SHARED_DOWN_W8_CONFIGS with ``_cu_count`` patched to 80 and 304): of the 8-wave tile of 4 pairs (N % 1024 == 0)
     and the 4-wave tile of 10 pairs (N % 1280 == 0), the one whose workgroups fill the larger share of whole rounds of
     the CUs (the 8-wave tile on a tie), where that share is at least 7/8, else the preshuffle GEMM; the 4-wave tiles
-    from 8192 rows on. ``_shared_down_kernel`` builds 8 waves with the rows of a in LDS only for K > 384, 4 pairs and
+    from 8192 rows on (past 8192 rows or the persistent tile: test_shared_down_pp_rule). ``_shared_down_kernel``
+    builds 8 waves with the rows of a in LDS only for K > 384, 4 pairs and
     N % 1024 == 0 (its build arguments, the compilation stubbed).
 
     The benchmark's I 576 layer cases on the 80 CUs it runs on take the 8-wave tile at whole rounds (M 1024 / 2048 /
@@ -7089,6 +7223,139 @@ def test_shared_down_w8_rule(monkeypatch):
         build(n, k, kp, pairs, 2, 0)
     got = [(kw.get("WAVES", 4), kw.get("LDS_ACTS", False), kw["PAIRS"]) for kw in built]
     assert got == [(8, True, 4), (4, False, 4), (4, False, 4), (4, False, 10)], built
+
+
+# (CUs, M, N, K) -> _shared_down_config(M, N, K) around the persistent ping-pong tile (PAIRS 0; built where N % 1024 ==
+# 0 and K is 256-576): past 8192 rows at K > 384 where its tiles (ceil(M / 256) x N / 1024) are at least two per CU, at
+# K <= 384 where they are at least eight per CU, both where they fill at least 7/8 of the slots of their whole rounds
+# (workgroups: the CUs rounded down to a multiple of N / 1024; both sides of it, M 10497 exactly at it), else the
+# 4-wave tiles (PAIRS 10 up to 16384 rows, 20 above, 4 where N % (128 x PAIRS) != 0). Comments: tiles of the whole
+# rounds' slots. K 576 keeps the 4-wave tile of 10 pairs at 8192 rows (_SHARED_DOWN_W8_CONFIGS).
+_SHARED_DOWN_PP_CONFIGS = {
+    (80, 8193, LAYER_HIDDEN, 576): (10, 2),  # 165 of 240 (69%)
+    (80, 10496, LAYER_HIDDEN, 576): (10, 2),  # 205 of 240 (85%)
+    (80, 10497, LAYER_HIDDEN, 576): (0, 2),  # 210 of 240 (7/8)
+    (80, 16384, LAYER_HIDDEN, 576): (0, 2),  # 320 of 320
+    (80, 16385, LAYER_HIDDEN, 576): (20, 2),  # 325 of 400 (81%)
+    (80, 65536, LAYER_HIDDEN, 576): (0, 2),  # 1280 of 1280
+    (304, 30720, LAYER_HIDDEN, 576): (20, 2),  # 600 of 600, fewer than 2 x 304
+    (304, 40192, LAYER_HIDDEN, 576): (20, 2),  # 785 of 900 (87.2%)
+    (304, 40193, LAYER_HIDDEN, 576): (0, 2),  # 790 of 900 (87.8%)
+    (80, 16384, LAYER_HIDDEN, 448): (0, 2),  # 320 of 320
+    (80, 16384, LAYER_HIDDEN, 320): (10, 2),  # 320, fewer than 8 x 80
+    (80, 32512, LAYER_HIDDEN, 320): (20, 2),  # 635, fewer than 8 x 80
+    (80, 32513, LAYER_HIDDEN, 320): (0, 2),  # 640 of 640
+    (80, 32768, LAYER_HIDDEN, 256): (0, 2),  # 640 of 640
+    (80, 32768, LAYER_HIDDEN, 384): (0, 2),  # 640 of 640
+    (304, 65536, LAYER_HIDDEN, 320): (20, 2),  # 1280, fewer than 8 x 304
+    (80, 32768, LAYER_HIDDEN, 192): (20, 2),  # K 192: not built
+    (80, 16384, 4608, 576): (4, 2),  # N % 1024 != 0: not built (N % 1280 != 0)
+    (80, 16384, 2560, 576): (10, 2),  # N % 1024 != 0: not built
+    (80, 32768, 2048, 576): (4, 2),  # 256 of 320 (80%; N % 2560 != 0)
+    (80, 40960, 2048, 576): (0, 2),  # 320 of 320
+}
+
+
+def test_shared_down_pp_rule(monkeypatch):
+    """The shared Down's persistent ping-pong tile (``_shared_down_config`` -> (0, 2); _SHARED_DOWN_PP_CONFIGS with
+    ``_cu_count`` patched to 80 and 304): past 8192 rows at K > 384 where its tiles are at least two per CU, at
+    K <= 384 where they are at least eight per CU, both where they fill at least 7/8 of whole rounds, else the 4-wave
+    tiles; built only where N % 1024 == 0 and K is 256-576 (``shared_a8w4.shared_down_pp_supported``: a shorter K
+    would wrap several column tiles' epilogues into the next tile). ``_shared_down_kernel`` builds PAIRS 0 through
+    ``compile_shared_down``, which hands it to ``compile_shared_down_pp`` (its build arguments, the compilation
+    stubbed).
+
+    The benchmark's layer cases on the 80 CUs it runs on take the tile at K 576 M16384 / 32768 / 65536 and K 320
+    M32768 / 65536 (the M98304 cases' chunks), none at a threshold or on other CUs, and neither it nor the basic tests
+    assert the tile.
+    """
+    cus = [80]
+    monkeypatch.setattr(moe_a8w4, "_cu_count", lambda device: cus[0])
+    for (n_cus, M, N, K), want in _SHARED_DOWN_PP_CONFIGS.items():
+        cus[0] = n_cus
+        assert moe_a8w4._shared_down_config(M, N, K) == want, (n_cus, M, N, K)
+    shared = moe_a8w4.shared_a8w4
+    ks = [
+        K
+        for K in range(64, 641, 64)
+        if shared.shared_down_pp_supported(LAYER_HIDDEN, K)
+    ]
+    assert ks == [256, 320, 384, 448, 512, 576], ks
+    assert not shared.shared_down_pp_supported(4608, 576)
+    assert not shared.shared_down_pp_supported(2560, 320)
+    built = []
+    monkeypatch.setattr(shared, "compile_shared_down_pp", lambda **kw: built.append(kw))
+    moe_a8w4._shared_down_kernel.__wrapped__(LAYER_HIDDEN, 576, 640, 0, 2, 0)
+    assert built == [{"N": LAYER_HIDDEN, "K": 576, "KP": 640, "OUT_AUX": 2}], built
+
+
+@pytest.mark.parametrize("inter", [256, 320, 384, 448, 512, 576], ids=lambda i: f"k{i}")
+def test_shared_down_pp_bitexact(monkeypatch, inter):
+    """The persistent eight-wave ping-pong tile of the shared Down (``_shared_down_config`` forced to (0, 2):
+    ``shared_a8w4.compile_shared_down_pp``, tiles of 256 rows x 1024 columns, the weights shared by the 256 rows
+    through LDS, workgroups walking tiles G apart with the next tile's activations, the last column tile's
+    accumulators and two stages of weights carried) writes the preshuffle GEMM's output bit for bit at every K it is
+    built for (256-576, each K its own static plan of stages, epilogue sub-blocks and early activation loads:
+    ``shared_down_pp_plan``), never writes rows past M (64 NaN rows after the output stay NaN) and gives +0 on rows of
+    a dropped shared expert (q 0, scale 0). Built for 16 CUs (``CUS``: 15 workgroups): M 1 and 257 (5 / 10 tiles, one
+    per workgroup, a row block of one row) and M 5000 (100 tiles, 6 or 7 per workgroup, a last row block of 136 rows);
+    at K 576 also the dispatch's own build (the device's CUs, through ``_shared_down_kernel`` and
+    ``compile_shared_down(PAIRS=0)``) on M 5000 and on 65576 rows (chunks of 65536 and 40 rows).
+
+    The benchmark runs the tile only where the dispatch picks it (80 CUs: K 576 from 16384 rows, K 320 from 32768) and
+    grades end to end, where a few differing elements stay within the tolerance; nothing else runs it at K 256 / 384 /
+    448 / 512, on a partial row block, on fewer tiles than workgroups or next to guard rows.
+    """
+    from aiter.ops.flydsl import gemm_kernels
+
+    prepared = _fold_fallback_weights(2, LAYER_HIDDEN, inter, 1000 + inter)[2]
+    wq, ws = prepared.shared_w2, prepared.shared_w2_scale
+    k = prepared.shared_w1.shape[0] // 2
+    N, kp = wq.shape
+    assert (N, k) == (LAYER_HIDDEN, inter), (wq.shape, k)
+    monkeypatch.setattr(moe_a8w4, "_shared_down_config", lambda m, n, kk: (0, 2))
+    original = moe_a8w4._shared_down_kernel
+    arm = {"cus": None, "kernel": None}
+    built = []
+
+    def spy(n, kk, kpp, pairs, aux, device):
+        built.append((pairs, aux))
+        if arm["cus"] is None:
+            return original(n, kk, kpp, pairs, aux, device)
+        if arm["kernel"] is None:
+            arm["kernel"] = moe_a8w4.shared_a8w4.compile_shared_down_pp(
+                N=n, K=kk, KP=kpp, OUT_AUX=aux, CUS=arm["cus"]
+            )
+        return arm["kernel"]
+
+    monkeypatch.setattr(moe_a8w4, "_shared_down_kernel", spy)
+    big = gemm_kernels.PRESHUFFLE_M_MAX
+    arms = [(16, (1, 257, 5000))] + ([(None, (5000, big + 40))] if inter == 576 else [])
+    gen = torch.Generator(device="cuda").manual_seed(1010 + inter)
+    launches = 0
+    for cus, sizes in arms:
+        arm["cus"] = cus
+        for tokens in sizes:
+            v = torch.randn((tokens, kp), generator=gen, device="cuda") * 60.0
+            v[:, k:] = 0.0
+            dropped = list(range(1, tokens, 97))
+            v[dropped] = 0.0
+            mq = v.clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz)
+            ms = torch.rand((tokens, 1), generator=gen, device="cuda") * 1e-3 + 1e-4
+            ms[dropped] = 0.0
+            want = torch.empty((tokens, N), dtype=torch.bfloat16)
+            moe_a8w4._shared_gemm(mq, wq, ms, ws, want)
+            torch.cuda.synchronize()
+            assert _zero_rows(want, dropped)
+            chunks = [min(big, tokens - r) for r in range(0, tokens, big)]
+            buf = torch.full((tokens + 64, N), float("nan"), dtype=torch.bfloat16)
+            assert moe_a8w4._shared_down(mq, wq, ms, ws, buf[:tokens], k) == chunks
+            torch.cuda.synchronize()
+            assert torch.equal(_bits(buf[:tokens]), _bits(want)), (cus, tokens)
+            assert bool(buf[tokens:].isnan().all()), (cus, tokens)
+            launches += len(chunks)
+            del v, mq, want, buf
+    assert built == [(0, 2)] * launches, built
 
 
 # -- 2.14 launch records: the bytes and FLOPs of each kernel behind the benchmark's roofline lines -------------------

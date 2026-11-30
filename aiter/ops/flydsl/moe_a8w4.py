@@ -172,13 +172,16 @@ STREAM_BM32_ROWS = 28
 # pair u, one 64-K step at a time), but at most a wave's pairs less one (``stream_a8w4.compile_a8w4_down_stream``'s
 # PP): the eight-wave tile of blocks of 64 from K 512 on, two pairs per wave, keeps one pair ahead and issues its
 # second pair during its first (both at the start queued 16-18 weight loads per wave behind its activation loads).
+# The occupancy layouts of ``stream_a8w4._LAYOUTS`` set it per tile instead where they say so: one pair ahead (blocks
+# of 64 at K 192 / 256) or the weights a few 64-K steps ahead across the pairs (blocks of 32 at K 576: four).
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
 # The shared streaming Down reads the activations from LDS at every 64-K step instead of holding them in VGPRs where
 # that buys a workgroup per CU: blocks of 32 except 256 < K < 512 (MiMo TP8 M512 94 -> 90 us; DeepSeek I576 M1024
 # 2 -> 3 workgroups, 0.89-0.91x the Down's time with and without atomics, lab), blocks of 64 when K <= 256 (the atomic
 # Down, 2 -> 3 waves per SIMD: Qwen TP4 M2048 0.89x, MiMo TP8 M1024 with the rows' table in LDS 0.90x); elsewhere
-# (K = 320) LDS still bounds the occupancy or the VGPRs saved do not reach the next wave and the extra reads cost 3-4%.
+# (K = 320) the plain tile keeps them in VGPRs (LDS still bounds its occupancy, the extra reads cost 3-4%), and the
+# atomic Down's occupancy layout there (``stream_a8w4._LAYOUTS``) reads all but the last sub-block's rows from LDS.
 STREAM_DOWN_LDS_ACTS = 1
 # 64-K steps per workgroup barrier of the light-wave streaming Gate/Up's LDS activation ring (2: about 1% faster;
 # the fused-quantization tile keeps 1, Qwen TP4 M1024 +1.5% with 2).
@@ -1682,12 +1685,16 @@ def _stream_down_kernel(N, K, topk, block_m, experts, atomic, device, constants)
     them by sorted row). ``device`` (a compiled handle runs on one GPU) and ``constants`` (``_stream_down_constants()``)
     only key the cache."""
     # The atomic Down of blocks of 64 at K = 256 keeps the rows' offsets and factors in LDS: with the activations read
-    # from LDS that lifts it from 2 to 3 waves per SIMD (178 -> 134 VGPRs; MiMo TP8 M1024 0.90x the Down's time, lab);
-    # K <= 192 already reaches 3 and from K = 320 LDS bounds 2 workgroups, where the extra LDS reads only cost 1-2%.
+    # from LDS that lifts it from 2 to 3 waves per SIMD (178 -> 134 VGPRs; MiMo TP8 M1024 0.90x the Down's time, lab).
     # Blocks of 64 from K = 512 on: the block's activation rows (36-40 KiB of LDS at K 512 / 576) allow one workgroup
-    # per CU, and the 4-wave tile holding them in VGPRs needs 313 / 338 (+ 57 / 82 AGPRs): 1 wave per SIMD. Eight
-    # waves of 4 row blocks (the same LDS and grid) reading the rows from LDS at every 64-K step need 182 / 188: 2 waves
-    # per SIMD (MiMo TP4 / DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab).
+    # per CU, and the 4-wave tile holding them in VGPRs needs 313 / 338 (+ 57 / 82 AGPRs): 1 wave per SIMD; eight
+    # waves of 4 row blocks (the same LDS and grid) read the rows from LDS at every 64-K step instead (MiMo TP4 /
+    # DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab). The atomic tiles that share a block's rows then take
+    # the occupancy layout of ``stream_a8w4._LAYOUTS`` where it lists one (a workgroup more per CU, the same bits; its
+    # VGPRs, LDS and times per tile there): the eight waves at K 512 / 576 run a block of four live sub-blocks as one
+    # of three and one of the fourth (128 VGPRs at most: two workgroups per CU), and blocks of 64 at K 192 / 256 / 320
+    # and of 32 at K 192 / 320 / 512 / 576 read all or all but the last sub-block's rows from LDS with the rows' table
+    # there.
     rows_lds = atomic and block_m == 64 and K == 256
     shared = _stream_down_shared(N, K, block_m, rows_lds)
     eight = shared and block_m == 64 and K >= 512 and bool(STREAM_DOWN_LDS_ACTS)
@@ -2233,7 +2240,17 @@ def _shared_down_config(M, N, K):
     rounds of the CUs (the 8-wave tile on a tie), where that share is at least 7/8 (workgroups >= 7/8 x rounds x CUs),
     with non-temporal stores, else the preshuffle GEMM: a round of either tile takes about 0.7-0.75x the preshuffle
     GEMM's time for its rows, so a tile's time follows its rounds and the preshuffle GEMM's (finer tiles) its rows,
-    and the GEMM wins where both tiles' rounds are emptier on average."""
+    and the GEMM wins where both tiles' rounds are emptier on average.
+    PAIRS 0 is the persistent 8-wave ping-pong tile (``shared_a8w4.compile_shared_down_pp``: tiles of 256 rows x 1024
+    columns, one workgroup per CU, the weights shared by the 256 rows through LDS, non-temporal stores) where it is
+    built for N and K (``shared_a8w4.shared_down_pp_supported``: N % 1024 == 0, K from 256), its tiles fill at least
+    7/8 of whole rounds of the CUs and are at least two per CU above 8192 rows where K > 384, eight per CU where
+    K <= 384. In the layers (frozen benchmark's eager kernel times, same-GPU ABBA, 4-wave tile -> it): K 576 M16384 /
+    32768 / 98304 0.85-0.86 / 0.89 / 0.89x; K 320 M8192 / 16384 1.04-1.06 / 0.99-1.00x (its memory phases slow down
+    after the layer's other kernels: ATT steady state 69% -> 56% of MFMA issue at M8192), M32768 / 98304 0.92 /
+    0.93x; the whole layer (CUDA graph) 0.995-1.004x. Alone (eager, cold operands, every output bit = the preshuffle
+    GEMM's), us: K 576 M16384 245.0 -> 199.8, M32768 468.3 -> 434.6, M65536 939.1 -> 866.3 (M8192 128.8 -> 99.2,
+    kept on the 4-wave tile of 10 pairs); K 320 M32768 315.3 -> 288.6, M65536 648.6 -> 596.5."""
     if K % 64 or K > 576 or N % 512:
         return None
     short = K <= 384
@@ -2250,6 +2267,12 @@ def _shared_down_config(M, N, K):
             if blocks * 8 >= slots * 7 and (best is None or blocks * best[2] > best[1] * slots):
                 best = (pairs, blocks, slots)
         return None if best is None else (best[0], 2)
+    if (short or M > 8192) and shared_a8w4.shared_down_pp_supported(N, K):
+        tiles = -(-M // 256) * (N // 1024)
+        cus = _cu_count(torch.cuda.current_device())
+        wgs = min(tiles, cus - cus % (N // 1024))
+        if tiles >= (8 if short else 2) * cus and tiles * 8 >= -(-tiles // wgs) * wgs * 7:
+            return 0, 2
     if short and M <= 4096:
         pairs = 4
     elif M <= 16384:
