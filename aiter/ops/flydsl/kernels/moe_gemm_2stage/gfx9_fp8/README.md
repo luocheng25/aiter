@@ -1,6 +1,6 @@
 # gfx9_fp8 的 A8W4 MoE（FP8 按 token 激活 × MXFP4 routed + FP8 shared expert）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（11-30 00:23）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 20 个里程碑（含本提交 M23） · 最佳累计 1.045× · 下一步：等你决定
+> 由 mf 生成（11-30 01:24）· 目标：在 moe-a8w4-shared-M6（0ccb573229）上：①MoE 链路逐 kernel（含 kernel 间空隙）的 roofline 与差距分解，各项合计对上实测（误差≤10%），给出每个 kernel 的可达上限；②按结论优化：可改的 kernel 达到 4 TB/s 或 450 TFLOPS，做不到的达到可达上限；③显著减少 bench 的 kernel 序列数与 kernel 家族数，删去诊断开关与死代码；始终保持整层 73 例逐例 ≤ min(1.02×aiter 融合 FP8 PTPC, A8W4 split)、158 例逐例 ≤ 起点 M6 ×1.02（具体阈值与目标数随第一次计划确认）（1.05× 相对冻结基线）· 已完成 21 个里程碑（含本提交 M24） · 最佳累计 1.045× · 下一步：M25 拿回被钉住的 shared Down 瓦片：K576 M8192 走持久化乒乓 (0, 2)；4 wave p4（不由 pairs 推导的 waves 参数）进入 K576 M<8192 的占满率比较；按实测盈亏点调占满率门槛（约 0.63）；之后：M26 prefill Gate/Up 与 Down 持久化 8 wave 乒乓 + 大 tile（用户 11 条第 1 / 11 条；M23 shared Down 持久化乒乓到 454 TF 的做法；原型快 ≥5% 才全量）（暂定）；M27 流式 Gate/Up 块 64 持久化 8 wave 乒乓 + 第 11 条（原型快 ≥5% 才全量）（暂定）
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -310,7 +310,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | prefill：M ≥ 4096（DS、MiMo TP4 自 2048，MiMo TP8 自 16384）（20 例） | `tp2_m4096` 等 | Qwen ÷ aiter 0.77–0.92；≤334 TFLOPS |
 | 整层 + shared：4 形状 × 17 个 M、M6 与 MTP TP4 M1280 | `ds_layer_tp4_m1` 等 73 例 | ÷FP8 ≤ 0.87、÷split ≤ 0.997；≤2.67 TB/s |
 | 分派交界（权重 0）：混合末 M3/5/10、decode↔流式 M10/11、流式块与 TP4 末段、M98304 分块 | `ds_layer_tp4_m3` 等 22 例 | ÷FP8 0.54–0.85；≤2.31 TB/s |
-#### 其他覆盖测试（只测前两类覆盖不了的；`-m "not basic"`，306 例，4–12 分钟，视编译缓存）
+#### 其他覆盖测试（只测前两类覆盖不了的；`-m "not basic"`，321 例，4–12 分钟，视编译缓存）
 | 覆盖什么 | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | decode 2560 WG 两侧（TP2 M11/12、TP4 19/20、H512 319/320）、M4、topk、Down 不接 | 不在交界 | `test_decode_topk_variants` 等 4 个 | 通过 |
@@ -335,7 +335,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 混合↔折叠交界（4 形状、小形状 M10/11）、工作量上限、屏蔽（DS 拆分）、topk 1/15/16+1、MiMo 形 | 不查路径；无 M7 | `test_layer_mixed_decode_*` 等 4 个 | 通过 |
 | 折叠 9 档（含 M6、流式块 64 M1365、tile 小 M）：屏蔽、末列非 E、原地、graph、侧流按档 | 不屏蔽、末列恒 E、另给 out、不查流 | `test_layer_fold_tiers` ×9 | 通过 |
 | 折叠 GEMM：各 M 的 tile 不越 LDS stage；graph 重放 1000 次逐位同 eager | 竞争偶发，块错在容差内 | `test_layer_fold_gemm_race` | 通过 |
-| 自写 Down（含乒乓 K256–576）逐位同 GEMM；选瓦片两侧（80/304 CU）；mid 8/16 lane | 位错在容差内；不查瓦片 | `test_shared_down_bitexact` 等 23 例 | 通过 |
+| 自写 Down（含乒乓 K256–576）与 mid 8/16 lane 逐位；满轮点钉瓦片，7/8 两侧、M8192 只查合法与逐位 | 位错在容差内；不查瓦片 | `test_shared_down_*` 等 38 例 | 通过 |
 | 折叠：65536 行与 GU 字节分块、tile prefill M1024/1025、未对齐拷贝、变体缓存 | 不查分块与交界、out 对齐、单卡 | `test_layer_fold_max_m` 等 5 个 | 通过 |
 | 槽对 Down 用不了时回落流式折叠（I1088、w2 > 4 GiB、块 64）：另给、原地、未对齐 | 非目标形状 | `test_layer_fold_fallback` ×3 | 通过 |
 | 逐 kernel 登记（各档、shared 各跑法含分块与拷贝；条数、运算量、字节、graph）、bench 的事件对齐 | bench 只打印 | `test_launch_records` 等 24 例 | 通过 |
@@ -344,7 +344,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 TP8 补零经折叠只按容差判；bench 无 MTP TP4 M7、H5120 M9、串行档 <8192 行的 shared 10 对瓦片、回落流式折叠、未对齐输出与 tile 参数；指令次序、在途数、占用、v_pk 只影响时间（只计时）。
 ## 6. 风险与待定
 <!-- ≤5 条：风险 → 影响 → 打算。 -->
-差距已逐家族量化；shared Down K576 大 M 已到 450 TF 线；待用户定：流式 GU 块 64 乒乓、prefill GU 持久化乒乓、用例钉住的 K576 M8192 / 4 对瓦片、流式在途 ≤48。
+差距已逐家族量化；shared Down K576 大 M 到 450 TF 线；下一步：K576 M8192 改乒乓、M1088–3328 用瓦片；待用户定：流式 GU 块 64 乒乓、prefill GU 持久化乒乓、流式在途 ≤48。
 - 固定开销 / T0 地板：每 kernel T0 2.3–2.5 µs、每 WG 串行序言 1.5–2.7 µs → decode 差距的 42%、流式 prep / 行量化时长的 38% / 52%；只能少发 kernel 与 WG。
 - FP4 解码 VALU：每 16 值 14 条，已到 4 位存储 + v_perm 的下限（改排布 bench 至多 −0.4%）→ decode 差距的 35%、流式块 16 GU 的 60%；只能少解码（复用、分摊）。
 - compute bound：prefill GU / Down 仍 1.10–1.98×①（两 wave 争 MFMA、发射背压）；每 CU 1 个 8 wave CTA 时乒乓须持久化，否则序言 / 收尾露出 12–19%。
@@ -378,7 +378,11 @@ TP8 补零经折叠只按容差判；bench 无 MTP TP4 M7、H5120 M9、串行档
 - M20 ✅ 已推送 · 维护 · 按用户 compute bound 10 条做不改结构的改动：prefill … · 1.005× 对 M19（预期 1.012×） · [提交](https://github.com/luocheng25/aiter/commit/90caaf87919dfc6335bb519ae4e6b1a03151eca0)
 - M21 ✖ 放弃 · 维护 · prefill Gate/Up 8 wave 双组乒乓（用户 10 条第 1/… · 预期 1.01×
 - M22 ✅ 已推送 · 维护 · shared Down K576 M<8192 按整轮占满率在 W8 / 4 … · 1.000× 对 M20（预期 1.002×） · [提交](https://github.com/luocheng25/aiter/commit/c55d7f9359cbcd8e700cd649c523b114b2be9eaa)
-- M23 ✅ 本提交 · 维护 · 结构改写：shared Down 持久化 8 wave 双组乒乓（K576 M… · 1.002× 对 M22（预期 1.006×）
+- M23 ✅ 已推送 · 维护 · 结构改写：shared Down 持久化 8 wave 双组乒乓（K576 M… · 1.002× 对 M22（预期 1.006×） · [提交](https://github.com/luocheng25/aiter/commit/6a87a744149fe24cd75989098e2cac78422b108b)
+- M24 ✅ 本提交 · 维护 · 用例去耦（不带 lane）：为 M25 拿回被钉住的 shared Down … · 预期 1×
+- M26 · 暂定 · 维护 · prefill Gate/Up 与 Down 持久化 8 wave 乒乓 + … · 预期 1.01×
+- M27 · 暂定 · 维护 · 流式 Gate/Up 块 64 持久化 8 wave 乒乓 + 第 11 条（… · 预期 1.003×
+- M25 ⏳ 承诺 · 维护 · 拿回被钉住的 shared Down 瓦片：K576 M8192 走持久化乒乓… · 预期 1.002×
 
-下一步（本提交的承诺）：等你决定
+下一步（本提交的承诺）：M25 拿回被钉住的 shared Down 瓦片：K576 M8192 走持久化乒乓 (0, 2)；4 wave p4（不由 pairs 推导的 waves 参数）进入 K576 M<8192 的占满率比较；按实测盈亏点调占满率门槛（约 0.63）；之后：M26 prefill Gate/Up 与 Down 持久化 8 wave 乒乓 + 大 tile（用户 11 条第 1 / 11 条；M23 shared Down 持久化乒乓到 454 TF 的做法；原型快 ≥5% 才全量）（暂定）；M27 流式 Gate/Up 块 64 持久化 8 wave 乒乓 + 第 11 条（原型快 ≥5% 才全量）（暂定）
 <!-- /mf:roadmap -->

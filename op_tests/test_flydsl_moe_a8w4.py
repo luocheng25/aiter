@@ -7057,7 +7057,7 @@ def test_shared_mid_lanes_bitexact(inter):
 # builds it from K 448 on: its rows of a read from LDS at every 64-K block, their staging ending in a partial pass of
 # its 512 lanes where K % 128 != 0) at I 576 and I 64 (one 64-K block, half a pass) with M 40 (one block of 40 rows),
 # at I 320 (a partial last pass) and I 128 (whole passes) with M 1000; PAIRS 10 with the non-temporal stores, the
-# 4-wave tile that the I 576 dispatch also takes below 8192 rows (_SHARED_DOWN_W8_CONFIGS), at I 576 with M 1100 (17
+# 4-wave tile that the I 576 dispatch also takes below 8192 rows (_SHARED_DOWN_W8_TILES), at I 576 with M 1100 (17
 # blocks of 64 rows and one of 12, as the dispatch of 80 CUs there).
 _SHARED_DOWN_CASES = {
     "i320_below": (288, LAYER_HIDDEN, ("SHARED_DOWN_MIN_M_SHORT_K", -1), False, 0),
@@ -7158,71 +7158,199 @@ def test_shared_down_bitexact(monkeypatch, case):
         assert [args[3:5] for args in built] == configs, built
 
 
-# (CUs, M, N) -> _shared_down_config(M, N, 576). Below 8192 rows: of the 8-wave tile (4 pairs, N / 1024 workgroups per
-# 64 rows, built where N % 1024 == 0) and the 4-wave tile of 10 pairs (N / 1280 workgroups, N % 1280 == 0), the one
-# whose workgroups fill the larger share of whole rounds of the CUs, the 8-wave tile on a tie (M 4608), where that
-# share is at least 7/8 (both sides of it, M 1792 / 2240 exactly at it), both with the non-temporal stores, else the
-# preshuffle GEMM (None); a tile whose columns do not divide N stays out (N 4096 / 6144: the 8-wave tile alone, N 2560:
-# the 4-wave one, N 4608: neither). From 8192 rows on the 4-wave tiles (past 8192 rows or the persistent tile:
-# _SHARED_DOWN_PP_CONFIGS). Comments: 8-wave / 4-wave workgroups of the
-# slots of their whole rounds.
-_SHARED_DOWN_W8_CONFIGS = {
-    (80, 1024, LAYER_HIDDEN): (4, 2),  # 80 of 80 / 64 of 80
-    (80, 1088, LAYER_HIDDEN): None,  # 85 of 160 (53%) / 68 of 80 (85%)
-    (80, 1152, LAYER_HIDDEN): (10, 2),  # 90 of 160 (56%) / 72 of 80 (90%)
-    (80, 1536, LAYER_HIDDEN): None,  # 120 of 160 (75%) / 96 of 160 (60%)
-    (80, 1792, LAYER_HIDDEN): (4, 2),  # 140 of 160 (7/8) / 112 of 160 (70%)
-    (80, 2048, LAYER_HIDDEN): (4, 2),  # 160 of 160 / 128 of 160
-    (80, 2240, LAYER_HIDDEN): (10, 2),  # 175 of 240 (73%) / 140 of 160 (7/8)
-    (80, 2304, LAYER_HIDDEN): (10, 2),  # 180 of 240 (75%) / 144 of 160 (90%)
-    (80, 3328, LAYER_HIDDEN): None,  # 260 of 320 (81%) / 208 of 240 (86.7%)
-    (80, 4608, LAYER_HIDDEN): (4, 2),  # 360 of 400 (90%) / 288 of 320 (90%)
-    (80, 7680, LAYER_HIDDEN): (10, 2),  # 600 of 640 (94%) / 480 of 480
-    (80, 8191, LAYER_HIDDEN): (4, 2),  # 640 of 640 / 512 of 560 (91%)
-    (80, 8192, LAYER_HIDDEN): (10, 2),
-    (80, 1280, 4096): (4, 2),  # 80 of 80 / -
-    (80, 1152, 6144): None,  # 108 of 160 (68%) / -
-    (80, 2560, 2560): (10, 2),  # - / 80 of 80
-    (80, 1280, 4608): None,
+def _shared_down_tile_of(n_cus, args, kwargs):
+    """The tile that ``moe_a8w4._shared_down_kernel(*args, **kwargs)`` builds (``_cu_count`` patched to n_cus, the
+    compilation stubbed, its keywords read): ``(name, OUT_AUX)``, name "w8" (8 waves of 4 pairs, the rows of a in
+    LDS), "p4" / "p10" / "p20" (4 waves of that many pairs, the rows of a in VGPRs), "pp" (PAIRS 0: the persistent
+    ping-pong tile) or, for any other build, the repr of its keywords."""
+    builds = []
+    shared = moe_a8w4.shared_a8w4
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(moe_a8w4, "_cu_count", lambda device: n_cus)
+        patch.setattr(shared, "compile_shared_down", lambda **kw: builds.append(kw))
+        patch.setattr(
+            shared,
+            "compile_shared_down_pp",
+            lambda **kw: builds.append({**kw, "PAIRS": 0}),
+        )
+        moe_a8w4._shared_down_kernel.__wrapped__(*args, **kwargs)
+    (kw,) = builds
+    shape = (kw.get("WAVES", 4), kw["PAIRS"], kw.get("LDS_ACTS", False))
+    names = {
+        (8, 4, True): "w8",
+        (4, 4, False): "p4",
+        (4, 10, False): "p10",
+        (4, 20, False): "p20",
+    }
+    name = "pp" if kw["PAIRS"] == 0 else names.get(shape, repr(kw))
+    return name, kw.get("OUT_AUX", 0)
+
+
+def _shared_down_tile(n_cus, M, N, K):
+    """The tile ``moe_a8w4._shared_down`` takes for M rows (one chunk) of hidden N at padded shared I K with
+    ``_cu_count`` patched to n_cus, found on the host (the launch and the preshuffle GEMM stubbed, the operands left
+    uninitialized): None for the preshuffle GEMM, else ``_shared_down_tile_of`` its launcher's arguments, whatever
+    ``_shared_down_config`` returns and however the launcher takes it."""
+    kp = -(-K // 128) * 128
+    fp8, empty = torch.float8_e4m3fnuz, functools.partial(torch.empty, device="cuda")
+    launches, gemms = [], []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(moe_a8w4, "_cu_count", lambda device: n_cus)
+        patch.setattr(
+            moe_a8w4, "_shared_down_kernel", lambda *a, **kw: launches.append((a, kw))
+        )
+        patch.setattr(moe_a8w4, "_run_compiled", lambda *args: None)
+        patch.setattr(moe_a8w4, "_shared_gemm", lambda *args: gemms.append(M) or [M])
+        rows = moe_a8w4._shared_down(
+            empty((M, kp), dtype=fp8),
+            empty((N, kp), dtype=fp8),
+            empty((M, 1)),
+            empty((N, 1)),
+            empty((M, N), dtype=torch.bfloat16),
+            K,
+        )
+    assert rows == [M] and len(launches) + len(gemms) == 1, (rows, launches, gemms)
+    return _shared_down_tile_of(n_cus, *launches[0]) if launches else None
+
+
+# (CUs, M, N) -> the tile of _shared_down at padded I 576 below 8192 rows where its rule is pinned (_shared_down_tile:
+# None for the preshuffle GEMM, else (tile, OUT_AUX 2: the non-temporal stores)): of the 8-wave tile ("w8": 4 pairs,
+# N / 1024 workgroups per 64 rows, built where N % 1024 == 0) and the 4-wave tile of 10 pairs ("p10": N / 1280
+# workgroups, N % 1280 == 0), the one whose workgroups fill the larger share of whole rounds of the CUs, here 90% or
+# more, the 8-wave tile on a tie (M 4608); a tile whose columns do not divide N stays out (N 4096: the 8-wave tile
+# alone, N 2560: the 4-wave one); the preshuffle GEMM on a quarter of a round (304 CUs, M 1024). Where today's 7/8
+# threshold decides (N 6144 too), at 8192 rows and at N 4608, which no tile of today's rule divides:
+# _SHARED_DOWN_UNPINNED. Comments: 8-wave / 4-wave workgroups of the slots of their whole rounds.
+_SHARED_DOWN_W8_TILES = {
+    (80, 1024, LAYER_HIDDEN): ("w8", 2),  # 80 of 80 / 64 of 80
+    (80, 1152, LAYER_HIDDEN): ("p10", 2),  # 90 of 160 (56%) / 72 of 80 (90%)
+    (80, 2048, LAYER_HIDDEN): ("w8", 2),  # 160 of 160 / 128 of 160
+    (80, 2304, LAYER_HIDDEN): ("p10", 2),  # 180 of 240 (75%) / 144 of 160 (90%)
+    (80, 4608, LAYER_HIDDEN): ("w8", 2),  # 360 of 400 (90%) / 288 of 320 (90%)
+    (80, 7680, LAYER_HIDDEN): ("p10", 2),  # 600 of 640 (94%) / 480 of 480
+    (80, 8191, LAYER_HIDDEN): ("w8", 2),  # 640 of 640 / 512 of 560 (91%)
+    (80, 1280, 4096): ("w8", 2),  # 80 of 80 / -
+    (80, 2560, 2560): ("p10", 2),  # - / 80 of 80
     (304, 1024, LAYER_HIDDEN): None,  # 80 of 304 / 64 of 304
-    (304, 3392, LAYER_HIDDEN): None,  # 265 of 304 (87.2%) / 212 of 304
-    (304, 3456, LAYER_HIDDEN): (4, 2),  # 270 of 304 (88.8%) / 216 of 304
-    (304, 8191, LAYER_HIDDEN): None,  # 640 of 912 (70%) / 512 of 608 (84%)
 }
 
 
 def test_shared_down_w8_rule(monkeypatch):
-    """The shared Down's tile at padded I 576 (K > 384) below 8192 rows (``_shared_down_config``,
-    _SHARED_DOWN_W8_CONFIGS with ``_cu_count`` patched to 80 and 304): of the 8-wave tile of 4 pairs (N % 1024 == 0)
-    and the 4-wave tile of 10 pairs (N % 1280 == 0), the one whose workgroups fill the larger share of whole rounds of
-    the CUs (the 8-wave tile on a tie), where that share is at least 7/8, else the preshuffle GEMM; the 4-wave tiles
-    from 8192 rows on (past 8192 rows or the persistent tile: test_shared_down_pp_rule). ``_shared_down_kernel``
-    builds 8 waves with the rows of a in LDS only for K > 384, 4 pairs and
-    N % 1024 == 0 (its build arguments, the compilation stubbed).
+    """The shared Down's tile at padded I 576 (K > 384) below 8192 rows where its rule is pinned
+    (_SHARED_DOWN_W8_TILES with ``_cu_count`` patched to 80 and 304; the tile read off the build of
+    ``_shared_down``'s launcher, whatever ``_shared_down_config`` returns for it): of the 8-wave tile of 4 pairs
+    (N % 1024 == 0) and the 4-wave tile of 10 pairs (N % 1280 == 0), the one whose workgroups fill the larger share of
+    whole rounds of the CUs (the 8-wave tile on a tie), both with the non-temporal stores; the preshuffle GEMM on a
+    quarter of a round. Where today's 7/8 threshold decides, at 8192 rows and at N 4608, which no tile of today's rule
+    divides, the tile is left to the rule (test_shared_down_unpinned_tiles). ``_shared_down_kernel`` builds 4 waves
+    with the rows of a in VGPRs for N % 1024 != 0, K <= 384 and 10 pairs, and at K 576 with N % 1024 == 0 a tile of 4
+    pairs on 8 waves with the rows of a in LDS or on 4 waves (its build arguments, the compilation stubbed).
 
     The benchmark's I 576 layer cases on the 80 CUs it runs on take the 8-wave tile at whole rounds (M 1024 / 2048 /
-    4096), the 4-wave tile at M 1152 / 1280 and the preshuffle GEMM at M 1365 / 1536 (both tiles below 7/8): none at
-    7/8 or a tie, and neither it nor the basic tests assert the tile.
+    4096) and the 4-wave tile at M 1152 / 1280: none at a tie or on other CUs, and neither it nor the basic tests
+    assert the tile.
     """
-    cus = [80]
-    monkeypatch.setattr(moe_a8w4, "_cu_count", lambda device: cus[0])
-    for (n_cus, M, N), want in _SHARED_DOWN_W8_CONFIGS.items():
-        cus[0] = n_cus
-        assert moe_a8w4._shared_down_config(M, N, 576) == want, (n_cus, M, N)
+    for (n_cus, M, N), want in _SHARED_DOWN_W8_TILES.items():
+        assert _shared_down_tile(n_cus, M, N, 576) == want, (n_cus, M, N)
     built = []
     monkeypatch.setattr(
         moe_a8w4.shared_a8w4, "compile_shared_down", lambda **kw: built.append(kw)
     )
     build = moe_a8w4._shared_down_kernel.__wrapped__
     for n, k, kp, pairs in (
-        (LAYER_HIDDEN, 576, 640, 4),
         (4608, 576, 640, 4),
         (LAYER_HIDDEN, 320, 384, 4),
         (LAYER_HIDDEN, 576, 640, 10),
+        (LAYER_HIDDEN, 576, 640, 4),
     ):
         build(n, k, kp, pairs, 2, 0)
     got = [(kw.get("WAVES", 4), kw.get("LDS_ACTS", False), kw["PAIRS"]) for kw in built]
-    assert got == [(8, True, 4), (4, False, 4), (4, False, 4), (4, False, 10)], built
+    assert got[:3] == [(4, False, 4), (4, False, 4), (4, False, 10)], built
+    assert got[3] in ((8, True, 4), (4, False, 4)), built
+
+
+# (CUs, M, N) at padded I 576 where the shared Down's tile is left to its rule (test_shared_down_unpinned_tiles): the
+# M between the tiles' whole rounds where today both stay below 7/8 of them and the preshuffle GEMM runs, though one
+# of them alone takes less time (80 CUs: M 1088-1664, 3328); both sides of that 7/8 (M 1792 / 2240 exactly at it, on
+# 304 CUs M 3392 / 3456 just below / above it, M 8191 below it); 8192 rows (today the 4-wave tile of 10 pairs; the
+# persistent tile's 160 tiles would fill two whole rounds); N 6144 (the 8-wave tile alone, 68%) and N 4608 (no tile
+# of today's rule). Comments: today's tile; 8-wave / 4-wave workgroups of the slots of their whole rounds.
+_SHARED_DOWN_UNPINNED = [
+    (80, 1088, LAYER_HIDDEN),  # None: 85 of 160 (53%) / 68 of 80 (85%)
+    (80, 1365, LAYER_HIDDEN),  # None: 110 of 160 (69%) / 88 of 160 (55%)
+    (80, 1408, LAYER_HIDDEN),  # None: 110 of 160 (69%) / 88 of 160 (55%)
+    (80, 1536, LAYER_HIDDEN),  # None: 120 of 160 (75%) / 96 of 160 (60%)
+    (80, 1600, LAYER_HIDDEN),  # None: 125 of 160 (78%) / 100 of 160 (62.5%)
+    (80, 1664, LAYER_HIDDEN),  # None: 130 of 160 (81%) / 104 of 160 (65%)
+    (80, 1792, LAYER_HIDDEN),  # w8: 140 of 160 (7/8) / 112 of 160 (70%)
+    (80, 2240, LAYER_HIDDEN),  # p10: 175 of 240 (73%) / 140 of 160 (7/8)
+    (80, 3328, LAYER_HIDDEN),  # None: 260 of 320 (81%) / 208 of 240 (86.7%)
+    (80, 8192, LAYER_HIDDEN),  # p10; the persistent tile: 160 of 160
+    (304, 3392, LAYER_HIDDEN),  # None: 265 of 304 (87.2%) / 212 of 304
+    (304, 3456, LAYER_HIDDEN),  # w8: 270 of 304 (88.8%) / 216 of 304
+    (304, 8191, LAYER_HIDDEN),  # None: 640 of 912 (70%) / 512 of 608 (84%)
+    (80, 1152, 6144),  # None: 108 of 160 (68%) / -
+    (80, 1280, 4608),  # None: - / -
+]
+
+
+@pytest.mark.parametrize(
+    "point", _SHARED_DOWN_UNPINNED, ids=lambda p: f"cu{p[0]}_m{p[1]}_n{p[2]}"
+)
+def test_shared_down_unpinned_tiles(monkeypatch, point):
+    """Where the shared Down's tile is left to its rule (_SHARED_DOWN_UNPINNED: padded I 576, ``_cu_count`` patched),
+    the rule may take any tile that shared_a8w4 builds but no other: the preshuffle GEMM, the 8-wave tile of 4 pairs
+    with the rows of a in LDS, a 4-wave tile of 4, 10 or 20 pairs, or the persistent ping-pong tile (PAIRS 0, where
+    ``shared_down_pp_supported``), its columns dividing N, with plain or non-temporal stores (``_shared_down_tile``,
+    read off the launcher's build). Run there, ``_shared_down`` launches that tile once for the M rows (the
+    preshuffle GEMM no tile), writes the preshuffle GEMM's output bit for bit, never writes rows past M (64 NaN rows
+    after the output stay NaN) and gives +0 on rows of a dropped shared expert (q 0, scale 0).
+
+    The benchmark runs M 1365 / 1536 / 8192 on 80 CUs graded within the tolerance, without asserting the tile; the
+    other points nothing else runs, and test_shared_down_w8_rule pins the tile only where the rule is settled.
+    """
+    n_cus, M, N = point
+    K, kp = 576, 640
+    tile = _shared_down_tile(n_cus, M, N, K)
+    columns = {"w8": 1024, "p4": 512, "p10": 1280, "p20": 2560, "pp": 1024}
+    if tile is not None:
+        name, aux = tile
+        assert name in columns and aux in (0, 2), tile
+        assert N % columns[name] == 0, tile
+        pp = moe_a8w4.shared_a8w4.shared_down_pp_supported(N, K)
+        assert name != "pp" or pp, tile
+    gen = torch.Generator(device="cuda").manual_seed(1030 + M)
+    w = torch.randn((N, kp), generator=gen, device="cuda") * 60.0
+    w[:, K:] = 0.0
+    wq = w.clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz)
+    ws = torch.rand((N, 1), generator=gen, device="cuda") * 1e-3 + 1e-4
+    v = torch.randn((M, kp), generator=gen, device="cuda") * 60.0
+    v[:, K:] = 0.0
+    dropped = list(range(1, M, 97))
+    v[dropped] = 0.0
+    mq = v.clamp(-240.0, 240.0).to(torch.float8_e4m3fnuz)
+    ms = torch.rand((M, 1), generator=gen, device="cuda") * 1e-3 + 1e-4
+    ms[dropped] = 0.0
+    want = torch.empty((M, N), dtype=torch.bfloat16)
+    moe_a8w4._shared_gemm(mq, wq, ms, ws, want)
+    torch.cuda.synchronize()
+    assert _zero_rows(want, dropped)
+    launches = []
+    original = moe_a8w4._shared_down_kernel
+    buf = torch.full((M + 64, N), float("nan"), dtype=torch.bfloat16)
+    with monkeypatch.context() as patch:
+        patch.setattr(moe_a8w4, "_cu_count", lambda device: n_cus)
+        patch.setattr(
+            moe_a8w4,
+            "_shared_down_kernel",
+            lambda *a, **kw: launches.append((a, kw)) or original(*a, **kw),
+        )
+        assert moe_a8w4._shared_down(mq, wq, ms, ws, buf[:M], K) == [M]
+        torch.cuda.synchronize()
+    got = [_shared_down_tile_of(n_cus, *launch) for launch in launches]
+    assert got == ([] if tile is None else [tile]), (got, tile)
+    assert torch.equal(_bits(buf[:M]), _bits(want)), tile
+    assert bool(buf[M:].isnan().all()), tile
 
 
 # (CUs, M, N, K) -> _shared_down_config(M, N, K) around the persistent ping-pong tile (PAIRS 0; built where N % 1024 ==
@@ -7230,7 +7358,7 @@ def test_shared_down_w8_rule(monkeypatch):
 # K <= 384 where they are at least eight per CU, both where they fill at least 7/8 of the slots of their whole rounds
 # (workgroups: the CUs rounded down to a multiple of N / 1024; both sides of it, M 10497 exactly at it), else the
 # 4-wave tiles (PAIRS 10 up to 16384 rows, 20 above, 4 where N % (128 x PAIRS) != 0). Comments: tiles of the whole
-# rounds' slots. K 576 keeps the 4-wave tile of 10 pairs at 8192 rows (_SHARED_DOWN_W8_CONFIGS).
+# rounds' slots. K 576 at 8192 rows (today the 4-wave tile of 10 pairs): _SHARED_DOWN_UNPINNED.
 _SHARED_DOWN_PP_CONFIGS = {
     (80, 8193, LAYER_HIDDEN, 576): (10, 2),  # 165 of 240 (69%)
     (80, 10496, LAYER_HIDDEN, 576): (10, 2),  # 205 of 240 (85%)
