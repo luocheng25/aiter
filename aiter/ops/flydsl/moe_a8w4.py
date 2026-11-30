@@ -245,6 +245,15 @@ GATEUP_FEW_WAVES = 3
 GATEUP_FEW_WAVES_XCD_CHUNK = 2
 GATEUP_FEW_WAVES_MIN_E = 256
 GATEUP_FEW_WAVES_MIN_ROUTES = 98304
+# The prefill Gate/Up runs persistent (gemm1_a8w4 PERSIST: one workgroup per CU whose two 4-wave groups ping-pong
+# memory and MFMA stages over (sorted block, N tile) items; the same bits) with the tile (64, 128, 128) below hidden
+# 4096 from GATEUP_PERSIST_MIN_ROUTES routes on and wherever it would keep GATEUP_FEW_WAVES workgroups per CU.
+# Measured in one process against the 4-wave kernel (Gate/Up time): TP2 / TP4 M8192 0.95x / 0.97x, M16384 0.91x /
+# 0.92x, M32768 0.91x / 0.92x (M4096 1.06x / 1.07x: each expert's partial block costs a whole 64-row tile); DeepSeek
+# TP4 M16384 / 32768 0.94x / 0.94x, the main TP8 layer's routed experts 0.95x / 0.94x (M8192 1.02x / 1.01x). Not
+# taken: MiMo H4096 M8192 / 16384 / 32768 1.02x / 1.00x / 0.98x, the MTP layer (E128) M16384 / 32768 1.01-1.02x /
+# 0.99-1.00x.
+GATEUP_PERSIST_MIN_ROUTES = 65536
 # The prefill Down stages a large activation tile in two passes (gemm2_a8w4 TWO_PASS) only for grids of more
 # workgroups (estimated blocks times the split) than one per CU.
 DOWN_TWO_PASS_MIN_WGS = 80
@@ -963,9 +972,12 @@ def _gateup_kernel(
     constants,
     *,
     wgs_per_cu=0,
+    persist=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
-    (``_trace_constants()``) only key the cache; ``wgs_per_cu``: gemm1_a8w4's WGS_PER_CU (``_gateup_grid``)."""
+    (``_trace_constants()``) only key the cache; ``wgs_per_cu``: gemm1_a8w4's WGS_PER_CU (``_gateup_grid``);
+    ``persist``: its PERSIST (``GATEUP_PERSIST_MIN_ROUTES``), which takes neither XCD_CHUNK nor
+    WGS_PER_CU."""
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -977,6 +989,7 @@ def _gateup_kernel(
         SWIGLU_LIMIT=limit,
         XCD_CHUNK=xcd_chunk,
         WGS_PER_CU=wgs_per_cu,
+        PERSIST=int(persist),
     )
 
 
@@ -2741,7 +2754,17 @@ def _moe_routed(
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
     mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
-    xcd_chunk, wgs_per_cu = _gateup_grid(H, E, M * topk, (block_m, block_n, tile_k))
+    tile = (block_m, block_n, tile_k)
+    xcd_chunk, wgs_per_cu = _gateup_grid(H, E, M * topk, tile)
+    persist = (
+        tile == (64, 128, 128)
+        and H % 512 == 0
+        and (
+            wgs_per_cu == GATEUP_FEW_WAVES
+            or 2560 <= H < 4096
+            and M * topk >= GATEUP_PERSIST_MIN_ROUTES
+        )
+    )
     gateup = _gateup_kernel(
         2 * I,
         H,
@@ -2755,6 +2778,7 @@ def _moe_routed(
         device.index,
         _trace_constants(),
         **({"wgs_per_cu": wgs_per_cu} if wgs_per_cu else {}),
+        **({"persist": True} if persist else {}),
     )
     _launch(
         f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}",
