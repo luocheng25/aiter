@@ -46,9 +46,9 @@ M_r tokens (the same M_r on every rank) and gets their output. ``forward`` gathe
 of the layer on all M = world_size * M_r rows with the same op and sends each rank the sum of the partials of its
 rows (reduce-scatter). Where the op takes rows its caller quantized (``moe_a8w4._prequant_ok``: a shared expert
 folded into the routed experts, as in DeepSeek-V4.1's layer, or the shared expert's mixed decode) and the workspace
-has them (``_Workspace.add_entry``, by the layers with a shared expert), the all-gather and the op's input
-quantization are one kernel, ``quant_ag_tp`` (``a8w4_quant_ag_tp``): every rank quantizes only its own rows (the
-op's FP8 rows and scales, bitwise) and stores them with the routing into every rank's buffers; the op then runs
+has them (``layer_workspace.Workspace.add_entry``, by the layers with a shared expert), the all-gather and the op's
+input quantization are one kernel, ``quant_ag_tp`` (``a8w4_quant_ag_tp``): every rank quantizes only its own rows
+(the op's FP8 rows and scales, bitwise) and stores them with the routing into every rank's buffers; the op then runs
 without quantizing x.
 Otherwise the all-gather is one ``custom_all_gatherv`` of x and the routing below ``AG_RCCL_MIN_BYTES[world_size]``
 bytes of x where it takes them, else RCCL for x (``all_gather_into_tensor``) and the custom gather (RCCL where it
@@ -67,7 +67,7 @@ declines) for the routing. At every M_r the home rank of a token sums the ranks'
   partials (it sums in that order), else an RCCL all-to-all of the ranks' rows (``all_to_all_single``) and the sum
   on this rank (not RCCL's ``reduce_scatter_tensor``: its ring adds in BF16 hop by hop).
 
-The buffers of the fused sums (``_Workspace``) are allocated once per (communicator, ``model_dim``,
+The buffers of the fused sums (``layer_workspace.Workspace``) are allocated once per (communicator, ``model_dim``,
 ``max_local_tokens``) and shared by those instances; the SDMA queue of the token chunks once per device (and engine,
 ``sdma.push_engine``), on the first batch in token chunks (outside a CUDA graph capture: a batch captured before then
 takes the path without chunks; without a queue on every rank, with a warning, every batch does). Both modes are
@@ -131,7 +131,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-import warnings
 
 import torch
 import torch.distributed as dist
@@ -143,6 +142,7 @@ from . import moe_a8w4
 from .kernels.mega_moe_tp_gfx942 import (
     decode_tp,
     down_tp,
+    layer_workspace,
     quant_ag_tp,
     sum_tp,
     tp_reduce,
@@ -358,7 +358,7 @@ def _release_comm(key):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# fused cross-rank sum: symmetric buffers shared by the instances of one communicator, hidden size and batch bound
+# fused cross-rank sum (its symmetric buffers: layer_workspace, one per communicator, hidden size and batch bound)
 # ---------------------------------------------------------------------------------------------------------------
 # TP sizes whose batches of at least FUSED_MIN_M rows and FUSED_MIN_BYTES[world] bytes of BF16 output fuse the
 # cross-rank sum into the last kernel (tp_reduce). Smaller outputs keep the all-reduce: the reduce-scatter and the
@@ -385,7 +385,7 @@ DECODE_TP_DEFER_MIN_M = 2
 # The batches between (more than DECODE_TP_MAX_M rows, or past the op's decode path, BF16 output below
 # FUSED_MIN_BYTES) of TP4 layers sum across the ranks in the op's route sum (sum_tp: the route sum, then the
 # custom all-reduce's two-shot protocol, one launch for both; MI308X, bench protocol, ds_layer_tp4 16 / 32 / 48 / 64
-# rows 0.969 / 0.981 / 0.985 / 0.979x the time with the all-reduce; ``_Workspace.mid_m``). TP2 layers and the batches
+# rows 0.969 / 0.981 / 0.985 / 0.979x the time with the all-reduce; ``_mid_rows``). TP2 layers and the batches
 # after the atomic streaming Down (no route sum) keep the custom all-reduce: tp2 / tp4 48-256 rows took 0.5-1 %
 # longer with the sum alone in sum_tp's protocol (TP2 measured with a one-shot variant of it, since dropped), and so
 # did the non-atomic Down with sum_tp at TP4 (``_mid_reducer``).
@@ -443,7 +443,7 @@ STREAM_ROUTES_MIN_I = 512
 # The tuning of the layers by shape: TUNE[(world size, hidden size)], one LayerTune each (``_tune_of``: a shape
 # without an entry takes LayerTune(), none of it). The comments above and below say what each field does, with its
 # measurements, by field name. Every use reads TUNE anew (``_tune_of``): replacing the table takes effect at the next
-# call (the workspace reads ar.mid_max_m once, when it is created).
+# call (a workspace takes ar.mid_max_m once, when it is created: ``_mid_rows``).
 @dataclasses.dataclass(frozen=True)
 class DownSpec:
     """A streamed Down_tp (``down_tp.DownTP``, ``_down_tp``): column blocks, reduce workgroups, owner workgroups per
@@ -723,16 +723,6 @@ FIRST_WAIT_S = 300.0
 _TIMER_HZ = 100e6
 
 
-def _tile_tokens(m, H):
-    """Tokens per tile of tp_reduce for an m-row batch of hidden size H: one below 1024 rows, else about 10 KB
-    of BF16 per tile (one tile per workgroup: larger tiles hold more VGPRs, fewer workgroups in flight; paired
-    timing on MI308X at 4096-32768 rows, against 4-token tiles: TP4 1.1-1.9 %, DeepSeek-V4.1 TP4 1.5-1.9 % faster,
-    TP2 within 0.3 %)."""
-    if m < 1024:
-        return 1
-    return 4 if H <= 1280 else 2 if H <= 2560 else 1
-
-
 def _chunk_starts(M, unit, fracs):
     """First tokens of the token chunks of an M-row batch (``ar.chunks``): 0, then each split point rounded to
     a multiple of ``unit`` (empty chunks dropped)."""
@@ -749,260 +739,21 @@ def _wait_limit(seconds):
     return max(1, math.ceil(seconds * _TIMER_HZ / tp_reduce.LIMIT_TICKS))
 
 
-class _Workspace:
-    """Buffers of the fused sums (their module docstrings) of one communicator, hidden size and batch bound
-    ``m_max``. tp_reduce: symmetric ``landing`` / ``inbox`` / ``flags`` (hipIpc, uncached, zeroed), their address
-    table ``tab`` and this rank's ``epoch``; down_tp: ``landing`` / ``inbox`` and its own symmetric ``flags2``, their
-    table ``tab2``, this rank's ``epoch2`` and block counters ``ctr`` (room for the token chunks in ``flags2`` and
-    ``ctr``); decode_tp: the symmetric ``dinbox`` (uncached, 0xFF), its address table ``dtab`` and this rank's
-    ``parity``; sum_tp (batches of at most ``mid_m`` rows): the symmetric ``minbox`` / ``mland`` (uncached, 0xFF) of
-    ``munits`` units, their address table ``mtab`` and this rank's ``mparity``; quant_ag_tp (``add_entry``, ag_rs
-    instances with a shared expert): the symmetric ``qinbox`` / ``qflags`` (uncached, zeroed) of their own heap
-    ``qheap``, their address table ``qtab`` and this rank's ``qepoch``. ``sdma_table`` (the token chunks' SDMA
-    pushes, down_tp rule 12) acquires this device's SDMA queue on first use. Creation, ``add_entry``, ``close`` and the
-    first ``sdma_table`` are collective over the communicator's gloo group.
-    """
-
-    def __init__(self, comm, rank, world, H, m_max):
-        from .communication_ops_host_utils import IpcSymmetricHeap
-
-        self.H, self.m_max = H, m_max
-        self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
-
-        # The largest batch of each tile size bounds the tiles and the inbox rows of that size, with the home-rank
-        # owner map too (ag_rs, tp_reduce.OWN_HOME: tiles of each rank's ceil(m / world) tokens).
-        tiers = [(m, _tile_tokens(m, H)) for m in {min(m_max, 1023), m_max}]
-        self.slots = max(world * -(-m // (world * tt)) for m, tt in tiers)
-        # Rows per owner rank: an owner's share of the tiles (tile i -> rank i % world), in tokens; the same bound
-        # for OWN_HOME (ceil(ceil(m / tt) / world) == ceil(ceil(m / world) / tt)).
-        rps = max((-(-m // tt) + world - 1) // world * tt for m, tt in tiers)
-        # down_tp: tiles of its smallest tile size bound the slots, with the home-rank owner map too (ag_rs,
-        # down_tp.OWN_HOME: tiles of each rank's ceil(m_max / world) tokens); an owner keeps its own partials in its
-        # inbox.
-        local = -(-m_max // world)
-        self.tpq = world * -(-local // min(down_tp.TILE_TOKENS))
-        self.slots2 = down_tp.NSPLIT_MAX * self.tpq
-        rps2 = max(
-            (-(-m_max // tt) + world - 1) // world * tt for tt in down_tp.TILE_TOKENS
+def _mid_rows(world, H, m_max):
+    """``mid_m`` of ``layer_workspace.Workspace``, sum_tp's rows (TP4 only, the comment on TUNE's ar.mid_max_m):
+    every batch below FUSED_MIN_BYTES of BF16 output, and up to ar.mid_max_m rows. A workspace takes it once, when
+    it is created (``layer_workspace.acquire``)."""
+    return (
+        min(
+            m_max,
+            max(
+                -(-FUSED_MIN_BYTES[world] // (2 * H)) - 1,
+                _tune_of(world, H).ar.mid_max_m,
+            ),
         )
-        # sum_tp (TP4 only, the comment on TUNE's ar.mid_max_m): every batch below FUSED_MIN_BYTES of BF16 output, and
-        # up to ar.mid_max_m rows (read here, once).
-        self.mid_m = (
-            min(
-                m_max,
-                max(
-                    -(-FUSED_MIN_BYTES[world] // (2 * H)) - 1,
-                    _tune_of(world, H).ar.mid_max_m,
-                ),
-            )
-            if H % 512 == 0 and world == 4
-            else 0
-        )
-        self.munits = max(1, self.mid_m * (H // 512))
-        self.comm, self.refs = comm, 0
-        self.heap = IpcSymmetricHeap(
-            rank=rank,
-            world_size=world,
-            device=comm.device,
-            group=comm.cpu_group,
-            memory="uncached",
-        )
-        error = None
-        try:
-            self.landing = self.heap.create_tensor((m_max, H), torch.bfloat16)
-            self.inbox = self.heap.create_tensor(
-                (max((world - 1) * rps, world * rps2), H), torch.bfloat16
-            )
-            self.flags = self.heap.create_tensor(
-                (self.slots * (world + 1),), torch.int32
-            )
-            self.flags2 = self.heap.create_tensor(
-                (down_tp.flag_words(self.slots2, world, True),), torch.int32
-            )
-            self.dinbox = self.heap.create_tensor(
-                (decode_tp.inbox_words(H, world, DECODE_TP_MAX_M),), torch.int32
-            )
-            self.minbox = self.heap.create_tensor(
-                (sum_tp.inbox_words(self.munits, world),), torch.int32
-            )
-            self.mland = self.heap.create_tensor(
-                (sum_tp.landing_words(self.munits),), torch.int32
-            )
-            # Filled before the handles are published: from then on a peer may write into them.
-            self.dinbox.fill_(decode_tp.SENTINEL)
-            self.minbox.fill_(sum_tp.SENTINEL)
-            self.mland.fill_(sum_tp.SENTINEL)
-            torch.cuda.synchronize(comm.device)
-        except Exception as exc:  # noqa: BLE001
-            error = exc
-        # Raises on every rank if one failed (and closes the heap collectively).
-        self.heap.publish(error)
-        self.tab = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags)]
-        ).view(torch.int32)
-        self.epoch = torch.zeros(self.slots, dtype=torch.int32, device=comm.device)
-        self._tab2 = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags2)]
-        )
-        self.tab2 = self._tab2.view(torch.int32)
-        self.epoch2 = torch.zeros(self.slots2, dtype=torch.int32, device=comm.device)
-        self.ctr = torch.zeros(
-            down_tp.ctr_words(True) + 4 * TRACE_WGS,
-            dtype=torch.int32,
-            device=comm.device,
-        )
-        self.rank, self.world = rank, world
-        self.sdma, self.tab3, self._sdma_tried = None, None, False
-        self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
-        self.parity = torch.zeros(
-            DECODE_TP_MAX_M * (H // 16), dtype=torch.int32, device=comm.device
-        )
-        self.mtab = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.minbox, self.mland)]
-        ).view(torch.int32)
-        self.mparity = torch.zeros(self.munits, dtype=torch.int32, device=comm.device)
-
-    def add_entry(self):
-        """Collective: quant_ag_tp's buffers for batches of up to ``m_max`` rows, once (no-op when they exist or the
-        inbox would pass 32-bit offsets). A heap of their own: a failure (raised on every rank) closes only it.
-        """
-        from .communication_ops_host_utils import IpcSymmetricHeap
-
-        nbytes = quant_ag_tp.inbox_bytes(self.H, self.m_max)
-        if self.qinbox is not None or nbytes >= 2**31:
-            return
-        heap = IpcSymmetricHeap(
-            rank=self.rank,
-            world_size=self.world,
-            device=self.comm.device,
-            group=self.comm.cpu_group,
-            memory="uncached",
-        )
-        error = inbox = flags = None
-        try:
-            inbox = heap.create_tensor((nbytes,), torch.uint8)
-            flags = heap.create_tensor(
-                (quant_ag_tp.flag_words(self.world),), torch.int32
-            )
-        except Exception as exc:  # noqa: BLE001
-            error = exc
-        heap.publish(error)
-        self.qtab = torch.stack([heap.p2p_table(t) for t in (inbox, flags)]).view(
-            torch.int32
-        )
-        self.qepoch = torch.zeros(
-            quant_ag_tp.NWG_MAX, dtype=torch.int32, device=self.comm.device
-        )
-        self.qheap, self.qinbox, self.qflags = heap, inbox, flags
-
-    def sdma_table(self):
-        """``tab2`` with a fourth row (``down_tp`` rule 12: the address of ``sdma.SdmaQueues.desc`` of this device's
-        SDMA queue of the pushes to peer ``(rank + 1) % world``, ``_acquire_sdma``) if every rank has its queue, else
-        None (with a warning). The first call acquires them (collective, not while capturing a CUDA graph: None
-        then)."""
-        if not self._sdma_tried and not torch.cuda.is_current_stream_capturing():
-            self._sdma_tried = True
-            self.sdma = _acquire_sdma(self.comm, self.rank, self.world)
-            if self.sdma is not None:
-                row = torch.zeros(
-                    self.world, dtype=torch.int64, device=self.comm.device
-                )
-                row[0] = self.sdma.desc.data_ptr()
-                self.tab3 = torch.cat([self._tab2, row[None]]).view(torch.int32)
-        return self.tab3
-
-    def reset(self):
-        """Collective: zero the flags, epochs, counters and parities, refill the decode and sum_tp inboxes and
-        recreate the SDMA queue once no kernel of any rank runs, before any rank launches again.
-        """
-        torch.cuda.synchronize(self.comm.device)
-        dist.barrier(group=self.comm.cpu_group)
-        if self.sdma is not None:
-            self.sdma.recreate()
-        self.flags.zero_()
-        self.epoch.zero_()
-        self.flags2.zero_()
-        self.epoch2.zero_()
-        self.ctr.zero_()
-        self.dinbox.fill_(decode_tp.SENTINEL)
-        self.parity.zero_()
-        self.minbox.fill_(sum_tp.SENTINEL)
-        self.mland.fill_(sum_tp.SENTINEL)
-        self.mparity.zero_()
-        if self.qinbox is not None:
-            self.qflags.zero_()
-            self.qepoch.zero_()
-        torch.cuda.synchronize(self.comm.device)
-        dist.barrier(group=self.comm.cpu_group)
-
-    def close(self):
-        """Collective (``IpcSymmetricHeap.close``)."""
-        if self.sdma is not None:
-            from .kernels.mega_moe_tp_gfx942 import sdma
-
-            torch.cuda.synchronize(self.comm.device)
-            sdma.release(self.sdma)
-            self.sdma = None
-        self.heap.close()
-        if self.qheap is not None:
-            self.qheap.close()
-        self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
-        self.landing = self.inbox = self.flags = self.tab = self.epoch = None
-        self.flags2 = self._tab2 = self.tab2 = self.tab3 = self.epoch2 = self.ctr = None
-        self.dinbox = self.dtab = self.parity = None
-        self.minbox = self.mland = self.mtab = self.mparity = None
-
-
-def _acquire_sdma(comm, rank, world):
-    """Collective: this device's SDMA queue of the pushes to peer ``(rank + 1) % world`` (``sdma.acquire``, on
-    ``sdma.push_engine``) if every rank got its own, else None (with a warning)."""
-    from .kernels.mega_moe_tp_gfx942 import sdma
-
-    try:
-        gpu_id = sdma.kfd_gpu_id(comm.device)
-    except Exception:  # noqa: BLE001
-        gpu_id = 0  # sdma.acquire below fails the same way and reports it
-    ids = [None] * world
-    dist.all_gather_object(ids, gpu_id, group=comm.cpu_group)
-    queues, error = None, None
-    try:
-        engine = sdma.push_engine(gpu_id, ids[(rank + 1) % world])
-        queues = sdma.acquire(comm.device, engine)
-    except Exception as exc:  # noqa: BLE001
-        error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * world
-    dist.all_gather_object(errors, error, group=comm.cpu_group)
-    failed = [e for e in errors if e is not None]
-    if not failed:
-        return queues
-    if queues is not None:
-        sdma.release(queues)
-    warnings.warn(
-        f"MegaMoeTPGfx942: no SDMA queues ({failed[0]}): the batches take the path without token chunks"
+        if H % 512 == 0 and world == 4
+        else 0
     )
-    return None
-
-
-_WORKSPACES: dict = {}
-
-
-def _acquire_workspace(comm_key, comm, rank, world, H, m_max):
-    key = (comm_key, H, m_max)
-    ws = _WORKSPACES.get(key)
-    if ws is None:
-        ws = _WORKSPACES[key] = _Workspace(comm, rank, world, H, m_max)
-    ws.refs += 1
-    return key, ws
-
-
-def _release_workspace(key):
-    ws = _WORKSPACES.get(key)
-    if ws is None:
-        return
-    ws.refs -= 1
-    if ws.refs <= 0:
-        del _WORKSPACES[key]
-        ws.close()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1137,13 +888,17 @@ class MegaMoeTPGfx942:
         self._ws_key, self._ws = None, None
         if world in FUSED_WORLDS:
             try:
-                self._ws_key, self._ws = _acquire_workspace(
+                m_max = cfg.max_local_tokens * world
+                self._ws_key, self._ws = layer_workspace.acquire(
                     self._comm_key,
                     self._comm,
                     rank,
                     world,
                     cfg.model_dim,
-                    cfg.max_local_tokens * world,
+                    m_max,
+                    mid_m=_mid_rows(world, cfg.model_dim, m_max),
+                    decode_rows=DECODE_TP_MAX_M,
+                    trace_wgs=TRACE_WGS,
                 )
                 # quant_ag_tp's buffers: only a layer with a shared expert gathers its rows quantized
                 # (moe_a8w4._prequant_ok, _entry_fuses).
@@ -1151,7 +906,7 @@ class MegaMoeTPGfx942:
                     self._ws.add_entry()
             except Exception:
                 if self._ws_key is not None:
-                    _release_workspace(self._ws_key)
+                    layer_workspace.release(self._ws_key)
                     self._ws_key, self._ws = None, None
                 _release_comm(self._comm_key)
                 self._comm = None
@@ -1430,7 +1185,7 @@ class MegaMoeTPGfx942:
 
     def _entry_fuses(self, M, width, output):
         """Whether an M-row ag_rs batch gathers its rows quantized (``_quant_gather``) in place of the all-gather and
-        the op's input quantization: the workspace has quant_ag_tp's buffers (``_Workspace.add_entry``) and the op
+        the op's input quantization: the workspace has quant_ag_tp's buffers (``Workspace.add_entry``) and the op
         takes pre-quantized rows on this batch's path (``moe_a8w4._prequant_ok``, ``output`` the op's).
         """
         ws = self._ws
@@ -1778,7 +1533,7 @@ class MegaMoeTPGfx942:
     def _chunks(self, M, spec=None):
         """The token chunks of an ar batch (``ar.chunks``: TP2 shapes): (first token of every chunk, the one-shot
         ``spec``), or ((), ``spec``) if the batch takes the path without chunks (or not every rank has its SDMA queue,
-        ``_Workspace.sdma_table``). ``spec``: the batch's prefill Down_tp, by default ``_prefill_spec(M)``, the one
+        ``Workspace.sdma_table``). ``spec``: the batch's prefill Down_tp, by default ``_prefill_spec(M)``, the one
         ``_prefill`` passes."""
         cfg, ws = self.cfg, self._ws
         if spec is None:
@@ -2020,7 +1775,7 @@ class MegaMoeTPGfx942:
         """
         cfg, ws = self.cfg, self._ws
         world = cfg.world_size
-        tt = _tile_tokens(M, cfg.model_dim)
+        tt = layer_workspace.tile_tokens(M, cfg.model_dim)
         limit = self._limit_of(M)
         dest, over, target = _dest(home_out)
         tiles = -(-M // tt) if dest == "ar" else world * -(-(M // world) // tt)
@@ -2142,7 +1897,7 @@ class MegaMoeTPGfx942:
         communicator (unusable afterwards)."""
         self._weights = None
         if self._ws is not None:
-            _release_workspace(self._ws_key)
+            layer_workspace.release(self._ws_key)
             self._ws = None
         if self._comm is not None:
             _release_comm(self._comm_key)
