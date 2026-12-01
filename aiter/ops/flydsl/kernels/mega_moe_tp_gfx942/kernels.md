@@ -24,7 +24,7 @@ DP 版加 `_rs`）。
 计算部分就是 gfx9_fp8 的 kernel 主体（decode_tp 直接调用其 partials 函数；down_tp 的流式档 / prefill 档用其带编译期 TP 钩子的
 流式 Down / prefill Down，钩子关闭时单卡 kernel 不变），任务划分与流水线见其
 [kernels.md](../moe_gemm_2stage/gfx9_fp8/kernels.md)；host 分派见 [mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py) 与
-[moe_a8w4.py](../../moe_a8w4.py) 的 `_TPHooks`。
+[moe_a8w4.py](../../moe_a8w4.py) 的 TP 块（`_TPHooks`、TP 入口与 TP 专用规则，块首列出共用函数里的挂载点）。
 
 ## 先读：Gluon 风格的分阶段写法
 每个 kernel 一节，先给一段 Gluon 风格的函数，一个 program = 一个 CTA。写法与计算部分的记号（M、H、TOPK、route、loc_ids、
