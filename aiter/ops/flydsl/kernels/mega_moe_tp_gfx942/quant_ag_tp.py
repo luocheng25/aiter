@@ -27,7 +27,7 @@ int32 [m, WIDTH], tw f32 [m, WIDTH] (contiguous); outputs (plain device memory) 
 [M, WIDTH], two f32 [M, WIDTH]. ``tab`` int64 [2, WORLD] (as int32): per rank the address of its ``inbox`` (row g at
 ``g * REC``, ``REC = H + META`` bytes: the FP8 row, then the scale, the WIDTH ids and the WIDTH weights, a word each)
 and its ``flags`` (int32 ``[NWG_MAX * WORLD]``: ``F[w][s]`` at ``w * WORLD + s``); ``epoch`` int32 [NWG_MAX] (this
-rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``tp_reduce.LIMIT_TICKS`` timer ticks.
+rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``common_tp.LIMIT_TICKS`` timer ticks.
 
 Rules (``tp_reduce``'s protocol):
 
@@ -56,37 +56,34 @@ from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import T
 
-from ..communication_ops_utils import atomic_or_global_at
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
+from .common_tp import (
     _DROP,
+    _EPOCH_BITS,
+    ERR_ENTRY,
+    SYS,
     _abs_bits_max,
     _address,
+    _ballot_any,
     _clamp240,
+    _entry,
+    _flag_peers,
     _fp8_byte,
     _lanes_max,
     _load,
-    _pack64,
+    _loop,
     _pack_bytes,
     _row_scale,
     _rsrc,
+    _store,
     _uniform,
     _uniform_if,
-)
-from .tp_reduce import (
-    _EPOCH_BITS,
-    SYS,
-    _ballot_any,
-    _loop,
-    _spin,
-    _store,
-    _when,
-    _when_int,
+    _wave0_wait,
     tp_name,
 )
 
-# Bit of ``err`` set by a wait of this kernel that gave up (tp_reduce: 1, decode_tp: 2, sum_tp: 4).
-ERR_TIMEOUT = 8
-# The kernel's symbol and label (``tp_reduce.tp_name``; every rank gets the gathered rows).
+# Bit of ``err`` set by a wait of this kernel that gave up (common_tp's ERR_* bits).
+ERR_TIMEOUT = ERR_ENTRY
+# The kernel's symbol and label (``common_tp.tp_name``; every rank gets the gathered rows).
 NAME = tp_name("a8w4_quant_ag_tp", "ar")
 # Most workgroups of a launch (flags and epochs per rank).
 NWG_MAX = 256
@@ -197,19 +194,14 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         M = m * WORLD
         quads = (m + 3) // 4
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
-
-        def entry(row, p):
-            words = _load(tab, (row * WORLD + p) * 8, 0, 2)
-            return _pack64(fx.Uint32(_uniform(words[0])), fx.Uint32(_uniform(words[1])))
-
         rec_bytes = M * REC
         flag_bytes = flag_words(WORLD) * 4
         # Peers in the order rank + 1, rank + 2, ..: every rank starts on another link.
         peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
-        peer_inbox = [_rsrc(entry(0, p), rec_bytes) for p in peers]
-        peer_flags = [_rsrc(entry(1, p), flag_bytes) for p in peers]
-        own_inbox = _rsrc(entry(0, rank), rec_bytes)
-        own_flags = _rsrc(entry(1, rank), flag_bytes)
+        peer_inbox = [_rsrc(_entry(tab, WORLD, 0, p), rec_bytes) for p in peers]
+        peer_flags = [_rsrc(_entry(tab, WORLD, 1, p), flag_bytes) for p in peers]
+        own_inbox = _rsrc(_entry(tab, WORLD, 0, rank), rec_bytes)
+        own_flags = _rsrc(_entry(tab, WORLD, 1, rank), flag_bytes)
         x_rsrc = _rsrc(_address(p_x), m * (2 * H))
         ids_rsrc = _rsrc(_address(p_ids), m * (WIDTH * 4))
         tw_rsrc = _rsrc(_address(p_tw), m * (WIDTH * 4))
@@ -325,17 +317,10 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
                 )
                 return _ballot_any(peer & (seen != want))
 
-            def wave0():
-                failed = fx.Int32(_load(err_rsrc, 0, 0, 1, aux=SYS)[0]) != 0
-                late = _spin(pending, failed.select(fx.Int32(0), limit))
-                _when(
-                    late & (lane == 0),
-                    lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-                )
-                return fx.Int32(0)
-
-            _when_int(wave == 0, wave0)
-            gpu.barrier()
+            # gave_up=False: wave 0's scf.if yields a constant 0 (the result is unused).
+            _wave0_wait(
+                pending, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT, gave_up=False
+            )
 
         def copy(q):
             r = q * 4 + wave
@@ -373,13 +358,11 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         _loop(w, quads, nwg, push)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
-        for flags in peer_flags:
-            _store(
-                flags,
-                [want],
-                (tid == 0).select((w * WORLD + rank) * 4, fx.Int32(_DROP)),
-                SYS,
-            )
+        _flag_peers(
+            peer_flags,
+            [want],
+            lambda p: (tid == 0).select((w * WORLD + rank) * 4, fx.Int32(_DROP)),
+        )
         wait()
         _loop(w, quads, nwg, copy)
         _store(ep_rsrc, [epoch], (tid == 0).select(w * 4, fx.Int32(_DROP)))

@@ -24,7 +24,7 @@ Destinations (``DEST``, compile time):
   its landing and copies it into its ``out``.
 * "dp" (reduce-scatter, for a data-parallel caller whose rank r holds the tokens ``[r * M_r, (r + 1) * M_r)``,
   ``M = WORLD * M_r``): the owner is the token's home rank ``t // M_r``, which stores the sum into row ``t - r * M_r``
-  of its ``out`` [M_r, H]; the other ranks only send. The kernel (``route_sum_name``, ``tp_reduce.tp_name``):
+  of its ``out`` [M_r, H]; the other ranks only send. The kernel (``route_sum_name``, ``common_tp.tp_name``):
   ``a8w4_route_sum_tp``, with "dp" ``a8w4_route_sum_tp_rs``.
 
 The sum adds the ranks' BF16 partials in f32 in rank order 0..WORLD-1 and rounds to BF16 once (the custom
@@ -43,7 +43,7 @@ sum, stores -> lane 0 flips ``parity[u]``.
 
 Naming: ``tab`` int64 [2, WORLD] (as int32): the ranks' inbox, then landing addresses; ``parity`` int32 [UNITS]
 (zeroed once, this rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in
-``tp_reduce.LIMIT_TICKS`` timer ticks.
+``LIMIT_TICKS`` timer ticks.
 
 Rules:
 
@@ -68,37 +68,39 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import scf
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
-from flydsl.expr.utils.arith import _to_raw as _raw
 
-from ..communication_ops_utils import atomic_or_global_at, memrealtime
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
+# The noqa ones: common_tp's, kept as attributes of this module.
+from .common_tp import (
     _DROP,
+    _LIMIT_SHIFT,  # noqa: F401
+    DESTS,
+    ERR_SUM,
+    LIMIT_TICKS,  # noqa: F401
+    SYS,
     _address,
+    _ballot_any,
+    _home,
+    _keep,
     _load,
     _pack64,
+    _pick,
+    _report_timeout,
+    _route_row,
     _rsrc,
-    _uniform,
-)
-from .decode_tp import _home, _keep, _pick, _s_load
-from .tp_reduce import (
-    DESTS,
-    LIMIT_TICKS,
-    SYS,
-    _ballot_any,
+    _s_load,
+    _spin,
     _store,
     _sum_bf16,
+    _uniform,
     _when,
     tp_name,
 )
 
-# Bit of ``err`` set by a wait of this kernel that gave up (tp_reduce: 1, decode_tp: 2).
-ERR_TIMEOUT = 4
+# Bit of ``err`` set by a wait of this kernel that gave up (common_tp's ERR_* bits).
+ERR_TIMEOUT = ERR_SUM
 SENTINEL = -1  # 0xFFFFFFFF: two sentinel half-words
-_LIMIT_SHIFT = LIMIT_TICKS.bit_length() - 1
 _UNIT_BYTES = 64 * 16  # one wave, a 16-byte pack per lane
 
 
@@ -139,39 +141,6 @@ def _canonical(words):
         )
         out.append(w)
     return out
-
-
-def _spin_words(poll, count, limit):
-    """Poll until ``poll()`` -> (pending: wave-uniform i1, ``count`` Uint32 words) is not pending or
-    ``limit * LIMIT_TICKS`` timer ticks have passed; returns (gave up: wave-uniform i1, the last words).
-    """
-    # Raw scf.while: loop-carried values in a helper outside the kernel function, which FlyDSL's AST rewriter does
-    # not convert (as decode_tp._spin_value).
-    loc = ir.Location.unknown()
-    i32 = fx.Int32.ir_type
-    n = count + 1
-    start = memrealtime()
-    zero = fx.Int32(0).ir_value()
-    loop = scf.WhileOp([i32] * n, [zero] * n, loc=loc)
-    loop.regions[0].blocks.append(*([i32] * n), arg_locs=[loc] * n)
-    loop.regions[1].blocks.append(*([i32] * n), arg_locs=[loc] * n)
-    after = loop.regions[1].blocks[0]
-    with ir.InsertionPoint(loop.regions[0].blocks[0]):
-        pending, words = poll()
-        elapsed = (memrealtime() - start) >> _LIMIT_SHIFT
-        go = pending & (elapsed < fx.Int64(limit))
-        scf.ConditionOp(
-            _raw(go),
-            [pending.select(fx.Int32(1), fx.Int32(0)).ir_value()]
-            + [fx.Int32(w).ir_value() for w in words],
-            loc=loc,
-        )
-    with ir.InsertionPoint(after):
-        rocdl.s_sleep(2)
-        scf.YieldOp(list(after.arguments), loc=loc)
-    return fx.Int32(loop.results[0]) != 0, [
-        fx.Uint32(loop.results[i]) for i in range(1, n)
-    ]
 
 
 @functools.cache
@@ -222,11 +191,8 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                         fx.Int32.ir_type, mine.ir_value(), fx.Int32(k).ir_value()
                     )
                 )
-                live = loc >= 0
-                # One row per descriptor from a 64-bit base (as tp_reduce).
-                row = _rsrc(src_base + fx.Int64(live.select(loc, 0)) * ROW, ROW)
-                rows.append(_load(row, live.select(col2, fx.Int32(_DROP)), 0, 4))
-            # The scalar loads issued under the partial's loads (decode_tp._keep).
+                rows.append(_route_row(src_base, loc, None, col2, ROW))
+            # The scalar loads issued under the partial's loads (common_tp._keep).
             _keep(state)
             partial = _sum_bf16(rows)
             # The partial as sent (and, for bitwise equal outputs, as added by every rank).
@@ -242,12 +208,6 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
             def slot(s):
                 """Byte offset of this lane's pack [buf][s][u] in an inbox."""
                 return (buf * WORLD + s) * (UNITS * _UNIT_BYTES) + pack
-
-            def gave_up(late):
-                _when(
-                    late & (lane == 0),
-                    lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-                )
 
             def receive():
                 """Wait for the peers' partials in the own inbox, put the sentinels back; the ranks' partials in
@@ -268,7 +228,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                         miss = m if miss is None else miss | m
                     return _ballot_any(miss), words
 
-                late, words = _spin_words(poll, 4 * WORLD, wait_limit)
+                late, words = _spin(poll, wait_limit, carry=4 * WORLD, cast=fx.Uint32)
                 for s in range(WORLD):
                     _store(
                         own_inbox,
@@ -276,7 +236,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                         (rank != s).select(slot(s), fx.Int32(_DROP)),
                         SYS,
                     )
-                gave_up(late)
+                _report_timeout(late & (lane == 0), p_err, ERR_TIMEOUT)
                 return [
                     [(rank == s).select(w, g) for w, g in zip(sent, words[4 * s :])]
                     for s in range(WORLD)
@@ -309,10 +269,10 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                         got = _load(own_landing, at, 0, 4, aux=SYS)
                         return _ballot_any(_missing(got)), got
 
-                    late, got = _spin_words(poll, 4, wait_limit)
+                    late, got = _spin(poll, wait_limit, carry=4, cast=fx.Uint32)
                     _store(own_landing, ONES, at, SYS)
                     _store(out, got, t * ROW + col2)
-                    gave_up(late)
+                    _report_timeout(late & (lane == 0), p_err, ERR_TIMEOUT)
 
                 _when(owner == rank, as_owner)
                 _when(owner != rank, as_peer)

@@ -43,22 +43,21 @@ import flydsl.expr as fx
 import torch
 from flydsl.expr import rocdl
 
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
+from .common_tp import (
     _DROP,
+    SYS,
+    _ld64,
     _load,
-    _pack64,
+    _loop,
     _rsrc,
     _uniform,
 )
-from .tp_reduce import _loop
-from .tp_reduce import _store as _raw_store
+from .common_tp import _store as _raw_store
 
 # Ring of each queue in bytes (power of two) and the pointer page's layout (bytes).
 RING_BYTES = 1 << 16
 PAGE_BYTES = 4096
 WPTR, RPTR, DONE = 0, 64, 128
-# Cache policy of the stores the engine reads (ring, write pointer, doorbell): system scope (sc0 | sc1).
-SYS = 17
 NOP = 0
 # The xGMI SDMA engines a queue can take (2 .. 7; even ones only: on MI308X the odd ids name fused-off engines and a
 # doorbell on them hangs, MORI anvil.cpp). The pushes (down_tp rule 12) take KFD's recommended one (push_engine).
@@ -164,17 +163,13 @@ def place(wptr, nbytes):
 # Device-side queue access
 # ---------------------------------------------------------------------------------------------------------------
 def _store(rsrc, words, voffset):
+    # The stores the engine reads (ring, write pointer, doorbell) are system scope (common_tp.SYS: sc0 | sc1).
     _raw_store(rsrc, [fx.Uint32(fx.Int32(w)) for w in words], voffset, SYS)
 
 
 def _w64(v):
     v = fx.Int64(v)
     return [fx.Int32(v), fx.Int32(v >> 32)]
-
-
-def _ld64(rsrc, offset, aux=0):
-    w = _load(rsrc, offset, 0, 2, aux=aux)
-    return _pack64(fx.Uint32(_uniform(w[0])), fx.Uint32(_uniform(w[1])))
 
 
 class Ring:

@@ -9,10 +9,10 @@ intermediate dimension and leaves with the sum over the ranks, bitwise equal on 
 tile); the output is not symmetric memory, so an owner pushes the sums into every peer's ``landing`` and every rank
 copies them into its output; route row bases are 64-bit (a prefill's routes can exceed 2 GiB).
 
-Kernel names: ``tp_name`` names every TP kernel of this package (the symbol, which ``MegaMoeTPGfx942`` also records in
-``moe_a8w4.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST`` "dp". This module's
-kernel (``reduce_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp`` (COPY mode), ``_rs`` with
-``OWN_HOME``.
+Kernel names: ``tp_name`` (``common_tp``) names every TP kernel of this package (the symbol, which ``MegaMoeTPGfx942``
+also records in ``moe_a8w4.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST``
+"dp". This module's kernel (``reduce_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp`` (COPY
+mode), ``_rs`` with ``OWN_HOME``.
 
 Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked at M) and is owned by rank
 ``i % WORLD`` (tiles in flight together use every link). A workgroup of 4 waves takes the tiles ``w, w + nwg,
@@ -73,154 +73,47 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import scf
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
-from flydsl.expr.typing import T
-from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.utils.arith import _to_raw as _raw
 
-from ..communication_ops_utils import atomic_or_global_at, memrealtime
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
+# The constants are common_tp's, also attributes of this module (the layer reads tp_reduce.LIMIT_TICKS / OWN_HOME):
+# the noqa ones are only re-exported.
+from .common_tp import (
     _DROP,
+    _EPOCH_BITS,
+    _LIMIT_SHIFT,  # noqa: F401
+    DESTS,  # noqa: F401
+    ERR_REDUCE,
+    LIMIT_TICKS,  # noqa: F401
+    OWN_HOME,
+    OWN_TILE,
+    POISON,
+    SYS,
     _address,
-    _bf16_pair,
+    _ballot_any,
+    _entry,
+    _flag_peers,
     _load,
-    _pack64,
+    _loop,
+    _report_timeout,
+    _route_row,
     _rsrc,
+    _store,
+    _sum_bf16,
     _uniform,
+    _wave0_wait,
+    _when,
+    tp_name,
 )
 
-# Cache policy sc0 | sc1 (system scope): stores are written through to the target's memory, loads go past the
-# caches. The typed BufferCopy atom documents only 0 (cached) and 2 (nt) on CDNA3 (flydsl/expr/rocdl/cdna3.py),
-# so the cross-rank accesses below use the raw buffer ops with this aux field.
-SYS = 17
-# Bit of ``err`` set by a wait of this kernel that gave up, or by a copy of a poisoned tile.
-ERR_TIMEOUT = 1
-# AG flag bit of a tile whose owner gave up waiting for a partial (rule 5); the other bits hold the epoch.
-POISON = 1 << 30
-_EPOCH_BITS = POISON - 1
-# Timer ticks (100 MHz) per unit of the ``limit`` launch argument.
-_LIMIT_SHIFT = 10
-LIMIT_TICKS = 1 << _LIMIT_SHIFT
-# Owner maps (module docstring, Owners), down_tp's too.
-OWN_TILE, OWN_HOME = 0, 1
-# Destinations of a TP kernel's result (``DEST``, ``tp_name``): "ar" every rank alike (comm_mode "ar"; quant_ag_tp's
-# gathered rows too), "dp" the tokens' home rank only (comm_mode "ag_rs": the reduce-scatter).
-DESTS = ("ar", "dp")
-
-
-def tp_name(base, dest):
-    """The symbol of a TP kernel (``@flyc.kernel(name=)``), also its label in ``moe_a8w4.last_path``: ``base``
-    (a name with the word "tp"), ``_rs`` appended for ``dest`` "dp"."""
-    assert dest in DESTS and "tp" in base.split("_"), (base, dest)
-    return base + ("_rs" if dest == "dp" else "")
+# Bit of ``err`` set by a wait of this kernel that gave up, or by a copy of a poisoned tile (down_tp's too).
+ERR_TIMEOUT = ERR_REDUCE
 
 
 def reduce_name(TOPK, DEST):
     """``tp_name`` of ``compile_tp_reduce``'s kernel: ``a8w4_route_sum_tile_tp`` (SUM mode, ``TOPK > 0``) or
     ``a8w4_sum_tile_tp`` (COPY mode) for ``DEST`` ("dp": ``OWN_HOME``)."""
     return tp_name("a8w4_route_sum_tile_tp" if TOPK else "a8w4_sum_tile_tp", DEST)
-
-
-def _store(rsrc, words, voffset, aux=0):
-    words = list(words)
-    value = (
-        fx.Int32(words[0])
-        if len(words) == 1
-        else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
-    )
-    # Raw buffer store: the typed BufferCopy atom has no system-scope policy on CDNA3 (see SYS).
-    rocdl.raw_ptr_buffer_store(
-        value.ir_value(),
-        rsrc,
-        fx.Int32(voffset).ir_value(),
-        fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
-    )
-
-
-def _when(cond, fn):
-    """``fn()`` under one scf.if on ``cond``."""
-    # Raw scf.if: the body is emitted by a Python closure outside the kernel function, which FlyDSL's AST
-    # rewriter does not convert (same as stream._atomic_add_bf16x2_if).
-    loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [], has_else=False, loc=loc)
-    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
-        fn()
-        scf.YieldOp([], loc=loc)
-
-
-def _when_int(cond, fn):
-    """``fn()`` (an Int32) under one scf.if on ``cond``; 0 where ``cond`` is false."""
-    # Raw scf.if with a result: see _when.
-    loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [fx.Int32.ir_type], has_else=True, loc=loc)
-    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
-        scf.YieldOp([fx.Int32(fn()).ir_value()], loc=loc)
-    with ir.InsertionPoint(if_op.regions[1].blocks[0]):
-        scf.YieldOp([fx.Int32(0).ir_value()], loc=loc)
-    return fx.Int32(if_op.results[0])
-
-
-def _loop(lb, ub, step, fn):
-    """``fn(i)`` for ``i`` in ``range(lb, ub, step)`` as one scf.for (run-time i32 bounds)."""
-    # Raw scf.for: run-time bounds in a closure outside the kernel function (see _when).
-    loc = ir.Location.unknown()
-    for_op = scf.ForOp(
-        fx.Int32(lb).ir_value(),
-        fx.Int32(ub).ir_value(),
-        fx.Int32(step).ir_value(),
-        loc=loc,
-    )
-    with ir.InsertionPoint(for_op.body):
-        fn(fx.Int32(for_op.induction_variable))
-        scf.YieldOp([], loc=loc)
-
-
-def _spin(poll, limit):
-    """Poll until ``poll()`` (wave-uniform i1: still pending) is false or ``limit * LIMIT_TICKS`` timer ticks
-    have passed; returns whether it gave up (wave-uniform i1)."""
-    # Raw scf.while: a loop-carried result in a closure outside the kernel function (see _when).
-    loc = ir.Location.unknown()
-    i32 = fx.Int32.ir_type
-    start = memrealtime()
-    loop = scf.WhileOp([i32], [fx.Int32(0).ir_value()], loc=loc)
-    loop.regions[0].blocks.append(i32, arg_locs=[loc])
-    loop.regions[1].blocks.append(i32, arg_locs=[loc])
-    with ir.InsertionPoint(loop.regions[0].blocks[0]):
-        pending = poll()
-        elapsed = (memrealtime() - start) >> _LIMIT_SHIFT
-        go = pending & (elapsed < fx.Int64(limit))
-        scf.ConditionOp(
-            _raw(go), [pending.select(fx.Int32(1), fx.Int32(0)).ir_value()], loc=loc
-        )
-    with ir.InsertionPoint(loop.regions[1].blocks[0]):
-        rocdl.s_sleep(2)
-        scf.YieldOp([loop.regions[1].blocks[0].arguments[0]], loc=loc)
-    return fx.Int32(loop.results[0]) != 0
-
-
-def _ballot_any(cond):
-    return fx.Int64(rocdl.ballot(T.i64, _raw(cond))) != fx.Int64(0)
-
-
-def _f32_pairs(words):
-    values = []
-    for word in words:
-        values.append((word << 16).bitcast(fx.Float32))
-        values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
-    return values
-
-
-def _sum_bf16(rows):
-    """f32 sum of BF16 rows (lists of 4 words: 8 columns) in list order, rounded once -> 4 words."""
-    total = None
-    for words in rows:
-        values = _f32_pairs(words)
-        total = values if total is None else [a + b for a, b in zip(total, values)]
-    return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
 
 
 @functools.cache
@@ -265,17 +158,12 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
         flag_bytes = slots * ((WORLD + 1) * 4)
         ag0 = slots * WORLD
         tab = _rsrc(_address(p_tab), 3 * WORLD * 8)
-
-        def entry(row, p):
-            words = _load(tab, (row * WORLD + p) * 8, 0, 2)
-            return _pack64(fx.Uint32(_uniform(words[0])), fx.Uint32(_uniform(words[1])))
-
-        landing = [_rsrc(entry(0, p), out_bytes) for p in range(WORLD)]
-        inbox_addr = [entry(1, p) for p in range(WORLD)]
-        flags = [_rsrc(entry(2, p), flag_bytes) for p in range(WORLD)]
-        own_landing = _rsrc(entry(0, rank), out_bytes)
-        own_inbox = _rsrc(entry(1, rank), inbox_bytes)
-        own_flags = _rsrc(entry(2, rank), flag_bytes)
+        landing = [_rsrc(_entry(tab, WORLD, 0, p), out_bytes) for p in range(WORLD)]
+        inbox_addr = [_entry(tab, WORLD, 1, p) for p in range(WORLD)]
+        flags = [_rsrc(_entry(tab, WORLD, 2, p), flag_bytes) for p in range(WORLD)]
+        own_landing = _rsrc(_entry(tab, WORLD, 0, rank), out_bytes)
+        own_inbox = _rsrc(_entry(tab, WORLD, 1, rank), inbox_bytes)
+        own_flags = _rsrc(_entry(tab, WORLD, 2, rank), flag_bytes)
         out_rsrc = _rsrc(_address(p_out), out_bytes if AG else home * ROW)
         ep_rsrc = _rsrc(_address(p_epoch), slots * 4)
         err_rsrc = _rsrc(_address(p_err), 4)
@@ -305,19 +193,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
 
         def wait(poll):
             """Wave 0 polls (bounded, rule 5), then a workgroup barrier; nonzero in wave 0 if it gave up."""
-
-            def wave0():
-                failed = fx.Int32(_load(err_rsrc, 0, 0, 1, aux=SYS)[0]) != 0
-                late = _spin(poll, failed.select(fx.Int32(0), limit))
-                _when(
-                    late & (lane == 0),
-                    lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-                )
-                return late.select(fx.Int32(1), fx.Int32(0))
-
-            gave_up = _when_int(wave == 0, wave0)
-            gpu.barrier()
-            return gave_up
+            return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT)
 
         def epoch_of(tile):
             return fx.Int32(_uniform(_load(ep_rsrc, tile * 4, 0, 1)[0])) + 1
@@ -357,12 +233,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
                                 fx.Int32(k).ir_value(),
                             )
                         )
-                        live = ok & (loc >= 0)
-                        # One row per descriptor from a 64-bit base: routes may exceed the 2 GiB voffset range.
-                        row = _rsrc(src_base + fx.Int64(live.select(loc, 0)) * ROW, ROW)
-                        rows.append(
-                            _load(row, live.select(col2, fx.Int32(_DROP)), 0, 4)
-                        )
+                        rows.append(_route_row(src_base, loc, ok, col2, ROW))
                     partial = _sum_bf16(rows)
                 else:
                     partial = _load(
@@ -427,15 +298,13 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
                 ag = (epoch & _EPOCH_BITS) | poison
-                for p in range(WORLD):
-                    _store(
-                        flags[p],
-                        [ag],
-                        ((tid == 0) & (rank != p)).select(
-                            (ag0 + tile) * 4, fx.Int32(_DROP)
-                        ),
-                        SYS,
-                    )
+                _flag_peers(
+                    flags,
+                    [ag],
+                    lambda p: ((tid == 0) & (rank != p)).select(
+                        (ag0 + tile) * 4, fx.Int32(_DROP)
+                    ),
+                )
                 _store(ep_rsrc, [epoch], (tid == 0).select(tile * 4, fx.Int32(_DROP)))
 
             def peer_part():
@@ -454,15 +323,13 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
                     )
                 rocdl.s_waitcnt(vmcnt=0)
                 gpu.barrier()
-                for p in range(WORLD):
-                    _store(
-                        flags[p],
-                        [epoch],
-                        ((tid == 0) & (owner == p)).select(
-                            (tile * WORLD + rank) * 4, fx.Int32(_DROP)
-                        ),
-                        SYS,
-                    )
+                _flag_peers(
+                    flags,
+                    [epoch],
+                    lambda p: ((tid == 0) & (owner == p)).select(
+                        (tile * WORLD + rank) * 4, fx.Int32(_DROP)
+                    ),
+                )
 
             _when(owner == rank, owner_part)
             _when(owner != rank, peer_part)
@@ -483,9 +350,8 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
                     seen = fx.Int32(
                         _load(own_flags, (ag0 + tile) * 4, 0, 1, aux=SYS)[0]
                     )
-                    _when(
-                        (lane == 0) & (seen == (want | POISON)),
-                        lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
+                    _report_timeout(
+                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_TIMEOUT
                     )
                     return _ballot_any((seen & _EPOCH_BITS) != want)
 

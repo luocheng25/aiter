@@ -20,7 +20,7 @@ before the launch; with ``COPY`` it has written ``out`` before the launch, onto 
 rank's partials into ``out``, an SDMA queue pushes each finished block of them to the peer while the next chunk
 computes, and the second kernel adds the peer's partials from ``landing`` (bitwise the same output).
 
-Kernel names (``tp_reduce.tp_name``, ``_rs`` with ``OWN_HOME``): the Down ``a8w4_down_prefill_bm<block_m>_tp`` /
+Kernel names (``common_tp.tp_name``, ``_rs`` with ``OWN_HOME``): the Down ``a8w4_down_prefill_bm<block_m>_tp`` /
 ``a8w4_down_stream_bm<block_m>_tp`` (``DownTP.down_name``); the second kernel (``DownTP.gather_name``)
 ``a8w4_down_tp_gather`` (copies the rows), ``a8w4_down_tp_wait_rs`` (``AG`` = 0: only waits) or
 ``a8w4_down_tp_pair_sum`` (``OS``: adds the peer's partials).
@@ -141,46 +141,44 @@ from typing import ClassVar
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import scf
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from ..communication_ops_utils import (
-    atomic_add_global_at,
-    atomic_or_global_at,
-)
+from ..communication_ops_utils import atomic_add_global_at, memrealtime
 from ..moe_gemm_2stage.gfx9_fp8.gemm2_a8w4 import compile_a8w4_gemm2
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
-    _DROP,
-    _address,
-    _load,
-    _pack64,
-    _rsrc,
-    _uniform,
-    compile_a8w4_down_stream,
-)
+from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import compile_a8w4_down_stream
 from . import sdma
-from .tp_reduce import (
+from .common_tp import (
+    _DROP,
     _EPOCH_BITS,
-    ERR_TIMEOUT,
+    ERR_REDUCE,
     OWN_HOME,
     OWN_TILE,
     POISON,
     SYS,
+    _address,
     _ballot_any,
-    _bf16_pair,
-    _f32_pairs,
+    _entry,
+    _flag_peers,
+    _load,
     _loop,
+    _loop_carry,
+    _report_timeout,
+    _route_row,
+    _rsrc,
     _spin,
     _store,
     _sum_bf16,
+    _sum_bf16_scaled,
+    _uniform,
+    _wave0_wait,
     _when,
-    _when_int,
     tp_name,
 )
 
+# Bit of ``err`` set by a wait of these kernels that gave up, or by a copy of a poisoned tile (tp_reduce's).
+ERR_TIMEOUT = ERR_REDUCE
 # Workgroup roles of the streamed Down grid (module docstring).
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
 # ``SYS`` with the non-temporal hint (nt): route rows written through as a stream (``DownTP.ROUTE_AUX``), the same
@@ -196,21 +194,6 @@ TILE_TOKENS = (4, 8, 16, 32, 64)
 # RDY + o, and per column block q < NSPLIT_MAX TRG[q] / ARR[q] / SNT[q] / XCN[q] at TRG / ARR / SNT / XCN + q.
 MAX_CHUNKS = 4
 CHUNK_WORDS, CEP, PSN, RDY, TRG, ARR, SNT, XCN = 128, 4, 12, 16, 32, 48, 64, 80
-
-
-def _sum_bf16_scaled(rows, scales):
-    """``DownTP.XS``: the f32 sum of BF16 rows (lists of 4 words: 8 columns) times their row scales (``scales``: f32
-    bits, one per row) in list order, ``acc = fma(scale, row, acc)``, rounded once -> 4 words.
-    """
-    total = None
-    for words, bits in zip(rows, scales):
-        scale = bits.bitcast(fx.Float32)
-        values = _f32_pairs(words)
-        if total is None:
-            total = [v * scale for v in values]
-        else:
-            total = [fx.Float32(fx.fma(v, scale, t)) for v, t in zip(values, total)]
-    return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
 
 
 def _os_submit_bytes(nsplit, stamps=0):
@@ -242,40 +225,13 @@ def ctr_words(chunks):
     return NSPLIT_MAX * (MAX_CHUNKS if chunks else 1)
 
 
-def _entry(tab, world, row, p):
-    words = _load(tab, (row * world + p) * 8, 0, 2)
-    return _pack64(fx.Uint32(_uniform(words[0])), fx.Uint32(_uniform(words[1])))
-
-
 def _wait(p_err, limit, poll):
     """Wave 0 polls (bounded, tp_reduce rule 5), then a workgroup barrier; nonzero in wave 0 if it gave up."""
     tid = fx.Int32(gpu.thread_id("x"))
     lane = tid & 63
     wave = _uniform(tid >> 6)
     err_rsrc = _rsrc(_address(p_err), 4)
-
-    def wave0():
-        failed = fx.Int32(_load(err_rsrc, 0, 0, 1, aux=SYS)[0]) != 0
-        late = _spin(poll, failed.select(fx.Int32(0), limit))
-        _when(
-            late & (lane == 0),
-            lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-        )
-        return late.select(fx.Int32(1), fx.Int32(0))
-
-    gave_up = _when_int(wave == 0, wave0)
-    gpu.barrier()
-    return gave_up
-
-
-def _stamp():
-    """``s_memrealtime`` (100 MHz) as Int64 (``DownTP.TRACE`` / ``STAMP``, analysis only)."""
-    from flydsl._mlir.dialects import llvm as _llvm
-    from flydsl.expr.typing import T
-
-    return fx.Int64(
-        _llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])
-    )
+    return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT)
 
 
 def _hwreg(field):
@@ -294,7 +250,7 @@ def _hwreg(field):
 def _stamp_at(p_ctr, offset, live):
     """``DownTP.STAMP`` (analysis only): stores ``s_memrealtime`` at byte ``offset`` of the stamp area where
     ``live``."""
-    pair = Vec.from_elements([_stamp()], fx.Int64).bitcast(fx.Uint32)
+    pair = Vec.from_elements([memrealtime()], fx.Int64).bitcast(fx.Uint32)
     base = 4 * ctr_words(True)
     _store(
         _rsrc(_address(p_ctr), base + STAMP_BYTES),
@@ -302,25 +258,6 @@ def _stamp_at(p_ctr, offset, live):
         live.select(base + offset, fx.Int32(_DROP)),
         SYS,
     )
-
-
-def _loop_carry(lb, ub, step, init, fn):
-    """``state = fn(i, state)`` for ``i`` in ``range(lb, ub, step)`` as one scf.for carrying ``state`` (a list of
-    32-bit values, passed to ``fn`` as Int32); returns the final state."""
-    # Raw scf.for with iter_args: run-time bounds in a closure outside the kernel function (see tp_reduce._when).
-    loc = ir.Location.unknown()
-    for_op = scf.ForOp(
-        fx.Int32(lb).ir_value(),
-        fx.Int32(ub).ir_value(),
-        fx.Int32(step).ir_value(),
-        [fx.Int32(v).ir_value() for v in init],
-        loc=loc,
-    )
-    with ir.InsertionPoint(for_op.body):
-        state = [fx.Int32(v) for v in for_op.inner_iter_args]
-        out = fn(fx.Int32(for_op.induction_variable), state)
-        scf.YieldOp([fx.Int32(v).ir_value() for v in out], loc=loc)
-    return [fx.Int32(v) for v in for_op.results]
 
 
 @dataclass(frozen=True)
@@ -471,7 +408,7 @@ class DownTP:
 
     @property
     def dest(self):
-        """``tp_reduce.tp_name``'s destination of the sums: "dp" with the home-rank owners (``OWN_HOME``), else "ar"."""
+        """``tp_name``'s destination of the sums: "dp" with the home-rank owners (``OWN_HOME``), else "ar"."""
         return "dp" if self.OWNER == OWN_HOME else "ar"
 
     def down_name(self, tier, block_m):
@@ -586,7 +523,7 @@ class DownTP:
         bytes, its start at 0 and its end at 8 (int64). ``TRACE`` 2: 32-byte records, also the low word at 16 / 20
         past the prefill Down's prologue / block loop, and ``HW_ID`` / ``XCC_ID`` at 24 / 28 (stored with the start).
         """
-        pair = Vec.from_elements([_stamp()], fx.Int64).bitcast(fx.Uint32)
+        pair = Vec.from_elements([memrealtime()], fx.Int64).bitcast(fx.Uint32)
         wg = fx.Int32(gpu.block_id("x"))
         base = 4 * ctr_words(self.OS)
         size = 16 if self.TRACE == 1 else 32
@@ -878,12 +815,7 @@ class DownTP:
                             fx.Int32(u * TOPK + k).ir_value(),
                         )
                     )
-                    live = ok & (loc >= 0)
-                    # One row per descriptor from a 64-bit base: routes may exceed the 2 GiB voffset range.
-                    row = _rsrc(src_base + fx.Int64(live.select(loc, 0)) * ROW, ROW)
-                    words += _load(
-                        row, live.select(col2, fx.Int32(_DROP)), 0, 4, aux=SYS
-                    )
+                    words += _route_row(src_base, loc, ok, col2, ROW, SYS)
             return words
 
         def release(i):
@@ -898,13 +830,13 @@ class DownTP:
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             owner = self._owner_of(tile, g)
-            for p in range(W):
-                _store(
-                    flags[p],
-                    [epoch],
-                    (ok & (owner == p)).select((v * W + rank) * 4, fx.Int32(_DROP)),
-                    SYS,
-                )
+            _flag_peers(
+                flags,
+                [epoch],
+                lambda p: (ok & (owner == p)).select(
+                    (v * W + rank) * 4, fx.Int32(_DROP)
+                ),
+            )
 
         def body(i, state):
             if self.XS:
@@ -1083,13 +1015,11 @@ class DownTP:
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             ag = (epoch & _EPOCH_BITS) | poison
-            for p in range(W):
-                _store(
-                    flags[p],
-                    [ag],
-                    (ok & (rank != p)).select((ag0 + v) * 4, fx.Int32(_DROP)),
-                    SYS,
-                )
+            _flag_peers(
+                flags,
+                [ag],
+                lambda p: (ok & (rank != p)).select((ag0 + v) * 4, fx.Int32(_DROP)),
+            )
             _store(ep_rsrc, [epoch], ok.select(v * 4, fx.Int32(_DROP)))
 
         _loop(0, n, 1, group)
@@ -1192,10 +1122,7 @@ class DownTP:
 
             _when(go, submit)
             # The previous call's copies are not complete (a wait that gave up): no copies this call.
-            _when(
-                stuck & (lane == 0),
-                lambda: atomic_or_global_at(_address(a.p_err), ERR_TIMEOUT),
-            )
+            _report_timeout(stuck & (lane == 0), a.p_err, ERR_TIMEOUT)
 
         _when(wave == 0, queue)
 
@@ -1405,7 +1332,7 @@ def _sdma_finish_os(W, g, rank, p_err, limit, nags, S):
 
             _loop(0, nags, 1, chunk)
             _spin(busy, limit)
-            _when(lane == 0, lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT))
+            _report_timeout(lane == 0, p_err, ERR_TIMEOUT)
 
         _when(_spin(busy, limit), release)
 
@@ -1511,10 +1438,7 @@ def _os_gather(spec, G):
                     own_flags, check.select((region + PSN + o) * 4, drop), 0, 1, aux=SYS
                 )[0]
             )
-            _when(
-                check & (psn == (want | POISON)),
-                lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-            )
+            _report_timeout(check & (psn == (want | POISON)), p_err, ERR_TIMEOUT)
             rows = []
             for k in range(G):
                 fk = f0 + k
@@ -1717,9 +1641,8 @@ def compile_tp_gather(
 
                 def pending():
                     seen = fx.Int32(_load(own_flags, (ag0 + v) * 4, 0, 1, aux=SYS)[0])
-                    _when(
-                        (lane == 0) & (seen == (want | POISON)),
-                        lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
+                    _report_timeout(
+                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_TIMEOUT
                     )
                     return _ballot_any((seen & _EPOCH_BITS) != want)
 
@@ -1769,10 +1692,7 @@ def compile_tp_gather(
                 seen = fx.Int32(
                     _load(own_flags, live.select((ag0 + v) * 4, drop), 0, 1, aux=SYS)[0]
                 )
-                _when(
-                    live & (seen == (want | POISON)),
-                    lambda: atomic_or_global_at(_address(p_err), ERR_TIMEOUT),
-                )
+                _report_timeout(live & (seen == (want | POISON)), p_err, ERR_TIMEOUT)
                 return _ballot_any(live & ((seen & _EPOCH_BITS) != want))
 
             _wait(p_err, limit, pending)

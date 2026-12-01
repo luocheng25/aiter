@@ -16,8 +16,10 @@ kernel（down_tp 之后另有一个 gather kernel）：
 
 另有 DP 的入口 kernel [quant_ag_tp.py](quant_ag_tp.py)（见「DP 入口：量化 + 汇集 a8w4_quant_ag_tp」节）与 down_tp
 分块模式推送 partial 用的 SDMA 队列 [sdma.py](sdma.py)（见「token 分块 + SDMA one-shot 求和」节）。
-这些 kernel 的符号就是层记进 `last_path` 的标签，名字在各自模块里经 [`tp_name`](tp_reduce.py) 只定一次（含 tp 一词，
+这些 kernel 的符号就是层记进 `last_path` 的标签，名字在各自模块里经 [`tp_name`](common_tp.py) 只定一次（含 tp 一词，
 DP 版加 `_rs`）。
+各 kernel 共用的常量与设备辅助函数在 [common_tp.py](common_tp.py)（与下文伪操作的对应见「先读」末）；它也是本目录唯一从
+单卡 `stream_a8w4` 导入私有原语（buffer 读、描述符、wave 内统一值、FP8 量化的各步）的模块，各 kernel 模块照原名从它导入。
 
 计算部分就是 gfx9_fp8 的 kernel 主体（decode_tp 直接调用其 partials 函数；down_tp 的流式档 / prefill 档用其带编译期 TP 钩子的
 流式 Down / prefill Down，钩子关闭时单卡 kernel 不变），任务划分与流水线见其
@@ -174,6 +176,23 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   其余：reduce_scatter_ordered（custom reduce-scatter，或 all_to_all 后本卡按 rank 序 f32 相加）
 ```
 
+上面的伪操作在 [common_tp.py](common_tp.py) 里的实现（Python 层的发射函数：op 在各 kernel 的调用处展开，不是设备函数调用）：
+- `wait_until` = [`_spin`](common_tp.py)：`carry` = n 时每次轮询另带 n 个字、返回最后读到的（decode_tp 1 个，sum_tp 4·WORLD
+  或 4 个）。「wave 0 读 err → 轮询 → 超时置位，全 CTA 再 barrier」= [`_wave0_wait`](common_tp.py)：tp_reduce 的 `wait`、
+  down_tp 的 `_wait`、quant_ag_tp 的 `wait`（`gave_up=False`：不带回是否放弃）。
+- `atomic_or(err, bit)` = [`_report_timeout`](common_tp.py)；bit 是各模块的 `ERR_TIMEOUT`，取自 `ERR_REDUCE` / `ERR_DECODE` /
+  `ERR_SUM` / `ERR_ENTRY` = 1 / 2 / 4 / 8（down_tp 与 tp_reduce 同为 1）。
+- 逐 peer 置旗（`for q: sys_store(flags@q…)`）= [`_flag_peers`](common_tp.py)，之前的 wait_vmem 与 barrier 留在调用处；
+  `sys_store` 的 buffer 写 = [`_store`](common_tp.py)（aux = [`SYS`](common_tp.py)）。
+- tab 里卡 p 的地址 = [`_entry`](common_tp.py)（int64 读 = [`_ld64`](common_tp.py)；tp_reduce、down_tp、quant_ag_tp）；decode_tp /
+  sum_tp 用 `s_load` 读进标量，再按卡号逐个 select（[`_pick`](common_tp.py)）。
+- route 行的一个 16 B 包（loc < 0 读 0；每行一个 64 位基址的描述符）= [`_route_row`](common_tp.py)；route_sum 的相加 =
+  [`_sum_bf16`](common_tp.py)，route_sum_s 的 = [`_sum_bf16_scaled`](common_tp.py)。
+- `s_load` / `keep` / `ballot_any` / `home(t)` = [`_s_load`](common_tp.py) / [`_keep`](common_tp.py) /
+  [`_ballot_any`](common_tp.py) / [`_home`](common_tp.py)；scf 外壳 `_when` / `_when_int` / `_loop` / `_loop_carry` 也在这里。
+- 常量 `POISON`、`LIMIT_TICKS`、`OWN_TILE` / `OWN_HOME`、`DESTS` 只在这里定义；原来有它们的模块照原名再导出（层读
+  `tp_reduce.LIMIT_TICKS`、`down_tp.OWN_HOME`）。
+
 ## DP 入口：量化 + 汇集 a8w4_quant_ag_tp（[quant_ag_tp.py](quant_ag_tp.py) 的 `compile_quant_ag_tp`）
 DP（`comm_mode="ag_rs"`）每层在 op 之前的入口 kernel：一次 launch 代替 all_gather(x, ids, w) 与 op 对 M 行的输入量化。
 每卡只量化本卡的 M_r 行，连同路由写进本卡的输出与各 peer 的 qinbox，然后置旗；等齐各 peer 的旗后，从本卡 qinbox
@@ -266,8 +285,8 @@ copy（每个 quad，同一组）：
 收尾（body）：普通写 epoch[w] = ep（只 tid 0 的偏移有效）
 ```
 代码：[body](quant_ag_tp.py)、[columns](quant_ag_tp.py)、[push](quant_ag_tp.py)、
-[_fp8_words](quant_ag_tp.py)、[store_meta](quant_ag_tp.py)、[发布](quant_ag_tp.py)（`compile_quant_ag_tp`）、[wait](quant_ag_tp.py)、
-[copy](quant_ag_tp.py)、[_spin](tp_reduce.py)、[host 调用](../../mega_moe_tp_gfx942.py)（`_quant_gather`）。
+[_fp8_words](quant_ag_tp.py)、[store_meta](quant_ag_tp.py)、[发布](quant_ag_tp.py)（`compile_quant_ag_tp`，[`_flag_peers`](common_tp.py)）、
+[wait](quant_ag_tp.py)（[`_wave0_wait`](common_tp.py)）、[copy](quant_ag_tp.py)、[host 调用](../../mega_moe_tp_gfx942.py)（`_quant_gather`）。
 
 **命名**
 - kernel 名（即 `last_path` 标签）`a8w4_quant_ag_tp`（[`NAME`](quant_ag_tp.py)）；入口融合时它是 `last_path` 的第一项
@@ -290,8 +309,8 @@ copy（每个 quad，同一组）：
 1. push 与 copy 用同一个 `_loop(w, quads, nwg, …)`（[`compile_quant_ag_tp`](quant_ag_tp.py)），
    各卡 nwg = grid(M_r) 相同：CTA w 拷的正是各 peer 的 CTA w 推来的行，所以每个 CTA 一个旗 qflags[w][s] 就够。
 2. 置旗前本 CTA 推出的数据都已写穿：gfx942 的 vmcnt 也计写（写确认后才减），[`compile_quant_ag_tp`](quant_ag_tp.py) 的 vmcnt(0)
-   等到本 wave 的 sys_store 都确认，barrier 之后 tid 0 才置旗；获取端 wave 1–3 在 [`compile_quant_ag_tp`](quant_ag_tp.py) 的 barrier
-   等 wave 0 的 [wait](quant_ag_tp.py)。
+   等到本 wave 的 sys_store 都确认，barrier 之后 tid 0 才置旗；获取端 wave 1–3 在 [`_wave0_wait`](common_tp.py) 末的 barrier
+   等 wave 0 轮询完（[wait](quant_ag_tp.py)）。
 3. qinbox 按全局行 g 分区：rank s 只写行 [s·M_r, (s+1)·M_r)，各源互不重叠；本卡的行只写本卡输出、不进 qinbox，
    copy 也只读 peers 的行。
 4. 各卡输出逐位相同：推给 peer 的与写本卡输出的是同一组寄存器（FP8 字、元数据字），copy 原样搬运、不再计算。
@@ -443,7 +462,7 @@ W = 1（单槽 TOPK = 1）：wave 0 对块 2j、2j+1 依次做 1–8；W ≥ 2�
 DEFER：lead 做 1–4（4 也写本卡 inbox 自己的槽）后结束；finisher 先对自己的块做 1–4，再对 token − 1 的同号块做 1
   （不读 part、不发）与 5–8（也等、复位自己的槽，7 的本 rank 那份取槽里的字），最后对自己的块做 5–8
 ```
-代码：[_exchange_state](decode_tp.py)、[_keep](decode_tp.py)、[_spin_value](decode_tp.py)、
+代码：[_exchange_state](decode_tp.py)、[_keep](common_tp.py)、[_spin](common_tp.py)（`carry=1`）、
 [_exchange_send](decode_tp.py)、[_exchange_recv](decode_tp.py)、[_exchange](decode_tp.py)、
 [_exchange_pair](decode_tp.py)、[_exchange_pair_deferred](decode_tp.py)、
 单槽 / 槽对的 barrier 在 [`compile_down_decode_tp`](decode_tp.py)、混合的在 [`compile_down_decode_mixed_tp`](decode_tp.py)；主体
@@ -576,8 +595,8 @@ def a8w4_route_sum_tp(loc, routes, out, tab, parity, err, M, rank, limit):   # D
 9. 超时的 wave 由 lane 0 atomic_or(err, 4)；lane 0 普通 store parity[u] = b ^ 1（其余 lane 的偏移 _DROP）
 ```
 代码：[body](sum_tp.py)、[receive](sum_tp.py)、"ar" [owner](sum_tp.py) / [as_owner](sum_tp.py) /
-[as_peer](sum_tp.py)、"dp" [owner](sum_tp.py)、[_spin_words](sum_tp.py)、[_sum_bf16](tp_reduce.py)、
-[_home](decode_tp.py)。
+[as_peer](sum_tp.py)、"dp" [owner](sum_tp.py)、[_spin](common_tp.py)（`carry` = 4·WORLD / 4）、[_route_row](common_tp.py)、
+[_sum_bf16](common_tp.py)、[_home](common_tp.py)。
 
 **命名**
 - kernel 名（即 `last_path` 标签）[route_sum_name](sum_tp.py)：`a8w4_route_sum_tp`，"dp" 加 `_rs`（`tp_name`）。
@@ -695,15 +714,15 @@ TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py)：M < 1024 取 1
   AG：IPW 条 landing 读（sys_load）全部先发 → IPW 条 out 写（普通）；AG = 0：不读不写
   tid 0：epoch[i] = ep
 ```
-关键代码：[几何](tp_reduce.py)（`compile_tp_reduce`）、[项](tp_reduce.py)（`compile_tp_reduce`）、[等待](tp_reduce.py)（`compile_tp_reduce`）、[限时轮询](tp_reduce.py)（`_spin`）、
-[部分和](tp_reduce.py)（`tile_body`）、[相加](tp_reduce.py)（`_sum_bf16`）、[owner](tp_reduce.py)（`owner_part`）、[发布 AG](tp_reduce.py)（`owner_part`）、
+关键代码：[几何](tp_reduce.py)（`compile_tp_reduce`）、[项](tp_reduce.py)（`compile_tp_reduce`）、[等待](tp_reduce.py)（`wait` → [`_wave0_wait`](common_tp.py)）、[限时轮询](common_tp.py)（`_spin`）、
+[部分和](tp_reduce.py)（`tile_body`）、[路由行](common_tp.py)（`_route_row`）、[相加](common_tp.py)（`_sum_bf16`）、[owner](tp_reduce.py)（`owner_part`）、[发布 AG](tp_reduce.py)（`owner_part` → [`_flag_peers`](common_tp.py)）、
 [非 owner](tp_reduce.py)（`peer_part`）、[拷贝](tp_reduce.py)（`copy_body`）、[两遍](tp_reduce.py)（`compile_tp_reduce`）、[host 调用](../../mega_moe_tp_gfx942.py)（`_reducer`）。
 
 **命名**：kernel 名即 `last_path` 标签（[`reduce_name`](tp_reduce.py)）：SUM `a8w4_route_sum_tile_tp`、COPY
-`a8w4_sum_tile_tp`，`OWN_HOME` 再加 `_rs`（[`tp_name`](tp_reduce.py)）。
+`a8w4_sum_tile_tp`，`OWN_HOME` 再加 `_rs`（[`tp_name`](common_tp.py)）。
 项、`ITEMS = TT·H/512`、`IPW`、`CH = H/512`；`base`：tile 的 token 在源区里的行偏移（(i // WORLD)·TT − t0）；
 源区：owner 的 inbox 分 WORLD − 1 区，rank s 的部分和在区 (s − owner − 1) mod WORLD；`tab` / `landing` / `inbox` / `flags` /
-`epoch` / `err` 与标志布局见 [docstring Naming](tp_reduce.py)；`SYS` = 17（sc0 sc1，[`SYS`](tp_reduce.py)）。
+`epoch` / `err` 与标志布局见 [docstring Naming](tp_reduce.py)；`SYS` = 17（sc0 sc1，[`SYS`](common_tp.py)）。
 
 **流水线不变量**
 1. 设备上的 epoch、发布 / 获取、跨调用复用、防死锁、限时与毒值、逐位相同：[docstring 规则 1–6](tp_reduce.py)。
@@ -715,7 +734,7 @@ TT 由 host 定（[`_tile_tokens`](../../mega_moe_tp_gfx942.py)：M < 1024 取 1
 5. AG = 0：out 是 [M_r, H]，owner（就是本卡）写行 t − rank·M_r；第二遍只等 AG（owner 已读完本卡的 inbox 区，
    规则 3 复用的前提），不拷贝，照常推进 epoch。
 6. 每项的 inbox 读 / landing 写都发 WORLD 条，自己那条偏移 `_DROP`：指令照发、不访存，部分和槽用 select 换成本卡的。
-7. 路由行按 64 位基址各建描述符（[`tile_body`](tp_reduce.py)）：routes 可超 2 GiB，不能用 32 位 voffset。
+7. 路由行按 64 位基址各建描述符（[`_route_row`](common_tp.py)，`tile_body` 里调用）：routes 可超 2 GiB，不能用 32 位 voffset。
 8. 所有等待限时（`limit`），err 已置位时只轮询一次；超时后照常走完并留下错误位，不挂死（规则 5）。
 
 **资源**：不用 LDS；VGPR / SGPR 未测（每 wave 驻留 IPW 份 16 B 部分和，SUM 时另有 TOPK 行在途）。
@@ -879,10 +898,10 @@ gather，每组 G 项：
   epoch[v] = ep（普通）
 ```
 关键代码：[segments](down_tp.py)、[roles](down_tp.py)、[finish](down_tp.py)、[计数](down_tp.py)（`_signal`）、
-[X 等 ctr](down_tp.py)（`pending`）、[loc 槽](down_tp.py)（`_reduce`）、[路由行](down_tp.py)（`step_loads`）、[发 RS](down_tp.py)（`_reduce`）、
+[X 等 ctr](down_tp.py)（`pending`，经 `_wait` → [`_wave0_wait`](common_tp.py)）、[loc 槽](down_tp.py)（`_reduce`）、[路由行](down_tp.py)（`step_loads` → [`_route_row`](common_tp.py)）、[发 RS](down_tp.py)（`_reduce`）、
 [X 一步](down_tp.py)（`_reduce`）、[X 序言](down_tp.py)（`_reduce`）、[Y 轮询](down_tp.py)（`_owner`）、[Y 预取](down_tp.py)（`_owner`）、
 [发 AG](down_tp.py)（`_owner`）、[gather](down_tp.py)（`compile_tp_gather`）；XS：[读 scale](down_tp.py)（`scale_load`）、[row_scales](down_tp.py)、
-[按槽乘](down_tp.py)（`_reduce`）、[预取](down_tp.py)（`_reduce`）、[_sum_bf16_scaled](down_tp.py)。prefill 钩子：[roles](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、
+[按槽乘](down_tp.py)（`_reduce`）、[预取](down_tp.py)（`_reduce`）、[_sum_bf16_scaled](common_tp.py)。prefill 钩子：[roles](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、
 [active](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、[routes 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、
 [loc 写](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、[finish](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`a8w4_down_prefill`）、
 [RTA 打包](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`_pack_bf16_rta`）、[XS 收尾](../moe_gemm_2stage/gfx9_fp8/gemm2_a8w4.py)（`epilogue_tile`）。
