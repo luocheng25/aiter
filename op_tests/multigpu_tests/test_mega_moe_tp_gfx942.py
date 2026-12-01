@@ -223,6 +223,46 @@ def _got(path):
     return tier_family(path), tp_kernels(path)
 
 
+# The fused kernels the renaming of the TP kernels relabels (each kernel its own label, its symbol's): by (kernel,
+# comm_mode), (its label before the renaming, its label after). Until the renamed code lands, the rules (_want) accept
+# either label at such a kernel's position (_on_rules); then only the new one.
+TP_RENAMES = {
+    # tp_reduce without a Down_tp: summing the route rows, or copying the atomic streaming Down's sums
+    ("route_sum_tile", "ar"): ("a8w4_tp_reduce", "a8w4_route_sum_tile_tp"),
+    ("route_sum_tile", "ag_rs"): ("a8w4_tp_reduce_rs", "a8w4_route_sum_tile_tp_rs"),
+    ("sum_tile", "ar"): ("a8w4_tp_reduce", "a8w4_sum_tile_tp"),
+    ("sum_tile", "ag_rs"): ("a8w4_tp_reduce_rs", "a8w4_sum_tile_tp_rs"),
+    # down_tp's gather after a Down_tp: ar copies the owners' rows, ag_rs only waits until the owners have read this
+    # rank's partials, TP2's token chunks add the peer's partials
+    ("gather", "ar"): ("a8w4_tp_reduce", "a8w4_down_tp_gather"),
+    ("gather", "ag_rs"): ("a8w4_tp_reduce", "a8w4_down_tp_wait_rs"),
+    ("pair_sum", "ar"): ("a8w4_tp_reduce", "a8w4_down_tp_pair_sum"),
+    # the shared expert's pair decode: the mixed Gate/Up, then the slot-pair Down with the shared expert's wave
+    ("pair_decode", "ar"): (
+        "a8w4_down_decode_pq_shared_tp",
+        "a8w4_down_decode_pq_mixed_tp",
+    ),
+    ("pair_decode", "ag_rs"): (
+        "a8w4_down_decode_pq_shared_tp_rs",
+        "a8w4_down_decode_pq_mixed_tp_rs",
+    ),
+}
+
+
+def _on_rules(got, want):
+    """Whether what a path shows of the rules (``_got``) is what they give (``_want``): the tier family and, position
+    by position, the fused kernel the rules name there or one of the labels they accept there (a tuple: TP_RENAMES).
+    """
+    (tier, kernels), (want_tier, wants) = got, want
+    return (
+        tier == want_tier
+        and len(kernels) == len(wants)
+        and all(
+            k in w if isinstance(w, tuple) else k == w for k, w in zip(kernels, wants)
+        )
+    )
+
+
 # =====================================================================================================================
 # Weights, inputs and the independent FP32 reference (torch only, no kernel under test)
 # =====================================================================================================================
@@ -764,12 +804,72 @@ def _verify(state, shape, raw, shared, inputs, y):
     return res
 
 
+# Cases (shape, M) of either comm_mode, the shape's (SHAPES' "mode", else "ar"); of an ag_rs shape M is M_r, the rows
+# of every rank, and the layer runs on the whole batch of world * M_r rows (the DP section).
+COMM_MODES = ("ar", "ag_rs")
+
+
+def _comm_mode(shape):
+    """The comm_mode of a shape's layer."""
+    return SHAPES[shape].get("mode", "ar")
+
+
+def _local_rows(state, shape, full):
+    """The layer's arguments of a batch in the shape's comm_mode: the batch (ar), this rank's rows of it
+    [rank * M_r, (rank + 1) * M_r) (ag_rs; contiguous views)."""
+    if _comm_mode(shape) == "ar":
+        return full
+    m = full[0].shape[0] // SHAPES[shape]["world"]
+    return tuple(t[state.rank * m : (state.rank + 1) * m] for t in full)
+
+
+def _batch(state, shape, M, g):
+    """Input group g of case (shape, M): (the layer's arguments, _local_rows; the batch, M rows or ag_rs
+    world * M_r, generated on rank 0 and broadcast)."""
+    rows = M if _comm_mode(shape) == "ar" else SHAPES[shape]["world"] * M
+    full = state.inputs(shape, rows, g)
+    return _local_rows(state, shape, full), full
+
+
+def _verify_case(state, shape, raw, shared, full, y):
+    """This rank's output y of a case on the batch ``full`` checked in its comm_mode (_verify, _dp_verify)."""
+    if _comm_mode(shape) == "ar":
+        return _verify(state, shape, raw, shared, full, y)
+    return _dp_verify(state, raw, shared, full, y, shape)
+
+
+def _want_case(layer, shape, M):
+    """_want of case (shape, M) in its comm_mode (ag_rs: of world * M_r rows)."""
+    if _comm_mode(shape) == "ar":
+        return _want(layer, M)
+    return _want(layer, SHAPES[shape]["world"] * M, dp=True)
+
+
+def _known_case_path(path, shape):
+    """_known_path, in the ag_rs mode _dp_known_path (with the shape's shared expert or without), of a path."""
+    if _comm_mode(shape) == "ar":
+        return _known_path(path)
+    return _dp_known_path(path, SHAPES[shape]["shared"])
+
+
+def _assert_cases(rows, shape):
+    """Rows of cases of one shape (with path, want, got): verified in its comm_mode (_assert_verified,
+    _assert_dp_verified) and on the rules' paths (_assert_paths, _assert_dp_paths) with its shared expert or
+    without."""
+    if _comm_mode(shape) == "ar":
+        _assert_verified(rows)
+        _assert_paths(rows, SHAPES[shape]["shared"])
+    else:
+        _assert_dp_verified(rows)
+        _assert_dp_paths(rows, SHAPES[shape]["shared"])
+
+
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
-    kernels after it in order), from the modules' constants and dispatch functions (DECODE_TIER_MAX_M,
-    DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's tier
-    rules). Building the
+    kernels after it in order; where TP_RENAMES relabels a kernel, the labels accepted there), from the modules'
+    constants and dispatch functions (DECODE_TIER_MAX_M, DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the
+    workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's tier rules). Building the
     hooks launches nothing; the first batch past a CHUNK_SPEC limit acquires the SDMA queues (collective: every rank
     of the group evaluates it at the same point)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
@@ -780,13 +880,13 @@ def _want_op(layer, M, dp=False):
     tiles, dmax = (None,) * 3, layer._decode_tier_max_m()
     # in the ag_rs mode the home rows (a 16-byte aligned tensor, the layer's)
     rs, home = ("_rs", torch.empty(8, device=layer.device)) if dp else ("", None)
+    cm = "ag_rs" if dp else "ar"
     mode = None
     if layer._shared:
-        # the op's shared modes (moe_a8w4._moe_shared): the mixed decode, else folded on _fold_tier's tier (the
-        # mixed Gate/Up with the slot-pair Down launches the fold's Down name, see 2.15)
-        mixed = op._mixed_decode(M, w, topk, tiles, dmax)
-        mode = "mixed" if mixed else "fold"
-        tier = "decode" if mixed else op._fold_tier(M, w, topk, tiles, dmax)
+        # the op's shared modes (moe_a8w4._moe_shared, _shared_mode): the mixed decode, the mixed Gate/Up with the
+        # slot-pair Down (pair), else folded on _fold_tier's tier
+        mode = _shared_mode(layer, M)
+        tier = "decode" if mode == "mixed" else op._fold_tier(M, w, topk, tiles, dmax)
     else:
         tier = op._routed_tier(M, H, I, topk, E, *tiles, dmax)
     if tier == "decode":
@@ -794,6 +894,8 @@ def _want_op(layer, M, dp=False):
             return tier, ()
         if mode == "mixed":
             return tier, (f"a8w4_down_decode_mixed_tp{rs}",)
+        if mode == "pair":
+            return tier, (TP_RENAMES["pair_decode", cm],)
         pairs = op._slot_pair_offsets_fit(w) and op._decode_fits(H, I, topk, True)
         wide = H in op.DECODE_WIDE_HIDDEN and M >= op.DECODE_WIDE_DEDUP_MIN_M
         first = min(op.DECODE_PREQUANT_MIN_M, tp.DECODE_TP_PREQUANT_MIN_M)
@@ -810,10 +912,13 @@ def _want_op(layer, M, dp=False):
         else:
             down, kind = layer._prefill_down(M, [], home), "prefill"
         if down is None:
-            return tier, (f"a8w4_tp_reduce{rs}",)
+            # tp_reduce: summing the route rows, or copying the atomic streaming Down's sums
+            return tier, (TP_RENAMES["sum_tile" if atomic else "route_sum_tile", cm],)
         # token chunks (the layer's CHUNK_SPEC): one one-shot Down per chunk
         chunks = len(getattr(down, "chunks", ((None,),))[0])
-        return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}",) * chunks + ("a8w4_tp_reduce",)
+        # then down_tp's gather (in token chunks: the sum of both ranks' partials)
+        second = TP_RENAMES["pair_sum" if chunks > 1 else "gather", cm]
+        return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}",) * chunks + (second,)
     if layer._mid_fuses(M) and not atomic:
         return tier, (f"a8w4_route_sum_tp{rs}",)
     return tier, ()
@@ -822,13 +927,12 @@ def _want_op(layer, M, dp=False):
 def _want(layer, M, dp=False):
     """What the rules give an M-row batch of ``layer`` (dp: the ag_rs mode, M = world * M_r): _want_op's (tier
     family, fused communication kernels), in the ag_rs mode after the fused entry (``a8w4_quant_ag_tp``: the rows
-    gathered quantized) where the layer's own rule (``_entry_fuses``) takes it; a layer without that rule all-gathers
-    its input (no fused entry). Evaluating the rule launches nothing."""
+    gathered quantized) where the layer's rule (``_entry_fuses``) takes it, else the layer all-gathers its input (no
+    fused entry). Evaluating the rule launches nothing."""
     tier, kernels = _want_op(layer, M, dp)
-    entry = getattr(layer, "_entry_fuses", None) if dp else None
     # the routing's width (a shared expert's column last) and a 16-byte aligned output (the layer's partial sums)
     width = layer.cfg.topk + (1 if layer._shared else 0)
-    if entry is not None and entry(M, width, torch.empty(8, device=layer.device)):
+    if dp and layer._entry_fuses(M, width, torch.empty(8, device=layer.device)):
         kernels = ("a8w4_quant_ag_tp",) + kernels
     return tier, kernels
 
@@ -882,7 +986,7 @@ def _assert_paths(rows, shared):
         if not (
             _known_path(r["path"])
             and has_shared(r["path"]) == shared
-            and r["got"] == r["want"]
+            and _on_rules(r["got"], r["want"])
         )
     ]
     assert not bad, f"paths off the rules (shared expert {shared}):\n" + "\n".join(
@@ -1048,36 +1152,43 @@ def test_all_reduce_rule(pool, shape):
             ), f"rank {rank}: {r}"
 
 
-# --- 2.3 out=, M = 0 --------------------------------------------------------------------------------------------
+# --- 2.3 out=, M = 0 (and D.6: the ag_rs mode's) ---------------------------------------------------------------
 # Why: the benchmark and the basic tests never pass ``out`` and never send M = 0. ``out`` (NaN-filled) must hold the
-# output whichever exit runs: TP4 8 rows (the sum in the Down decode kernel), 64 (the custom all-reduce returns a new
-# tensor, copied back) and 4096 (the prefill Down's sum, tp_reduce), DeepSeek-V4.1 TP4 64 rows (sum_tp, shared
-# expert). M = 0 returns an empty output and launches nothing.
-OUT_ARG_CASES = (("tp4", 8), ("tp4", 64), ("tp4", 4096), ("ds_layer_tp4", 64))
+# output and be returned whichever exit runs: TP4 8 rows (the sum in the Down decode kernel), 64 (the custom
+# all-reduce returns a new tensor, copied back) and 4096 (the prefill Down's sum, tp_reduce), DeepSeek-V4.1 TP4 64 rows
+# (sum_tp, shared expert); ag_rs M_r 1 (decode: this rank's rows copied into it), 8 (sum_tp), 300 (tp_reduce) and
+# 1024 (the prefill Down's sum), which store the sums straight into it. M = 0 (ag_rs: M_r = 0 on every rank) returns
+# an empty output, launches nothing and communicates nothing.
+OUT_ARG_CASES = {
+    "ar": (("tp4", 8), ("tp4", 64), ("tp4", 4096), ("ds_layer_tp4", 64)),
+    "ag_rs": (("ds_dp4", 1), ("ds_dp4", 8), ("ds_dp4", 300), ("ds_dp4", 1024)),
+}
+# the shapes that run M = 0 (ag_rs: M_r = 0)
+OUT_ARG_EMPTY = {"ar": ("tp4", "ds_layer_tp4"), "ag_rs": ("ds_dp4",)}
 
 
-def _job_out_arg(state):
+def _job_out_arg(state, mode):
     rows, empty = [], []
-    for shape, M in OUT_ARG_CASES:
+    for shape, M in OUT_ARG_CASES[mode]:
         layer, raw, shared = state.get(shape)
-        inputs = state.inputs(shape, M, 1)
+        args, full = _batch(state, shape, M, 1)
         out = torch.full(
             (M, SHAPES[shape]["H"]),
             float("nan"),
             dtype=torch.bfloat16,
             device=state.device,
         )
-        y = layer.forward(*inputs, out=out)
+        y = layer.forward(*args, out=out)
         rows.append(
             dict(
                 shape=shape,
                 M=M,
                 path=">".join(layer.last_path),
                 returned_out=y is out,
-                **_verify(state, shape, raw, shared, inputs, out),
+                **_verify_case(state, shape, raw, shared, full, out),
             )
         )
-    for shape in ("tp4", "ds_layer_tp4"):
+    for shape in OUT_ARG_EMPTY[mode]:
         s, layer = SHAPES[shape], state.get(shape)[0]
         width = s["topk"] + int(s["shared"])
         y = layer.forward(
@@ -1089,16 +1200,17 @@ def _job_out_arg(state):
     return {"rows": rows, "empty": empty}
 
 
-def test_out_argument_and_empty_batch(pool):
-    for rank, res in enumerate(pool.run("out_arg")):
-        _assert_verified(res["rows"])
-        assert [(r["shape"], r["M"]) for r in res["rows"]] == list(OUT_ARG_CASES)
+@pytest.mark.parametrize("mode", COMM_MODES)
+def test_out_argument_and_empty_batch(pool, mode):
+    for rank, res in enumerate(pool.run("out_arg", mode=mode)):
+        (_assert_verified if mode == "ar" else _assert_dp_verified)(res["rows"])
+        assert [(r["shape"], r["M"]) for r in res["rows"]] == list(OUT_ARG_CASES[mode])
         for r in res["rows"]:
-            assert r["returned_out"] and _known_path(
-                r["path"]
+            assert r["returned_out"] and _known_case_path(
+                r["path"], r["shape"]
             ), f"rank {rank}: forward(out=...) did not return out or ran an unknown path: {r}"
         assert res["empty"] == [
-            (shape, (0, SHAPES[shape]["H"]), ()) for shape in ("tp4", "ds_layer_tp4")
+            (shape, (0, SHAPES[shape]["H"]), ()) for shape in OUT_ARG_EMPTY[mode]
         ], res["empty"]
 
 
@@ -1154,45 +1266,63 @@ def test_repeated_calls_and_reset(pool):
             ), f"rank {rank} {shape}: error flags {r}"
 
 
-# --- 2.5 TP2 / TP4 groups interleaved ---------------------------------------------------------------------------
-# Why: the benchmark and the basic tests run one shape after another; here ranks 0 and 1 interleave forwards of a
-# TP2 layer and of two TP4 layers (which share one communicator) while ranks 2 and 3 run only the TP4 ones.
-ALTERNATE = (
-    ("tp2", 8),
-    ("tp4", 64),
-    ("ds_layer_tp4", 16),
-    ("tp2", 4096),
-    ("tp4", 1),
-    ("ds_layer_tp4", 48),
-    ("tp2", 1),
-)
+# --- 2.5 layers interleaved: TP2 / TP4 groups, and ar / ag_rs layers (D.4) ---------------------------------------
+# Why: the benchmark and the basic tests run one shape after another; a server keeps several layers in one process.
+# Here ranks 0 and 1 interleave forwards of a TP2 layer and of two TP4 layers (which share one communicator) while
+# ranks 2 and 3 run only the TP4 ones ("tp2_tp4"); and a ds_layer_tp4 (ar) and a ds_dp4 (ag_rs) instance alternate
+# on the same group, sharing one communicator, as an MTP layer in AR next to DP main layers ("ar_ag_rs"): the fused
+# sums of both modes (decode, sum_tp, the prefill Down's) and the ag_rs mode's fused entry (a8w4_quant_ag_tp) in
+# between. Each output checked in its layer's comm_mode.
+ALTERNATE = {
+    "tp2_tp4": (
+        ("tp2", 8),
+        ("tp4", 64),
+        ("ds_layer_tp4", 16),
+        ("tp2", 4096),
+        ("tp4", 1),
+        ("ds_layer_tp4", 48),
+        ("tp2", 1),
+    ),
+    "ar_ag_rs": (
+        ("ds_layer_tp4", 16),
+        ("ds_dp4", 4),
+        ("ds_layer_tp4", 2048),
+        ("ds_dp4", 1024),
+        ("ds_dp4", 1),
+        ("ds_layer_tp4", 1),
+    ),
+}
 
 
-def _job_alternate(state):
+def _job_alternate(state, order):
     rows = []
-    for shape, M in ALTERNATE:
+    for shape, M in ALTERNATE[order]:
         if not state.member(shape):
             continue
         layer, raw, shared = state.get(shape)
-        inputs = state.inputs(shape, M, 3)
-        y = layer.forward(*inputs)
+        args, full = _batch(state, shape, M, 3)
+        y = layer.forward(*args)
         rows.append(
             dict(
                 shape=shape,
                 M=M,
                 path=">".join(layer.last_path),
-                **_verify(state, shape, raw, shared, inputs, y),
+                **_verify_case(state, shape, raw, shared, full, y),
             )
         )
     return rows
 
 
-def test_tp2_tp4_interleaved(pool):
-    for rank, rows in enumerate(pool.run("alternate")):
-        expect = [(s, m) for s, m in ALTERNATE if rank < SHAPES[s]["world"]]
+@pytest.mark.parametrize("order", list(ALTERNATE))
+def test_layers_interleaved(pool, order):
+    for rank, rows in enumerate(pool.run("alternate", order=order)):
+        expect = [(s, m) for s, m in ALTERNATE[order] if rank < SHAPES[s]["world"]]
         assert [(r["shape"], r["M"]) for r in rows] == expect
-        _assert_verified(rows)
-        assert all(_known_path(r["path"]) for r in rows), rows
+        ar = [r for r in rows if _comm_mode(r["shape"]) == "ar"]
+        dp = [r for r in rows if _comm_mode(r["shape"]) == "ag_rs"]
+        _assert_verified(ar)
+        _assert_dp_verified(dp)
+        assert all(_known_case_path(r["path"], r["shape"]) for r in rows), (rank, rows)
 
 
 # --- 2.6 set_weights --------------------------------------------------------------------------------------------
@@ -1246,14 +1376,16 @@ def test_set_weights(pool):
             assert all(has_shared(r["path"]) == SHAPES[shape]["shared"] for r in rows)
 
 
-# --- 2.7 CUDA graph capture and replay --------------------------------------------------------------------------
+# --- 2.7 CUDA graph capture and replay (and D.5: the ag_rs mode's) ------------------------------------------------
 # Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
 # prepare(), forward is captured once (static input / output buffers) and replayed on two other input groups, once
 # per exit: the sum in the Down decode kernel (TP2 6; DeepSeek-V4.1 TP4 1, the mixed decode, 2, the same with the
 # exchange deferred, and 4, the mixed Gate/Up with the slot-pair Down), the custom all-reduce (TP4 64), sum_tp
 # (DeepSeek-V4.1 TP4 8 and 64, the shared expert on its side stream), the sum streamed out of the streaming Down
 # (TP4 2048) and of the prefill Down (TP2 4096, DeepSeek-V4.1 TP4 2048; TP2 8192 in token chunks with the one-shot
-# SDMA sum, the queues acquired by prepare()). The captured path is the one the rules give (_want).
+# SDMA sum, the queues acquired by prepare()); ag_rs (prepare([M_r])) M_r 1 (decode: the sum in the Down decode
+# kernel), 16 (sum_tp), 64 (tp_reduce) and 1024 (the prefill Down's sum), each after the fused entry
+# (a8w4_quant_ag_tp, its epochs advanced by the kernel). The captured path is the one the rules give (_want).
 GRAPH_CASES = [
     ("tp2", 6),
     ("tp4", 64),
@@ -1266,6 +1398,10 @@ GRAPH_CASES = [
     ("ds_layer_tp4", 8),
     ("ds_layer_tp4", 64),
     ("ds_layer_tp4", 2048),
+    ("ds_dp4", 1),
+    ("ds_dp4", 16),
+    ("ds_dp4", 64),
+    ("ds_dp4", 1024),
 ]
 
 
@@ -1274,8 +1410,10 @@ def _job_graph(state, shape, M):
         return None
     layer, raw, shared = state.get(shape)
     dev = state.device
-    layer.prepare([-(-M // SHAPES[shape]["world"])])
-    xs, tws, idss = (t.clone() for t in state.inputs(shape, M, 0))
+    # local tokens: ar the batch's share of a rank, ag_rs M_r
+    local = -(-M // SHAPES[shape]["world"]) if _comm_mode(shape) == "ar" else M
+    layer.prepare([local])
+    xs, tws, idss = (t.clone() for t in _batch(state, shape, M, 0)[0])
     ys = torch.empty_like(xs)
     side = torch.cuda.Stream(device=dev)
     side.wait_stream(torch.cuda.current_stream(dev))
@@ -1287,11 +1425,11 @@ def _job_graph(state, shape, M):
     with torch.cuda.graph(graph):
         layer.forward(xs, tws, idss, out=ys)
     path = ">".join(layer.last_path)
-    want = _want(layer, M)
+    want = _want_case(layer, shape, M)
     rows = []
     for g in (1, 2):
-        inputs = state.inputs(shape, M, g)
-        for static, t in zip((xs, tws, idss), inputs):
+        args, full = _batch(state, shape, M, g)
+        for static, t in zip((xs, tws, idss), args):
             static.copy_(t)
         graph.replay()
         torch.cuda.synchronize(dev)
@@ -1302,7 +1440,7 @@ def _job_graph(state, shape, M):
                 path=path,
                 want=want,
                 got=_got(path),
-                **_verify(state, shape, raw, shared, inputs, ys),
+                **_verify_case(state, shape, raw, shared, full, ys),
             )
         )
     graph.reset()
@@ -1314,8 +1452,7 @@ def _job_graph(state, shape, M):
 )
 def test_cuda_graph(pool, shape, M):
     rows = _member_rows(pool.run("graph", shape=shape, M=M), shape)
-    _assert_verified(rows)
-    _assert_paths(rows, SHAPES[shape]["shared"])
+    _assert_cases(rows, shape)
 
 
 # --- 2.8 default communicators ----------------------------------------------------------------------------------
@@ -1357,14 +1494,18 @@ def test_default_communicators(pool):
         assert all(_known_path(r["path"]) for r in rows), rows
 
 
-# --- 2.9 rejected configurations and arguments ------------------------------------------------------------------
+# --- 2.9 rejected configurations and arguments (and D.7: the ag_rs mode's) --------------------------------------
 # Why: the benchmark and the basic tests pass valid arguments only. Every rank constructs the TP4 and DeepSeek-V4.1
 # layers (collective), then rank 0 alone: every check raises before any collective (constructor checks before the
 # communicator; set_weights checks before converting; forward checks before launching). With a shared expert: a
 # partial set, an argument that is no tensor, no FP8 / two FP8 formats, two scale formats, scales of another shape
 # or dtype, other shapes than [2I, H] / [H, I], another device, NaN elements / E8M0 codes / scales; set_weights that
-# adds or drops the shared expert; a routing of the routed width only.
-def _job_errors(state):
+# adds or drops the shared expert; a routing of the routed width only. ag_rs: rank 0 alone calls forward with each
+# wrong argument (a rank waiting in a collective would hang the job); then with moe_a8w4.DEBUG_CHECKS every rank calls
+# forward and the last one passes one token more: every rank raises (the counts are compared over the gloo group);
+# afterwards the layer still runs.
+def _error_cases(state):
+    """The ar mode's cases (name, call, exception type, text of its message) on rank 0, None on the others."""
     import aiter.ops.flydsl.mega_moe_tp_gfx942 as mod
     from aiter import ActivationType
 
@@ -1638,6 +1779,17 @@ def _job_errors(state):
         ),
         ("prepare tail", lambda: layer.prepare(1, tail=True), ValueError, "tail"),
     ]
+    return cases
+
+
+def _job_errors(state, mode):
+    """Rank 0's failures among the cases of a comm_mode (_error_cases, _dp_error_cases): each case must raise its
+    exception type with its text; None on the other ranks."""
+    import aiter.ops.flydsl.mega_moe_tp_gfx942 as mod
+
+    cases = (_error_cases if mode == "ar" else _dp_error_cases)(state)
+    if cases is None:
+        return None
     failures = []
     for name, fn, exc, text in cases:
         try:
@@ -1654,57 +1806,131 @@ def _job_errors(state):
     return failures
 
 
-def test_rejected_arguments(pool):
-    failures = pool.run("errors")[0]
+@pytest.mark.parametrize("mode", COMM_MODES)
+def test_rejected_arguments(pool, mode):
+    failures = pool.run("errors", mode=mode)[0]
     assert not failures, "\n".join(failures)
-    # the rejected set_weights calls left the layers' weights in place
-    for shape in ("tp4", "ds_layer_tp4"):
-        rows = _member_rows(pool.run("check", shape=shape, tokens=[8]), shape)
-        _assert_verified(rows)
+    if mode == "ar":
+        # the rejected set_weights calls left the layers' weights in place
+        for shape in ("tp4", "ds_layer_tp4"):
+            rows = _member_rows(pool.run("check", shape=shape, tokens=[8]), shape)
+            _assert_verified(rows)
+        return
+    # ranks disagreeing on M_r: every rank raises, then the layer still runs
+    for rank, msg in enumerate(pool.run("dp_mismatch")):
+        assert msg is not None and "same M_r" in msg, (rank, msg)
+    rows = _rank_rows(pool.run("dp_check", tokens=[4]))
+    _assert_dp_verified(rows)
 
 
-# --- 2.10 the path checks themselves (CPU only) -----------------------------------------------------------------
+# --- 2.10 the path checks themselves (CPU only; and D.8: the ag_rs mode's) -----------------------------------------
 # Why: the benchmark does not check paths, and the tests above only see the paths this code takes (a known Gate/Up
 # kernel, one communication segment at the end, the shared expert's steps); checks that accepted anything would pass
-# them all. Their verdicts on fused communication kernels, on the shared expert's steps and on broken paths (no /
-# several / misplaced all-reduces, no / an unknown Gate/Up), and what _got reads off a path for the rules (the tier
-# family, the fused kernels in order), are pinned here.
-def test_path_checks():
-    qwen_decode = "a8w4_gateup_decode>a8w4_down_decode"
-    qwen_prefill = f"moe_sorting_opus>a8w4_row_quant_fp8>{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64>sorted_sum"
+# them all. Their verdicts on fused communication kernels (a kernel TP_RENAMES relabels under both labels), on the
+# shared expert's steps and on broken paths (no / several / misplaced all-reduces, no / an unknown Gate/Up), and what
+# _got reads off a path for the rules (the tier family, the fused kernels in order), are pinned here; in the ag_rs
+# mode dp_comm's verdicts on fused communication kernels (the "_rs" names), on RCCL's reduce-scatter (rejected: its
+# ring adds in BF16 hop by hop, not the f32 sum in rank order) and on broken paths (no / several / misplaced
+# all-gathers or reduce-scatters, an all-reduce, no Gate/Up). 2.20: the new labels in every check.
+@pytest.mark.parametrize("mode", COMM_MODES)
+def test_path_checks(mode):
     shared_gemms = "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down"
     ds_mixed = f"{MIX}>a8w4_down_decode_mixed>shared_mixed"
-    ds_side = (
-        f"a8w4_row_quant_decode>{PQ}>shared_fork>{shared_gemms}>a8w4_row_quant_decode>shared_join>"
-        "a8w4_down_decode_pq_shared"
-    )
     ds_prefill = f"a8w4_stream_prep>{shared_gemms}>{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64>sorted_sum"
-    fused = "a8w4_gateup_decode>a8w4_down_decode_tp"
-    stream_fused = f"a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16>a8w4_tp_reduce"
-    cases = [  # path, comm_kind, _known_path, has_shared
-        (f"{qwen_decode}>{CA}", CA, True, False),
-        (f"{qwen_prefill}>{RCCL}", RCCL, True, False),
-        (f"{ds_mixed}>{CA}", CA, True, True),
-        (f"{ds_side}>{CA}", CA, True, True),
-        (f"{ds_prefill}>{RCCL}", RCCL, True, True),
-        (fused, FUSED_COMM, True, False),
-        (stream_fused, FUSED_COMM, True, False),
-        (f"{ds_prefill}_tp", FUSED_COMM, True, True),  # sorted_sum_tp
-        (qwen_decode, None, False, False),  # no communication
-        (f"{fused}>{CA}", None, False, False),  # fused and an all-reduce
-        (f"{qwen_decode}>{RCCL}>{RCCL}", None, False, False),
-        (f"a8w4_gateup_decode>{CA}>a8w4_down_decode", None, False, False),  # not last
-        ("a8w4_gateup_decode>a8w4_down_decode_stp", None, False, False),  # no word "tp"
-        (f"a8w4_down_decode>{CA}", CA, False, False),  # no Gate/Up kernel
-        (f"a8w4_gateup_decode_v2>a8w4_down_decode>{CA}", CA, False, False),  # unknown
-        (f"{qwen_decode}_unshared>{CA}", CA, True, False),  # no word "shared"
-    ]
+    if mode == "ag_rs":
+        side = (
+            f"a8w4_row_quant_decode>{PQ}>shared_fork>shared_split>a8w4_row_quant_decode>shared_join>"
+            "a8w4_down_decode_pq_shared"
+        )
+        checks = (dp_comm, _dp_known_path)
+        cases = [  # path, dp_comm, _dp_known_path
+            (f"{AG_CA}>{ds_mixed}>{RS_CA}", (AG_CA, RS_CA), True),
+            (f"{AG_RCCL}>{ds_prefill}>{RS_A2A}", (AG_RCCL, RS_A2A), True),
+            (
+                f"{AG_RCCL}>{ds_prefill}>{RS_RCCL}",
+                None,
+                False,
+            ),  # RCCL's ring reduce-scatter
+            (f"{AG_RCCL}>{side}>{RS_CA}", (AG_RCCL, RS_CA), True),
+            (f"a8w4_row_quant_fp8>{AG_CA}>{side}>{RS_CA}", (AG_CA, RS_CA), True),
+            (f"{AG_CA}>{ds_prefill}_tp", (AG_CA, FUSED_COMM), True),  # sorted_sum_tp
+            (f"a8w4_quant_ag_tp>{side}_tp", (FUSED_COMM, FUSED_COMM), True),
+            (
+                f"{AG_CA}>{side}_tp_rs",
+                (AG_CA, FUSED_COMM),
+                True,
+            ),  # decode_tp, DEST "dp"
+            (f"{AG_CA}>{ST16}>a8w4_down_stream_bm16>{RS_CA}", (AG_CA, RS_CA), False),
+            (f"{AG_CA}>{ds_mixed}", None, False),  # no reduce-scatter
+            (f"{ds_mixed}>{RS_CA}", None, False),  # no all-gather
+            (f"{AG_CA}>{ds_mixed}>{CA}", None, False),  # an all-reduce
+            (f"{AG_CA}>{ds_mixed}>{RS_CA}>{RCCL}", None, False),
+            (f"{AG_CA}>{AG_RCCL}>{ds_mixed}>{RS_CA}", None, False),
+            (f"{AG_CA}>{ds_mixed}>{RS_CA}>{RS_A2A}", None, False),
+            (f"{ds_mixed}>{AG_CA}>{RS_CA}", None, False),  # all-gather after Gate/Up
+            (f"{AG_CA}>{RS_CA}>{ds_mixed}", None, False),  # reduce-scatter before it
+            (f"{AG_CA}>a8w4_down_decode>{RS_CA}", None, False),  # no Gate/Up
+            (f"a8w4_quant_stp>{ds_mixed}>{RS_CA}", None, False),  # no word "tp"
+            (f"{ds_mixed}>{CA}", None, False),  # the ar mode's path
+        ]
+    else:
+        qwen_decode = "a8w4_gateup_decode>a8w4_down_decode"
+        qwen_prefill = f"moe_sorting_opus>a8w4_row_quant_fp8>{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64>sorted_sum"
+        ds_side = (
+            f"a8w4_row_quant_decode>{PQ}>shared_fork>{shared_gemms}>a8w4_row_quant_decode>shared_join>"
+            "a8w4_down_decode_pq_shared"
+        )
+        fused = "a8w4_gateup_decode>a8w4_down_decode_tp"
+        # tp_reduce copying the atomic streaming Down's sums, under both of its labels
+        stream = f"a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16"
+        stream_fused = {f"{stream}>{k}": k for k in TP_RENAMES["sum_tile", "ar"]}
+        checks = (comm_kind, _known_path, has_shared)
+        cases = [  # path, comm_kind, _known_path, has_shared
+            (f"{qwen_decode}>{CA}", CA, True, False),
+            (f"{qwen_prefill}>{RCCL}", RCCL, True, False),
+            (f"{ds_mixed}>{CA}", CA, True, True),
+            (f"{ds_side}>{CA}", CA, True, True),
+            (f"{ds_prefill}>{RCCL}", RCCL, True, True),
+            (fused, FUSED_COMM, True, False),
+            *((p, FUSED_COMM, True, False) for p in stream_fused),
+            (f"{ds_prefill}_tp", FUSED_COMM, True, True),  # sorted_sum_tp
+            (qwen_decode, None, False, False),  # no communication
+            (f"{fused}>{CA}", None, False, False),  # fused and an all-reduce
+            (f"{qwen_decode}>{RCCL}>{RCCL}", None, False, False),
+            (
+                f"a8w4_gateup_decode>{CA}>a8w4_down_decode",
+                None,
+                False,
+                False,
+            ),  # not last
+            (
+                "a8w4_gateup_decode>a8w4_down_decode_stp",
+                None,
+                False,
+                False,
+            ),  # no word "tp"
+            (f"a8w4_down_decode>{CA}", CA, False, False),  # no Gate/Up kernel
+            (
+                f"a8w4_gateup_decode_v2>a8w4_down_decode>{CA}",
+                CA,
+                False,
+                False,
+            ),  # unknown
+            (f"{qwen_decode}_unshared>{CA}", CA, True, False),  # no word "shared"
+        ]
     wrong = [
-        (p, comm_kind(p), _known_path(p), has_shared(p))
+        (p, *(f(p) for f in checks))
         for p, *want in cases
-        if [comm_kind(p), _known_path(p), has_shared(p)] != want
+        if [f(p) for f in checks] != want
     ]
     assert not wrong, wrong
+    if mode == "ag_rs":
+        assert comm_kind(f"{AG_CA}>{ds_mixed}>{RS_CA}") is None
+        assert _got(f"{AG_CA}>{side}_tp_rs") == (
+            "decode",
+            ("a8w4_down_decode_pq_shared_tp_rs",),
+        )
+        return
     # the first Gate/Up kernel, also behind sorting / quantization / the shared expert's GEMMs
     assert gateup_tier(qwen_prefill) == gateup_tier(ds_prefill) == PF
     assert gateup_tier(ds_side) == PQ and gateup_tier(fused) == DEC
@@ -1715,7 +1941,8 @@ def test_path_checks():
     assert [tier_family(f"{t}>{CA}") for t in tiers] == families
     assert tier_family(f"a8w4_down_decode>{CA}") is None
     assert _got(fused) == ("decode", ("a8w4_down_decode_tp",))
-    assert _got(stream_fused) == ("stream", ("a8w4_tp_reduce",))
+    for p, k in stream_fused.items():
+        assert _got(p) == ("stream", (k,)), p
     assert _got(f"{ds_prefill}_tp") == ("prefill", ("sorted_sum_tp",))
     assert _got(f"{qwen_prefill}>{RCCL}") == ("prefill", ())
 
@@ -1884,17 +2111,19 @@ def test_real_shared_experts_tp4(pool, layer):
             assert r["ours"] <= 1.5 * r["model"], (rank, r)
 
 
-# --- 2.12 this layer's dispatch boundaries ----------------------------------------------------------------------
-# Why: the benchmark and the basic tests take M in powers of two (and 48), and no boundary of this layer's dispatch
-# lies between two of them on both sides. Here every M where the rules (_want) change below BOUNDARY_MAX_M runs on
-# both sides (M - 1 and M) against the FP32 reference and the rules: the op's decode tier limit (DECODE_TIER_MAX_M),
+# --- 2.12 this layer's dispatch boundaries (and D.10: the ag_rs mode's) -------------------------------------------
+# Why: the benchmark and the basic tests take M in powers of two (and 48; ag_rs M_r and 12), and no boundary of this
+# layer's dispatch lies between two of them on both sides. Here every M where the rules (_want; ag_rs of world * M_r
+# rows) change below BOUNDARY_MAX_M runs on both sides (M - 1 and M; ag_rs each called twice) against the FP32
+# reference and the rules: the op's decode tier limit (DECODE_TIER_MAX_M),
 # the fused decode's limits (DECODE_TP_MAX_M, DECODE_TP_PREQUANT_MIN_M; DeepSeek-V4.1's mixed decode ends at an odd M,
 # its exchange deferred but for the last token), sum_tp's rows (MID_WORLDS, MID_MAX_M, the workspace's mid_m),
-# tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC, STREAM_TIER_SPEC), TP2's
-# token chunks (CHUNK_SPEC) and the op's tier boundaries where the fused kernels change (the streaming block size
-# aside: the op's dispatch, op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants, so
-# changing a limit moves the cases with it.
-BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048}
+# tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC, STREAM_TIER_SPEC; ag_rs
+# with the home-rank owners), TP2's token chunks (CHUNK_SPEC), the ag_rs mode's fused entry (_entry_fuses) and the
+# op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch,
+# op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants, so changing a limit moves the
+# cases with it.
+BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048, "ds_dp4": 512}
 
 
 def _boundaries(layer, hi, dp=False):
@@ -1904,7 +2133,10 @@ def _boundaries(layer, hi, dp=False):
 
     def rule(m):
         tier, kernels = _want(layer, world * m if dp else m, dp)
-        return tier, tuple(re.sub(r"_bm\d+", "", k) for k in kernels)
+        # (labels TP_RENAMES accepts at a position carry no block size)
+        return tier, tuple(
+            k if isinstance(k, tuple) else re.sub(r"_bm\d+", "", k) for k in kernels
+        )
 
     found, prev = [], rule(1)
     for m in range(2, hi + 1):
@@ -1919,19 +2151,20 @@ def _job_boundaries(state, shape):
     if not state.member(shape):
         return None
     layer = state.get(shape)[0]
-    bounds = _boundaries(layer, BOUNDARY_MAX_M[shape])
-    return _job_check(state, shape, sorted({m for b in bounds for m in (b - 1, b)}))
+    dp = _comm_mode(shape) == "ag_rs"
+    bounds = _boundaries(layer, BOUNDARY_MAX_M[shape], dp)
+    tokens = sorted({m for b in bounds for m in (b - 1, b)})
+    return _job_dp_check(state, tokens) if dp else _job_check(state, shape, tokens)
 
 
 @pytest.mark.parametrize("shape", list(BOUNDARY_MAX_M))
 def test_dispatch_boundaries(pool, shape):
     rows = _member_rows(pool.run("boundaries", shape=shape), shape)
     assert len({r["M"] for r in rows}) >= 4, rows
-    _assert_verified(rows)
-    _assert_paths(rows, SHAPES[shape]["shared"])
+    _assert_cases(rows, shape)
 
 
-# --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry ----------------------
+# --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry (and D.12: ag_rs) -------
 # Why: the benchmark and the basic tests start every rank's fused kernels together and never time out. Here each fused
 # kernel -- the sum in the Down decode kernel (decode_tp; TP4 8), sum_tp (DeepSeek-V4.1 TP4 64), tp_reduce (TP4 256),
 # the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 4096, below CHUNK_SPEC's token
@@ -1941,7 +2174,11 @@ def test_dispatch_boundaries(pool, shape):
 # and clears it, the skipping rank's call after that is right or has its error bit too (not after sum_tp: an owner
 # that gave up still publishes its sum, which the late rank reads without waiting -- sum_tp rule 3), and reset()
 # (recreating the SDMA queues) restores right sums. prepare() resets every rank and warms up again when one rank's
-# watchdog reports an error, and raises on every rank when it reports one again.
+# watchdog reports an error, and raises on every rank when it reports one again. ag_rs: the fused entry
+# (a8w4_quant_ag_tp) before the decode exit (M_r 1) and tp_reduce's (256) the same way, every rank starting each call
+# together: the others give up with the entry's error bit (quant_ag_tp.ERR_TIMEOUT; besides it only their exit's) and
+# the skipping rank's call after that returns within the bound (its output unchecked: the others summed partials of
+# its previous rows).
 PEER_WAIT_CASES = (
     ("tp4", 8),
     ("ds_layer_tp4", 64),
@@ -1949,37 +2186,51 @@ PEER_WAIT_CASES = (
     ("tp4", 1024),
     ("tp2", 4096),
     ("tp2", 8192),
+    ("ds_dp4", 1),
+    ("ds_dp4", 256),
 )
 
 
 def _timeout_bit(kernels):
-    """The error bit (ERR_TIMEOUT) of a wait that gave up in these fused kernels: decode_tp's, sum_tp's, else
-    tp_reduce's (down_tp sets tp_reduce's)."""
+    """The error bit (ERR_TIMEOUT) of a wait that gave up in these fused kernels (_want's: a position may hold the
+    labels TP_RENAMES accepts there), by the whole label: sum_tp's for its kernel (a8w4_route_sum_tp[_rs]), decode_tp's
+    for a Down decode kernel, else tp_reduce's (tp_reduce's kernels; down_tp sets tp_reduce's): the word "sum" is in
+    other labels too (route_sum_tile, sum_tile, pair_sum)."""
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, sum_tp, tp_reduce
 
-    words = {w for k in kernels for w in k.split("_")}
-    if "decode" in words:
+    labels = {n for k in kernels for n in ((k,) if isinstance(k, str) else k)}
+    if labels & {"a8w4_route_sum_tp", "a8w4_route_sum_tp_rs"}:
+        return sum_tp.ERR_TIMEOUT
+    if any("decode" in n.split("_") for n in labels):
         return decode_tp.ERR_TIMEOUT
-    return sum_tp.ERR_TIMEOUT if "sum" in words else tp_reduce.ERR_TIMEOUT
+    return tp_reduce.ERR_TIMEOUT
 
 
 def _job_peer_wait(state, shape, M):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
-    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import sum_tp
+    from aiter.ops.flydsl import moe_a8w4
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import quant_ag_tp, sum_tp
 
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
     W, dev = SHAPES[shape]["world"], state.device
+    dp = _comm_mode(shape) == "ag_rs"
     cpu = state.tp[W][1]
     laggard = state.rank == W - 1
-    want = _want(layer, M)
+    want = _want_case(layer, shape, M)
 
-    def verified(step, g):
-        inputs = state.inputs(shape, M, g)
-        y = layer.forward(*inputs)
+    def verified(step, g, late=None):
+        # every rank starts the call together (ag_rs: every call; late: the laggard 0.5 s after the others)
+        args, full = _batch(state, shape, M, g)
+        if dp or late is not None:
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=cpu)
+            if late:
+                time.sleep(0.5)
+        y = layer.forward(*args)
         path = ">".join(layer.last_path)
-        res = _verify(state, shape, raw, shared, inputs, y)
+        res = _verify_case(state, shape, raw, shared, full, y)
         return dict(step=step, M=M, path=path, want=want, got=_got(path), **res)
 
     def raised(fn):
@@ -1990,48 +2241,50 @@ def _job_peer_wait(state, shape, M):
         return None
 
     rows = [verified("warm", 0)]
-    res = {"want_bit": _timeout_bit(want[1])}
-    res["late_call_checked"] = res["want_bit"] != sum_tp.ERR_TIMEOUT
+    res = {"exit_bit": _timeout_bit(want[1])}
+    if dp:
+        res["entry_bit"] = quant_ag_tp.ERR_TIMEOUT
+    else:
+        res["late_call_checked"] = res["exit_bit"] != sum_tp.ERR_TIMEOUT
     # a rank 0.5 s late, within the wait bound
-    inputs = state.inputs(shape, M, 1)
-    torch.cuda.synchronize(dev)
-    dist.barrier(group=cpu)
-    if laggard:
-        time.sleep(0.5)
-    y = layer.forward(*inputs)
-    path = ">".join(layer.last_path)
-    res_late = _verify(state, shape, raw, shared, inputs, y)
-    rows.append(
-        dict(step="late", M=M, path=path, want=want, got=_got(path), **res_late)
-    )
+    rows.append(verified("late", 1, late=laggard))
     res["late_bits"] = layer.poll_errors()
     # a rank that skips the call (wait bound 50 ms), then calls after the others gave up
-    inputs = state.inputs(shape, M, 2)
-    ref = _group_reference(state, shape, raw, shared, inputs)
+    args, full = _batch(state, shape, M, 2)
+    ref = None if dp else _group_reference(state, shape, raw, shared, full)
     torch.cuda.synchronize(dev)
     dist.barrier(group=cpu)
-    saved = mod.WAIT_S, mod.FIRST_WAIT_S
+    saved = mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS
     mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
+    if dp:  # DEBUG_CHECKS' M_r check is a collective the skipping rank would not join
+        moe_a8w4.DEBUG_CHECKS = False
     try:
         began = time.perf_counter()
         if not laggard:
-            layer.forward(*inputs)
+            layer.forward(*args)
         torch.cuda.synchronize(dev)
         res["took"] = time.perf_counter() - began
         res["bits"] = layer.poll_errors()
         res["raised"] = raised(layer.check_errors)
         res["cleared"] = layer.poll_errors()
         dist.barrier(group=cpu)
-        if laggard:
-            y = layer.forward(*inputs)
+        if laggard and dp:
+            began = time.perf_counter()
+            layer.forward(*args)
+            torch.cuda.synchronize(dev)
+            res["took"] = time.perf_counter() - began
+        elif laggard:
+            y = layer.forward(*args)
             res["skip_ok"] = check(y, ref)["ok"]
             res["skip_bits"] = layer.poll_errors()
             res["skip_raised"] = raised(layer.check_errors)
     finally:
-        mod.WAIT_S, mod.FIRST_WAIT_S = saved
+        mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS = saved
     layer.reset()
     rows += [verified("reset", g) for g in (0, 3)]
     res["reset_bits"] = layer.poll_errors()
+    if dp:
+        return dict(res, rows=rows)
     # prepare(): one rank's watchdog reports an error (the warmup itself runs clean: a real sticky bit would make that
     # rank's waits give up early) once -> every rank resets and warms up again; twice -> RuntimeError on every rank
     local = -(-M // W)
@@ -2065,38 +2318,51 @@ def _job_peer_wait(state, shape, M):
 )
 def test_peer_waits_and_timeouts(pool, shape, M):
     W = SHAPES[shape]["world"]
+    dp = _comm_mode(shape) == "ag_rs"
     for rank, res in enumerate(pool.run("peer_wait", shape=shape, M=M)):
         if rank >= W:
             assert res is None
             continue
         rows = [dict(r, rank=rank) for r in res["rows"]]
-        _assert_verified(rows)
-        _assert_paths(rows, SHAPES[shape]["shared"])
+        _assert_cases(rows, shape)
         assert rows[0]["want"][1], f"{shape} M={M} fuses no communication: {rows[0]}"
         assert res["late_bits"] == 0, f"rank {rank}: error bits after a late peer {res}"
-        if rank == W - 1:  # skipped; its late call is right or flagged (not sum_tp's)
-            assert res["bits"] == 0 and res["raised"] is None, res
-            assert (
-                res["skip_ok"] or res["skip_bits"] or not res["late_call_checked"]
-            ), res
-            assert (res["skip_raised"] is not None) == bool(res["skip_bits"]), res
-        else:
-            assert res["bits"] == res["want_bit"] and res["took"] < 5.0, res
-            assert res["raised"] and "gave up" in res["raised"], res
         assert res["cleared"] == res["reset_bits"] == 0, res
-        assert res["retry"] is None and res["retry_bits"] == res["stuck_bits"] == 0, res
-        assert res["stuck"] and "timed out" in res["stuck"], res
-        assert res["final_bits"] == 0, res
+        if dp:  # the fused entry first; every rank's call returns within the bound
+            assert rows[0]["got"][1][0] == "a8w4_quant_ag_tp", rows[0]
+            assert res["took"] < 5.0, res
+        if (
+            rank == W - 1
+        ):  # skipped; ar: its late call is right or flagged (not sum_tp's)
+            assert res["bits"] == 0 and res["raised"] is None, res
+            if not dp:
+                assert (
+                    res["skip_ok"] or res["skip_bits"] or not res["late_call_checked"]
+                ), res
+                assert (res["skip_raised"] is not None) == bool(res["skip_bits"]), res
+        elif dp:  # the entry's bit; besides it only the exit's
+            either = res["entry_bit"] | res["exit_bit"]
+            assert res["bits"] & res["entry_bit"] and not res["bits"] & ~either, res
+            assert res["raised"] and "gave up" in res["raised"], res
+        else:
+            assert res["bits"] == res["exit_bit"] and res["took"] < 5.0, res
+            assert res["raised"] and "gave up" in res["raised"], res
+        if not dp:
+            assert (
+                res["retry"] is None and res["retry_bits"] == res["stuck_bits"] == 0
+            ), res
+            assert res["stuck"] and "timed out" in res["stuck"], res
+            assert res["final_bits"] == 0, res
 
 
 # --- 2.14 TP2's token chunks ----------------------------------------------------------------------------------------
 # Why: the benchmark takes TP2's token chunks (CHUNK_SPEC) at multiples of 8192 rows only and always chunked; 2.12
 # tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens; only
 # the first chunk's Gate/Up persistent, moe_a8w4._prefill_chunks) and 32768 (both chunks' Gate/Up persistent) take
-# the rules' path (one one-shot Down per chunk, then tp_reduce) with right sums, and each is bitwise the same as the
-# path without chunks (CHUNK_DOWN off: one prefill Down whose owners sum), as itself again after that path (the
-# modes share down_tp's flags, epochs and block counters) and after reset() (the SDMA queues recreated), with no
-# error bits.
+# the rules' path (one one-shot Down per chunk, then the sum of both ranks' partials) with right sums, and each is
+# bitwise the same as the path without chunks (CHUNK_SPEC empty: the rules' path then, one prefill Down whose owners
+# sum and the gather of their rows), as itself again after that path (the modes share down_tp's flags, epochs and
+# block counters) and after reset() (the SDMA queues recreated), with no error bits.
 CHUNK_TOKENS = (8192, 9999, 32768)
 
 
@@ -2113,12 +2379,13 @@ def _job_chunks(state):
         want = _want(layer, M)
         y = layer.forward(*inputs).clone()
         path = ">".join(layer.last_path)
-        saved, mod.CHUNK_DOWN = mod.CHUNK_DOWN, False
+        saved, mod.CHUNK_SPEC = mod.CHUNK_SPEC, {}
         try:
+            plain_want = _want(layer, M)
             plain = layer.forward(*inputs).clone()
             plain_path = ">".join(layer.last_path)
         finally:
-            mod.CHUNK_DOWN = saved
+            mod.CHUNK_SPEC = saved
         again = layer.forward(*inputs).clone()
         layer.reset()
         after = layer.forward(*inputs)
@@ -2129,6 +2396,7 @@ def _job_chunks(state):
                 want=want,
                 got=_got(path),
                 plain=_got(plain_path),
+                plain_want=plain_want,
                 same=all(torch.equal(y, t) for t in (plain, again, after)),
                 bits=layer.poll_errors(),
                 **_verify(state, shape, raw, shared, inputs, y),
@@ -2143,24 +2411,29 @@ def test_tp2_token_chunks(pool):
     _assert_paths(rows, SHAPES["tp2"]["shared"])
     for r in rows:
         assert len(r["got"][1]) > len(r["plain"][1]) == 2, f"not chunked: {r}"
+        # the path without chunks: the rules' with CHUNK_SPEC empty, one prefill Down_tp and its gather
+        assert _on_rules(r["plain"], r["plain_want"]), f"chunked without chunks: {r}"
+        assert len(r["plain_want"][1]) == 2, r
         assert r["same"] and r["bits"] == 0, r
 
 
-# --- 2.15 the shared expert's decode modes ------------------------------------------------------------------------
+# --- 2.15 the shared expert's decode modes (and D.14: the ag_rs mode's) -------------------------------------------
 # Why: a decode batch with a shared expert takes one of three modes (moe_a8w4._moe_shared): the mixed decode (routed +
 # shared in two kernels), in a TP layer past its work limit the mixed Gate/Up, the intermediate quantized per row and
 # the slot-pair Down that computes the shared expert in one more wave (pair, up to DECODE_SHARED_PAIR_TP_MAX_M
 # tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). Pair and fold
-# launch the same Down kernel names, so the rules (_want), the basic tests and 2.12's boundaries do not tell them
-# apart, and the benchmark only times them. Here the batches of _shared_mode_tokens -- every M on both sides of a
-# mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's DECODE_TIER_MAX_M; with
-# DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed) and the last M of a mode that
-# changes nowhere on it (a tier of one mode) -- run on Gaussian routing and on routing with a padding token (-1
-# everywhere: output 0), a masked first route (its shared expert dropped too), a masked shared column and masked
-# middle routes, against the FP32 reference and the rules; its steps must be the mode's (SHARED_MODE_STEPS: mixed and
-# pair without the side stream, only pair with the row quantization, fold with it), and the modes run must be the
-# ones the rules give the tier (no mode is required: a lower tier limit leaves fewer).
-SHARED_MODE_SHAPES = ("ds_layer_tp4", "mtp_layer_tp4")
+# launched the same Down kernel label before the renaming (TP_RENAMES), so the basic tests and 2.12's boundaries do
+# not tell them apart by their labels, and the benchmark only times them. Here the batches of _shared_mode_tokens --
+# every M on both sides of a mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's
+# DECODE_TIER_MAX_M; with DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed; ag_rs of world * M_r
+# rows: M_r 1, pair) and the last M of a mode that changes nowhere on it (a tier of one mode) -- run on Gaussian
+# routing and on routing with a padding token (-1 everywhere: output 0), a masked first route (its shared expert
+# dropped too), a masked shared column and masked middle routes (ag_rs: rank 1's last row padding, rank 0's first
+# route, rank 2's shared column and rank 3's middle routes masked, each M_r twice: the same bits), against the FP32
+# reference and the rules; its steps must be the mode's (SHARED_MODE_STEPS: mixed and pair without the side stream,
+# only pair with the row quantization, fold with it), and the modes run must be the ones the rules give the tier (no
+# mode is required: a lower tier limit leaves fewer).
+SHARED_MODE_SHAPES = ("ds_layer_tp4", "mtp_layer_tp4", "ds_dp4")
 # mode -> (steps the path has, steps it has not)
 SHARED_MODE_STEPS = {
     "mixed": ((MIX, "shared_mixed"), ("shared_fork", "a8w4_row_quant_decode")),
@@ -2219,31 +2492,57 @@ def _pad_routing(ids):
     return ids
 
 
+def _dp_pad_routing(ids, m):
+    """A copy of a whole batch's ids (ag_rs, M_r = m) with rank 1's last row padding, rank 0's first route, rank 2's
+    shared column and rank 3's middle routes masked (-1), and the padding rows' mask."""
+    ids = ids.clone()
+    pad = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
+    pad[2 * m - 1] = True
+    ids[0, 0] = -1
+    ids[2 * m, -1] = -1
+    ids[3 * m, 2:4] = -1
+    ids[pad] = -1
+    return ids, pad
+
+
 def _job_shared_modes(state, shape):
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
-    tokens, tier_modes = _shared_mode_tokens(layer)
+    dp = _comm_mode(shape) == "ag_rs"
+    tokens, tier_modes = _shared_mode_tokens(layer, dp)
+
+    def padded_routing(ids, M):
+        """(the routing with its padding and masked routes, the padding rows' mask)"""
+        if dp:
+            return _dp_pad_routing(ids, M)
+        pad = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
+        pad[-1] = True
+        return _pad_routing(ids), pad
+
     rows = []
     for M, mode in tokens.items():
-        x, tw, ids = state.inputs(shape, M, 2)
+        x, tw, ids = _batch(state, shape, M, 2)[1]
         for padded in (False, True):
-            inputs = (x, tw, _pad_routing(ids) if padded else ids)
-            y = layer.forward(*inputs)
+            ids_m, pad = padded_routing(ids, M) if padded else (ids, None)
+            full = (x, tw, ids_m)
+            args = _local_rows(state, shape, full)
+            y = layer.forward(*args).clone()
             path = ">".join(layer.last_path)
-            rows.append(
-                dict(
-                    M=M,
-                    padded=padded,
-                    mode=mode,
-                    tier_modes=tier_modes,
-                    path=path,
-                    want=_want(layer, M),
-                    got=_got(path),
-                    pad_zero=not padded or bool((y[-1] == 0).all()),
-                    **_verify(state, shape, raw, shared, inputs, y),
-                )
-            )
+            row = {
+                "M": M,
+                "padded": padded,
+                "mode": mode,
+                "tier_modes": tier_modes,
+                "path": path,
+                "want": _want_case(layer, shape, M),
+                "got": _got(path),
+            }
+            if dp:
+                row["repeatable"] = torch.equal(y, layer.forward(*args))
+            mine = _local_rows(state, shape, (pad,))[0] if padded else None
+            row["pad_zero"] = not padded or bool((y[mine] == 0).all())
+            rows.append(dict(row, **_verify_case(state, shape, raw, shared, full, y)))
     return rows
 
 
@@ -2271,20 +2570,21 @@ def _assert_mode_steps(rows):
 def test_shared_decode_modes(pool, shape):
     rows = _member_rows(pool.run("shared_modes", shape=shape), shape)
     _assert_tier_modes(rows)
-    _assert_verified(rows)
-    _assert_paths(rows, True)
+    _assert_cases(rows, shape)
     _assert_mode_steps(rows)
 
 
-# --- 2.16 this layer's kernel options -----------------------------------------------------------------------------
+# --- 2.16 this layer's kernel options (and D.15: the ag_rs mode's) ------------------------------------------------
 # Why: the TP layer gives the op kernel options through its hooks that change no kernel name: the streaming Down's
 # delta dwords issued two block pairs ahead (STREAM_DOWN_PIPE) and its slim LDS of 32-row shared blocks (SLIM;
-# DeepSeek-V4.1 K 576, Qwen TP2 K 320), the prefill Down_tp's column widths and prologue (DOWN_TUNE's CW / PG), the
-# folded shared expert's GEMM tiles (SHARED_GEMM) and Qwen TP4's zero padding skipped (UNPAD_I: I 160 of 192). The basic tests and the benchmark check only the tolerance and
-# the kernel names, and none of these tables' first batches lies between two of their M on both sides. Here each M
-# runs twice on the same inputs, with the options (each launcher's option recorded: _option_probes) and with all of
-# them off (_options_off, the kernels without them): the options where the tables give them (OPTION_TOKENS) and on
-# both sides of each table's first batch (_option_edges), none off, the same bits off (the padded intermediate's
+# DeepSeek-V4.1 K 576, Qwen TP2 K 320), the prefill Down_tp's column widths and prologue (DOWN_TUNE's CW / PG; ag_rs
+# DOWN_TUNE_DP's by batch, PG up to M_r 2048), the folded shared expert's GEMM tiles (SHARED_GEMM) and Qwen TP4's zero
+# padding skipped (UNPAD_I: I 160 of 192). The basic tests and the benchmark check only the tolerance and
+# the kernel names, and none of these tables' first batches lies between two of their M on both sides (ag_rs: at
+# other M_r, of world * M_r rows). Here each M runs twice on the same inputs, with the options (each launcher's option
+# recorded: _option_probes) and with all of them off (_options_off, the kernels without them): the options where the
+# tables give them (OPTION_TOKENS) and on both sides of each table's first batch (_option_edges; ag_rs also of
+# DOWN_TUNE_DP's PG limit), none off, the same bits off (the padded intermediate's
 # zeros add nothing to the decode Down; DeepSeek-V4.1's streaming Down writes route rows, OPTION_ROUTES; the atomic
 # streaming Down of Qwen TP2 / TP4 adds in a varying order: within the tolerance there, Qwen TP2's SLIM at K 320
 # included), both against the FP32 reference, no error bits; I % 64 == 0 never skips padding; the single-GPU op
@@ -2302,10 +2602,14 @@ OPTION_TOKENS = {
     # the decode tier, the streaming tier from bm16 (the op's atomic Down) to bm64; bm32 (640): the light Gate/Up and
     # a8w4_row_quant_fp8 (STREAM_UNPAD_QUANT_MIN_BM)
     "tp4": dict.fromkeys((*range(1, 11), 16, 512, 640, 1536), frozenset()),
+    # M_r -> options: the op's streaming Down (sum_tp, tp_reduce) and the prefill Down_tp
+    "ds_dp4": {64: {"pipe"}, 256: {"pipe", "slim"}, 400: {"cw", "pg"}},
 }
 # the shapes whose streaming Down writes route rows (the layer's STREAM_ROUTES_MIN_I): the same bits off at every tier
-OPTION_ROUTES = ("ds_layer_tp4",)
+OPTION_ROUTES = ("ds_layer_tp4", "ds_dp4")
 OPTION_SINGLE = {"ds_layer_tp4": (1280, 16384), "tp4": (8, 256), "tp2": (1024,)}
+# the options whose first batches the shapes run on both sides (_option_edges)
+OPTION_EDGES = {"ds_layer_tp4": {"sg1152"}, "ds_dp4": {"sg1152", "pg"}}
 PAD_MARKS = ("unpad", "k_real")
 
 
@@ -2344,16 +2648,13 @@ def _option_probes(marks):
         return real[op, "_stream_down_kernel"](N, K, topk, block_m, *a, **kw)
 
     def stream_down_tp(**kw):
-        # slim: activations from LDS where the op's rule for the block's tile holds them in VGPRs
-        # (_stream_down_lds_acts; where the op has no such function, the same test inline in _stream_down_kernel)
+        # slim: activations from LDS where the op's rule for the block's tile holds them in VGPRs (the rule as
+        # moe_a8w4._stream_down_kernel writes it inline, but for its shared blocks of 64 from K 512 on: this layer's
+        # streaming Down takes LDS_ACTS at blocks of 32 only)
         K, bm = kw["K"], kw["BLOCK_M"]
-        rule = getattr(op, "_stream_down_lds_acts", None)
-        if rule is not None:
-            lds = rule(K, bm)
-        else:
-            lds = bool(op.STREAM_DOWN_LDS_ACTS) and (
-                K <= 256 if bm == 64 else bm == 32 and not 256 < K < 512
-            )
+        lds = bool(op.STREAM_DOWN_LDS_ACTS) and (
+            K <= 256 if bm == 64 else bm == 32 and not 256 < K < 512
+        )
         note(kw.get("PIPE"), kw["LDS_ACTS"] and not lds, kw.get("K_REAL"))
         return real[down_tp, "compile_down_stream_tp"](**kw)
 
@@ -2461,40 +2762,42 @@ def _job_tp_options(state, shape):
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
+    dp = _comm_mode(shape) == "ag_rs"
     group, w = state.tp[SHAPES[shape]["world"]][0], layer._weights
-    edges = _option_edges(layer)
+    edges = _option_edges(layer, dp)
     tokens = set(OPTION_TOKENS[shape]) | {m for _, a, b in edges for m in (a, b)}
     rows = [{"kind": "edges", "edges": edges}]
     for M in sorted(tokens):
-        inputs = state.inputs(shape, M, 3)
+        args, full = _batch(state, shape, M, 3)
         on, off = set(), set()
         layer._seen.clear()  # a first call's wait bound: either run may compile
         with _option_probes(on):
-            y = layer.forward(*inputs).clone()
+            y = layer.forward(*args).clone()
         path = ">".join(layer.last_path)
-        want = _want(layer, M)
+        want = _want_case(layer, shape, M)
         layer._seen.clear()
         with _options_off(), _option_probes(off):
-            y_off = layer.forward(*inputs)
+            y_off = layer.forward(*args)
         path_off = ">".join(layer.last_path)
-        ref = _group_reference(state, shape, raw, shared, inputs)
-        rows.append(
-            dict(
-                kind="case",
-                M=M,
-                path=path,
-                path_off=path_off,
-                want=want,
-                got=_got(path),
-                on=sorted(on),
-                off=sorted(off),
-                same=torch.equal(y, y_off),
-                ok_off=check(y_off, ref)["ok"],
-                identical=_identical(y, group),
-                inputs_identical=all(_identical(t, group) for t in inputs),
-                **check(y, ref),
-            )
-        )
+        ref = _group_reference(state, shape, raw, shared, full)
+        if dp:  # this rank's rows
+            ref = ref[state.rank * M : (state.rank + 1) * M]
+        row = {
+            "kind": "case",
+            "M": M,
+            "path": path,
+            "path_off": path_off,
+            "want": want,
+            "got": _got(path),
+            "on": sorted(on),
+            "off": sorted(off),
+            "same": torch.equal(y, y_off),
+            "ok_off": check(y_off, ref)["ok"],
+        }
+        if not dp:  # (ag_rs: every rank's own rows)
+            row["identical"] = _identical(y, group)
+        row["inputs_identical"] = all(_identical(t, group) for t in full)
+        rows.append(dict(row, **check(y, ref)))
     for M in OPTION_SINGLE.get(shape, ()):
         x, tw, ids = state.inputs(shape, M, 3)
         marks = set()
@@ -2545,25 +2848,27 @@ def _assert_options(cases, tokens, edges, padded, same_tiers):
 def test_tp_options(pool, shape):
     rows = _member_rows(pool.run("tp_options", timeout=1800, shape=shape), shape)
     cases = [r for r in rows if r["kind"] == "case"]
-    _assert_verified(cases)
-    _assert_paths(cases, SHAPES[shape]["shared"])
+    _assert_cases(cases, shape)
     edges = next(r["edges"] for r in rows if r["kind"] == "edges")
     end = [r for r in rows if r["kind"] == "end"]
     padded = end[0]["padded"]
+    assert len(end) == SHAPES[shape]["world"], end
     assert all(r["bits"] == 0 for r in end), end
     assert (padded is not None) == (SHAPES[shape]["I"] % 64 != 0), end
     # Qwen's atomic streaming Down: within the tolerance only (the decode tier: the same bits)
     tiers = None if shape in OPTION_ROUTES else ("decode",)
     _assert_options(cases, OPTION_TOKENS[shape], edges, padded, tiers)
-    if shape == "ds_layer_tp4":
-        assert {e[0] for e in edges} == {"sg1152"}, edges
+    if shape in OPTION_EDGES:
+        assert {e[0] for e in edges} == OPTION_EDGES[shape], edges
     if padded:
         # blocks of 32: the light Gate/Up and the row quantization, the fused one with the padding
         r = next(r for r in cases if r["M"] == 640)
         assert gateup_tier(r["path"]) == ST32 and gateup_tier(r["path_off"]) == ST32Q, r
         assert "a8w4_row_quant_fp8" in r["path"].split(">"), r
     single = [r for r in rows if r["kind"] == "single"]
-    assert len(single) == SHAPES[shape]["world"] * len(OPTION_SINGLE[shape]), single
+    assert len(single) == SHAPES[shape]["world"] * len(
+        OPTION_SINGLE.get(shape, ())
+    ), single
     assert not any(r["marks"] for r in single), single
 
 
@@ -2610,19 +2915,25 @@ def test_column_width_checks():
         )
 
 
-# --- 2.18 the prefill Down_tp's route-row arithmetic (DownTP.RTA / XS) ----------------------------------------------
+# --- 2.18 the prefill Down_tp's route-row arithmetic (DownTP.RTA / XS; and D.16: the ag_rs mode's) ----------------
 # Why: RTA (route rows rounded to BF16 to nearest, ties away) and XS (the reduce workgroups apply the route rows' row
 # scales) change no kernel name, and the basic tests and the benchmark run the prefill Down_tp with STREAM_SPEC's
 # fields only, against the FP32 reference's tolerance: they would pass with both off, ignored by the kernel, or with
-# STREAM_SPEC_DP's XS (ag_rs only) taken by an ar layer. Per shape one prefill batch, twice with the tables' fields
+# STREAM_SPEC_DP's XS (ag_rs only) taken by an ar layer. Per case one prefill batch, twice with the tables' fields
 # and twice with RTA / XS off (_route_rows_off), on the same inputs: the fields the Down is compiled with
 # (ROUTE_ROWS: RTA and XS for Qwen, RTA alone for DeepSeek-V4.1 TP4, where XS costs one wave per SIMD; none off),
 # other bits than off, both against the FP32 reference and bitwise the same on every rank and twice, the precision
-# of the fields within ROUTE_ROWS_SLACK of off's, no error bits. D.16: the ag_rs mode.
+# of the fields within ROUTE_ROWS_SLACK of off's, no error bits. ag_rs, where STREAM_SPEC_DP adds XS to DeepSeek-V4.1
+# TP4's RTA and the tokens' home ranks own the sums (OWN_HOME): M_r 1024 of ds_dp4 and of the tp4 layer in the ag_rs
+# mode (its weights, a layer of its own; no other test runs a Qwen layer in that mode), RTA and XS on (both shapes),
+# against this rank's rows of the FP32 reference and the same bits twice.
 ROUTE_ROWS = {
-    "tp2": (4096, (1, 1)),
-    "tp4": (4096, (1, 1)),
-    "ds_layer_tp4": (2048, (1, 0)),
+    # case: (comm_mode, shape, M (ag_rs: M_r), the (RTA, XS) the prefill Down_tp takes)
+    "tp2": ("ar", "tp2", 4096, (1, 1)),
+    "tp4": ("ar", "tp4", 4096, (1, 1)),
+    "ds_layer_tp4": ("ar", "ds_layer_tp4", 2048, (1, 0)),
+    "ds_dp4": ("ag_rs", "ds_dp4", 1024, (1, 1)),
+    "tp4_ag_rs": ("ag_rs", "tp4", 1024, (1, 1)),
 }
 # calc_diff at most this factor of off's; err_ratio at most off's plus this (0.39 percentage points)
 ROUTE_ROWS_SLACK = (1.05, 2.0**-8)
@@ -2720,31 +3031,62 @@ def _assert_route_rows(rows, want, kernel):
     assert not bad, "route-row arithmetic off the tables:\n" + "\n".join(map(str, bad))
 
 
-def _job_route_rows(state, shape):
+def _job_route_rows(state, case):
+    from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
+
+    mode, shape, M, _ = ROUTE_ROWS[case]
     if not state.member(shape):
         return None
-    layer, raw, shared = state.get(shape)
-    inputs = state.inputs(shape, ROUTE_ROWS[shape][0], 1)
-    ref = _group_reference(state, shape, raw, shared, inputs)
-    group = state.tp[SHAPES[shape]["world"]][0]
-    rows, outs = _route_row_runs(layer, inputs, ref)
-    same = all(_identical(t, group) for t in inputs)
-    return [
-        dict(
-            r,
-            M=ROUTE_ROWS[shape][0],
-            identical=_identical(outs[r["variant"]], group),
-            inputs_identical=same,
+    world = SHAPES[shape]["world"]
+    group, cpu = state.tp[world]
+    own = None
+    if mode == _comm_mode(shape):
+        layer, raw, shared = state.get(shape)
+    else:  # a layer of the shape in the ag_rs mode
+        raw, shared = state.weights(shape)
+        own = layer = MegaMoeTPGfx942(
+            make_config(shape, state.rank, comm_mode=mode, max_local_tokens=M),
+            **to_megamoe_layout(raw),
+            **shared_kwargs(shared),
+            group=group,
+            device=state.device,
+            cpu_group=cpu,
         )
-        for r in rows
-    ]
+    try:
+        dp = mode == "ag_rs"
+        full = state.inputs(shape, world * M if dp else M, 1)
+        mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(None)
+        ref = _group_reference(state, shape, raw, shared, full)[mine]
+        same = all(_identical(t, group) for t in full)
+        args = tuple(t[mine] for t in full) if dp else full
+        rows, outs = _route_row_runs(layer, args, ref)
+        if dp:  # every rank's own rows
+            return [dict(r, M=M, inputs_identical=same) for r in rows]
+        return [
+            dict(
+                r,
+                M=M,
+                identical=_identical(outs[r["variant"]], group),
+                inputs_identical=same,
+            )
+            for r in rows
+        ]
+    finally:
+        if own is not None:
+            own.close()
 
 
-@pytest.mark.parametrize("shape", list(ROUTE_ROWS))
-def test_route_row_arithmetic(pool, shape):
-    rows = _member_rows(pool.run("route_rows", shape=shape), shape)
-    _assert_verified(rows)
-    _assert_route_rows(rows, ROUTE_ROWS[shape][1], r"a8w4_down_prefill_bm\d+_tp")
+@pytest.mark.parametrize("case", list(ROUTE_ROWS))
+def test_route_row_arithmetic(pool, case):
+    mode, shape, _, want = ROUTE_ROWS[case]
+    rows = _member_rows(pool.run("route_rows", timeout=1800, case=case), shape)
+    assert len(rows) == 2 * SHAPES[shape]["world"], rows  # on and off, every rank
+    if mode == "ag_rs":
+        _assert_dp_verified(rows)
+        _assert_route_rows(rows, want, r"a8w4_down_prefill_bm\d+_tp_rs")
+    else:
+        _assert_verified(rows)
+        _assert_route_rows(rows, want, r"a8w4_down_prefill_bm\d+_tp")
 
 
 # --- 2.19 the prefill Down_tp's store order and prologue (DownTP.LAS / PRO) -----------------------------------------
@@ -2811,6 +3153,269 @@ def test_store_order(pool, shape):
         assert r["same"] and r["bits"] == 0, r
 
 
+# --- 2.20 the renamed fused kernels' labels in the path checks (CPU only) -----------------------------------------
+# Why: the code under test launches the kernels TP_RENAMES relabels under their old labels, so no test above sees the
+# new ones, which the checks must take once the renamed code lands. Real paths of those kernels (the ag_rs mode's
+# included) with each of their labels: comm_kind / dp_comm, _known_path / _dp_known_path and has_shared give the same
+# verdicts (every label has the word "tp"; the pair decode's shared expert shows in its shared_mixed step, not in its
+# new label), _got reads the label, _on_rules accepts it at the kernel's position and the new label at no other
+# kernel's (the five kernels the old a8w4_tp_reduce named tell apart), and _timeout_bit gives the error bit of the
+# kernel's module (sum_tp's for a8w4_route_sum_tp only, though "sum" is in three new labels).
+RENAMED_PATHS = {
+    # (kernel, comm_mode): (its path with "{k}" for its label, the tier family, the fused kernels, the shared expert)
+    ("route_sum_tile", "ar"): (
+        (
+            f"a8w4_stream_prep>{ST16}>shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>"
+            "a8w4_row_quant_fp8>a8w4_down_stream_bm16>shared_join>{k}"
+        ),
+        "stream",
+        ("{k}",),
+        True,
+    ),
+    ("route_sum_tile", "ag_rs"): (
+        (
+            f"a8w4_quant_ag_tp>a8w4_stream_sort>{ST16}>shared_fork>shared_fold_gemm_gateup>shared_fold_mid>"
+            "shared_fold_gemm_down>a8w4_row_quant_fp8>a8w4_down_stream_bm16>shared_join>{k}"
+        ),
+        "stream",
+        ("a8w4_quant_ag_tp", "{k}"),
+        True,
+    ),
+    ("sum_tile", "ar"): (
+        f"a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16>{{k}}",
+        "stream",
+        ("{k}",),
+        False,
+    ),
+    ("sum_tile", "ag_rs"): (
+        f"custom_all_gather>a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16>{{k}}",
+        "stream",
+        ("{k}",),
+        False,
+    ),
+    ("gather", "ar"): (
+        f"a8w4_stream_prep>{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_tp>{{k}}",
+        "prefill",
+        ("a8w4_down_prefill_bm64_tp", "{k}"),
+        False,
+    ),
+    ("gather", "ag_rs"): (
+        (
+            "a8w4_quant_ag_tp>a8w4_stream_sort>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>"
+            f"{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_tp_rs>{{k}}"
+        ),
+        "prefill",
+        ("a8w4_quant_ag_tp", "a8w4_down_prefill_bm64_tp_rs", "{k}"),
+        True,
+    ),
+    ("pair_sum", "ar"): (
+        (
+            f"moe_sorting_opus>a8w4_row_quant_fp8>a8w4_chunk_blocks>{PF}>a8w4_row_quant_fp8>"
+            f"a8w4_down_prefill_bm64_tp>{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_tp>{{k}}"
+        ),
+        "prefill",
+        ("a8w4_down_prefill_bm64_tp", "a8w4_down_prefill_bm64_tp", "{k}"),
+        False,
+    ),
+    ("pair_decode", "ar"): (
+        f"{MIX}>a8w4_row_quant_decode>{{k}}>shared_mixed",
+        "decode",
+        ("{k}",),
+        True,
+    ),
+    ("pair_decode", "ag_rs"): (
+        f"a8w4_quant_ag_tp>{MIX}>a8w4_row_quant_decode>{{k}}>shared_mixed",
+        "decode",
+        ("a8w4_quant_ag_tp", "{k}"),
+        True,
+    ),
+}
+
+
+def test_renamed_labels():
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, sum_tp, tp_reduce
+
+    assert set(RENAMED_PATHS) == set(TP_RENAMES)
+    bad = []
+    for (kernel, mode), (path, tier, fused, shared) in RENAMED_PATHS.items():
+        labels = TP_RENAMES[kernel, mode]
+        # the rules at the kernel's position (TP_RENAMES' labels there)
+        want = (tier, tuple(labels if f == "{k}" else f for f in fused))
+        for k in labels:
+            p = path.format(k=k)
+            got = (tier, tuple(k if f == "{k}" else f for f in fused))
+            if mode == "ar":
+                verdicts = (comm_kind(p), _known_path(p), has_shared(p))
+                ok = verdicts == (FUSED_COMM, True, shared)
+            else:
+                entry = FUSED_COMM if fused[0] == "a8w4_quant_ag_tp" else AG_CA
+                verdicts = (dp_comm(p), _dp_known_path(p, shared))
+                ok = verdicts == ((entry, FUSED_COMM), True)
+            if not (ok and _got(p) == got and _on_rules(_got(p), want)):
+                bad.append((kernel, mode, p, verdicts, _got(p), want))
+        # the new label at another kernel's position
+        new = labels[1]
+        for (other, other_mode), other_labels in TP_RENAMES.items():
+            if (
+                other_mode == mode
+                and other != kernel
+                and _on_rules(("decode", (new,)), ("decode", (other_labels,)))
+            ):
+                bad.append((kernel, mode, "accepted for", other))
+    assert not bad, "\n".join(map(str, bad))
+    # the pair decode's new label alone holds no shared expert (its shared_mixed step does)
+    assert not has_shared(TP_RENAMES["pair_decode", "ar"][1])
+    # _on_rules: the tier family, the number of kernels, a single label at a position
+    route = TP_RENAMES["route_sum_tile", "ar"]
+    assert _on_rules(("stream", (route[1],)), ("stream", (route,)))
+    assert not _on_rules(("prefill", (route[1],)), ("stream", (route,)))
+    assert not _on_rules(("stream", (route[1], route[1])), ("stream", (route,)))
+    assert not _on_rules(("stream", ("a8w4_route_sum_tp",)), ("stream", (route,)))
+    assert not _on_rules(
+        ("decode", ("a8w4_down_decode_tp",)), ("decode", ("a8w4_down_decode_pq_tp",))
+    )
+    # _timeout_bit by the whole label, either label of a renamed kernel and the labels a position accepts
+    bits = {
+        (TP_RENAMES[k, m][i],): (
+            decode_tp.ERR_TIMEOUT if k == "pair_decode" else tp_reduce.ERR_TIMEOUT
+        )
+        for k, m in TP_RENAMES
+        for i in (0, 1)
+    }
+    bits.update(
+        {
+            (TP_RENAMES["route_sum_tile", "ag_rs"],): tp_reduce.ERR_TIMEOUT,
+            (
+                "a8w4_quant_ag_tp",
+                TP_RENAMES["sum_tile", "ag_rs"],
+            ): tp_reduce.ERR_TIMEOUT,
+            (
+                "a8w4_down_stream_bm32_tp",
+                TP_RENAMES["gather", "ar"],
+            ): tp_reduce.ERR_TIMEOUT,
+            (
+                "a8w4_quant_ag_tp",
+                TP_RENAMES["pair_decode", "ag_rs"],
+            ): decode_tp.ERR_TIMEOUT,
+            ("a8w4_down_decode_mixed_tp_rs",): decode_tp.ERR_TIMEOUT,
+            ("a8w4_route_sum_tp",): sum_tp.ERR_TIMEOUT,
+            ("a8w4_quant_ag_tp", "a8w4_route_sum_tp_rs"): sum_tp.ERR_TIMEOUT,
+        }
+    )
+    wrong = {k: (_timeout_bit(k), b) for k, b in bits.items() if _timeout_bit(k) != b}
+    assert not wrong, wrong
+    assert len({decode_tp.ERR_TIMEOUT, sum_tp.ERR_TIMEOUT, tp_reduce.ERR_TIMEOUT}) == 3
+
+
+# --- 2.21 paths no other test takes: DeepSeek-V4.1 TP2 (ar), Qwen3.8 TP2 and the MTP layer in the ag_rs mode ------
+# Why: legal configurations reach these fused paths, but neither the benchmark's nor the other tests' shapes take them
+# (the layer's tables hold three shapes, the others take the rules' defaults): tp_reduce summing the route rows where
+# no Down_tp streams the sum (ar: DeepSeek-V4.1 TP2, whose padded I 1152 writes route rows and streams at every M past
+# its decode tier), tp_reduce copying the atomic streaming Down's sums for the tokens' home ranks (ag_rs with padded I
+# below STREAM_ROUTES_MIN_I: Qwen3.8 TP2 from M_r 205, FUSED_MIN_BYTES), the Down decode kernel's DEST "dp" (Qwen3.8
+# TP2 M_r 1, per route; M_r 2, by slot pair on pre-quantized rows; the MTP layer's mixed decode, M_r 1) and the shared
+# expert folded into the slot-pair Down on the decode tier (DeepSeek-V4.1 TP2 past the pair's work limit: M 6 after
+# the per-route Gate/Up, M 8 after the expert-deduplicated one, DECODE_WIDE_DEDUP_MIN_M). The shapes (EXTRA_SHAPES)
+# join SHAPES at run time (_extra_shapes; the benchmark's SHAPES stays as it is). Each case against the FP32 reference
+# and the rules (_want), bitwise the same on every rank (ar) or twice (ag_rs; not after the atomic streaming Down),
+# with the steps of the shared expert's mode on the decode tier, and with the fused kernel and Gate/Up kernel the case
+# is here for (EXTRA_CASES), so that a change of the rules that moves a case off its path fails here.
+EXTRA_SHAPES = {
+    "ds_layer_tp2": {
+        "world": 2,
+        "H": 5120,
+        "E": 384,
+        "topk": 6,
+        "I": 1152,
+        "routing": "layer",
+        "shared": True,
+        "limit": 10.0,
+    },  # DeepSeek-V4.1-Flash TP2
+    "tp2_dp2": {
+        "world": 2,
+        "H": 2560,
+        "E": 513,
+        "topk": 11,
+        "I": 320,
+        "routing": "qwen",
+        "shared": False,
+        "limit": None,
+        "mode": "ag_rs",
+    },  # Qwen3.8-Flash-Next DP2 + TP2: comm_mode ag_rs
+    "mtp_dp4": {
+        "world": 4,
+        "H": 5120,
+        "E": 128,
+        "topk": 3,
+        "I": 576,
+        "routing": "layer",
+        "shared": True,
+        "limit": 10.0,
+        "mode": "ag_rs",
+    },  # DeepSeek-V4.1-Flash MTP layer DP4 + TP4: comm_mode ag_rs
+}
+EXTRA_CASES = (
+    # shape, M (ag_rs: M_r), the fused kernel the case is here for (the labels at its position), its Gate/Up kernel
+    # (None: any)
+    ("ds_layer_tp2", 205, TP_RENAMES["route_sum_tile", "ar"], None),
+    ("ds_layer_tp2", 6, "a8w4_down_decode_pq_shared_tp", PQ),
+    ("ds_layer_tp2", 8, "a8w4_down_decode_pq_shared_tp", DD),
+    ("tp2_dp2", 205, TP_RENAMES["sum_tile", "ag_rs"], None),
+    ("tp2_dp2", 1, "a8w4_down_decode_tp_rs", None),
+    ("tp2_dp2", 2, "a8w4_down_decode_pq_tp_rs", None),
+    ("mtp_dp4", 1, "a8w4_down_decode_mixed_tp_rs", None),
+)
+
+
+def _extra_shapes():
+    """Add EXTRA_SHAPES to SHAPES (and to SHAPE_INDEX, for their seeds) in this process, once."""
+    for name, spec in EXTRA_SHAPES.items():
+        if name not in SHAPES:
+            SHAPES[name] = spec
+            SHAPE_INDEX[name] = len(SHAPE_INDEX)
+
+
+def _job_extra(state, shape, M):
+    _extra_shapes()
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    dp = _comm_mode(shape) == "ag_rs"
+    args, full = _batch(state, shape, M, 0)
+    y = layer.forward(*args).clone()
+    path = ">".join(layer.last_path)
+    want = _want_case(layer, shape, M)
+    batch = SHAPES[shape]["world"] * M if dp else M
+    row = {
+        "M": M,
+        "path": path,
+        "want": want,
+        "got": _got(path),
+        "mode": _shared_mode(layer, batch) if layer._shared else None,
+    }
+    if dp:
+        row["repeatable"] = torch.equal(y, layer.forward(*args))
+        # the atomic streaming Down's sums (BF16 atomics) differ from call to call
+        row["atomic"] = want[0] == "stream" and not layer._stream_routes()
+    return [dict(row, **_verify_case(state, shape, raw, shared, full, y))]
+
+
+@pytest.mark.parametrize(
+    "shape,M,kernel,gateup",
+    EXTRA_CASES,
+    ids=[f"{s}_m{m}" for s, m, *_ in EXTRA_CASES],
+)
+def test_extra_paths(pool, shape, M, kernel, gateup):
+    _extra_shapes()
+    rows = _member_rows(pool.run("extra", shape=shape, M=M), shape)
+    _assert_cases(rows, shape)
+    for r in rows:
+        assert r["want"][1][-1] == kernel, f"the rules moved {shape} M={M} off: {r}"
+        assert gateup is None or gateup_tier(r["path"]) == gateup, r
+    decode = [r for r in rows if r["mode"] is not None and r["got"][0] == "decode"]
+    _assert_mode_steps([dict(r, pad_zero=True) for r in decode])
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -2818,13 +3423,15 @@ def test_store_order(pool, shape):
 # batch generated on rank 0 and broadcast (``_Rank.inputs`` of world * M_r rows), every rank passes its rows. Each
 # rank checks its output against its rows of the FP32 reference summed over the group (the acceptance of region 1);
 # the outputs differ across ranks, so instead of their cross-rank identity a second call on the same inputs must give
-# bitwise the same output. D.1 holds the basic tests (-m basic), the rest is other coverage. Pinned: a Gate/Up kernel
+# bitwise the same output. D.1 holds the basic tests (-m basic), the rest is other coverage; the tests that mirror
+# region 2's run there for both comm_modes (2.3 D.6, 2.5 D.4, 2.7 D.5, 2.9 D.7, 2.10 D.8, 2.12 D.10, 2.13 D.12,
+# 2.15 D.14, 2.16 D.15, 2.18 D.16). Pinned: a Gate/Up kernel
 # ran, the shared expert ran, and the communication (dp_comm): before the first Gate/Up kernel one all-gather or a
 # fused communication kernel (the rows gathered quantized), after it fused communication kernels (the word "tp" in
 # their names, as in region 1) or one reduce-scatter that sums in rank order (never RCCL's ring reduce-scatter), no
-# all-reduce; in D.1 and D.10 also the tier family and the fused kernels the rules give that M (_want, as in region 1,
-# the fused entry by the layer's own rule). Not pinned here: which all-gather an M_r takes, and the ordered
-# reduce-scatter (on no forward path of ds_dp4): D.2 tests both on the communicator.
+# all-reduce; in D.1 and the merged tests also the tier family and the fused kernels the rules give that M (_want, as
+# in region 1, the fused entry by the layer's own rule). Not pinned here: which all-gather an M_r takes, and the
+# ordered reduce-scatter (on no forward path of ds_dp4): D.2 tests both on the communicator.
 # =====================================================================================================================
 DP_SHAPE = "ds_dp4"
 AG_CA, AG_RCCL = "custom_all_gather", "rccl_all_gather"
@@ -2859,10 +3466,13 @@ def dp_comm(path):
     return None if entry is None or exit_ is None else (entry, exit_)
 
 
-def _dp_known_path(path):
-    """A path of the ag_rs mode: a Gate/Up kernel, the shared expert's steps and its communication (dp_comm)."""
+def _dp_known_path(path, shared=True):
+    """A path of the ag_rs mode: a Gate/Up kernel, the shared expert's steps (``shared``: with one, else none) and its
+    communication (dp_comm)."""
     return (
-        gateup_tier(path) is not None and has_shared(path) and dp_comm(path) is not None
+        gateup_tier(path) is not None
+        and has_shared(path) == shared
+        and dp_comm(path) is not None
     )
 
 
@@ -2885,12 +3495,14 @@ def _dp_reference(state, raw, shared, full):
     return ref[state.rank * m : (state.rank + 1) * m]
 
 
-def _dp_verify(state, raw, shared, full, y):
-    """Check this rank's output y against its rows of the reference; whether the whole batch is bitwise the same on
-    every rank (collective)."""
-    group = state.tp[SHAPES[DP_SHAPE]["world"]][0]
-    res = check(y, _dp_reference(state, raw, shared, full))
-    res["inputs_identical"] = all(_identical(t, group) for t in full)
+def _dp_verify(state, raw, shared, full, y, shape=DP_SHAPE):
+    """Check this rank's output y against its rows of the reference (``_dp_reference`` of an ag_rs shape); whether the
+    whole batch is bitwise the same on every rank (collective)."""
+    world = SHAPES[shape]["world"]
+    m = full[0].shape[0] // world
+    ref = _group_reference(state, shape, raw, shared, full)
+    res = check(y, ref[state.rank * m : (state.rank + 1) * m])
+    res["inputs_identical"] = all(_identical(t, state.tp[world][0]) for t in full)
     return res
 
 
@@ -2899,10 +3511,17 @@ def _rank_rows(results):
 
 
 def _assert_dp_verified(rows):
+    """Rows of the ag_rs mode: right against the reference, the whole batch the same on every rank and, where a row
+    has it, the same bits twice (but after the atomic streaming Down: its BF16 atomics add in a varying order).
+    """
     bad = [
         r
         for r in rows
-        if not (r["ok"] and r["inputs_identical"] and r.get("repeatable", True))
+        if not (
+            r["ok"]
+            and r["inputs_identical"]
+            and (r.get("repeatable", True) or r.get("atomic", False))
+        )
     ]
     assert not bad, "wrong or unrepeatable outputs:\n" + "\n".join(map(str, bad))
 
@@ -2933,9 +3552,14 @@ def _job_dp_check(state, tokens):
     return rows
 
 
-def _assert_dp_paths(rows):
-    """Every row's path (_job_dp_check): an ag_rs path with the shared expert, and what the rules give its M_r."""
-    bad = [r for r in rows if not (_dp_known_path(r["path"]) and r["got"] == r["want"])]
+def _assert_dp_paths(rows, shared=True):
+    """Every row's path (_job_dp_check): an ag_rs path with the shared expert (``shared``, else without), and what the
+    rules give its M_r."""
+    bad = [
+        r
+        for r in rows
+        if not (_dp_known_path(r["path"], shared) and _on_rules(r["got"], r["want"]))
+    ]
     assert not bad, "paths off the rules:\n" + "\n".join(
         f"rank {r['rank']} M_r={r['M']}: want {r['want']}, got {r['got']}, path {r['path']}"
         for r in bad
@@ -3054,7 +3678,7 @@ def test_dp_all_gather_reduce_scatter_rule(pool):
 # routed to -1 in every column (output 0, no shared expert) and may mask a token's first route (its shared expert
 # dropped as well, its other routes kept). Rank r pads its last 0, 1, M_r / 2, M_r rows (the last rank only padding,
 # random x in every padding row) and masks the first route of its first real row; M_r 2 (8 rows, past the decode
-# tier: sum_tp; padding on the decode tier: D.14), 300 (streaming: tp_reduce), 1024 (prefill: the sum streamed out of
+# tier: sum_tp; padding on the decode tier: 2.15), 300 (streaming: tp_reduce), 1024 (prefill: the sum streamed out of
 # the Down).
 DP_PAD_TOKENS = (2, 300, 1024)
 
@@ -3098,149 +3722,9 @@ def test_dp_padding_rows(pool):
         assert r["pads"] == pads and r["pad_zero"] and _dp_known_path(r["path"]), r
 
 
-# --- D.4 AR and DP layers interleaved ---------------------------------------------------------------------------
-# Why: the benchmark and the other tests run one layer at a time; a server may keep layers of both modes in one
-# process (e.g. an MTP layer in AR next to DP main layers). Here a ds_layer_tp4 (ar) and a ds_dp4 (ag_rs) instance
-# alternate on the same group, sharing one communicator: the fused sums of both modes (decode, sum_tp, the prefill
-# Down's) and the ag_rs mode's fused entry (a8w4_quant_ag_tp) in between.
-DP_ALTERNATE = (
-    ("ds_layer_tp4", 16),
-    (DP_SHAPE, 4),
-    ("ds_layer_tp4", 2048),
-    (DP_SHAPE, 1024),
-    (DP_SHAPE, 1),
-    ("ds_layer_tp4", 1),
-)
-
-
-def _job_dp_alternate(state):
-    rows = []
-    for shape, m in DP_ALTERNATE:
-        layer, raw, shared = state.get(shape)
-        if shape == DP_SHAPE:
-            full = _dp_full(state, m, 3)
-            y = layer.forward(*_dp_mine(state, full))
-            res = _dp_verify(state, raw, shared, full, y)
-        else:
-            inputs = state.inputs(shape, m, 3)
-            y = layer.forward(*inputs)
-            res = _verify(state, shape, raw, shared, inputs, y)
-        rows.append(dict(shape=shape, M=m, path=">".join(layer.last_path), **res))
-    return rows
-
-
-def test_dp_ar_interleaved(pool):
-    for rank, rows in enumerate(pool.run("dp_alternate")):
-        assert [(r["shape"], r["M"]) for r in rows] == list(DP_ALTERNATE)
-        dp = [r for r in rows if r["shape"] == DP_SHAPE]
-        ar = [r for r in rows if r["shape"] != DP_SHAPE]
-        _assert_dp_verified(dp)
-        _assert_verified(ar)
-        assert all(_dp_known_path(r["path"]) for r in dp), (rank, dp)
-        assert all(_known_path(r["path"]) for r in ar), (rank, ar)
-
-
-# --- D.5 CUDA graph capture and replay ----------------------------------------------------------------------------
-# Why: the benchmark and the basic tests run eagerly; serving captures the decode batches in CUDA graphs. After
-# prepare([M_r]) forward is captured once (static buffers) and replayed on two other input groups, once per exit:
-# M_r 1 (decode: the sum in the Down decode kernel), 16 (sum_tp), 64 (tp_reduce) and 1024 (the prefill Down's sum),
-# each after the fused entry (a8w4_quant_ag_tp, its epochs advanced by the kernel): the path the rules give (_want).
-DP_GRAPH_TOKENS = (1, 16, 64, 1024)
-
-
-def _job_dp_graph(state, m):
-    layer, raw, shared = state.get(DP_SHAPE)
-    dev = state.device
-    layer.prepare([m])
-    xs, tws, idss = (t.clone() for t in _dp_mine(state, _dp_full(state, m, 0)))
-    ys = torch.empty_like(xs)
-    side = torch.cuda.Stream(device=dev)
-    side.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(side):
-        layer.forward(xs, tws, idss, out=ys)
-    torch.cuda.current_stream(dev).wait_stream(side)
-    torch.cuda.synchronize(dev)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        layer.forward(xs, tws, idss, out=ys)
-    path = ">".join(layer.last_path)
-    want = _want(layer, SHAPES[DP_SHAPE]["world"] * m, dp=True)
-    rows = []
-    for g in (1, 2):
-        full = _dp_full(state, m, g)
-        for static, t in zip((xs, tws, idss), _dp_mine(state, full)):
-            static.copy_(t)
-        graph.replay()
-        torch.cuda.synchronize(dev)
-        rows.append(
-            dict(
-                M=m,
-                g=g,
-                path=path,
-                want=want,
-                got=_got(path),
-                **_dp_verify(state, raw, shared, full, ys),
-            )
-        )
-    graph.reset()
-    return rows
-
-
-@pytest.mark.parametrize("m", DP_GRAPH_TOKENS, ids=[f"m{m}" for m in DP_GRAPH_TOKENS])
-def test_dp_cuda_graph(pool, m):
-    rows = _rank_rows(pool.run("dp_graph", m=m))
-    _assert_dp_verified(rows)
-    _assert_dp_paths(rows)
-
-
-# --- D.6 out=, M_r = 0 ------------------------------------------------------------------------------------------
-# Why: the benchmark and the basic tests never pass ``out`` and never send M_r = 0. ``out`` (NaN-filled) must hold
-# the output and be returned at every exit: M_r 1 (decode: this rank's rows copied into it), 8 (sum_tp), 300
-# (tp_reduce) and 1024 (the prefill Down's sum), which store the sums straight into it; M_r = 0 on every rank returns
-# an empty output, launches nothing and communicates nothing.
-DP_OUT_TOKENS = (1, 8, 300, 1024)
-
-
-def _job_dp_out_arg(state):
-    layer, raw, shared = state.get(DP_SHAPE)
-    s, dev = SHAPES[DP_SHAPE], state.device
-    rows = []
-    for m in DP_OUT_TOKENS:
-        full = _dp_full(state, m, 1)
-        out = torch.full((m, s["H"]), float("nan"), dtype=torch.bfloat16, device=dev)
-        y = layer.forward(*_dp_mine(state, full), out=out)
-        rows.append(
-            dict(
-                M=m,
-                path=">".join(layer.last_path),
-                returned_out=y is out,
-                **_dp_verify(state, raw, shared, full, out),
-            )
-        )
-    width = s["topk"] + 1
-    y = layer.forward(
-        torch.empty((0, s["H"]), dtype=torch.bfloat16, device=dev),
-        torch.empty((0, width), dtype=torch.float32, device=dev),
-        torch.empty((0, width), dtype=torch.int32, device=dev),
-    )
-    return {"rows": rows, "empty": (tuple(y.shape), tuple(layer.last_path))}
-
-
-def test_dp_out_argument_and_empty_batch(pool):
-    for rank, res in enumerate(pool.run("dp_out_arg")):
-        _assert_dp_verified(res["rows"])
-        assert [r["M"] for r in res["rows"]] == list(DP_OUT_TOKENS)
-        for r in res["rows"]:
-            assert r["returned_out"] and _dp_known_path(r["path"]), (rank, r)
-        assert res["empty"] == ((0, SHAPES[DP_SHAPE]["H"]), ()), (rank, res["empty"])
-
-
-# --- D.7 rejected arguments, ranks disagreeing on M_r -----------------------------------------------------------
-# Why: the benchmark and the basic tests pass valid arguments only. Rank 0 alone calls forward with each wrong
-# argument: every check must raise before the first collective (a rank waiting in one would hang the job). Then with
-# moe_a8w4.DEBUG_CHECKS every rank calls forward and the last one passes one token more: every rank raises (the
-# counts are compared over the gloo group); afterwards the layer still runs.
-def _job_dp_errors(state):
+# --- D.7 rejected arguments, ranks disagreeing on M_r: see 2.9 (its ag_rs mode) ------------------------------
+def _dp_error_cases(state):
+    """The ag_rs mode's cases (name, call, exception type, text of its message) on rank 0, None on the others."""
     layer = state.get(DP_SHAPE)[0]
     if state.rank != 0:
         return None
@@ -3352,18 +3836,7 @@ def _job_dp_errors(state):
             "tail",
         ),
     ]
-    failures = []
-    for name, fn, exc, text in cases:
-        try:
-            fn()
-        except exc as e:
-            if text not in str(e):
-                failures.append(f"{name}: message {str(e)!r} does not mention {text!r}")
-        except Exception as e:  # noqa: BLE001
-            failures.append(f"{name}: raised {type(e).__name__}: {e}")
-        else:
-            failures.append(f"{name}: no error")
-    return failures
+    return cases
 
 
 def _job_dp_mismatch(state):
@@ -3380,65 +3853,6 @@ def _job_dp_mismatch(state):
     finally:
         moe_a8w4.DEBUG_CHECKS = saved
     return None
-
-
-def test_dp_rejected_arguments(pool):
-    failures = pool.run("dp_errors")[0]
-    assert not failures, "\n".join(failures)
-    for rank, msg in enumerate(pool.run("dp_mismatch")):
-        assert msg is not None and "same M_r" in msg, (rank, msg)
-    rows = _rank_rows(pool.run("dp_check", tokens=[4]))
-    _assert_dp_verified(rows)
-
-
-# --- D.8 the DP path checks themselves (CPU only) -----------------------------------------------------------------
-# Why: as 2.10: the tests above only see the paths this code takes, so checks that accepted anything would pass them
-# all. dp_comm's verdicts on fused communication kernels (the ag_rs mode's "_rs" names), on RCCL's reduce-scatter
-# (rejected: its ring adds in BF16 hop by hop, not the f32 sum in rank order) and on broken paths (no / several /
-# misplaced all-gathers or reduce-scatters, an all-reduce, no Gate/Up) are pinned here.
-def test_dp_path_checks():
-    mixed = f"{MIX}>a8w4_down_decode_mixed>shared_mixed"
-    side = (
-        f"a8w4_row_quant_decode>{PQ}>shared_fork>shared_split>a8w4_row_quant_decode>shared_join>"
-        "a8w4_down_decode_pq_shared"
-    )
-    prefill = (
-        "a8w4_stream_prep>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>"
-        f"{PF}>a8w4_row_quant_fp8>a8w4_down_prefill_bm64>sorted_sum"
-    )
-    cases = [  # path, dp_comm, _dp_known_path
-        (f"{AG_CA}>{mixed}>{RS_CA}", (AG_CA, RS_CA), True),
-        (f"{AG_RCCL}>{prefill}>{RS_A2A}", (AG_RCCL, RS_A2A), True),
-        (f"{AG_RCCL}>{prefill}>{RS_RCCL}", None, False),  # RCCL's ring reduce-scatter
-        (f"{AG_RCCL}>{side}>{RS_CA}", (AG_RCCL, RS_CA), True),
-        (f"a8w4_row_quant_fp8>{AG_CA}>{side}>{RS_CA}", (AG_CA, RS_CA), True),
-        (f"{AG_CA}>{prefill}_tp", (AG_CA, FUSED_COMM), True),  # sorted_sum_tp
-        (f"a8w4_quant_ag_tp>{side}_tp", (FUSED_COMM, FUSED_COMM), True),
-        (f"{AG_CA}>{side}_tp_rs", (AG_CA, FUSED_COMM), True),  # decode_tp, DEST "dp"
-        (f"{AG_CA}>{ST16}>a8w4_down_stream_bm16>{RS_CA}", (AG_CA, RS_CA), False),
-        (f"{AG_CA}>{mixed}", None, False),  # no reduce-scatter
-        (f"{mixed}>{RS_CA}", None, False),  # no all-gather
-        (f"{AG_CA}>{mixed}>{CA}", None, False),  # an all-reduce
-        (f"{AG_CA}>{mixed}>{RS_CA}>{RCCL}", None, False),
-        (f"{AG_CA}>{AG_RCCL}>{mixed}>{RS_CA}", None, False),
-        (f"{AG_CA}>{mixed}>{RS_CA}>{RS_A2A}", None, False),
-        (f"{mixed}>{AG_CA}>{RS_CA}", None, False),  # all-gather after Gate/Up
-        (f"{AG_CA}>{RS_CA}>{mixed}", None, False),  # reduce-scatter before it
-        (f"{AG_CA}>a8w4_down_decode>{RS_CA}", None, False),  # no Gate/Up
-        (f"a8w4_quant_stp>{mixed}>{RS_CA}", None, False),  # no word "tp"
-        (f"{mixed}>{CA}", None, False),  # the ar mode's path
-    ]
-    wrong = [
-        (p, dp_comm(p), _dp_known_path(p))
-        for p, *want in cases
-        if [dp_comm(p), _dp_known_path(p)] != want
-    ]
-    assert not wrong, wrong
-    assert comm_kind(f"{AG_CA}>{mixed}>{RS_CA}") is None
-    assert _got(f"{AG_CA}>{side}_tp_rs") == (
-        "decode",
-        ("a8w4_down_decode_pq_shared_tp_rs",),
-    )
 
 
 # --- D.9 routing dtypes and strides -------------------------------------------------------------------------------
@@ -3470,30 +3884,6 @@ def _job_dp_routing_dtypes(state):
 def test_dp_routing_dtypes(pool):
     for rank, res in enumerate(pool.run("dp_routing_dtypes")):
         assert len(res) == 2 and all(res.values()), (rank, res)
-
-
-# --- D.10 dispatch boundaries of the ag_rs mode -------------------------------------------------------------------
-# Why: the benchmark and the basic tests take M_r in powers of two (and 12), and no boundary of the rules lies
-# between two of them on both sides. Here every M_r where the rules (_want of world * M_r rows) change below
-# DP_BOUNDARY_MAX_M runs on both sides (M_r - 1 and M_r), each called twice, against the FP32 reference and the
-# rules: the fused decode's limits, sum_tp's rows (the workspace's mid_m), tp_reduce from FUSED_MIN_M /
-# FUSED_MIN_BYTES, the sum streamed out of the prefill Down (STREAM_SPEC with the home-rank owners) and, where the
-# layer has that rule, the fused entry (_entry_fuses). The boundaries come from the modules' constants (_boundaries),
-# so changing a limit moves the cases with it.
-DP_BOUNDARY_MAX_M = 512
-
-
-def _job_dp_boundaries(state):
-    layer = state.get(DP_SHAPE)[0]
-    bounds = _boundaries(layer, DP_BOUNDARY_MAX_M, dp=True)
-    return _job_dp_check(state, sorted({m for b in bounds for m in (b - 1, b)}))
-
-
-def test_dp_dispatch_boundaries(pool):
-    rows = _rank_rows(pool.run("dp_boundaries"))
-    assert len({r["M"] for r in rows}) >= 4, rows
-    _assert_dp_verified(rows)
-    _assert_dp_paths(rows)
 
 
 # --- D.11 the sum rule, bitwise -----------------------------------------------------------------------------------
@@ -3612,94 +4002,6 @@ def test_dp_sum_rule(pool):
     assert not bad, "off the sum rule:\n" + "\n".join(map(str, bad))
 
 
-# --- D.12 the fused entry's waits: a late rank, a rank that skips a call, reset() ----------------------------------
-# Why: the benchmark and the tests above start every rank's entry (a8w4_quant_ag_tp) together and never time out;
-# 2.13 tests the ar mode's waits. Per M_r 1 (the decode exit) and 256 (tp_reduce's): a rank 0.5 s late gives right
-# sums and no error bits; with the wait bound cut to 50 ms and the last rank skipping a call, the others give up
-# within the bound with the entry's error bit (quant_ag_tp.ERR_TIMEOUT; besides it only their exit's, _timeout_bit),
-# check_errors() raises once and clears it, and the skipping rank's call after that returns within the bound (its
-# output unchecked: the others summed partials of its previous rows); reset() restores right sums, no error bits.
-DP_WAIT_TOKENS = (1, 256)
-
-
-def _job_dp_peer_wait(state, m):
-    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
-    from aiter.ops.flydsl import moe_a8w4
-    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import quant_ag_tp
-
-    layer, raw, shared = state.get(DP_SHAPE)
-    world, dev = SHAPES[DP_SHAPE]["world"], state.device
-    cpu = state.tp[world][1]
-    laggard = state.rank == world - 1
-    want = _want(layer, world * m, dp=True)
-
-    def verified(step, full, late=False):
-        torch.cuda.synchronize(dev)
-        dist.barrier(group=cpu)
-        if late:
-            time.sleep(0.5)
-        y = layer.forward(*_dp_mine(state, full))
-        path = ">".join(layer.last_path)
-        res = _dp_verify(state, raw, shared, full, y)
-        return dict(step=step, M=m, path=path, want=want, got=_got(path), **res)
-
-    rows = [verified("warm", _dp_full(state, m, 0))]
-    rows.append(verified("late", _dp_full(state, m, 1), late=laggard))
-    res = {"late_bits": layer.poll_errors(), "entry_bit": quant_ag_tp.ERR_TIMEOUT}
-    res["exit_bit"] = _timeout_bit(want[1])
-    # the last rank skips the call (wait bound 50 ms), then calls after the others gave up
-    mine = _dp_mine(state, _dp_full(state, m, 2))
-    torch.cuda.synchronize(dev)
-    dist.barrier(group=cpu)
-    saved = mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS
-    # DEBUG_CHECKS off: its M_r check is a collective the skipping rank would not join
-    mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
-    moe_a8w4.DEBUG_CHECKS = False
-    try:
-        began = time.perf_counter()
-        if not laggard:
-            layer.forward(*mine)
-        torch.cuda.synchronize(dev)
-        res["took"] = time.perf_counter() - began
-        res["bits"] = layer.poll_errors()
-        try:
-            layer.check_errors()
-            res["raised"] = None
-        except RuntimeError as e:
-            res["raised"] = str(e)
-        res["cleared"] = layer.poll_errors()
-        dist.barrier(group=cpu)
-        if laggard:
-            began = time.perf_counter()
-            layer.forward(*mine)
-            torch.cuda.synchronize(dev)
-            res["took"] = time.perf_counter() - began
-    finally:
-        mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS = saved
-    layer.reset()
-    rows += [verified("reset", _dp_full(state, m, g)) for g in (0, 3)]
-    res["reset_bits"] = layer.poll_errors()
-    return dict(res, rows=rows)
-
-
-@pytest.mark.parametrize("m", DP_WAIT_TOKENS, ids=[f"m{m}" for m in DP_WAIT_TOKENS])
-def test_dp_entry_waits(pool, m):
-    world = SHAPES[DP_SHAPE]["world"]
-    for rank, res in enumerate(pool.run("dp_peer_wait", m=m)):
-        rows = [dict(r, rank=rank) for r in res["rows"]]
-        _assert_dp_verified(rows)
-        _assert_dp_paths(rows)
-        assert rows[0]["got"][1][0] == "a8w4_quant_ag_tp", rows[0]
-        assert res["late_bits"] == 0, f"rank {rank}: error bits after a late peer {res}"
-        assert res["took"] < 5.0 and res["cleared"] == res["reset_bits"] == 0, res
-        if rank == world - 1:  # skipped
-            assert res["bits"] == 0 and res["raised"] is None, res
-        else:
-            either = res["entry_bit"] | res["exit_bit"]
-            assert res["bits"] & res["entry_bit"] and not res["bits"] & ~either, res
-            assert res["raised"] and "gave up" in res["raised"], res
-
-
 # --- D.13 the fused entry's rows, bitwise ---------------------------------------------------------------------------
 # Why: the benchmark's and the tests' rows are Gaussian, and the tests above check outputs within the FP32 reference's
 # tolerance (D.11 bitwise, on such rows only): none has a row whose scale takes quant_ag_tp's IEEE division (below
@@ -3771,173 +4073,6 @@ def test_dp_entry_bitwise(pool):
         if not (r["q"] and r["s"] and r["ids"] and r["tw"] and r["bits"] == 0)
     ]
     assert not bad, "entry rows off the op's quantization:\n" + "\n".join(map(str, bad))
-
-
-# --- D.14 the shared expert's decode modes ------------------------------------------------------------------------
-# Why: as 2.15 for the ag_rs mode, of world * M_r rows (with DeepSeek-V4.1 TP4's decode tier limit at 6: M_r 1, pair;
-# D.10's boundaries and D.3's padding check neither the mode's steps nor padding there). Each M_r of
-# _shared_mode_tokens runs twice
-# (the same bits) on Gaussian routing and on routing with rank 1's last row padding, rank 0's first route, rank 2's
-# shared column and rank 3's middle routes masked, against the FP32 reference and the rules, with the mode's steps;
-# the modes run must be the ones the rules give the tier.
-def _dp_pad_routing(ids, m):
-    """A copy of a whole batch's ids masked as above, and the padding rows' mask."""
-    ids = ids.clone()
-    pad = torch.zeros(ids.shape[0], dtype=torch.bool, device=ids.device)
-    pad[2 * m - 1] = True
-    ids[0, 0] = -1
-    ids[2 * m, -1] = -1
-    ids[3 * m, 2:4] = -1
-    ids[pad] = -1
-    return ids, pad
-
-
-def _job_dp_shared_modes(state):
-    layer, raw, shared = state.get(DP_SHAPE)
-    world, rows = SHAPES[DP_SHAPE]["world"], []
-    tokens, tier_modes = _shared_mode_tokens(layer, dp=True)
-    for m, mode in tokens.items():
-        x, tw, ids = _dp_full(state, m, 2)
-        for padded in (False, True):
-            ids_m, pad = _dp_pad_routing(ids, m) if padded else (ids, None)
-            full = (x, tw, ids_m)
-            y = layer.forward(*_dp_mine(state, full)).clone()
-            path = ">".join(layer.last_path)
-            again = layer.forward(*_dp_mine(state, full))
-            mine = _dp_mine(state, (pad,))[0] if padded else None
-            rows.append(
-                dict(
-                    M=m,
-                    padded=padded,
-                    mode=mode,
-                    tier_modes=tier_modes,
-                    path=path,
-                    want=_want(layer, world * m, dp=True),
-                    got=_got(path),
-                    repeatable=torch.equal(y, again),
-                    pad_zero=not padded or bool((y[mine] == 0).all()),
-                    **_dp_verify(state, raw, shared, full, y),
-                )
-            )
-    return rows
-
-
-def test_dp_shared_decode_modes(pool):
-    rows = _rank_rows(pool.run("dp_shared_modes"))
-    _assert_tier_modes(rows)
-    _assert_dp_verified(rows)
-    _assert_dp_paths(rows)
-    _assert_mode_steps(rows)
-
-
-# --- D.15 the layer's kernel options -------------------------------------------------------------------------------
-# Why: as 2.16 for the ag_rs mode, whose prefill Down_tp takes its column widths and prologue from DOWN_TUNE_DP by
-# batch (PG up to M_r 2048) and whose tables' first batches fall at other M_r (world * M_r rows): the options where
-# the tables give them (DP_OPTION_TOKENS) and on both sides of each first batch and of DOWN_TUNE_DP's PG limit, none
-# off, the same bits off, both against the FP32 reference, no error bits.
-DP_OPTION_TOKENS = {64: {"pipe"}, 256: {"pipe", "slim"}, 400: {"cw", "pg"}}
-
-
-def _job_dp_tp_options(state):
-    layer, raw, shared = state.get(DP_SHAPE)
-    world = SHAPES[DP_SHAPE]["world"]
-    group = state.tp[world][0]
-    edges = _option_edges(layer, dp=True)
-    tokens = set(DP_OPTION_TOKENS) | {m for _, a, b in edges for m in (a, b)}
-    rows = [{"kind": "edges", "edges": edges}]
-    for m in sorted(tokens):
-        full = _dp_full(state, m, 3)
-        on, off = set(), set()
-        layer._seen.clear()  # a first call's wait bound: either run may compile
-        with _option_probes(on):
-            y = layer.forward(*_dp_mine(state, full)).clone()
-        path = ">".join(layer.last_path)
-        want = _want(layer, world * m, dp=True)
-        layer._seen.clear()
-        with _options_off(), _option_probes(off):
-            y_off = layer.forward(*_dp_mine(state, full))
-        ref = _dp_reference(state, raw, shared, full)
-        rows.append(
-            dict(
-                kind="case",
-                M=m,
-                path=path,
-                want=want,
-                got=_got(path),
-                on=sorted(on),
-                off=sorted(off),
-                same=torch.equal(y, y_off),
-                ok_off=check(y_off, ref)["ok"],
-                inputs_identical=all(_identical(t, group) for t in full),
-                **check(y, ref),
-            )
-        )
-    rows.append({"kind": "end", "bits": layer.poll_errors()})
-    return rows
-
-
-def test_dp_tp_options(pool):
-    rows = _rank_rows(pool.run("dp_tp_options", timeout=1800))
-    cases = [r for r in rows if r["kind"] == "case"]
-    _assert_dp_verified(cases)
-    _assert_dp_paths(cases)
-    edges = next(r["edges"] for r in rows if r["kind"] == "edges")
-    assert {e[0] for e in edges} == {"sg1152", "pg"}, edges
-    _assert_options(cases, DP_OPTION_TOKENS, edges, None, None)
-    end = [r for r in rows if r["kind"] == "end"]
-    assert len(end) == POOL_WORLD and all(r["bits"] == 0 for r in end), end
-
-
-# --- D.16 the prefill Down_tp's route-row arithmetic in the ag_rs mode ------------------------------------------------
-# Why: as 2.18 for the ag_rs mode, where STREAM_SPEC_DP adds XS to DeepSeek-V4.1 TP4's RTA and the tokens' home ranks
-# own the sums (OWN_HOME): the basic tests and the benchmark run ds_dp4 with the tables' fields only, and no other
-# test runs a Qwen layer in the ag_rs mode. M_r 1024 (the prefill Down_tp) of ds_dp4 and of the tp4 layer in the
-# ag_rs mode (its weights, a layer of its own), twice with the tables' fields and twice with RTA / XS off, on the
-# same inputs: RTA and XS on (both shapes), none off, other bits than off, both against this rank's rows of the FP32
-# reference and the same bits twice, the precision within ROUTE_ROWS_SLACK of off's, no error bits.
-DP_ROUTE_ROWS = {DP_SHAPE: (1024, (1, 1)), "tp4": (1024, (1, 1))}
-
-
-def _job_dp_route_rows(state):
-    from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
-
-    rows = []
-    for shape, (m, _) in DP_ROUTE_ROWS.items():
-        world = SHAPES[shape]["world"]
-        mine = slice(state.rank * m, (state.rank + 1) * m)
-        own = None
-        if SHAPES[shape].get("mode") == "ag_rs":
-            layer, raw, shared = state.get(shape)
-        else:  # a layer of the shape in the ag_rs mode
-            raw, shared = state.weights(shape)
-            group, cpu = state.tp[world]
-            own = layer = MegaMoeTPGfx942(
-                make_config(shape, state.rank, comm_mode="ag_rs", max_local_tokens=m),
-                **to_megamoe_layout(raw),
-                **shared_kwargs(shared),
-                group=group,
-                device=state.device,
-                cpu_group=cpu,
-            )
-        try:
-            full = state.inputs(shape, world * m, 1)
-            ref = _group_reference(state, shape, raw, shared, full)[mine]
-            same = all(_identical(t, state.tp[world][0]) for t in full)
-            runs, _ = _route_row_runs(layer, tuple(t[mine] for t in full), ref)
-            rows += [dict(r, case=shape, M=m, inputs_identical=same) for r in runs]
-        finally:
-            if own is not None:
-                own.close()
-    return rows
-
-
-def test_dp_route_row_arithmetic(pool):
-    rows = _rank_rows(pool.run("dp_route_rows", timeout=1800))
-    _assert_dp_verified(rows)
-    assert {r["case"] for r in rows} == set(DP_ROUTE_ROWS), rows
-    for shape, (_, want) in DP_ROUTE_ROWS.items():
-        case = [r for r in rows if r["case"] == shape]
-        _assert_route_rows(case, want, r"a8w4_down_prefill_bm\d+_tp_rs")
 
 
 # =====================================================================================================================
