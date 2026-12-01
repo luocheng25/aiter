@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 
 <!-- mf:summary -->
-> 由 mf 生成（12-01 14:26）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 6 个里程碑（含本提交 M4） · 最佳累计 1.020× · 下一步：M5a 用例维护（不带 lane）：配置表的 monkeypatch 改走统一入口（新旧结构都能用）、2.16 探针改调单卡导出的参数推导函数，为 M5 铺路；多卡检查先读 poll_errors()，超时报为等待超时而非不可复现（dpdet）；之后：M5 TP kernel 去重（C）：新建 kernels/mega_moe_tp_gfx942/common_tp.py，收拢有界轮询、wave0 等待、超时置位、标志写、地址表、路由行读取、scf 辅助和散落的常量；对单卡 stream_a8w4 私有原语的导入只留在 common_tp 一处，单卡文件不动（承诺）；M6 暂缓项：拆模块（comm / workspace / tune / hooks）、moe_a8w4.py 的 TP 专用代码收成一段、stream_a8w4 的 TP Down 体并入单卡 kernel 体（Constexpr）（暂定）；M5b TP 层结构（D1–D4）：_TPHooks 构造合并成 _hooks 并加 prefill_chunks 字段、钩子构造共用 _dest、11 张配置表收成 LayerTune/TUNE（每次调用现查）、单卡导出 _stream_down_params / _prefill_two_pass，TP 显式覆盖保持现值；复核删掉 M5a 的旧结构分支（暂定）
+> 由 mf 生成（12-01 15:13）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 7 个里程碑（含本提交 M5a） · 最佳累计 1.020× · 下一步：M5 TP kernel 去重（C）：新建 kernels/mega_moe_tp_gfx942/common_tp.py，收拢有界轮询、wave0 等待、超时置位、标志写、地址表、路由行读取、scf 辅助和散落的常量；对单卡 stream_a8w4 私有原语的导入只留在 common_tp 一处，单卡文件不动；之后：M6 暂缓项：拆模块（comm / workspace / tune / hooks）、moe_a8w4.py 的 TP 专用代码收成一段、stream_a8w4 的 TP Down 体并入单卡 kernel 体（Constexpr）（暂定）；M5b TP 层结构（D1–D4）：_TPHooks 构造合并成 _hooks 并加 prefill_chunks 字段、钩子构造共用 _dest、11 张配置表收成 LayerTune/TUNE（每次调用现查）、单卡导出 _stream_down_params / _prefill_two_pass，TP 显式覆盖保持现值；复核删掉 M5a 的旧结构分支（暂定）
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -175,13 +175,12 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 </details>
 <!-- /mf:perf -->
 ## 5. 测试覆盖
-三类用例都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（94 例全过）；按 FP32 参考判据校验，`_want` 由分派规则推期望 kernel；单卡的覆盖见 [gfx9_fp8 README](../moe_gemm_2stage/gfx9_fp8/README.md) 第 5 节。
+三类用例都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（95 例全过）；按 FP32 参考判据校验，`_want` 由分派规则推期望 kernel；单卡的覆盖见 [gfx9_fp8 README](../moe_gemm_2stage/gfx9_fp8/README.md) 第 5 节。
 
 **基本功能测试**（`commands.correctness` = `pytest <文件> -m basic`，21 例约 2 min；另跑单卡文件 `-m basic` 19 例）
 | 覆盖什么 | 用例 | 结果 |
 |---|---|---|
-| decode_tp：Qwen 单槽 / 槽对（tp4 去补零）、TP2 上限 6 | tp2_m1、tp4_m8、tp2_m6 | 过 |
-| decode_tp：ds 混合、DEFER、槽对加 shared wave | ds_layer_tp4_m1 / m2 / m4 | 过 |
+| decode_tp：Qwen 单槽 / 槽对（tp4 去补零）、TP2 上限 6；ds 混合、DEFER、槽对加 shared | tp2_m1、tp4_m8、tp2_m6；ds_layer_tp4_m1 / m2 / m4 | 过 |
 | 原子流式 Down + CA（块 16）；tp_reduce COPY | tp2_m256；tp4_m256 | 过 |
 | sum_tp（ds：流式 Down 写 route 行，shared 在侧流） | ds_layer_tp4_m8、m64（同档，冗余保留） | 过 |
 | 流式 Down_tp：块 32（tp4 去补零）/ 64，ds 带 shared | tp4_m1024、tp4_m2048、ds_layer_tp4_m1280 | 过 |
@@ -196,7 +195,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | ds 主干 + shared，流式 Down_tp 档除外 | ds_layer_tp4_m*（17） | 1.000–1.111× | 单卡 0.82–0.98 | 2.73 / 298 |
 | DP（4·M_r 行）的全部档 | ds_dp4_m*（15） | 0.988–1.061× | 单卡 0.76–0.96 | 2.64 / 302 |
 
-**其他覆盖测试**（`commands.verify_extra` = `pytest <文件> -m "not basic"`，73 例约 4 min；另跑[单卡文件](../../../../../op_tests/test_flydsl_moe_a8w4.py)全量 348 例，3 例跳过）
+**其他覆盖测试**（`commands.verify_extra` = `pytest <文件> -m "not basic"`，74 例约 4 min；另跑[单卡文件](../../../../../op_tests/test_flydsl_moe_a8w4.py)全量 348 例，3 例跳过）
 | 覆盖什么 | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | 分档交界两侧（M − 1 / M，含分块 8191 / 8192） | 只取 2 的幂，交界不在两侧 | test_dispatch_boundaries（4，含 ds_dp4） | 过 |
@@ -211,6 +210,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 非法参数在首个集合操作前报错（含 DP 各卡 M_r 不同） | 只走合法输入 | test_rejected_arguments（ar / ag_rs） | 过 |
 | DownTP、流式 Down_tp、`tp_name` 拒收非法字段与名字（纯 CPU） | 表里只有合法值 | test_column_width_checks、test_spec_and_name_checks | 过 |
 | 路径判定：融合 kernel、shared 步骤、坏路径、DP 拒收 RCCL RS；9 个改名标签、旧名不收 | 放行一切也过；跑不出旧名 | test_path_checks（2）、test_renamed_labels | 过 |
+| 多卡检查先读错误位：读到即报等待超时（输出对也失败），读不到时判定照旧 | 独占 GPU 时从不超时；2.13 自判错误位 | test_timeout_verdicts（纯 CPU） | 过 |
 | MTP 层（E128）M4、M1280；真实 shared 权重（误差 ≤ 量化 1.5 倍） | SPEC 形状、随机权重 | test_mtp_layer、test_real_shared_experts_tp4（2） | 过 |
 | 表外形状的路径：ds TP2 的 tp_reduce SUM、折叠 decode；Qwen / MTP ag_rs 的 COPY、`_rs` decode | 只有 SPEC 形状 | test_extra_paths（7） | 过 |
 | DP padding 行得 0；int64 / bf16 / 跨步路由与连续版逐位相同 | 只有真实 token、连续路由 | test_dp_padding_rows、test_dp_routing_dtypes | 过 |
@@ -243,11 +243,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M2a ✖ 放弃 · 维护 · 用例维护：2.18 的 ROUTE_ROWS 改为按 TP 层实际用的 STR… · 预期 1×
 - M2b ✅ 已推送 · 维护 · 用例维护：2.16 的流式 Down_tp 探针改用与代码相同的单卡 LDS … · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/23913aa686b7c5fbb3b3953b40c342c22b784fa6)
 - M4a ✅ 已推送 · 维护 · 用例维护（不带 lane）：R4 重构前的用例去耦与补覆盖——kernel 名… · [提交](https://github.com/luocheng25/aiter/commit/95d99842ecc00e02ec5ff84a237523a8f0453da7)
-- M4 ✅ 本提交 · 维护 · 命名与删死代码：拆开 a8w4_tp_reduce（方案甲 5 个新名，符号 … · 0.999× 对 M4a
-- M5a · 暂定 · 维护 · 用例维护（不带 lane）：配置表的 monkeypatch 改走统一入口（新…
+- M4 ✅ 已推送 · 维护 · 命名与删死代码：拆开 a8w4_tp_reduce（方案甲 5 个新名，符号 … · 0.999× 对 M4a · [提交](https://github.com/luocheng25/aiter/commit/394d4cb0276e10ab450aadcbe418ec75a87e05d1)
+- M5a ✅ 本提交 · 维护 · 用例维护（不带 lane）：配置表的 monkeypatch 改走统一入口 _…
 - M5 ⏳ 承诺 · 维护 · TP kernel 去重（C）：新建 kernels/mega_moe_tp_…
 - M6 · 暂定 · 维护 · 暂缓项：拆模块（comm / workspace / tune / hooks…
 - M5b · 暂定 · 维护 · TP 层结构（D1–D4）：_TPHooks 构造合并成 _hooks 并加 …
 
-下一步（本提交的承诺）：M5a 用例维护（不带 lane）：配置表的 monkeypatch 改走统一入口（新旧结构都能用）、2.16 探针改调单卡导出的参数推导函数，为 M5 铺路；多卡检查先读 poll_errors()，超时报为等待超时而非不可复现（dpdet）；之后：M5 TP kernel 去重（C）：新建 kernels/mega_moe_tp_gfx942/common_tp.py，收拢有界轮询、wave0 等待、超时置位、标志写、地址表、路由行读取、scf 辅助和散落的常量；对单卡 stream_a8w4 私有原语的导入只留在 common_tp 一处，单卡文件不动（承诺）；M6 暂缓项：拆模块（comm / workspace / tune / hooks）、moe_a8w4.py 的 TP 专用代码收成一段、stream_a8w4 的 TP Down 体并入单卡 kernel 体（Constexpr）（暂定）；M5b TP 层结构（D1–D4）：_TPHooks 构造合并成 _hooks 并加 prefill_chunks 字段、钩子构造共用 _dest、11 张配置表收成 LayerTune/TUNE（每次调用现查）、单卡导出 _stream_down_params / _prefill_two_pass，TP 显式覆盖保持现值；复核删掉 M5a 的旧结构分支（暂定）
+下一步（本提交的承诺）：M5 TP kernel 去重（C）：新建 kernels/mega_moe_tp_gfx942/common_tp.py，收拢有界轮询、wave0 等待、超时置位、标志写、地址表、路由行读取、scf 辅助和散落的常量；对单卡 stream_a8w4 私有原语的导入只留在 common_tp 一处，单卡文件不动；之后：M6 暂缓项：拆模块（comm / workspace / tune / hooks）、moe_a8w4.py 的 TP 专用代码收成一段、stream_a8w4 的 TP Down 体并入单卡 kernel 体（Constexpr）（暂定）；M5b TP 层结构（D1–D4）：_TPHooks 构造合并成 _hooks 并加 prefill_chunks 字段、钩子构造共用 _dest、11 张配置表收成 LayerTune/TUNE（每次调用现查）、单卡导出 _stream_down_params / _prefill_two_pass，TP 显式覆盖保持现值；复核删掉 M5a 的旧结构分支（暂定）
 <!-- /mf:roadmap -->

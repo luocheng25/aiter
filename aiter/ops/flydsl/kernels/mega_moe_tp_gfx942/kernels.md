@@ -124,8 +124,9 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   （compile_a8w4_down_stream 的 ATOMIC=False，只由钩子编译），prep 不清零 out，折叠 shared 的 M 行接在 routes 末尾，
 #   由 sum_tp / tp_reduce / down_tp（或单卡的 a8w4_route_sum）求和：每次调用逐位相同；Qwen（I 320 / 192）用单卡的原子 Down。
 #   stream_pipe / stream_slim（(WORLD, H) ∈ STREAM_DOWN_PIPE = {(4, 5120)} / STREAM_DOWN_SLIM = {(4, 5120), (2, 2560)}）：
-#   流式 Down 的 PIPE / 块 32 共享 tile 每个 64-K 步从 LDS 读激活（LDS_ACTS；DeepSeek-V4.1 的 K576 默认已如此），down_tp 的
-#   流式 Down 同样取；unpad（UNPAD_I，见下）；shared_gemm（SHARED_GEMM，按 (N, K) 查表，M 为层算的全部行，DP 即 WORLD·M_r）：
+#   流式 Down 的 PIPE / 块 32 共享 tile 每个 64-K 步从 LDS 读激活（LDS_ACTS；op 的 Down 在 DeepSeek-V4.1 K576 默认已如此），
+#   down_tp 的流式 Down 同样取（它默认只在 K % 256 = 0 时读 LDS，K576 靠 SLIM）；unpad（UNPAD_I，见下）；
+#   shared_gemm（SHARED_GEMM，按 (N, K) 查表，M 为层算的全部行，DP 即 WORLD·M_r）：
 #   折叠 shared 的 Gate/Up FP8 GEMM (1152, 5120) 从 M 4096 起换 tile（64, 192, 256）；shared Down 用单卡 op 自己的 GEMM。
 # unpad（I 补零到 64 的倍数时，如 Qwen3.8 TP4 的 160 补到 192）：逐路由 decode Gate/Up 只算真通道（I_REAL）；decode_tp
 #   （单槽 / 槽对）与流式 Down 的末 64-K 步只算真的 32-K 半（K_REAL）；流式 bm < STREAM_UNPAD_QUANT_MIN_BM = 64 时
@@ -841,8 +842,8 @@ prefill 行改 NY = NYT = 0、NX 96、`OS` = 1（RTA、XS 照旧），gather 用
 DP：prefill 同表再加 `OWNER=OWN_HOME, AG=0`（不分块），(4, 5120) 再叠 [STREAM_SPEC_DP](../../mega_moe_tp_gfx942.py)
 的 XS（改结果位，所以不放进只改调度的 DOWN_TUNE_DP；ds AR 不开 XS，见「资源」）与 [DOWN_TUNE_DP](../../mega_moe_tp_gfx942.py)：
 NSPLIT 4、CW (4, 3, 2, 1)，批 M = 4·M_r ≤ 8192（M_r ≤ 2048）时 PG、更大不开；DP 的流式档不经 Down_tp，
-走 tp_reduce。流式 C 取 4 wave、R = 8，SHARE / PREFETCH（bm64 为 4，否则 2）/ LDS_ACTS
-（bm32 且 K % 256 = 0，或 SLIM：(WORLD, H) ∈ STREAM_DOWN_SLIM、SHARE 且 bm32）/ W_AUX（H ≥ 5120 时 nt）同单卡流式 Down，
+走 tp_reduce。流式 C 取 4 wave、R = 8，SHARE / PREFETCH（bm64 为 4，否则 2）/ W_AUX（H ≥ 5120 时 nt）同单卡流式 Down；
+LDS_ACTS 用本层规则（bm32 且 K % 256 = 0，或 SLIM：(WORLD, H) ∈ STREAM_DOWN_SLIM、SHARE 且 bm32），与单卡的不同；
 另加 PIPE（(WORLD, H) ∈ STREAM_DOWN_PIPE）、K_REAL（UNPAD_I 且 I 补零），不配 CW
 （[`_stream_down`](../../mega_moe_tp_gfx942.py)）；prefill C 的 TWO_PASS 取 blocks·S > 80。
 

@@ -852,6 +852,185 @@ def _assert_cases(rows, shape):
         _assert_dp_paths(rows, SHAPES[shape]["shared"])
 
 
+# The layer module's tuning tables, read and changed by the tests through _get_tune / _set_tune only, by the field
+# names of its per-shape LayerTune (mod.TUNE[(world size, hidden size)]): "decode_max_m", "stream_pipe",
+# "stream_slim", "ar_<field>" / "dp_<field>" for its ar / dp parts; module-wide (both layouts) "shared_gemm" (SHARED_GEMM,
+# by the GEMM's (N, K)) and "unpad" (UNPAD_I). A module without TUNE keeps one table per field (TUNE_TABLES; a missing
+# key there reads as the field's default, TUNE_DEFAULTS; the two "set" tables hold the keys whose field is on).
+# Transitional: the review that lands LayerTune drops this older layout.
+TUNE_TABLES = {
+    "decode_max_m": "DECODE_TIER_MAX_M",
+    "stream_pipe": "STREAM_DOWN_PIPE",
+    "stream_slim": "STREAM_DOWN_SLIM",
+    "ar_prefill": "STREAM_SPEC",
+    "ar_prefill_tune": "DOWN_TUNE",
+    "ar_stream": "STREAM_TIER_SPEC",
+    "ar_chunks": "CHUNK_SPEC",
+    "ar_mid_max_m": "MID_MAX_M",
+    "dp_prefill_fields": "STREAM_SPEC_DP",
+    "dp_prefill_tune": "DOWN_TUNE_DP",
+}
+TUNE_DEFAULTS = {
+    "decode_max_m": None,
+    "stream_pipe": False,
+    "stream_slim": False,
+    "ar_prefill": None,
+    "ar_prefill_tune": None,
+    "ar_stream": None,
+    "ar_chunks": None,
+    "ar_mid_max_m": 0,
+    "dp_prefill_fields": {},
+    "dp_prefill_tune": None,
+}
+TUNE_MODULE = {"shared_gemm": "SHARED_GEMM", "unpad": "UNPAD_I"}
+
+
+def _tune_keys(mod):
+    """The (world size, hidden size) keys with an entry in the module's tuning tables."""
+    if hasattr(mod, "TUNE"):
+        return sorted(mod.TUNE)
+    return sorted({k for name in TUNE_TABLES.values() for k in getattr(mod, name)})
+
+
+def _get_tune(mod, key):
+    """Every field (TUNE_TABLES' names, TUNE_MODULE's) of shape ``key`` = (world size, hidden size) in the module."""
+    import dataclasses
+
+    if hasattr(mod, "TUNE"):
+        t = mod.TUNE.get(key) or mod.LayerTune()
+        got = {f: getattr(t, f) for f in ("decode_max_m", "stream_pipe", "stream_slim")}
+        for part in ("ar", "dp"):
+            sub = getattr(t, part)
+            got.update(
+                {
+                    f"{part}_{f.name}": getattr(sub, f.name)
+                    for f in dataclasses.fields(sub)
+                }
+            )
+    else:
+        got = {}
+        for field, name in TUNE_TABLES.items():
+            table = getattr(mod, name)
+            if isinstance(table, (set, frozenset)):
+                got[field] = key in table
+            else:
+                got[field] = table.get(key, TUNE_DEFAULTS[field])
+    return dict(got, **{f: getattr(mod, name) for f, name in TUNE_MODULE.items()})
+
+
+def _put_tune(mod, key, fields):
+    """Shape ``key``'s ``fields`` (per-shape names of _get_tune) set to their values: new table objects."""
+    import dataclasses
+
+    if hasattr(mod, "TUNE"):
+        t = mod.TUNE.get(key) or mod.LayerTune()
+        top = {f: v for f, v in fields.items() if not f.startswith(("ar_", "dp_"))}
+        parts = {
+            part: dataclasses.replace(
+                getattr(t, part),
+                **{f[3:]: v for f, v in fields.items() if f.startswith(part + "_")},
+            )
+            for part in ("ar", "dp")
+        }
+        mod.TUNE = {**mod.TUNE, key: dataclasses.replace(t, **top, **parts)}
+        return
+    for field, value in fields.items():
+        name = TUNE_TABLES[field]
+        table = getattr(mod, name)
+        if isinstance(table, (set, frozenset)):
+            setattr(mod, name, (set(table) | {key}) if value else (set(table) - {key}))
+        elif value == TUNE_DEFAULTS[field]:
+            setattr(mod, name, {k: v for k, v in table.items() if k != key})
+        else:
+            setattr(mod, name, {**table, key: value})
+
+
+def _set_tune(mod, key, **fields):
+    """A context in which the layer module ``mod``'s tuning fields (_get_tune's names) of shape ``key`` (None: of every
+    shape with an entry) take the given values -- a callable: of the field's value --, restored on exit (the module's
+    table objects themselves, never changed in place)."""
+    import contextlib
+
+    module = {f: v for f, v in fields.items() if f in TUNE_MODULE}
+    shaped = {f: v for f, v in fields.items() if f not in TUNE_MODULE}
+    unknown = set(shaped) - set(TUNE_TABLES)
+    assert not unknown, f"no such tuning fields: {sorted(unknown)}"
+
+    def value(v, old):
+        return v(old) if callable(v) else v
+
+    @contextlib.contextmanager
+    def ctx():
+        names = ["TUNE"] if hasattr(mod, "TUNE") else list(TUNE_TABLES.values())
+        saved = {n: getattr(mod, n) for n in names + list(TUNE_MODULE.values())}
+        try:
+            for k in _tune_keys(mod) if key is None else [key]:
+                old = _get_tune(mod, k)
+                _put_tune(mod, k, {f: value(v, old[f]) for f, v in shaped.items()})
+            for f, v in module.items():
+                setattr(mod, TUNE_MODULE[f], value(v, getattr(mod, TUNE_MODULE[f])))
+            yield
+        finally:
+            for n, v in saved.items():
+                setattr(mod, n, v)
+
+    return ctx()
+
+
+def _strip_fields(entry, names):
+    """A tuning entry without the DownTP fields ``names``: a dict of fields, a Down_tp spec (LayerTune's DownSpec with
+    its ``fields``, or the older tuple (NSPLIT, NX, NY, TT[, fields])), or pairs (largest batch, entry) of either.
+    """
+    import dataclasses
+
+    if entry is None:
+        return None
+    if isinstance(entry, dict):
+        return {k: v for k, v in entry.items() if k not in names}
+    if isinstance(entry, tuple) and entry and isinstance(entry[0], tuple):
+        return tuple((up_to, _strip_fields(e, names)) for up_to, e in entry)
+    if dataclasses.is_dataclass(entry):
+        return dataclasses.replace(entry, fields=_strip_fields(entry.fields, names))
+    if entry and isinstance(entry[-1], dict):
+        return (*entry[:-1], _strip_fields(entry[-1], names))
+    return entry
+
+
+def _chunk_count(layer, M):
+    """The token chunks of the ar prefill Down_tp of an M-row batch (one one-shot Down each), at least 1: the starts of
+    ``layer._chunks(M)`` (moe_a8w4._TPHooks.prefill_chunks); before that field, of ``layer._chunks(M, spec)`` with the
+    spec _prefill_down passes it."""
+    import dataclasses
+
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
+    from aiter.ops.flydsl import moe_a8w4 as op
+
+    if "prefill_chunks" in {f.name for f in dataclasses.fields(op._TPHooks)}:
+        starts, _ = layer._chunks(M)
+    else:
+        cfg = layer.cfg
+        spec = tp._stream_spec(cfg.world_size, cfg.model_dim, layer._width(), M)
+        starts, _ = layer._chunks(M, spec)
+    return max(1, len(starts))
+
+
+def _timeouts(rows):
+    """Rows whose job read nonzero sticky watchdog bits (``err``: after its calls, before its checks; or ``bits``)."""
+    return [r for r in rows if r.get("err") or r.get("bits")]
+
+
+def _assert_no_timeouts(rows):
+    """No wait of a fused kernel gave up in the calls of ``rows``. Checked first: after a timeout the outputs are invalid
+    by design (tp_reduce rule 5), so a wrong or unrepeatable output there is reported as the timeout it is (e.g. two
+    multi-GPU jobs on the same GPUs, each spinning on CUs the other's peers need), not as a precision or repeatability
+    failure; the tests that time out on purpose (2.13) read their bits themselves."""
+    bad = _timeouts(rows)
+    assert not bad, "peer wait timed out, outputs invalid:\n" + "\n".join(
+        f"rank {r.get('rank')} M={r.get('M')}: err={r.get('err') or r.get('bits'):#x} path {r.get('path')}"
+        for r in bad
+    )
+
+
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
@@ -903,7 +1082,7 @@ def _want_op(layer, M, dp=False):
             # tp_reduce: summing the route rows, or copying the atomic streaming Down's sums
             return tier, (TP_LABELS["sum_tile" if atomic else "route_sum_tile", cm],)
         # token chunks (the layer's CHUNK_SPEC): one one-shot Down per chunk
-        chunks = len(getattr(down, "chunks", ((None,),))[0])
+        chunks = _chunk_count(layer, M) if kind == "prefill" and not dp else 1
         # then down_tp's gather (in token chunks: the sum of both ranks' partials)
         second = TP_LABELS["pair_sum" if chunks > 1 else "gather", cm]
         return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}",) * chunks + (second,)
@@ -926,7 +1105,8 @@ def _want(layer, M, dp=False):
 
 
 def _job_check(state, shape, tokens):
-    """forward + verify of input group 0 for each M in tokens; the path and what the rules give it (_want)."""
+    """forward + verify of input group 0 for each M in tokens; the path and what the rules give it (_want); the
+    layer's watchdog bits after the call (``err``)."""
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -939,6 +1119,7 @@ def _job_check(state, shape, tokens):
             dict(
                 M=M,
                 path=path,
+                err=layer.poll_errors(),
                 want=_want(layer, M),
                 got=_got(path),
                 **_verify(state, shape, raw, shared, inputs, y),
@@ -959,6 +1140,7 @@ def _member_rows(results, shape):
 
 
 def _assert_verified(rows):
+    _assert_no_timeouts(rows)
     bad = [
         r for r in rows if not (r["ok"] and r["identical"] and r["inputs_identical"])
     ]
@@ -1172,6 +1354,7 @@ def _job_out_arg(state, mode):
                 shape=shape,
                 M=M,
                 path=">".join(layer.last_path),
+                err=layer.poll_errors(),
                 returned_out=y is out,
                 **_verify_case(state, shape, raw, shared, full, out),
             )
@@ -1230,6 +1413,7 @@ def _job_repeat(state):
                         M=M,
                         g=g,
                         path=">".join(layer.last_path),
+                        err=layer.poll_errors(),
                         **_verify(state, shape, raw, shared, inputs, y),
                     )
                 )
@@ -1295,6 +1479,7 @@ def _job_alternate(state, order):
                 shape=shape,
                 M=M,
                 path=">".join(layer.last_path),
+                err=layer.poll_errors(),
                 **_verify_case(state, shape, raw, shared, full, y),
             )
         )
@@ -1336,6 +1521,7 @@ def _job_set_weights(state):
                         weights=2,
                         M=M,
                         path=">".join(layer.last_path),
+                        err=layer.poll_errors(),
                         **_verify(state, shape, raw2, shared2, inputs, y),
                     )
                 )
@@ -1348,6 +1534,7 @@ def _job_set_weights(state):
                 weights=1,
                 M=tokens[0],
                 path=">".join(layer.last_path),
+                err=layer.poll_errors(),
                 **_verify(state, shape, raw, shared, inputs, y),
             )
         )
@@ -1426,6 +1613,7 @@ def _job_graph(state, shape, M):
                 M=M,
                 g=g,
                 path=path,
+                err=layer.poll_errors(),
                 want=want,
                 got=_got(path),
                 **_verify_case(state, shape, raw, shared, full, ys),
@@ -1467,6 +1655,7 @@ def _job_default_comm(state):
                 dict(
                     M=M,
                     path=">".join(layer.last_path),
+                    err=layer.poll_errors(),
                     **_verify(state, shape, raw, None, inputs, y),
                 )
             )
@@ -2365,20 +2554,19 @@ def _job_chunks(state):
         want = _want(layer, M)
         y = layer.forward(*inputs).clone()
         path = ">".join(layer.last_path)
-        saved, mod.CHUNK_SPEC = mod.CHUNK_SPEC, {}
-        try:
+        with _set_tune(mod, None, ar_chunks=None):
             plain_want = _want(layer, M)
             plain = layer.forward(*inputs).clone()
             plain_path = ">".join(layer.last_path)
-        finally:
-            mod.CHUNK_SPEC = saved
         again = layer.forward(*inputs).clone()
+        err = layer.poll_errors()  # the calls before reset(), which clears the bits
         layer.reset()
         after = layer.forward(*inputs)
         rows.append(
             dict(
                 M=M,
                 path=path,
+                err=err,
                 want=want,
                 got=_got(path),
                 plain=_got(plain_path),
@@ -2515,17 +2703,19 @@ def _job_shared_modes(state, shape):
             args = _local_rows(state, shape, full)
             y = layer.forward(*args).clone()
             path = ">".join(layer.last_path)
+            again = layer.forward(*args) if dp else None
             row = {
                 "M": M,
                 "padded": padded,
                 "mode": mode,
                 "tier_modes": tier_modes,
                 "path": path,
+                "err": layer.poll_errors(),
                 "want": _want_case(layer, shape, M),
                 "got": _got(path),
             }
             if dp:
-                row["repeatable"] = torch.equal(y, layer.forward(*args))
+                row["repeatable"] = torch.equal(y, again)
             mine = _local_rows(state, shape, (pad,))[0] if padded else None
             row["pad_zero"] = not padded or bool((y[mine] == 0).all())
             rows.append(dict(row, **_verify_case(state, shape, raw, shared, full, y)))
@@ -2577,11 +2767,12 @@ def test_shared_decode_modes(pool, shape):
 # (OPTION_SINGLE) takes none of them.
 OPTION_TOKENS = {
     # M -> options besides the padding's: the op's streaming Down with sum_tp (bm16, bm32), the summed streaming Down
-    # (bm32; at K 576 it reads the activations from LDS by the op's rule, so SLIM adds nothing) and the prefill Down_tp
+    # (bm32; this layer's rule reads the activations from LDS at K % 256 == 0 only, so at K 576 SLIM does) and the
+    # prefill Down_tp
     "ds_layer_tp4": {
         256: {"pipe"},
         1024: {"pipe", "slim"},
-        1280: {"pipe"},
+        1280: {"pipe", "slim"},
         1600: {"cw", "pg"},
     },
     "tp2": {1024: {"slim"}},
@@ -2605,6 +2796,7 @@ def _option_probes(marks):
     N columns), f"unpad{I}" and f"k_real{I}"."""
     import contextlib
 
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
     from aiter.ops.flydsl import moe_a8w4 as op
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, down_tp
 
@@ -2634,13 +2826,14 @@ def _option_probes(marks):
         return real[op, "_stream_down_kernel"](N, K, topk, block_m, *a, **kw)
 
     def stream_down_tp(**kw):
-        # slim: activations from LDS where the op's rule for the block's tile holds them in VGPRs (the rule as
-        # moe_a8w4._stream_down_kernel writes it inline, but for its shared blocks of 64 from K 512 on: this layer's
-        # streaming Down takes LDS_ACTS at blocks of 32 only)
+        # slim: activations from LDS where this layer's own rule for the block's tile (SLIM off) holds them in VGPRs:
+        # its derivation (_stream_down_tp_params, the single-GPU op's with this layer's overrides), before that export
+        # its rule as _stream_down writes it inline (LDS_ACTS at blocks of 32 with K % 256 == 0 only)
         K, bm = kw["K"], kw["BLOCK_M"]
-        lds = bool(op.STREAM_DOWN_LDS_ACTS) and (
-            K <= 256 if bm == 64 else bm == 32 and not 256 < K < 512
-        )
+        if hasattr(tp, "_stream_down_tp_params"):
+            lds = tp._stream_down_tp_params(kw["N"], K, bm, slim=False)["LDS_ACTS"]
+        else:
+            lds = bool(op.STREAM_DOWN_LDS_ACTS) and bm == 32 and K % 256 == 0
         note(kw.get("PIPE"), kw["LDS_ACTS"] and not lds, kw.get("K_REAL"))
         return real[down_tp, "compile_down_stream_tp"](**kw)
 
@@ -2680,40 +2873,21 @@ def _option_probes(marks):
 
 
 def _options_off():
-    """A context with the layer's options of _option_probes off: STREAM_DOWN_PIPE, STREAM_DOWN_SLIM, UNPAD_I,
-    DOWN_TUNE's CW and PG, DOWN_TUNE_DP and SHARED_GEMM."""
-    import contextlib
-
+    """A context with the layer's options of _option_probes off (_set_tune, every shape): stream_pipe, stream_slim
+    (STREAM_DOWN_PIPE / SLIM), the prefill Down_tp's CW and PG (DOWN_TUNE), dp_prefill_tune (DOWN_TUNE_DP),
+    shared_gemm (SHARED_GEMM) and unpad (UNPAD_I)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
-    names = ("STREAM_DOWN_PIPE", "STREAM_DOWN_SLIM", "UNPAD_I", "DOWN_TUNE")
-    names += ("DOWN_TUNE_DP", "SHARED_GEMM")
-    saved = {n: getattr(mod, n) for n in names}
-
-    def strip(fields):
-        return {k: v for k, v in fields.items() if k not in ("CW", "PG")}
-
-    def plain(spec):
-        if isinstance(spec, dict):
-            return strip(spec)
-        return tuple((up_to, strip(fields)) for up_to, fields in spec)
-
-    @contextlib.contextmanager
-    def ctx():
-        try:
-            mod.STREAM_DOWN_PIPE, mod.STREAM_DOWN_SLIM, mod.UNPAD_I = (
-                set(),
-                set(),
-                False,
-            )
-            mod.DOWN_TUNE = {k: plain(v) for k, v in saved["DOWN_TUNE"].items()}
-            mod.DOWN_TUNE_DP, mod.SHARED_GEMM = {}, {}
-            yield
-        finally:
-            for n, v in saved.items():
-                setattr(mod, n, v)
-
-    return ctx()
+    return _set_tune(
+        mod,
+        None,
+        stream_pipe=False,
+        stream_slim=False,
+        ar_prefill_tune=lambda v: _strip_fields(v, ("CW", "PG")),
+        dp_prefill_tune=None,
+        shared_gemm={},
+        unpad=False,
+    )
 
 
 def _ceil_div(a, b):
@@ -2726,13 +2900,14 @@ def _option_edges(layer, dp=False):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
     w, cfg = layer._weights, layer.cfg
+    tune = _get_tune(mod, (cfg.world_size, w.hidden))
     per = cfg.world_size if dp else 1
     edges = []
     for wq in (w.shared_w1, w.shared_w2) if layer._shared else ():
-        for m, _ in mod.SHARED_GEMM.get(tuple(wq.shape), ()):
+        for m, _ in tune["shared_gemm"].get(tuple(wq.shape), ()):
             first = _ceil_div(m, per)
             edges.append((f"sg{wq.shape[0]}", first - 1, first))
-    spec = mod.DOWN_TUNE_DP.get((cfg.world_size, w.hidden), ()) if dp else ()
+    spec = (tune["dp_prefill_tune"] or ()) if dp else ()
     for (up_to, a), (_, b) in itertools.pairwise(spec):
         if bool(a.get("PG")) != bool(b.get("PG")):
             last = up_to // per
@@ -2834,9 +3009,10 @@ def _assert_options(cases, tokens, edges, padded, same_tiers):
 def test_tp_options(pool, shape):
     rows = _member_rows(pool.run("tp_options", timeout=1800, shape=shape), shape)
     cases = [r for r in rows if r["kind"] == "case"]
+    end = [r for r in rows if r["kind"] == "end"]
+    _assert_no_timeouts(end)
     _assert_cases(cases, shape)
     edges = next(r["edges"] for r in rows if r["kind"] == "edges")
-    end = [r for r in rows if r["kind"] == "end"]
     padded = end[0]["padded"]
     assert len(end) == SHAPES[shape]["world"], end
     assert all(r["bits"] == 0 for r in end), end
@@ -2968,31 +3144,16 @@ ROUTE_ROWS_SLACK = (1.05, 2.0**-8)
 
 
 def _route_rows_off():
-    """A context with RTA and XS dropped from STREAM_SPEC's fields and STREAM_SPEC_DP empty."""
-    import contextlib
-
+    """A context with RTA and XS dropped from ar_prefill's fields (STREAM_SPEC) and dp_prefill_fields (STREAM_SPEC_DP)
+    empty, every shape (_set_tune)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
-    saved = mod.STREAM_SPEC, mod.STREAM_SPEC_DP
-
-    def plain(entry):
-        if entry and isinstance(entry[0], tuple):  # pairs (largest batch, entry)
-            return tuple((up_to, plain(e)) for up_to, e in entry)
-        if entry and isinstance(entry[-1], dict):
-            fields = {k: v for k, v in entry[-1].items() if k not in ("RTA", "XS")}
-            return (*entry[:-1], fields)
-        return entry
-
-    @contextlib.contextmanager
-    def ctx():
-        try:
-            mod.STREAM_SPEC = {k: plain(v) for k, v in saved[0].items()}
-            mod.STREAM_SPEC_DP = {}
-            yield
-        finally:
-            mod.STREAM_SPEC, mod.STREAM_SPEC_DP = saved
-
-    return ctx()
+    return _set_tune(
+        mod,
+        None,
+        ar_prefill=lambda v: _strip_fields(v, ("RTA", "XS")),
+        dp_prefill_fields={},
+    )
 
 
 def _route_row_runs(layer, args, ref):
@@ -3133,28 +3294,20 @@ def _job_store_order(state, shape):
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
-    M, saved = STORE_ORDER_TOKENS, mod.DOWN_TUNE
-    spec = saved[(SHAPES[shape]["world"], SHAPES[shape]["H"])]
+    M = STORE_ORDER_TOKENS
+    spec = _get_tune(mod, (SHAPES[shape]["world"], SHAPES[shape]["H"]))
+    spec = spec["ar_prefill_tune"]
     if not isinstance(spec, dict):
         spec = next(f for up_to, f in spec if up_to is None or M <= up_to)
-
-    def strip(fields):
-        return {k: v for k, v in fields.items() if k not in STORE_ORDER_FIELDS}
-
-    off = {
-        k: strip(v) if isinstance(v, dict) else tuple((u, strip(f)) for u, f in v)
-        for k, v in saved.items()
-    }
     inputs = state.inputs(shape, M, 3)
     layer._seen.clear()  # a first call's wait bound: either run may compile
     y = layer.forward(*inputs).clone()
     path = ">".join(layer.last_path)
     layer._seen.clear()
-    mod.DOWN_TUNE = off
-    try:
+    with _set_tune(
+        mod, None, ar_prefill_tune=lambda v: _strip_fields(v, STORE_ORDER_FIELDS)
+    ):
         y_off = layer.forward(*inputs)
-    finally:
-        mod.DOWN_TUNE = saved
     return [
         dict(
             M=M,
@@ -3419,17 +3572,19 @@ def _job_extra(state, shape, M):
     args, full = _batch(state, shape, M, 0)
     y = layer.forward(*args).clone()
     path = ">".join(layer.last_path)
+    again = layer.forward(*args) if dp else None
     want = _want_case(layer, shape, M)
     batch = SHAPES[shape]["world"] * M if dp else M
     row = {
         "M": M,
         "path": path,
+        "err": layer.poll_errors(),
         "want": want,
         "got": _got(path),
         "mode": _shared_mode(layer, batch) if layer._shared else None,
     }
     if dp:
-        row["repeatable"] = torch.equal(y, layer.forward(*args))
+        row["repeatable"] = torch.equal(y, again)
         # the atomic streaming Down's sums (BF16 atomics) differ from call to call
         row["atomic"] = want[0] == "stream" and not layer._stream_routes()
     return [dict(row, **_verify_case(state, shape, raw, shared, full, y))]
@@ -3451,6 +3606,36 @@ def test_extra_paths(pool, shape, M, kernel, gateup):
     _assert_mode_steps([dict(r, pad_zero=True) for r in decode])
 
 
+# --- 2.22 the checks' verdict on a wait that gave up (CPU only; and D.17: the ag_rs mode's) -------------------------
+# Why: the benchmark and the other tests run each pool on GPUs of its own, where no wait gives up (2.13 times out on
+# purpose and reads its bits itself), so the checks never see a row whose job read watchdog bits. After a wait gave up
+# the outputs are invalid by design (e.g. two multi-GPU jobs on the same GPUs spin on each other's CUs until WAIT_S):
+# _assert_verified and _assert_dp_verified (_assert_cases through them) fail such a row first, as the timeout with its
+# bits (``err``, or a job's own ``bits``), right outputs or not; rows without bits keep the verdicts as before, no
+# looser (wrong, rank-dependent or unrepeatable outputs fail as such).
+def test_timeout_verdicts():
+    right = {"path": "p", "ok": True, "identical": True, "inputs_identical": True}
+    cases = (
+        (_assert_verified, dict(right, M=8, rank=1), "tp4"),
+        (_assert_dp_verified, dict(right, M=4, rank=3, repeatable=True), "ds_dp4"),
+    )
+    for verdict, row, shape in cases:
+        verdict([row, dict(row, err=0, bits=0)])
+        wrong = dict(row, ok=False, identical=False, repeatable=False)
+        checks = (verdict, lambda rows, shape=shape: _assert_cases(rows, shape))
+        for r, bits, check_rows in itertools.product(
+            (row, wrong), ({"err": 9}, {"bits": 1}), checks
+        ):
+            with pytest.raises(AssertionError, match="^peer wait timed out") as e:
+                check_rows([row, dict(r, **bits)])
+            shown = f"rank {r['rank']} M={r['M']}: err={max(bits.values()):#x}"
+            assert shown in str(e.value), e.value
+    with pytest.raises(AssertionError, match="^wrong or rank-dependent outputs"):
+        _assert_verified([dict(cases[0][1], err=0, identical=False)])
+    with pytest.raises(AssertionError, match="^wrong or unrepeatable outputs"):
+        _assert_dp_verified([dict(cases[1][1], err=0, repeatable=False)])
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -3460,7 +3645,7 @@ def test_extra_paths(pool, shape, M, kernel, gateup):
 # the outputs differ across ranks, so instead of their cross-rank identity a second call on the same inputs must give
 # bitwise the same output. D.1 holds the basic tests (-m basic), the rest is other coverage; the tests that mirror
 # region 2's run there for both comm_modes (2.3 D.6, 2.5 D.4, 2.7 D.5, 2.9 D.7, 2.10 D.8, 2.12 D.10, 2.13 D.12,
-# 2.15 D.14, 2.16 D.15, 2.18 D.16). Pinned: a Gate/Up kernel
+# 2.15 D.14, 2.16 D.15, 2.18 D.16, 2.22 D.17). Pinned: a Gate/Up kernel
 # ran, the shared expert ran, and the communication (dp_comm): before the first Gate/Up kernel one all-gather or a
 # fused communication kernel (the rows gathered quantized), after it fused communication kernels (the word "tp" in
 # their names, as in region 1) or one reduce-scatter that sums in rank order (never RCCL's ring reduce-scatter), no
@@ -3546,9 +3731,11 @@ def _rank_rows(results):
 
 
 def _assert_dp_verified(rows):
-    """Rows of the ag_rs mode: right against the reference, the whole batch the same on every rank and, where a row
-    has it, the same bits twice (but after the atomic streaming Down: its BF16 atomics add in a varying order).
+    """Rows of the ag_rs mode: no wait gave up (_assert_no_timeouts), right against the reference, the whole batch the
+    same on every rank and, where a row has it, the same bits twice (but after the atomic streaming Down: its BF16
+    atomics add in a varying order).
     """
+    _assert_no_timeouts(rows)
     bad = [
         r
         for r in rows
@@ -3578,6 +3765,8 @@ def _job_dp_check(state, tokens):
             dict(
                 M=m,
                 path=path,
+                # the watchdog bits of both calls (an again that gave up is no repeatability failure)
+                err=layer.poll_errors(),
                 want=_want(layer, world * m, dp=True),
                 got=_got(path),
                 repeatable=torch.equal(y, again),
@@ -3743,6 +3932,7 @@ def _job_dp_padding(state):
                 path=">".join(layer.last_path),
                 pads=int(pad.sum()),
                 pad_zero=bool((y[pad] == 0).all()),
+                err=layer.poll_errors(),
                 **_dp_verify(state, raw, shared, full, y),
             )
         )
@@ -4102,6 +4292,7 @@ def _job_dp_entry_bitwise(state):
 def test_dp_entry_bitwise(pool):
     rows = _rank_rows(pool.run("dp_entry_bitwise"))
     assert len(rows) == POOL_WORLD * len(DP_ENTRY_TOKENS), rows
+    _assert_no_timeouts(rows)
     bad = [
         r
         for r in rows
