@@ -19,6 +19,11 @@ factor, x row scale (activation scale x routing weight, one VGPR per 16-row tile
 the block's rows by sorted position (``sorted_sum`` adds a token's routes). Each workgroup also stores the sorted
 row of every valid route of its block into ``loc`` [M, LOC_TOPK] (the sort's own inverse output costs more). When
 row BM/2 of the block is padding the body runs on bm = BM/2 rows (a second specialization of the same schedule).
+With ``ATOMIC`` the output is the BF16 [M, N] result, zeroed by the caller, and no ``loc`` is stored: the store stage
+adds each row of a block's tile into its token's output row with BF16x2 atomics (lane l of wave w takes the channel
+pair l % 32 of rows 8i + 2w + l // 32, i < bm/8, from C by 32-bit LDS reads, so one global_atomic_pk_add_bf16 adds two
+whole 128-byte row segments); a padding row (its gathered activations and row scale are 0, so its values are +-0) adds
+into valid row r % P of the P valid rows, which lead the block, so that every atomic is unconditional (rule 6).
 Packed FP32 VALU ops are disabled (``-packed-fp32-ops``, as in ``gemm2_8x1``): a v_pk_* op never issues beside an
 MFMA (thread trace at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
 one VGPR per tile instead of a C fragment.
@@ -40,14 +45,25 @@ share of the step's VALU::
     tail   -                        acc(n) x S(n)                            -                      -
 
 then (s_setprio 0) without late epilogue the epilogue of acc(n) -> C[s]; s_barrier; store stage: C -> routes of
-block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``OUT_AUX``). Prologue: gather
-A, all loads of block 0. Late epilogue (K >= 512, 10-12% faster there than right after the block): acc(n-1) lives one
-block longer (+15-21 VGPRs); at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured 1-1.5% slower and
-at K = 192 the same, so smaller K keep the epilogue right after the block.
+block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``OUT_AUX``). With ``ATOMIC``
+and no late epilogue the store stage of block n-1 (C[1-s]) rides in the steps of block n instead, rows STORE_AT[k] in
+step k: their 32-bit LDS reads after the step's first MFMA, one atomic after each of the step's last MFMAs::
+
+    step   MFMA (bm/8)              VALU                         VMEM -> slot 1 - s     LDS read      VMEM write
+    k      acc(n) += W(n, k) A(k)   decode W(n, k+1); row offset  LOAD_AT[k] of n+1      C[1-s] rows   atomics of
+                                    + column per atomic                                  STORE_AT[k]   STORE_AT[k]
+
+and the last block's tile goes out after the loop (with a late epilogue, K >= 512, the atomics replace the stores of
+the store stage after the s_barrier). Prologue: gather A, all loads of block 0. Late epilogue (K >= 512, 10-12%
+faster there than right after the block): acc(n-1) lives one block longer (+15-21 VGPRs); at K = 256 that costs a
+wave per SIMD (4 -> 3), at K = 320 it measured 1-1.5% slower and at K = 192 the same, so smaller K keep the epilogue
+right after the block.
 
 Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / kb = 64-K step / block, s = slot;
-``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes); LOAD_ORDER / LOAD_AT,
-EPI_AT and WRITE_AT are the trace-time tables of the loads, epilogue tiles and the BF16 tile's LDS write per step.
+``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes, or with ``ATOMIC`` added into
+the output; ``store_rows`` some rows of it); LOAD_ORDER / LOAD_AT, EPI_AT and WRITE_AT are the trace-time tables of the
+loads, epilogue tiles and the BF16 tile's LDS write per step, STORE_AT the rows of the atomic store stage per step;
+``row_off`` the output byte offset of each of the lane's rows (its token's row plus its channel pair).
 
 Pipeline rules, to keep when editing the kernel body:
 
@@ -65,6 +81,14 @@ Pipeline rules, to keep when editing the kernel body:
    scale, RNE) keep their order by data dependence, so the output is bit-identical to any other order.
 5. decode W(n, 0) stays in the stage head: moved into block n-1's last step (under its MFMAs) it shortens the
    distance of the loads it waits for by a step and measured 0.6-2.1% slower (K = 192 worst).
+6. ``ATOMIC``: every atomic is unconditional, in straight-line code. LLVM's wait insertion merges the paths of a branch
+   at the shortest distance, so an atomic skipped on one path (a padding row) drops all of them from its vmcnt count;
+   the hardware counts them in order, and the next block's first wait then waited for the atomics just issued
+   (thread trace at K = 192: s_waitcnt vmcnt(4) instead of vmcnt(12), ~1500 cycles per two blocks).
+7. ``ATOMIC`` without late epilogue: block n-1's tile in C[1-s] is read during block n's steps, before the s_barrier
+   that ends block n, and C[1-s] is written again by block n+1's epilogue after it. The atomics are the store stage's
+   throughput limit (thread trace: VMEM issue stalls lead); spread over the steps they stall one wave at a time
+   while the others issue MFMAs (Qwen TP2 / TP4 M4096-32768: the call 1-1.5% faster than as a burst at the head).
 """
 
 import flydsl.compiler as flyc
@@ -78,6 +102,7 @@ from flydsl.expr.typing import Vector as Vec
 from . import common as fxh
 from . import common_a8w4 as a8w4
 from .quant_a8w4 import _buffer_rsrc, _store
+from .stream_a8w4 import _atomic_add_bf16x2
 
 # Larger K stages the activation tile in two passes when it exceeds 32 KiB (see compile_a8w4_gemm2).
 A_TWO_PASS_MIN_K = 512
@@ -95,6 +120,7 @@ def compile_a8w4_gemm2(
     XCD_CHUNK=0,
     LOC_TOPK=None,
     OUT_AUX=0,
+    ATOMIC=False,
 ):
     """Build the A8W4 Down launcher.
 
@@ -110,11 +136,14 @@ def compile_a8w4_gemm2(
     ``LOC_TOPK`` (default ``TOPK``): the columns of ``loc``, [M, LOC_TOPK] (a fused shared expert's column after the
     routed ones, which this kernel leaves alone).
     ``OUT_AUX``: the cache policy bits of the BF16 output stores (0: the default policy; 2: non-temporal).
+    ``ATOMIC``: out is the BF16 [M, N] output, zeroed by the caller, and each route is added into its token's row
+    with agent-scope BF16x2 atomics (the sum is not bit-reproducible); loc is left alone (``OUT_AUX`` must be 0).
     Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
     """
     BM = BLOCK_TILE_SIZE_M
     LOC_TOPK = TOPK if LOC_TOPK is None else LOC_TOPK
     assert LOC_TOPK >= TOPK
+    assert not (ATOMIC and OUT_AUX), "the atomic Down takes no cache policy bits"
     assert (N // 64) % (
         2 * NSPLIT
     ) == 0, f"Down N={N} must split into {NSPLIT} parts of an even number of 64 rows"
@@ -223,9 +252,11 @@ def compile_a8w4_gemm2(
 
         if e_idx * BM < max_valid_id:
             arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
-            arg_p_output = fxh.view_as_torch_tensor(
-                fxh._as_ptr(p_output, fx.BFloat16) + fx.Int64(e_idx) * (BM * N), (BM, N)
-            )
+            if const_expr(not ATOMIC):
+                arg_p_output = fxh.view_as_torch_tensor(
+                    fxh._as_ptr(p_output, fx.BFloat16) + fx.Int64(e_idx) * (BM * N),
+                    (BM, N),
+                )
             arg_p_sorted_ids = fxh.view_as_torch_tensor(
                 fxh._as_ptr(p_sorted_ids) + e_idx * BM, (BM,), fx.Int32
             )
@@ -237,7 +268,8 @@ def compile_a8w4_gemm2(
             ]
             w_buf = a8w4.expert_bytes(p_weight, expert_id, W_BYTES)
             d_buf = a8w4.expert_bytes(p_w_delta, expert_id, D_BYTES)
-            arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
+            if const_expr(not ATOMIC):
+                arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
 
             BLOCK_N = 64
             BLOCK_K = 64
@@ -440,7 +472,9 @@ def compile_a8w4_gemm2(
                         frag_w[None, 0, c, kb].store(a8w4.fp4x8_to_fp8(raw[c], lut))
 
                 tcopyLDS, cp_ldsc = ops.get_tiled_copy_coalesced_mn(
-                    ldsC[None, None, 0], copy_atom_bits=128, num_threads=256
+                    ldsC[None, None, 0],
+                    copy_atom_bits=32 if ATOMIC else 128,
+                    num_threads=256,
                 )
                 thrv_ldsC = tcopyLDS.partition_S(ldsC)
                 copy_atom_ = ops.get_universal_copy_atom(fragC_bf16.dtype, 64)
@@ -464,34 +498,103 @@ def compile_a8w4_gemm2(
                 def write_r2s(buf):
                     fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, buf])
 
-                out_tiles = fx.flat_divide(arg_p_output, (bm, BLOCK_N))
-                cp_atom_out_128b = fx.make_copy_atom(
-                    fx.rocdl.BufferCopy(128, OUT_AUX), fx.BFloat16
-                )
-                thrv_out = tcopyLDS.partition_D(out_tiles)
-                fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
+                if const_expr(ATOMIC):
+                    # Store stage of the atomic Down: lane l of wave w reads the channel pair l % 32 of rows
+                    # 8 i + 2 w + l // 32 (i < bm / 8) from C, so that one atomic adds two whole 128-byte row segments.
+                    # Per row: the byte offset of its token's row plus the lane's pair, computed once; the block's
+                    # columns join it per atomic. Every atomic runs unconditionally: a skipped atomic on one path of a
+                    # branch makes LLVM's merged vmcnt count miss all of them, and the next block's first wait then
+                    # waits for the atomics just issued. A padding row (its gathered activations and row scale are 0,
+                    # so its values are +-0) adds into valid row r % P of the P valid rows (they lead the block).
+                    fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
+                    out_base = fx.Int64(fx.ptrtoint(p_output))
+                    lane_pair = (fx.Int32(tid) % 32) * 4
+                    # P: the valid rows of the bm, counted 64 at a time (lane l takes row 64 c + l).
+                    lane = fx.Int32(tid) % 64
+                    valid = fx.Int32(0)
+                    for c in range_constexpr(-(-bm // 64)):
+                        in_rows = lane + 64 * c < bm
+                        sid = arg_p_sorted_ids[
+                            in_rows.select(lane + 64 * c, fx.Int32(0))
+                        ].bitcast(fx.Uint32)
+                        row_ok = in_rows & (fx.Int32(sid & 0xFFFFFF) < M)
+                        # Raw ballot: FlyDSL 0.5.3 has no typed wave vote (see stream_a8w4._fp8_bytes).
+                        valid = valid + fx.Int32(
+                            fx.math.ctpop(fx.Int64(rocdl.ballot(T.i64, row_ok))).to(
+                                fx.Int32
+                            )
+                        )
+                    valid = (valid > 0).select(valid, fx.Int32(1))
+                    row_off = []
+                    for i in range_constexpr(bm // 8):
+                        row = fx.Int32(tid) // 32 + 8 * i
+                        row = (row < valid).select(row, row % valid)
+                        sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                        row_off.append(fx.Int32(sid & 0xFFFFFF) * (N * 2) + lane_pair)
 
-                def store_s2g(n, buf):
-                    fx.copy(cp_ldsc, thrv_ldsC[None, None, None, buf], fragOut)
-                    fx.copy(
-                        cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n0 + n]
+                    def store_rows(n, buf, rows):
+                        """LDS reads, then atomics, of rows ``rows`` (i < bm / 8) of block n's tile in C[buf]."""
+                        for i in rows:
+                            fx.copy(
+                                cp_ldsc,
+                                thrv_ldsC[None, i, None, buf],
+                                fragOut[None, i, None],
+                            )
+                        # The block's column bytes join each row's 32-bit offset per atomic (one VALU add): a
+                        # loop-variant offset keeps LLVM from hoisting a 64-bit address per row out of the loop (two
+                        # VGPRs each, a wave per SIMD at K 320), and the zero-extended offset of the kernel argument's
+                        # base gives the saddr form.
+                        col = fx.Int32((n0 + n) * (BLOCK_N * 2))
+                        for i in rows:
+                            _atomic_add_bf16x2(
+                                out_base + fx.Int64(fx.Uint32(row_off[i] + col)),
+                                fragOut[None, i, None].load().bitcast(fx.Uint32)[0],
+                            )
+
+                    def store_s2g(n, buf):
+                        store_rows(n, buf, list(range(bm // 8)))
+
+                else:
+                    out_tiles = fx.flat_divide(arg_p_output, (bm, BLOCK_N))
+                    cp_atom_out_128b = fx.make_copy_atom(
+                        fx.rocdl.BufferCopy(128, OUT_AUX), fx.BFloat16
                     )
+                    thrv_out = tcopyLDS.partition_D(out_tiles)
+                    fragOut = fx.make_fragment_like(thrv_ldsC[None, None, None, 0])
+
+                    def store_s2g(n, buf):
+                        fx.copy(cp_ldsc, thrv_ldsC[None, None, None, buf], fragOut)
+                        fx.copy(
+                            cp_atom_out_128b,
+                            fragOut,
+                            thrv_out[None, None, None, 0, n0 + n],
+                        )
 
                 # MFMAs of one 64-K step: bm/16 tiles x two K halves.
                 num_mfma = bm // 8
                 epi_at = EPI_AT[bm]
+                # Rows (i < bm / 8) of the atomic store stage per 64-K step, spread evenly.
+                STORE_AT = [
+                    [i for i in range(bm // 8) if i * KB // (bm // 8) == k]
+                    for k in range(KB)
+                ]
 
                 # LDS writes of one wave's BF16 C tile.
                 num_c = bm // 32
 
-                def interleave(num_valu, num_vmem, write=False):
+                def interleave(num_valu, num_vmem, write=False, num_st=0):
                     """sched_group_barrier pattern of a 64-K step: each MFMA, one of its num_vmem loads while
                     any is left, then its share of its num_valu VALU ops; ``write``: the C tile's LDS writes
-                    after the first MFMAs."""
+                    after the first MFMAs; ``num_st``: the LDS reads of that many rows of the stored tile after the
+                    first MFMA and their atomics after the last ones."""
                     for j in range_constexpr(num_mfma):
                         rocdl.sched_group_barrier(0x008, 1, 0)  # MFMA
                         if const_expr(j < num_vmem):
                             rocdl.sched_group_barrier(0x020, 1, 0)  # VMEM read
+                        if const_expr(num_st > 0 and j == 0):
+                            rocdl.sched_group_barrier(0x100, num_st, 0)  # DS read
+                        if const_expr(num_mfma - num_st <= j):
+                            rocdl.sched_group_barrier(0x040, 1, 0)  # VMEM write
                         if const_expr(write and 1 <= j <= num_c):
                             rocdl.sched_group_barrier(0x200, 1, 0)  # DS write
                         share = (
@@ -500,11 +603,13 @@ def compile_a8w4_gemm2(
                         if const_expr(share > 0):
                             rocdl.sched_group_barrier(0x002, share, 0)  # VALU
 
-                def compute_block(slot, load_n=None, prev=LATE_EPILOGUE):
+                def compute_block(slot, load_n=None, prev=LATE_EPILOGUE, store=None):
                     """Compute stage of the block in ``slot`` into fragC[slot] (the K step table of the module
                     docstring): with ``load_n`` the loads of block load_n go into the other slot, with ``prev`` (late
                     epilogue) the epilogue of fragC[1 - slot] (the previous block) rides in the steps and its BF16 tile
-                    goes to C[1 - slot] in step WRITE_AT."""
+                    goes to C[1 - slot] in step WRITE_AT; with ``store`` = (n, buf) (atomic Down) the store stage of
+                    block n's tile in C[buf] rides in the steps, rows STORE_AT[k] in step k.
+                    """
                     acc = fragC[slot]
                     rocdl.sched_barrier(0)
                     rocdl.s_setprio(3)
@@ -528,11 +633,15 @@ def compile_a8w4_gemm2(
                         act = frag_act[A_PART[k]][
                             None, None, None, k - A_K0[A_PART[k]] // BLOCK_K
                         ]
+                        num_st = 0
+                        if const_expr(store is not None):
+                            store_rows(store[0], store[1], STORE_AT[k])
+                            num_st = len(STORE_AT[k])
                         fx.gemm(mm, acc, frag_w[None, None, None, k], act, acc)
                         write = prev and k == WRITE_AT[bm]
                         if const_expr(write):
                             write_r2s(1 - slot)
-                        interleave(num_valu, num_vmem, write)
+                        interleave(num_valu, num_vmem, write, num_st)
                     rocdl.sched_barrier(0)
                     for fc, fpc in fxh.all_elements(acc, frag_pc_scales[slot]):
                         fc.store(fc.load() * fpc.load())
@@ -551,6 +660,10 @@ def compile_a8w4_gemm2(
                         compute_block(slot, load_n)
                         fx.gpu.barrier()
                         store_s2g(n - 1, 1 - slot)
+                    elif const_expr(ATOMIC):
+                        compute_block(slot, load_n, store=(n - 1, 1 - slot))
+                        epilogue(slot)
+                        fx.gpu.barrier()
                     else:
                         store_s2g(n - 1, 1 - slot)
                         compute_block(slot, load_n)
@@ -590,20 +703,21 @@ def compile_a8w4_gemm2(
                 body(BM, flyobj)
 
             # Sorted row of each valid route (padding rows store nothing). Stored after the main loop:
-            # at the start the store made the whole kernel ~30% slower (Qwen TP2).
-            row = fx.Int32(tid) % BM
-            sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
-            token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
-            route = (token * LOC_TOPK + fx.Int32(sid >> 24)) * 4
-            past = fx.Int32(0x7FFF0000)
-            first = fx.Int32(tid) < BM
-            if const_expr(NSPLIT > 1):
-                first = (_part(part) == 0).select(fx.Int32(tid), fx.Int32(BM)) < BM
-            _store(
-                _buffer_rsrc(p_loc, fx.Int64(M) * (LOC_TOPK * 4)),
-                fx.Int32(e_idx) * BM + row,
-                first.select((token < M).select(route, past), past),
-            )
+            # at the start the store made the whole kernel ~30% slower (Qwen TP2). The atomic Down needs none.
+            if const_expr(not ATOMIC):
+                row = fx.Int32(tid) % BM
+                sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
+                route = (token * LOC_TOPK + fx.Int32(sid >> 24)) * 4
+                past = fx.Int32(0x7FFF0000)
+                first = fx.Int32(tid) < BM
+                if const_expr(NSPLIT > 1):
+                    first = (_part(part) == 0).select(fx.Int32(tid), fx.Int32(BM)) < BM
+                _store(
+                    _buffer_rsrc(p_loc, fx.Int64(M) * (LOC_TOPK * 4)),
+                    fx.Int32(e_idx) * BM + row,
+                    first.select((token < M).select(route, past), past),
+                )
 
     @flyc.jit
     def launch(

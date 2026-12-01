@@ -18,7 +18,8 @@ One file, four regions:
      quantization, dedup plan, streaming prep and fused quantization, decode dispatch boundaries (per route and
      expert-deduplicated), streaming boundaries and variants (the atomic Down's epilogue branches and LDS budget
      among them), the prefill sorting front end, prefill tile options and the half-block / XCD / few-waves / two-pass
-     / Down-split variants, CUDA graph, input errors and the gfx942 gate, compile-cache
+     / Down-split variants, the atomic prefill Down (bit for bit and its dispatch bounds), CUDA graph, input errors and
+     the gfx942 gate, compile-cache
      keys, repeated expert ids, in-place output, routing input dtypes, M = 0, the SwiGLU limit, the
      ``aiter.fused_moe`` entry: its tiers, arguments and errors, untagged weights, CUDA graph, the weight tag, and the
      shared expert: prepare's bit-exact conversions, the real checkpoints, errors, graph, in-place output, the mixed
@@ -561,8 +562,9 @@ def _stream_path(block_m, fused):
     return [gateup, f"a8w4_down_stream_bm{block_m}"]
 
 
-# The step that sums the routes the prefill Down wrote into the output (a8w4_route_sum, behind the prefill Down only:
-# the streaming Down adds every route into the output with BF16x2 atomics, the decode Downs write it themselves).
+# The step that sums the routes the prefill Down wrote into the output (a8w4_route_sum, behind the prefill Down that
+# writes routes only: the streaming Down and the atomic prefill Down add every route into the output with BF16x2
+# atomics, the decode Downs write it themselves).
 _ROUTE_SUMS = ("a8w4_route_sum",)
 
 
@@ -765,6 +767,9 @@ def _layer_check(
 # decodes up to DECODE_MAX_M = 7 tokens), streaming for MiMo TP4 M 24, and for DeepSeek M 8 the decode that deduplicates Gate/Up only
 # while H 5120 decodes M 8, else the streaming kernels (_assert_h5120 follows the H 5120 decode limit
 # DECODE_WIDE_MAX_M).
+# The prefill cases above stay below 16384 routes, where the prefill Down writes the routes for a8w4_route_sum; Qwen
+# TP2 M 1500 (16500 routes, test_tp2_prefill_atomic) takes the prefill Down that adds them into the output the prep
+# zeroed instead (a8w4_down_prefill_atomic, no a8w4_route_sum: moe_a8w4._prefill_atomic).
 # The aiter.fused_moe entry (test_fused_moe_entry): fused_moe on the tagged w1 / w2 of a prepared weight with
 # activation=Silu, quant_type=per_1x32 and quant_type_a=per_Token runs flydsl_moe_a8w4_ptpc (one Qwen decode case).
 # DeepSeek-V4.1-Flash layers with the shared expert (test_layer, test_fused_moe_shared_entry; LAYER_SHAPES with their
@@ -880,6 +885,14 @@ def test_tp2(tokens, tier):
 def test_tp4_padded():
     prepared = _a8w4_check(160, 257, seed=21, tier="_prefill_")
     assert (prepared.inter, prepared.inter_padded) == (160, 192)
+
+
+@pytest.mark.basic
+def test_tp2_prefill_atomic():
+    """Qwen TP2 M 1500 (the weights of test_tp2): the prefill Down adds every route into the output that the prep
+    zeroed, with no routes buffer and no a8w4_route_sum."""
+    _a8w4_check(320, 1500, seed=11, tier="a8w4_down_prefill_atomic")
+    assert "a8w4_route_sum" not in moe_a8w4.last_path, moe_a8w4.last_path
 
 
 @pytest.mark.basic
@@ -1058,7 +1071,9 @@ def test_layer_masked_routes():
 # (decode for few tokens, streaming while the routes per expert are few) or another default K tile (128 once the
 # routes per expert are many); a tile option selects the prefill kernels with the K tile 256 up to M 2048, else 128.
 # They assert the Gate/Up and Down kernels (_assert_path); the sorting front end (the streaming prep at every H and M)
-# is asserted by the streaming and front-end cases of 2.4.
+# is asserted by the streaming and front-end cases of 2.4. The prefill Down that adds the routes into the output
+# (_prefill_atomic) runs in one basic case and 15 benchmark cases; here its rows, blocks and parts bit for bit, its
+# dispatch bounds, in-place output and CUDA graph replay, its compile-cache key and its launch record.
 # Cases about the per-route decode kernels use shapes and token counts of the decode tier (below hidden 4096 while the
 # Gate/Up grid stays below DECODE_MAX_WGS workgroups, H 4096 up to DECODE_MAX_M = 7, DeepSeek H 5120 up to M 7) and
 # assert the decode kernels by name; the MiMo shapes cut E to 12. The expert-deduplicated Gate/Up (DeepSeek H 5120
@@ -2694,6 +2709,174 @@ def test_prefill_down_schedule_bitexact(inter):
     assert_close(_route_sum(loc, routes), ref)
 
 
+# Rows per expert of the atomic prefill Down cases (E 8, topk 2, M 232). Blocks of 64: whole blocks (130, 97, 65, 64),
+# blocks of 33 / 50 / 33 valid rows (padding past row 32) and half blocks of 2 / 1 / 17 / 8 valid rows (bm 32); blocks
+# of 128: a whole block (130), blocks of 97 and 65 valid rows (more than 64: P counted over two groups of 64 rows) and
+# half blocks of 2 / 64 / 50 / 33 / 17 / 8 valid rows (bm 64). Asserted in the case.
+_PREFILL_ATOMIC_COUNTS = (130, 97, 65, 64, 50, 33, 17, 8)
+
+
+@pytest.mark.parametrize("inter", [320, 512], ids=["k320", "k512"])
+def test_prefill_atomic_down_bitexact(inter):
+    """The prefill Down that adds the routes into the output (gemm2_a8w4 ATOMIC, ``_down_kernel(atomic=True)``): the
+    rows of a lane in the store stage (P, the valid rows that lead a block, counted 64 rows at a time; a padding row
+    adds its +-0 into valid row r % P), the previous block's store stage spread over the 64-K steps (K 320, STORE_AT)
+    or after the s_barrier (K 512, the late epilogue), the columns of a part of the hidden dimension, and loc left
+    alone. On one input sorted by the prep (which zeroes the output), blocks of 64 with the hidden dimension in 1 and
+    in 4 parts and blocks of 128 in 2 parts give the same output bits (topk 2: a token's two BF16x2 atomics onto zero
+    give the same sum in either order, a padding row's +-0 changes nothing), graded against the f32 reference of the
+    Down alone.
+
+    The basic test and the benchmark sort in blocks of 64 with the dispatch's split and only grade the output, where
+    a few misplaced rows pass; blocks of 128 need a tile option (P counted over the first 64 rows only would add
+    valid rows 64 and on into other tokens' rows).
+    """
+    rows = {
+        bm: {min(bm, c - s) for c in _PREFILL_ATOMIC_COUNTS for s in range(0, c, bm)}
+        for bm in (64, 128)
+    }
+    assert rows == {
+        64: {1, 2, 8, 17, 33, 50, 64},
+        128: {2, 8, 17, 33, 50, 64, 65, 97, 128},
+    }, rows
+    H = 512
+    w, prepared = _weights(len(_PREFILL_ATOMIC_COUNTS), H, inter, 530)
+    assert prepared.inter_padded == inter
+    x, topk_weight, topk_ids, mq, ms, ref = _atomic_down_case(
+        w, prepared, seed=535, counts=_PREFILL_ATOMIC_COUNTS
+    )
+    E, M = prepared.experts, x.shape[0]
+    device, constants = x.device.index, moe_a8w4._trace_constants()
+    outs = []
+    for block_m, nsplit in ((64, 1), (64, 4), (128, 2)):
+        out = torch.full_like(x, float("nan"))
+        sorted_ids, sorted_weights, sorted_experts, num_valid, _, _, _ = (
+            moe_a8w4._stream_prep(x, topk_weight, topk_ids, E, block_m, out, zero=True)
+        )
+        loc = torch.full((M, 2), -7, dtype=torch.int32)
+        kernel = moe_a8w4._down_kernel(
+            H, inter, 2, block_m, E, nsplit, False, 0, device, constants, atomic=True
+        )
+        moe_a8w4._launch(
+            "down",
+            kernel,
+            mq,
+            prepared.w2,
+            prepared.w2_delta,
+            out,
+            sorted_ids,
+            sorted_weights,
+            sorted_experts,
+            num_valid,
+            prepared.w2_scale,
+            ms,
+            loc,
+            M,
+            sorted_experts.numel(),
+        )
+        assert bool((loc == -7).all()), (block_m, nsplit)
+        outs.append(out)
+    assert_close(outs[0], ref)
+    for out in outs[1:]:
+        assert torch.equal(_bits(outs[0]), _bits(out))
+
+
+def test_prefill_atomic_dispatch(monkeypatch):
+    """The prefill Down adds the routes into the output (``_prefill_atomic``: a8w4_down_prefill_atomic, the prep zeroing
+    the output, no a8w4_route_sum) below hidden DOWN_ATOMIC_MAX_HIDDEN, from DOWN_ATOMIC_MIN_ROUTES routes on and while
+    the output's M * H * 2 bytes stay below DOWN_ATOMIC_MAX_BYTES, never with a folded shared expert (its column is
+    a8w4_route_sum's). Each bound, moved onto a small prefill call (E 5, topk 2, H 512, I 64, M 100: 200 routes,
+    100 KiB of output; block_m=64 selects the prefill tier), decides alone on its two sides: DOWN_ATOMIC_MIN_ROUTES 200
+    for the call and for its first 99 tokens, DOWN_ATOMIC_MAX_BYTES one byte past the output's bytes and at them,
+    DOWN_ATOMIC_MAX_HIDDEN 513 and 512. Every call graded, the rows without a live route (a random 30% of the ids and
+    rows 3 and 50 masked) bitwise 0 on either path. The small folded layer (E 8, H 512, topk 2 + the shared expert,
+    M 40 with block_m=64) keeps a8w4_route_sum with every bound passed.
+
+    The benchmark takes the atomic Down in 15 cases (Qwen TP2 / TP4 M 4096-32768, MiMo TP4 M 2048-32768, TP8 M 16384
+    / 32768) and the routes elsewhere, asserting neither; the basic test makes one atomic call. No case sits on a
+    bound, no shape with a shared expert is below hidden 5120, and the benchmark never masks.
+    """
+    hidden, topk, tokens = 512, 2, 100
+    w, prepared = _small_weights(hidden, 64)
+    x, topk_weight, topk_ids = make_inputs(
+        tokens, hidden, 5, topk, seed=335, shared=False
+    )
+    topk_weight, topk_ids = mask_routes(topk_weight, topk_ids, seed=336, full=(3, 50))
+    monkeypatch.setattr(moe_a8w4, "DOWN_ATOMIC_MIN_ROUTES", tokens * topk)
+    out_bytes = tokens * hidden * 2
+    for constant, value, run, atomic in (
+        ("DOWN_ATOMIC_MIN_ROUTES", tokens * topk, tokens, True),
+        ("DOWN_ATOMIC_MIN_ROUTES", tokens * topk, tokens - 1, False),
+        ("DOWN_ATOMIC_MAX_BYTES", out_bytes + 1, tokens, True),
+        ("DOWN_ATOMIC_MAX_BYTES", out_bytes, tokens, False),
+        ("DOWN_ATOMIC_MAX_HIDDEN", hidden + 1, tokens, True),
+        ("DOWN_ATOMIC_MAX_HIDDEN", hidden, tokens, False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(moe_a8w4, constant, value)
+            assert moe_a8w4._prefill_atomic(run, topk, hidden) == atomic
+            out, ref = _a8w4_run(
+                w, prepared, x[:run], topk_weight[:run], topk_ids[:run], block_m=64
+            )
+        path = moe_a8w4.last_path
+        assert _path_tier(path) == "prefill", path
+        down = any(k.startswith("a8w4_down_prefill_atomic") for k in path)
+        assert down == atomic, (constant, value, run, path)
+        assert ("a8w4_route_sum" in path) != atomic, (constant, value, run, path)
+        assert_close(out, ref)
+        assert _zero_rows(out, [3, 50]), (constant, value, run)
+    w, shared, prepared = _fold_small_weights()
+    x, topk_weight, topk_ids = make_layer_inputs(
+        40, hidden, prepared.experts, topk, seed=337, shared_weight=None
+    )
+    monkeypatch.setattr(moe_a8w4, "DOWN_ATOMIC_MIN_ROUTES", 1)
+    assert moe_a8w4._prefill_atomic(40, topk, hidden)
+    out = flydsl_moe_a8w4_ptpc(
+        x, prepared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT, block_m=64
+    )
+    _assert_folded("prefill")
+    path = moe_a8w4.last_path
+    assert not any(k.startswith("a8w4_down_prefill_atomic") for k in path), path
+    ref = reference_layer(
+        x, w, shared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
+    )
+    assert_close(out, ref)
+
+
+def test_prefill_atomic_inplace_graph(monkeypatch):
+    """The atomic prefill Down's output, zeroed by the prep, in place and under CUDA graph replay
+    (DOWN_ATOMIC_MIN_ROUTES moved onto the small prefill call of test_prefill_atomic_dispatch, M 100, topk 2: a
+    token's two BF16x2 atomics onto zero give one sum in either order): the call into ``hidden_states`` itself (the
+    prep reads each piece of x before it zeroes it) and two replays of one captured call (the prep zeroes the output
+    in each, so the second does not add onto the first) give the bits of an eager call into a separate output.
+
+    test_inplace_output and test_graph_replay run the streaming and the routes prefill paths only.
+    """
+    monkeypatch.setattr(moe_a8w4, "DOWN_ATOMIC_MIN_ROUTES", 200)
+    w, prepared = _small_weights(512, 64)
+    x, topk_weight, topk_ids = make_inputs(100, 512, 5, 2, seed=338, shared=False)
+    want = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, block_m=64)
+    assert _path_atomic(moe_a8w4.last_path), moe_a8w4.last_path
+    ref = reference(
+        x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight, topk_ids
+    )
+    assert_close(want, ref)
+    inplace = x.clone()
+    flydsl_moe_a8w4_ptpc(
+        inplace, prepared, topk_weight, topk_ids, output=inplace, block_m=64
+    )
+    assert torch.equal(_bits(inplace), _bits(want))
+    out = torch.full_like(x, float("nan"))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, output=out, block_m=64)
+    for replay in range(2):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(out), _bits(want)), replay
+
+
 def _route_sum(loc_ids, routes):
     """One ``a8w4_route_sum`` launch (the prefill tier's sum, ``_stream_sum_kernel``) of ``routes`` [rows, H] by
     ``loc_ids`` [M, columns] into a NaN-filled BF16 [M, H]."""
@@ -3066,13 +3249,13 @@ def test_stream_down_tiles_bitexact(monkeypatch, hidden, inter, tokens, block_m,
 _ATOMIC_DOWN_COUNTS = (16, 32, 48, 64, 8, 17, 33, 50)
 
 
-def _atomic_down_case(w, prepared, seed):
-    """The routes of ``_ATOMIC_DOWN_COUNTS`` (sorted by expert and folded into two columns: no expert has more than M
-    rows, so the two experts of a token differ), an input and routing weights, a random FP8 intermediate and the f32
-    reference of the Down alone: per token the sum over its routes of weight x (mq x ms) . w2[e]^T, with w2
-    dequantized exactly."""
+def _atomic_down_case(w, prepared, seed, counts=_ATOMIC_DOWN_COUNTS):
+    """The routes of ``counts`` rows per expert (default _ATOMIC_DOWN_COUNTS; sorted by expert and folded into two
+    columns: no expert has more than M rows, so the two experts of a token differ), an input and routing weights, a
+    random FP8 intermediate and the f32 reference of the Down alone: per token the sum over its routes of weight x
+    (mq x ms) . w2[e]^T, with w2 dequantized exactly."""
     E, H, inter = prepared.experts, prepared.hidden, prepared.inter_padded
-    flat = torch.repeat_interleave(torch.arange(E), torch.tensor(_ATOMIC_DOWN_COUNTS))
+    flat = torch.repeat_interleave(torch.arange(E), torch.tensor(counts))
     M = flat.numel() // 2
     topk_ids = flat.view(2, M).T.to(torch.int32).contiguous()
     x, topk_weight, _ = make_inputs(M, H, E, 2, seed=seed, shared=False)
@@ -4173,15 +4356,17 @@ def test_compile_cache_keys(monkeypatch):
     kernels, by the kernel-module constants read while building and tracing (``common_a8w4.XCDS``,
     ``gemm2_a8w4.A_TWO_PASS_MIN_K``): another device or another constant gets its own launcher, and a call passes
     its inputs' device and the current constants. The persistent Gate/Up (``persist``, at K 2560) has a launcher of its
-    own too, and so has the Down storing its routes non-temporal (``out_aux``). Building a launcher does not trace it,
+    own too, and so have the Down storing its routes non-temporal (``out_aux``) and the Down adding them into the
+    output (``atomic``). Building a launcher does not trace it,
     so the other device need not exist. The call passes block_m=64 to run the prefill launchers (pyhip M17 decodes
     M 16 by default), a8w4_route_sum's (``_stream_sum_kernel``, keyed by the device too: test_stream_compile_cache_keys)
     included.
 
     The basic tests and the benchmark run one GPU with the default constants, where a cache keyed by shape alone
     passes as well; the benchmark builds the persistent Gate/Up only for its shapes and M where the dispatch takes it,
-    never the 4-wave one of the same shape and M, and the non-temporal Down only from DOWN_NT_MIN_BYTES of routes on,
-    whose output bits do not show which stores ran.
+    never the 4-wave one of the same shape and M, the non-temporal Down only from DOWN_NT_MIN_BYTES of routes on,
+    whose output bits do not show which stores ran, and the atomic Down only where ``_prefill_atomic`` holds, never
+    the routes one of the same shape and M.
     """
     constants = moe_a8w4._trace_constants()
     gateup = (512, 512, 2, 64, 128, 256, 5, 0.0, 0)
@@ -4197,6 +4382,9 @@ def test_compile_cache_keys(monkeypatch):
     cached = moe_a8w4._down_kernel(*down, 0, constants)
     assert moe_a8w4._down_kernel(*down, 1, constants) is not cached
     assert moe_a8w4._down_kernel(*down, 0, constants, out_aux=2) is not cached
+    atomic = moe_a8w4._down_kernel(*down, 0, constants, atomic=True)
+    assert atomic is not cached
+    assert moe_a8w4._down_kernel(*down, 0, constants, atomic=True) is atomic
     assert moe_a8w4._row_quant_kernel(512, "bf16", 1) is not moe_a8w4._row_quant_kernel(
         512, "bf16", 0
     )
@@ -4229,8 +4417,9 @@ def test_compile_cache_keys(monkeypatch):
     assert [args[-2:] for args in calls["_gateup_kernel"] + calls["_down_kernel"]] == [
         (device, constants)
     ] * 2
-    # x quantized by the prep, mid by the row kernel.
-    assert [args[-1] for args in calls["_row_quant_kernel"]] == [device]
+    # x quantized by the prep; whether mid takes the row kernel or the Down quantizes it is the dispatch's choice, but
+    # a row kernel the call builds gets the inputs' device (test_stream_compile_cache_keys: one is built there).
+    assert all(args[-1] == device for args in calls["_row_quant_kernel"]), calls
     assert calls["_stream_sum_kernel"] == [(2, 512, device)]
 
 
@@ -4313,8 +4502,9 @@ def test_stream_compile_cache_keys(monkeypatch):
     while building (``_stream_gateup_constants()``: STREAM_GATEUP_ACT_BYTES_H5120 / PREFETCH / SYNC / W_AUX;
     ``_stream_down_constants()``: STREAM_DOWN_PREFETCH / PREFETCH_SMALL / W_AUX / W_AUX_H5120 / LDS_ACTS and
     common_a8w4.LDS_BYTES, which decides the shared tile): another device or constant gets its own launcher, and a call
-    passes its inputs' device and the current constants (H 512, I 1024, M 48: the prep, the light-wave Gate/Up and
-    the shared atomic Down; no route_sum, which only the prefill tier runs, test_compile_cache_keys). Building a
+    passes its inputs' device and the current constants (H 512, I 1024, M 48: the prep, the light-wave Gate/Up, the row
+    kernel quantizing its intermediate (``_row_quant_kernel``) and the shared atomic Down; no route_sum, which only the
+    prefill tier runs, test_compile_cache_keys). Building a
     launcher does not trace it, so the other device need not exist.
 
     The basic tests and the benchmark run one GPU with the default constants, where a cache keyed by shape alone
@@ -4365,6 +4555,7 @@ def test_stream_compile_cache_keys(monkeypatch):
         "_stream_down_kernel",
         "_stream_prep_kernel",
         "_stream_sum_kernel",
+        "_row_quant_kernel",
     )
     calls = {name: [] for name in names}
     for name, record in calls.items():
@@ -4379,6 +4570,8 @@ def test_stream_compile_cache_keys(monkeypatch):
     assert [args[-2:] for args in calls["_stream_down_kernel"]] == [(device, d0)]
     assert [args[-1] for args in calls["_stream_prep_kernel"]] == [device]
     assert calls["_stream_sum_kernel"] == []
+    # The light-wave Gate/Up leaves mid to the row kernel (``_row_quant_kernel``, keyed by the device too).
+    assert calls["_row_quant_kernel"] == [(1024, "f32", device)]
 
 
 # -- 2.7 routing and output variants: repeated expert ids, in-place output, input dtypes, M = 0 -------
@@ -4856,10 +5049,14 @@ def _path_tier(path):
 
 def _path_atomic(path):
     """Whether a path adds the routes into the output with BF16x2 atomics (an order that changes from run to run, also
-    between two direct calls): the streaming Down without a8w4_route_sum.
+    between two direct calls): the streaming Down or the prefill Down that adds them (a8w4_down_prefill_atomic,
+    ``moe_a8w4._prefill_atomic``), without a8w4_route_sum.
     """
     return (
-        any(name.startswith("a8w4_down_stream") for name in path)
+        any(
+            name.startswith(("a8w4_down_stream", "a8w4_down_prefill_atomic"))
+            for name in path
+        )
         and "a8w4_route_sum" not in path
     )
 
@@ -5958,7 +6155,8 @@ def test_masked_routes(monkeypatch, weights, tokens, topk, fused, options, path,
     only the sorted routes atomically, no a8w4_route_sum); prefill sorted by the prep (DeepSeek M 200 with block_m;
     MiMo TP4 M 1600, I 512 at 50 rows per expert, the basic test's prefill case; H 512, E 5, topk 2 M 300 with
     block_m): its Down writes loc_ids only for sorted routes, the prep sets the others to -1, which a8w4_route_sum
-    skips. Behind the prefill Down a8w4_route_sum is asserted (_ROUTE_SUMS), behind the streaming Down its absence.
+    skips. Behind the prefill Down that writes routes a8w4_route_sum is asserted (_ROUTE_SUMS), behind the streaming
+    Down and the prefill Down that adds the routes into the output (a8w4_down_prefill_atomic) its absence.
     The ``_all`` cases mask every route: the dedup plan has no leader, the prep no row (num_valid 0), and the output
     is all zero. The H 5120 decode limit is pinned to pyhip M17's 32 tokens, so that the wide case (M 24) masks the
     H 5120 dedup decode whatever the default limit (the other H 5120 cases run M 3 or more than 32 tokens).
@@ -5975,8 +6173,12 @@ def test_masked_routes(monkeypatch, weights, tokens, topk, fused, options, path,
     out, ref = _a8w4_run(w, prepared, x, topk_weight, topk_ids, **options)
     _assert_path(path)
     path = moe_a8w4.last_path
-    prefill = any(name.startswith("a8w4_down_prefill") for name in path)
-    assert any(name in _ROUTE_SUMS for name in path) == prefill, path
+    routes = any(
+        name.startswith("a8w4_down_prefill")
+        and not name.startswith("a8w4_down_prefill_atomic")
+        for name in path
+    )
+    assert any(name in _ROUTE_SUMS for name in path) == routes, path
     assert_close(out, ref)
     dead = (topk_ids < 0).all(dim=1).nonzero().flatten().tolist()
     assert set(range(tokens) if full == "all" else full) <= set(dead)
@@ -7772,6 +7974,15 @@ _LAUNCH_CASES = {
     "fold_prefill_chunks": ("small", 65537, {}, {}, None),
     # Folded, serial: prefill with a tile option at few tokens.
     "tile_prefill": ("small", 40, {"block_m": 64}, {}, None),
+    # Routed prefill whose Down adds the routes into the output the prep zeroes (no a8w4_route_sum): MiMo M 300 with a
+    # tile option, DOWN_ATOMIC_MIN_ROUTES moved onto its 2400 routes.
+    "prefill_atomic": (
+        "mimo",
+        300,
+        {"block_m": 64},
+        {"DOWN_ATOMIC_MIN_ROUTES": 2400},
+        None,
+    ),
 }
 
 
@@ -7870,8 +8081,9 @@ def _profiled_streams(call, expected, calls=3, attempts=5):
 def test_launch_records(monkeypatch, case):
     """``moe_a8w4.last_launches`` of one call of each kind (_LAUNCH_CASES: every tier, both streaming Gate/Up kernels
     and the three streaming Downs, the mixed and the folded shared expert on and off the side stream, the fold's GEMMs
-    in row chunks and the copies into unaligned outputs, prefill with a tile option, routing tensors converted
-    first; the prefill cases asserted on that tier) inside ``moe_a8w4.recording_launches()`` holds exactly the device
+    in row chunks and the copies into unaligned outputs, prefill with a tile option, the prefill Down adding the routes
+    into the output, routing tensors converted first; the prefill cases asserted on that tier and on their Down, routes
+    or atomic) inside ``moe_a8w4.recording_launches()`` holds exactly the device
     kernels the profiler sees per call on
     each stream when calls run outside it (the main / side labels onto the profiler's streams); its FLOPs sum to
     6 * M * H * (topk * I_pad + I_shared); every kernel moves bytes, the shared expert's weights count once and the
@@ -7888,6 +8100,8 @@ def test_launch_records(monkeypatch, case):
     assert recorded is moe_a8w4.last_launches
     if "prefill" in case:
         assert _path_tier(moe_a8w4.last_path) == "prefill", moe_a8w4.last_path
+        atomic = _path_atomic(moe_a8w4.last_path)
+        assert atomic == ("atomic" in case), moe_a8w4.last_path
     launches = list(recorded)
     assert launches
     # Off by default: a call outside the recording clears the record and adds nothing.

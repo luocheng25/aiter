@@ -22,7 +22,10 @@ the same kernel), and the Down adds each route into the output with BF16x2 atomi
 the streaming path's prep (sorting into blocks of ``block_m`` rows, the FP8 input and ``loc_ids``), the A8W4 Gate/Up
 kernel (SiLU(gate) * up -> f32, optionally with the DeepSeek-V4.1 SwiGLU limit), per-row FP8 quantization of the
 intermediate, the A8W4 Down kernel (routing weight applied; it writes the routes by sorted row and records each
-route's sorted row in ``loc_ids``) and ``a8w4_route_sum``, which adds every token's routes. The
+route's sorted row in ``loc_ids``) and ``a8w4_route_sum``, which adds every token's routes; below hidden
+``DOWN_ATOMIC_MAX_HIDDEN`` with many routes and an output below ``DOWN_ATOMIC_MAX_BYTES`` (``_prefill_atomic``) the
+prep zeroes the output and the Down adds each route into it with BF16x2 atomics instead (no routes, no
+``a8w4_route_sum``). The
 calls issue no host synchronization. A routing id of -1 masks its route (ATOM's padding rows): no tier reads its
 weights or adds it (the decode kernels load through zero-byte views and leave it out of the deduplication plan, the
 prep does not sort it).
@@ -261,6 +264,18 @@ DOWN_TWO_PASS_MIN_WGS = 80
 # route_sum 0.982-1.004x); smaller routes stay cached and nt makes route_sum miss the MALL (TP2 M2053, TP4 M2612 /
 # M4096: route_sum 1.20x, 1.23x / 1.09x; Down + route_sum 1.02-1.04x).
 DOWN_NT_MIN_BYTES = 768 << 20
+# Below hidden DOWN_ATOMIC_MAX_HIDDEN, from DOWN_ATOMIC_MIN_ROUTES routes on and while the output (M * hidden * 2
+# bytes) stays below DOWN_ATOMIC_MAX_BYTES, the prefill Down adds every route into the output with BF16x2 atomics
+# (gemm2_a8w4 ATOMIC; the prep zeroes the output): no routes buffer, no loc_ids store and no a8w4_route_sum, the sum
+# not bit-reproducible (as the streaming Down's). Not with a folded shared expert (its column is a8w4_route_sum's).
+# Measured in one process against the routes and a8w4_route_sum (the whole call, the benchmark's protocol, 4 pairs):
+# Qwen TP2 M2560 / 4096-32768 0.95x / 0.93-0.94x the time, TP4 M3072 / 4096-32768 0.95x / 0.91-0.94x, MiMo TP4
+# M2048-32768 0.97-0.99x, TP8 M16384 / 32768 0.96x / 0.97x; past the MALL Qwen M65536 (335 MB) 0.96x / 0.97x, MiMo
+# M65536 (512 MiB) TP4 0.99x, TP8 1.01x. Below 16384 routes MiMo TP4 M1536 / 1600 gains 0.4-0.7% only, and the sum
+# stays reproducible there. H 5120 (DeepSeek, whose large M measured slower with atomics) keeps the routes.
+DOWN_ATOMIC_MAX_HIDDEN = 5120
+DOWN_ATOMIC_MIN_ROUTES = 16384
+DOWN_ATOMIC_MAX_BYTES = 384 << 20
 # Token counts up to this, while M * routed topk * padded I stays within DECODE_SHARED_MIXED_MAX_WORK, run the shared
 # expert as one more route of the per-route decode kernels (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights
 # feed the MFMA directly; two launches, no side stream, no final add) when the routed experts take the decode tier
@@ -1009,10 +1024,12 @@ def _down_kernel(
     *,
     loc_topk=None,
     out_aux=0,
+    atomic=False,
 ):
     """Prefill Down launcher. ``device`` and ``constants`` (``_trace_constants()``) only key the cache; ``loc_topk``:
     the columns of loc_ids (default topk; one more with a folded shared expert); ``out_aux``: the routes stores'
-    cache policy bits (``DOWN_NT_MIN_BYTES``)."""
+    cache policy bits (``DOWN_NT_MIN_BYTES``); ``atomic``: gemm2_a8w4 ATOMIC (``_prefill_atomic``).
+    """
     return gemm2_a8w4.compile_a8w4_gemm2(
         N=N,
         K=K,
@@ -1024,6 +1041,7 @@ def _down_kernel(
         XCD_CHUNK=xcd_chunk,
         LOC_TOPK=loc_topk,
         OUT_AUX=out_aux,
+        **({"ATOMIC": True} if atomic else {}),
     )
 
 
@@ -1033,13 +1051,18 @@ def _row_quant_kernel(cols, dtype, device):
     return compile_row_quant_fp8(cols, dtype)
 
 
-def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None):
+def _prefill_down(
+    tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None, atomic=False
+):
     """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120, DOWN_NT_MIN_BYTES
-    (``loc_topk``: the columns of loc_ids when a folded shared expert adds one)."""
+    (``loc_topk``: the columns of loc_ids when a folded shared expert adds one; ``atomic``: the routes added into the
+    output, ``_prefill_atomic``)."""
     nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
     blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
     extra = {} if loc_topk is None else {"loc_topk": loc_topk}
-    if tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
+    if atomic:
+        extra["atomic"] = True
+    elif tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
         extra["out_aux"] = 2
     return _down_kernel(
         hidden,
@@ -1059,6 +1082,17 @@ def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_top
 def _xcd_chunk(chunk, hidden, routes):
     """XCD_CHUNK of a prefill kernel (see ``GATEUP_XCD_CHUNK_H5120``)."""
     return chunk if hidden >= 5120 and routes >= XCD_MIN_ROUTES_H5120 else 0
+
+
+def _prefill_atomic(tokens, topk, hidden):
+    """Whether the prefill Down of a call without a folded shared expert adds the routes into the output
+    (``DOWN_ATOMIC_MAX_HIDDEN``, ``DOWN_ATOMIC_MIN_ROUTES``, ``DOWN_ATOMIC_MAX_BYTES``).
+    """
+    return (
+        hidden < DOWN_ATOMIC_MAX_HIDDEN
+        and tokens * topk >= DOWN_ATOMIC_MIN_ROUTES
+        and tokens * hidden * 2 < DOWN_ATOMIC_MAX_BYTES
+    )
 
 
 def _gateup_persist(hidden, inter, experts, routes, tile):
@@ -1104,7 +1138,8 @@ def _decode_gateup_fits(H):
 
 def _decode_fits(H, I, topk, paired):
     """Whether the decode kernels support this shape: the Gate/Up (``_decode_gateup_fits``) and the slot-pair Down
-    (``paired``) or the Down that quantizes its rows (one wave per routing slot, topk <= 16)."""
+    (``paired``) or the Down that quantizes its rows (one wave per routing slot, topk <= 16).
+    """
     return _decode_gateup_fits(H) and (
         decode_a8w4.down_decode_pq_fits(I, topk)
         if paired
@@ -1680,7 +1715,8 @@ def _stream_sum_kernel(topk, cols, device):
 
 def _stream_down_shared(N, K, block_m, rows_lds=False):
     """Whether the streaming Down runs four waves of 8 row blocks that share the block's activation rows
-    through LDS (``down_stream_lds``; ``rows_lds``: plus the atomic Down's table of the rows' offsets and factors)."""
+    through LDS (``down_stream_lds``; ``rows_lds``: plus the atomic Down's table of the rows' offsets and factors).
+    """
     # Blocks of 32 and 64 rows: four waves of 8 row blocks each share the block's activation rows
     # through LDS when they fit (with a single sub-block the sharing costs more than it saves, except for
     # a wide hidden dimension over a short K: MiMo TP8 M256 103 -> 91 us).
@@ -1688,7 +1724,9 @@ def _stream_down_shared(N, K, block_m, rows_lds=False):
     return (
         (block_m >= 32 or wide)
         and N % 512 == 0
-        and stream_a8w4.down_stream_lds(K, block_m, W=4, R=8, ATOMIC=True, ROWS_LDS=rows_lds)
+        and stream_a8w4.down_stream_lds(
+            K, block_m, W=4, R=8, ATOMIC=True, ROWS_LDS=rows_lds
+        )
         <= layout.LDS_BYTES
     )
 
@@ -2281,7 +2319,8 @@ def _shared_down_config(M, N, K):
     after the layer's other kernels: ATT steady state 69% -> 56% of MFMA issue at M8192), M32768 / 98304 0.92 /
     0.93x; the whole layer (CUDA graph) 0.995-1.004x. Alone (eager, cold operands, every output bit = the preshuffle
     GEMM's), us: K 576 M16384 245.0 -> 199.8, M32768 468.3 -> 434.6, M65536 939.1 -> 866.3 (M8192 128.8 -> 99.2,
-    from the 4-wave tile of 10 pairs; again 128.5 -> 98.9); K 320 M32768 315.3 -> 288.6, M65536 648.6 -> 596.5."""
+    from the 4-wave tile of 10 pairs; again 128.5 -> 98.9); K 320 M32768 315.3 -> 288.6, M65536 648.6 -> 596.5.
+    """
     if K % 64 or K > 576 or N % 512:
         return None
     short = K <= 384
@@ -2292,7 +2331,11 @@ def _shared_down_config(M, N, K):
         # 4-wave tile of 10 pairs, 5 for the 4-wave tile of 4 pairs); the least, the earlier on a tie.
         cus = _cu_count(torch.cuda.current_device())
         best = None
-        for config, cols, cost in (((4, 2), 1024, 4), ((10, 2), 1280, 4), ((4, 2, 4), 512, 5)):
+        for config, cols, cost in (
+            ((4, 2), 1024, 4),
+            ((10, 2), 1280, 4),
+            ((4, 2, 4), 512, 5),
+        ):
             if N % cols:
                 continue
             blocks = -(-M // 64) * (N // cols)
@@ -2307,7 +2350,10 @@ def _shared_down_config(M, N, K):
         tiles = -(-M // 256) * (N // 1024)
         cus = _cu_count(torch.cuda.current_device())
         wgs = min(tiles, cus - cus % (N // 1024))
-        if tiles >= (8 if short else 2) * cus and tiles * 8 >= -(-tiles // wgs) * wgs * 7:
+        if (
+            tiles >= (8 if short else 2) * cus
+            and tiles * 8 >= -(-tiles // wgs) * wgs * 7
+        ):
             return 0, 2
     if short and M <= 4096:
         pairs = 4
@@ -2340,7 +2386,8 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter):
     fills; the rest up to the weight's K is zero) on the current stream, in chunks of at most
     ``gemm_kernels.PRESHUFFLE_M_MAX`` rows as ``_shared_gemm``; each chunk runs ``shared_a8w4.compile_shared_down``
     where ``_shared_down_config`` picks it, else the preshuffle GEMM. Returns the rows of each launch. Both give the
-    same values bit for bit (the same MFMA order and epilogue rounding; the zero K tail adds +0)."""
+    same values bit for bit (the same MFMA order and epilogue rounding; the zero K tail adds +0).
+    """
     from .gemm_kernels import PRESHUFFLE_M_MAX
 
     M, KP = mq.shape
@@ -2349,7 +2396,9 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter):
         rows = []
         for r in range(0, M, PRESHUFFLE_M_MAX):
             chunk = slice(r, min(r + PRESHUFFLE_M_MAX, M))
-            rows += _shared_down(mq[chunk], wq, m_scale[chunk], w_scale, out[chunk], inter)
+            rows += _shared_down(
+                mq[chunk], wq, m_scale[chunk], w_scale, out[chunk], inter
+            )
         return rows
     config = _shared_down_config(M, N, inter)
     if config is None:
@@ -2625,7 +2674,8 @@ def _gateup_block_pairs(blocks, device):
     """Whether the per-route Gate/Up that quantizes its token row takes two of its ``blocks`` 16-channel blocks per
     workgroup (8 waves, one quantization of the row per 32 channels): where that keeps the busiest CU's share of the
     blocks, i.e. where the blocks per CU, rounded up, are even (else the pairs leave one CU a block more). The mixed
-    Gate/Up keeps one block (two measured 0.94-1.16x the time at the DeepSeek-V4.1 layers)."""
+    Gate/Up keeps one block (two measured 0.94-1.16x the time at the DeepSeek-V4.1 layers).
+    """
     return -(-blocks // _cu_count(device)) % 2 == 0
 
 
@@ -2745,6 +2795,8 @@ def _moe_routed(
     block_n = 128 if block_n is None else block_n
     tile_k = (128 if M > 2048 else 256) if tile_k is None else tile_k
 
+    # The Down adds the routes into the output, which the prep zeroes (no routes buffer and no a8w4_route_sum).
+    atomic = shared is None and _prefill_atomic(M, topk, H)
     sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs = (
         _stream_prep(
             hidden_states,
@@ -2753,16 +2805,19 @@ def _moe_routed(
             E,
             block_m,
             output,
-            zero=False,
+            zero=atomic,
             routed=topk,
         )
     )
     grid = sorted_experts.numel()
     routing = (sorted_ids, sorted_weights, sorted_experts, num_valid)
     rows = grid * block_m
-    routes = torch.empty(
-        (rows + (0 if shared is None else M), H), dtype=torch.bfloat16, device=device
-    )
+    if not atomic:
+        routes = torch.empty(
+            (rows + (0 if shared is None else M), H),
+            dtype=torch.bfloat16,
+            device=device,
+        )
     if shared is not None:
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
@@ -2815,14 +2870,15 @@ def _moe_routed(
         block_m,
         device.index,
         loc_topk=None if shared is None else cols,
+        atomic=atomic,
     )
     _launch(
-        f"a8w4_down_prefill_bm{block_m}",
+        f"a8w4_down_prefill_{'atomic_' if atomic else ''}bm{block_m}",
         down,
         mq,
         weight.w2,
         weight.w2_delta,
-        routes,
+        output if atomic else routes,
         *routing,
         weight.w2_scale,
         ms,
@@ -2831,14 +2887,19 @@ def _moe_routed(
         grid,
     )
     if _recording:
+        # The routes' sorted ids and weights (8 bytes each) and num_valid; loc_ids and the routes, or the atomic adds
+        # (one write of the output).
+        written = _nbytes(output) if atomic else 4 * M * topk + 2 * M * topk * H
         _cost(
             _down_cost(
                 weight,
                 M * topk,
-                _nbytes(mq, ms) + 12 * M * topk + 8 + 2 * M * topk * H,
+                _nbytes(mq, ms) + 8 * M * topk + 8 + written,
                 blocks=True,
             )
         )
+    if atomic:
+        return output
     if shared is not None:
         shared.join()
     _launch(
