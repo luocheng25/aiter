@@ -852,108 +852,61 @@ def _assert_cases(rows, shape):
         _assert_dp_paths(rows, SHAPES[shape]["shared"])
 
 
-# The layer module's tuning tables, read and changed by the tests through _get_tune / _set_tune only, by the field
-# names of its per-shape LayerTune (mod.TUNE[(world size, hidden size)]): "decode_max_m", "stream_pipe",
-# "stream_slim", "ar_<field>" / "dp_<field>" for its ar / dp parts; module-wide (both layouts) "shared_gemm" (SHARED_GEMM,
-# by the GEMM's (N, K)) and "unpad" (UNPAD_I). A module without TUNE keeps one table per field (TUNE_TABLES; a missing
-# key there reads as the field's default, TUNE_DEFAULTS; the two "set" tables hold the keys whose field is on).
-# Transitional: the review that lands LayerTune drops this older layout.
-TUNE_TABLES = {
-    "decode_max_m": "DECODE_TIER_MAX_M",
-    "stream_pipe": "STREAM_DOWN_PIPE",
-    "stream_slim": "STREAM_DOWN_SLIM",
-    "ar_prefill": "STREAM_SPEC",
-    "ar_prefill_tune": "DOWN_TUNE",
-    "ar_stream": "STREAM_TIER_SPEC",
-    "ar_chunks": "CHUNK_SPEC",
-    "ar_mid_max_m": "MID_MAX_M",
-    "dp_prefill_fields": "STREAM_SPEC_DP",
-    "dp_prefill_tune": "DOWN_TUNE_DP",
-}
-TUNE_DEFAULTS = {
-    "decode_max_m": None,
-    "stream_pipe": False,
-    "stream_slim": False,
-    "ar_prefill": None,
-    "ar_prefill_tune": None,
-    "ar_stream": None,
-    "ar_chunks": None,
-    "ar_mid_max_m": 0,
-    "dp_prefill_fields": {},
-    "dp_prefill_tune": None,
-}
+# The layer module's tuning, read and changed by the tests through _get_tune / _set_tune only, by the field names of
+# its per-shape LayerTune (mod.TUNE[(world size, hidden size)]): "decode_max_m", "stream_pipe", "stream_slim",
+# "ar_<field>" / "dp_<field>" for its ar / dp parts (ArTune / DpTune); module-wide "shared_gemm" (SHARED_GEMM, by the
+# GEMM's (N, K)) and "unpad" (UNPAD_I). The layer reads TUNE anew at every use, so replacing it takes effect at the
+# next call.
 TUNE_MODULE = {"shared_gemm": "SHARED_GEMM", "unpad": "UNPAD_I"}
 
 
-def _tune_keys(mod):
-    """The (world size, hidden size) keys with an entry in the module's tuning tables."""
-    if hasattr(mod, "TUNE"):
-        return sorted(mod.TUNE)
-    return sorted({k for name in TUNE_TABLES.values() for k in getattr(mod, name)})
+def _tune_fields(t):
+    """The per-shape fields of the LayerTune ``t`` by _get_tune's names."""
+    import dataclasses
+
+    got = {f: getattr(t, f) for f in ("decode_max_m", "stream_pipe", "stream_slim")}
+    for part in ("ar", "dp"):
+        sub = getattr(t, part)
+        got.update(
+            {f"{part}_{f.name}": getattr(sub, f.name) for f in dataclasses.fields(sub)}
+        )
+    return got
 
 
 def _get_tune(mod, key):
-    """Every field (TUNE_TABLES' names, TUNE_MODULE's) of shape ``key`` = (world size, hidden size) in the module."""
-    import dataclasses
-
-    if hasattr(mod, "TUNE"):
-        t = mod.TUNE.get(key) or mod.LayerTune()
-        got = {f: getattr(t, f) for f in ("decode_max_m", "stream_pipe", "stream_slim")}
-        for part in ("ar", "dp"):
-            sub = getattr(t, part)
-            got.update(
-                {
-                    f"{part}_{f.name}": getattr(sub, f.name)
-                    for f in dataclasses.fields(sub)
-                }
-            )
-    else:
-        got = {}
-        for field, name in TUNE_TABLES.items():
-            table = getattr(mod, name)
-            if isinstance(table, (set, frozenset)):
-                got[field] = key in table
-            else:
-                got[field] = table.get(key, TUNE_DEFAULTS[field])
-    return dict(got, **{f: getattr(mod, name) for f, name in TUNE_MODULE.items()})
+    """Every field (_tune_fields' names, TUNE_MODULE's) of shape ``key`` = (world size, hidden size) in the module (a
+    shape without an entry: LayerTune()'s)."""
+    t = mod.TUNE.get(key) or mod.LayerTune()
+    return dict(
+        _tune_fields(t), **{f: getattr(mod, name) for f, name in TUNE_MODULE.items()}
+    )
 
 
 def _put_tune(mod, key, fields):
-    """Shape ``key``'s ``fields`` (per-shape names of _get_tune) set to their values: new table objects."""
+    """Shape ``key``'s ``fields`` (_tune_fields' names) set to their values: a new LayerTune in a new TUNE."""
     import dataclasses
 
-    if hasattr(mod, "TUNE"):
-        t = mod.TUNE.get(key) or mod.LayerTune()
-        top = {f: v for f, v in fields.items() if not f.startswith(("ar_", "dp_"))}
-        parts = {
-            part: dataclasses.replace(
-                getattr(t, part),
-                **{f[3:]: v for f, v in fields.items() if f.startswith(part + "_")},
-            )
-            for part in ("ar", "dp")
-        }
-        mod.TUNE = {**mod.TUNE, key: dataclasses.replace(t, **top, **parts)}
-        return
-    for field, value in fields.items():
-        name = TUNE_TABLES[field]
-        table = getattr(mod, name)
-        if isinstance(table, (set, frozenset)):
-            setattr(mod, name, (set(table) | {key}) if value else (set(table) - {key}))
-        elif value == TUNE_DEFAULTS[field]:
-            setattr(mod, name, {k: v for k, v in table.items() if k != key})
-        else:
-            setattr(mod, name, {**table, key: value})
+    t = mod.TUNE.get(key) or mod.LayerTune()
+    top = {f: v for f, v in fields.items() if not f.startswith(("ar_", "dp_"))}
+    parts = {
+        part: dataclasses.replace(
+            getattr(t, part),
+            **{f[3:]: v for f, v in fields.items() if f.startswith(part + "_")},
+        )
+        for part in ("ar", "dp")
+    }
+    mod.TUNE = {**mod.TUNE, key: dataclasses.replace(t, **top, **parts)}
 
 
 def _set_tune(mod, key, **fields):
     """A context in which the layer module ``mod``'s tuning fields (_get_tune's names) of shape ``key`` (None: of every
-    shape with an entry) take the given values -- a callable: of the field's value --, restored on exit (the module's
-    table objects themselves, never changed in place)."""
+    shape with an entry in TUNE) take the given values -- a callable: of the field's value --, restored on exit (the
+    module's TUNE and TUNE_MODULE objects themselves, never changed in place)."""
     import contextlib
 
     module = {f: v for f, v in fields.items() if f in TUNE_MODULE}
     shaped = {f: v for f, v in fields.items() if f not in TUNE_MODULE}
-    unknown = set(shaped) - set(TUNE_TABLES)
+    unknown = set(shaped) - set(_tune_fields(mod.LayerTune()))
     assert not unknown, f"no such tuning fields: {sorted(unknown)}"
 
     def value(v, old):
@@ -961,10 +914,9 @@ def _set_tune(mod, key, **fields):
 
     @contextlib.contextmanager
     def ctx():
-        names = ["TUNE"] if hasattr(mod, "TUNE") else list(TUNE_TABLES.values())
-        saved = {n: getattr(mod, n) for n in names + list(TUNE_MODULE.values())}
+        saved = {n: getattr(mod, n) for n in ["TUNE", *TUNE_MODULE.values()]}
         try:
-            for k in _tune_keys(mod) if key is None else [key]:
+            for k in sorted(mod.TUNE) if key is None else [key]:
                 old = _get_tune(mod, k)
                 _put_tune(mod, k, {f: value(v, old[f]) for f, v in shaped.items()})
             for f, v in module.items():
@@ -978,9 +930,8 @@ def _set_tune(mod, key, **fields):
 
 
 def _strip_fields(entry, names):
-    """A tuning entry without the DownTP fields ``names``: a dict of fields, a Down_tp spec (LayerTune's DownSpec with
-    its ``fields``, or the older tuple (NSPLIT, NX, NY, TT[, fields])), or pairs (largest batch, entry) of either.
-    """
+    """A tuning entry without the DownTP fields ``names``: a dict of fields, a DownSpec / ChunkSpec (its ``fields``),
+    or pairs (largest batch, entry) of either."""
     import dataclasses
 
     if entry is None:
@@ -989,28 +940,15 @@ def _strip_fields(entry, names):
         return {k: v for k, v in entry.items() if k not in names}
     if isinstance(entry, tuple) and entry and isinstance(entry[0], tuple):
         return tuple((up_to, _strip_fields(e, names)) for up_to, e in entry)
-    if dataclasses.is_dataclass(entry):
-        return dataclasses.replace(entry, fields=_strip_fields(entry.fields, names))
-    if entry and isinstance(entry[-1], dict):
-        return (*entry[:-1], _strip_fields(entry[-1], names))
-    return entry
+    assert dataclasses.is_dataclass(entry), f"not a tuning entry: {entry!r}"
+    return dataclasses.replace(entry, fields=_strip_fields(entry.fields, names))
 
 
 def _chunk_count(layer, M):
     """The token chunks of the ar prefill Down_tp of an M-row batch (one one-shot Down each), at least 1: the starts of
-    ``layer._chunks(M)`` (moe_a8w4._TPHooks.prefill_chunks); before that field, of ``layer._chunks(M, spec)`` with the
-    spec _prefill_down passes it."""
-    import dataclasses
-
-    from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
-    from aiter.ops.flydsl import moe_a8w4 as op
-
-    if "prefill_chunks" in {f.name for f in dataclasses.fields(op._TPHooks)}:
-        starts, _ = layer._chunks(M)
-    else:
-        cfg = layer.cfg
-        spec = tp._stream_spec(cfg.world_size, cfg.model_dim, layer._width(), M)
-        starts, _ = layer._chunks(M, spec)
+    ``layer._chunks(M)``, the ones its hooks pass as ``moe_a8w4._TPHooks.prefill_chunks``.
+    """
+    starts, _ = layer._chunks(M)
     return max(1, len(starts))
 
 
@@ -1034,10 +972,11 @@ def _assert_no_timeouts(rows):
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
-    kernels after it in order), from the modules' constants and dispatch functions (DECODE_TIER_MAX_M,
-    DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's
-    tier rules) and the labels of TP_LABELS. Building the hooks launches nothing; the first batch past a CHUNK_SPEC
-    limit acquires the SDMA queue (collective: every rank of the group evaluates it at the same point).
+    kernels after it in order), from the modules' constants and dispatch functions (TUNE's decode_max_m,
+    DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the workspace's mid_m, TUNE's ar.prefill / ar.stream /
+    ar.chunks, the op's tier rules) and the labels of TP_LABELS. Building the hooks launches nothing; the first batch
+    past an ar.chunks limit acquires the SDMA queue (collective: every rank of the group evaluates it at the same
+    point).
     """
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
     from aiter.ops.flydsl import moe_a8w4 as op
@@ -1081,7 +1020,7 @@ def _want_op(layer, M, dp=False):
         if down is None:
             # tp_reduce: summing the route rows, or copying the atomic streaming Down's sums
             return tier, (TP_LABELS["sum_tile" if atomic else "route_sum_tile", cm],)
-        # token chunks (the layer's CHUNK_SPEC): one one-shot Down per chunk
+        # token chunks (the layer's ar.chunks): one one-shot Down per chunk
         chunks = _chunk_count(layer, M) if kind == "prefill" and not dp else 1
         # then down_tp's gather (in token chunks: the sum of both ranks' partials)
         second = TP_LABELS["pair_sum" if chunks > 1 else "gather", cm]
@@ -1183,9 +1122,9 @@ def pool():
 # Region 1: basic tests (-m basic): one case per path of this layer x shape -- the decode tier with the sum in the
 # Down decode kernel (per route, by slot pair on pre-quantized rows, the mixed routed + shared decode -- from two rows
 # on with the exchange deferred --, the mixed Gate/Up with the slot-pair Down computing the shared expert's Down), the
-# streaming tier with the custom all-reduce, with sum_tp (DeepSeek-V4.1 TP4 from DECODE_TIER_MAX_M's 6 rows on, the
+# streaming tier with the custom all-reduce, with sum_tp (DeepSeek-V4.1 TP4 from its decode_max_m's 6 rows on, the
 # shared expert on a side stream), with tp_reduce (copying after the atomic streaming Down) and with the sum streamed
-# out of the Down (down_tp), the prefill tier with down_tp (TP2 from CHUNK_SPEC's 8192 rows on in token chunks with
+# out of the Down (down_tp), the prefill tier with down_tp (TP2 from ar.chunks' 8192 rows on in token chunks with
 # the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
 # family and the fused communication kernels the rules give that M (_want; each case's comment names today's),
 # whether the shared expert ran and exactly one communication segment.
@@ -1206,7 +1145,7 @@ BASIC = [
     # decode tier: the sum in the Down decode kernel (decode_tp)
     ("tp2", 1),  # a8w4_down_decode_tp: one workgroup per route
     ("tp4", 8),  # a8w4_down_decode_pq_tp: Down on pre-quantized rows, by slot pair
-    ("tp2", 6),  # the same at TP2's decode tier limit (DECODE_TIER_MAX_M)
+    ("tp2", 6),  # the same at TP2's decode tier limit (decode_max_m)
     ("ds_layer_tp4", 1),  # a8w4_down_decode_mixed_tp: routed + shared in two kernels
     ("ds_layer_tp4", 2),  # the same with the exchange of token pairs deferred (DEFER)
     (
@@ -1231,7 +1170,7 @@ BASIC = [
     ),  # block 64: the intermediate quantized in a8w4_gateup_quant_stream_bm64
     ("ds_layer_tp4", 1280),  # a8w4_down_stream_bm32_tp, the shared expert folded in
     # prefill tier: sorted 64-row blocks, a8w4_down_prefill_bm64_tp > a8w4_down_tp_gather
-    ("tp2", 4096),  # below CHUNK_SPEC's token chunks (M 2048 streams)
+    ("tp2", 4096),  # below ar.chunks' token chunks (M 2048 streams)
     ("tp4", 4096),  # blocks of 64 from the start (TILE_K 128)
     ("ds_layer_tp4", 2048),  # the shared expert's GEMMs ahead of the routed ones
     ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks), SDMA, a8w4_down_tp_pair_sum
@@ -1250,7 +1189,7 @@ def test_basic(pool, shape, M):
 # Region 2: other coverage (-m "not basic"). Not here: full-precision checks of the 51 SPEC cases -- the benchmark
 # verifies every timed output against the reference (and the cross-rank identity) and fails otherwise --, and the
 # dispatch boundaries of the single-GPU op (op_tests/test_flydsl_moe_a8w4.py tests both sides of each). This layer's
-# own dispatch -- the op's decode tier limit (DECODE_TIER_MAX_M) and the batches each fused kernel takes -- is tested
+# own dispatch -- the op's decode tier limit (TUNE's decode_max_m) and the batches each fused kernel takes -- is tested
 # on both sides of each boundary in 2.12 (D.10 in the ag_rs mode), the all-reduce rule in 2.2.
 # =====================================================================================================================
 # --- 2.1 DeepSeek-V4.1's MTP layer ----------------------------------------------------------------------------------
@@ -2293,14 +2232,14 @@ def test_real_shared_experts_tp4(pool, layer):
 # Why: the benchmark and the basic tests take M in powers of two (and 48; ag_rs M_r and 12), and no boundary of this
 # layer's dispatch lies between two of them on both sides. Here every M where the rules (_want; ag_rs of world * M_r
 # rows) change below BOUNDARY_MAX_M runs on both sides (M - 1 and M; ag_rs each called twice) against the FP32
-# reference and the rules: the op's decode tier limit (DECODE_TIER_MAX_M),
+# reference and the rules: the op's decode tier limit (TUNE's decode_max_m),
 # the fused decode's limits (DECODE_TP_MAX_M, DECODE_TP_PREQUANT_MIN_M; DeepSeek-V4.1's mixed decode ends at an odd M,
-# its exchange deferred but for the last token), sum_tp's rows (TP4 only, MID_MAX_M, the workspace's mid_m),
-# tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC, STREAM_TIER_SPEC; ag_rs
-# with the home-rank owners), TP2's token chunks (CHUNK_SPEC), the ag_rs mode's fused entry (_entry_fuses) and the
+# its exchange deferred but for the last token), sum_tp's rows (TP4 only, ar.mid_max_m, the workspace's mid_m),
+# tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, ar.prefill, ar.stream; ag_rs with
+# the home-rank owners), TP2's token chunks (ar.chunks), the ag_rs mode's fused entry (_entry_fuses) and the
 # op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch,
-# op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants, so changing a limit moves the
-# cases with it.
+# op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants and TUNE, so changing a limit
+# moves the cases with it.
 BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048, "ds_dp4": 512}
 
 
@@ -2342,7 +2281,7 @@ def test_dispatch_boundaries(pool, shape):
 # --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry (and D.12: ag_rs) -------
 # Why: the benchmark and the basic tests start every rank's fused kernels together and never time out. Here each fused
 # kernel -- the sum in the Down decode kernel (decode_tp; TP4 8), sum_tp (DeepSeek-V4.1 TP4 64), tp_reduce (TP4 256),
-# the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 4096, below CHUNK_SPEC's token
+# the sum streamed out of the streaming Down (TP4 1024) and of the prefill Down (TP2 4096, below ar.chunks' token
 # chunks; TP2 8192 in token chunks with the one-shot SDMA sum, whose queue waits for the peer) -- waits for a rank
 # that starts 0.5 s late (right sums, no error bits); with the wait bound cut to 50 ms, for a rank that skips the
 # call: the others give up within the bound with their kernel's error bit (_timeout_bit), check_errors() raises once
@@ -2531,11 +2470,11 @@ def test_peer_waits_and_timeouts(pool, shape, M):
 
 
 # --- 2.14 TP2's token chunks ----------------------------------------------------------------------------------------
-# Why: the benchmark takes TP2's token chunks (CHUNK_SPEC) at multiples of 8192 rows only and always chunked; 2.12
+# Why: the benchmark takes TP2's token chunks (ar.chunks) at multiples of 8192 rows only and always chunked; 2.12
 # tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens; only
 # the first chunk's Gate/Up persistent, moe_a8w4._prefill_chunks) and 32768 (both chunks' Gate/Up persistent) take
 # the rules' path (one one-shot Down per chunk, then the sum of both ranks' partials) with right sums, and each is
-# bitwise the same as the path without chunks (CHUNK_SPEC empty: the rules' path then, one prefill Down whose owners
+# bitwise the same as the path without chunks (ar.chunks None: the rules' path then, one prefill Down whose owners
 # sum and the gather of their rows), as itself again after that path (the modes share down_tp's flags, epochs and
 # block counters) and after reset() (the SDMA queues recreated), with no error bits.
 CHUNK_TOKENS = (8192, 9999, 32768)
@@ -2585,7 +2524,7 @@ def test_tp2_token_chunks(pool):
     _assert_paths(rows, SHAPES["tp2"]["shared"])
     for r in rows:
         assert len(r["got"][1]) > len(r["plain"][1]) == 2, f"not chunked: {r}"
-        # the path without chunks: the rules' with CHUNK_SPEC empty, one prefill Down_tp and its gather
+        # the path without chunks: the rules' with ar.chunks None, one prefill Down_tp and its gather
         assert _on_rules(r["plain"], r["plain_want"]), f"chunked without chunks: {r}"
         assert len(r["plain_want"][1]) == 2, r
         assert r["same"] and r["bits"] == 0, r
@@ -2599,7 +2538,7 @@ def test_tp2_token_chunks(pool):
 # tests and 2.12's boundaries tell the modes apart by the Down kernel's label alone (pair _pq_mixed_tp, fold
 # _pq_shared_tp) on Gaussian routing, and the benchmark only times them. Here the batches of _shared_mode_tokens --
 # every M on both sides of a mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's
-# DECODE_TIER_MAX_M; with DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed; ag_rs of world * M_r
+# decode_max_m; with DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed; ag_rs of world * M_r
 # rows: M_r 1, pair) and the last M of a mode that changes nowhere on it (a tier of one mode) -- run on Gaussian
 # routing and on routing with a padding token (-1 everywhere: output 0), a masked first route (its shared expert
 # dropped too), a masked shared column and masked middle routes (ag_rs: rank 1's last row padding, rank 0's first
@@ -2752,15 +2691,15 @@ def test_shared_decode_modes(pool, shape):
 
 # --- 2.16 this layer's kernel options (and D.15: the ag_rs mode's) ------------------------------------------------
 # Why: the TP layer gives the op kernel options through its hooks that change no kernel name: the streaming Down's
-# delta dwords issued two block pairs ahead (STREAM_DOWN_PIPE) and its slim LDS of 32-row shared blocks (SLIM;
-# DeepSeek-V4.1 K 576, Qwen TP2 K 320), the prefill Down_tp's column widths and prologue (DOWN_TUNE's CW / PG; ag_rs
-# DOWN_TUNE_DP's by batch, PG up to M_r 2048), the folded shared expert's GEMM tiles (SHARED_GEMM) and Qwen TP4's zero
-# padding skipped (UNPAD_I: I 160 of 192). The basic tests and the benchmark check only the tolerance and
+# delta dwords issued two block pairs ahead (TUNE's stream_pipe) and its slim LDS of 32-row shared blocks (stream_slim;
+# DeepSeek-V4.1 K 576, Qwen TP2 K 320), the prefill Down_tp's column widths and prologue (ar.prefill_tune's CW / PG;
+# ag_rs dp.prefill_tune's by batch, PG up to M_r 2048), the folded shared expert's GEMM tiles (SHARED_GEMM) and Qwen
+# TP4's zero padding skipped (UNPAD_I: I 160 of 192). The basic tests and the benchmark check only the tolerance and
 # the kernel names, and none of these tables' first batches lies between two of their M on both sides (ag_rs: at
 # other M_r, of world * M_r rows). Here each M runs twice on the same inputs, with the options (each launcher's option
 # recorded: _option_probes) and with all of them off (_options_off, the kernels without them): the options where the
 # tables give them (OPTION_TOKENS) and on both sides of each table's first batch (_option_edges; ag_rs also of
-# DOWN_TUNE_DP's PG limit), none off, the same bits off (the padded intermediate's
+# dp.prefill_tune's PG limit), none off, the same bits off (the padded intermediate's
 # zeros add nothing to the decode Down; DeepSeek-V4.1's streaming Down writes route rows, OPTION_ROUTES; the atomic
 # streaming Down of Qwen TP2 / TP4 adds in a varying order: within the tolerance there, Qwen TP2's SLIM at K 320
 # included), both against the FP32 reference, no error bits; I % 64 == 0 never skips padding; the single-GPU op
@@ -2827,13 +2766,10 @@ def _option_probes(marks):
 
     def stream_down_tp(**kw):
         # slim: activations from LDS where this layer's own rule for the block's tile (SLIM off) holds them in VGPRs:
-        # its derivation (_stream_down_tp_params, the single-GPU op's with this layer's overrides), before that export
-        # its rule as _stream_down writes it inline (LDS_ACTS at blocks of 32 with K % 256 == 0 only)
+        # its derivation (_stream_down_tp_params, the single-GPU op's with this layer's overrides; its values:
+        # test_stream_down_tp_params)
         K, bm = kw["K"], kw["BLOCK_M"]
-        if hasattr(tp, "_stream_down_tp_params"):
-            lds = tp._stream_down_tp_params(kw["N"], K, bm, slim=False)["LDS_ACTS"]
-        else:
-            lds = bool(op.STREAM_DOWN_LDS_ACTS) and bm == 32 and K % 256 == 0
+        lds = tp._stream_down_tp_params(kw["N"], K, bm, slim=False)["LDS_ACTS"]
         note(kw.get("PIPE"), kw["LDS_ACTS"] and not lds, kw.get("K_REAL"))
         return real[down_tp, "compile_down_stream_tp"](**kw)
 
@@ -2873,9 +2809,9 @@ def _option_probes(marks):
 
 
 def _options_off():
-    """A context with the layer's options of _option_probes off (_set_tune, every shape): stream_pipe, stream_slim
-    (STREAM_DOWN_PIPE / SLIM), the prefill Down_tp's CW and PG (DOWN_TUNE), dp_prefill_tune (DOWN_TUNE_DP),
-    shared_gemm (SHARED_GEMM) and unpad (UNPAD_I)."""
+    """A context with the layer's options of _option_probes off (_set_tune, every shape): stream_pipe, stream_slim,
+    the prefill Down_tp's CW and PG (ar_prefill_tune), dp_prefill_tune, shared_gemm (SHARED_GEMM) and unpad
+    (UNPAD_I)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
     return _set_tune(
@@ -2896,7 +2832,7 @@ def _ceil_div(a, b):
 
 def _option_edges(layer, dp=False):
     """(option, M without it, M with it; dp: M_r) at the first batch of each entry of SHARED_GEMM for this layer's
-    GEMMs and, dp, where DOWN_TUNE_DP's PG changes."""
+    GEMMs and, dp, where dp.prefill_tune's PG changes."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
     w, cfg = layer._weights, layer.cfg
@@ -3034,10 +2970,60 @@ def test_tp_options(pool, shape):
     assert not any(r["marks"] for r in single), single
 
 
+# Why: the streamed Down_tp's tile options (SHARE, PREFETCH, W_AUX, LDS_ACTS) change neither a kernel name nor the
+# bits, so the basic tests and the benchmark would pass with other ones, and the probe above takes this layer's
+# derivation (_stream_down_tp_params) as its baseline. Here (CPU only) the derivation at the hidden size and padded I
+# of the layers with a streamed Down_tp, blocks of 16 / 32 / 64, SLIM off and on: SHARE, PREFETCH and W_AUX are the
+# single-GPU op's (moe_a8w4._stream_down_params, the rows' table never in LDS) and there are no other options (four
+# waves: not the op's eight-wave tile, STREAM_TP_EIGHT), LDS_ACTS is this layer's rule (blocks of 32 at K % 256 == 0,
+# or SLIM on a shared tile), which on purpose holds the activations in VGPRs where the op's reads them from LDS
+# (STREAM_TP_OWN_LDS).
+STREAM_TP_SHAPES = ("tp2", "tp4", "ds_layer_tp4")
+# (K, block_m) of the op's eight-wave tile: blocks of 64 from K 512 on
+STREAM_TP_EIGHT = {(576, 64)}
+# (K, block_m, SLIM) where the op reads the activations from LDS and this layer does not: Qwen TP4's K 192 and
+# DeepSeek-V4.1's K 576 (with SLIM on a shared tile of 32 both read them from LDS)
+STREAM_TP_OWN_LDS = {
+    (192, 32, False),
+    (192, 64, False),
+    (192, 64, True),
+    (576, 32, False),
+    (576, 64, False),
+    (576, 64, True),
+}
+
+
+def test_stream_down_tp_params():
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
+    from aiter.ops.flydsl import moe_a8w4 as op
+
+    eight, own = set(), set()
+    for shape in STREAM_TP_SHAPES:
+        N, K = SHAPES[shape]["H"], _ceil_div(SHAPES[shape]["I"], 64) * 64
+        for bm, slim in itertools.product((16, 32, 64), (False, True)):
+            ref = op._stream_down_params(N, K, bm, slim=slim)
+            got = tp._stream_down_tp_params(N, K, bm, slim)
+            case = (shape, bm, slim, got, ref)
+            assert set(got) == {"SHARE", "PREFETCH", "W_AUX", "LDS_ACTS"}, case
+            assert got["SHARE"] == ref["shared"], case
+            assert got["PREFETCH"] == ref["PREFETCH"], case
+            assert got["W_AUX"] == ref["W_AUX"], case
+            lds = bool(op.STREAM_DOWN_LDS_ACTS) and K % 256 == 0
+            assert got["LDS_ACTS"] == (
+                bm == 32 and ((slim and got["SHARE"]) or lds)
+            ), case
+            if ref["eight"]:
+                eight.add((K, bm))
+            if ref["LDS_ACTS"] != got["LDS_ACTS"]:
+                own.add((K, bm, slim))
+    assert eight == STREAM_TP_EIGHT, eight
+    assert own == STREAM_TP_OWN_LDS, own
+
+
 # --- 2.17 the fused kernels' spec and name checks (CPU only) --------------------------------------------------------
-# Why: only valid column widths (DOWN_TUNE's CW) reach the kernels the other tests run. down_tp.DownTP rejects widths
-# that do not tile H in NSPLIT blocks of 512 columns or that come with the one-shot Down (OS) or the copying owners
-# (COPY), the gather of the one-shot Downs (TP2's token chunks) and the streaming Down_tp reject any widths.
+# Why: only valid column widths (ar.prefill_tune's CW) reach the kernels the other tests run. down_tp.DownTP rejects
+# widths that do not tile H in NSPLIT blocks of 512 columns or that come with the one-shot Down (OS) or the copying
+# owners (COPY), the gather of the one-shot Downs (TP2's token chunks) and the streaming Down_tp reject any widths.
 def test_column_width_checks():
     import dataclasses
 
@@ -3121,13 +3107,13 @@ def test_spec_and_name_checks():
 
 # --- 2.18 the prefill Down_tp's route-row arithmetic (DownTP.RTA / XS; and D.16: the ag_rs mode's) ----------------
 # Why: RTA (route rows rounded to BF16 to nearest, ties away) and XS (the reduce workgroups apply the route rows' row
-# scales) change no kernel name, and the basic tests and the benchmark run the prefill Down_tp with STREAM_SPEC's
+# scales) change no kernel name, and the basic tests and the benchmark run the prefill Down_tp with ar.prefill's
 # fields only, against the FP32 reference's tolerance: they would pass with both off, ignored by the kernel, or with
-# STREAM_SPEC_DP's XS (ag_rs only) taken by an ar layer. Per case one prefill batch, twice with the tables' fields
+# dp.prefill_fields' XS (ag_rs only) taken by an ar layer. Per case one prefill batch, twice with the tables' fields
 # and twice with RTA / XS off (_route_rows_off), on the same inputs: the fields the Down is compiled with
 # (ROUTE_ROWS: RTA and XS for Qwen, RTA alone for DeepSeek-V4.1 TP4, where XS costs one wave per SIMD; none off),
 # other bits than off, both against the FP32 reference and bitwise the same on every rank and twice, the precision
-# of the fields within ROUTE_ROWS_SLACK of off's, no error bits. ag_rs, where STREAM_SPEC_DP adds XS to DeepSeek-V4.1
+# of the fields within ROUTE_ROWS_SLACK of off's, no error bits. ag_rs, where dp.prefill_fields adds XS to DeepSeek-V4.1
 # TP4's RTA and the tokens' home ranks own the sums (OWN_HOME): M_r 1024 of ds_dp4 and of the tp4 layer in the ag_rs
 # mode (its weights, a layer of its own; no other test runs a Qwen layer in that mode), RTA and XS on (both shapes),
 # against this rank's rows of the FP32 reference and the same bits twice.
@@ -3144,8 +3130,8 @@ ROUTE_ROWS_SLACK = (1.05, 2.0**-8)
 
 
 def _route_rows_off():
-    """A context with RTA and XS dropped from ar_prefill's fields (STREAM_SPEC) and dp_prefill_fields (STREAM_SPEC_DP)
-    empty, every shape (_set_tune)."""
+    """A context with RTA and XS dropped from ar_prefill's fields and dp_prefill_fields empty, every shape
+    (_set_tune)."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
     return _set_tune(
@@ -3279,11 +3265,11 @@ def test_route_row_arithmetic(pool, case):
 
 
 # --- 2.19 the prefill Down_tp's store order and prologue (DownTP.LAS / PRO) -----------------------------------------
-# Why: DOWN_TUNE's LAS (K < 512: block n-1's route stores after block n's compute stage) and PRO (the first weight
-# blocks' loads ahead of the activations' gather) change neither a kernel name nor the bits; the basic tests and the
-# benchmark check the tolerance only, and 2.16 turns off CW / PG alone. Here Qwen TP2 (LAS) and TP4 (PRO and LAS) at
-# M 4096, the prefill Down_tp, run twice on the same inputs, with DOWN_TUNE and with LAS / PRO off: the same path,
-# the same bits, against the FP32 reference, no error bits.
+# Why: ar.prefill_tune's LAS (K < 512: block n-1's route stores after block n's compute stage) and PRO (the first
+# weight blocks' loads ahead of the activations' gather) change neither a kernel name nor the bits; the basic tests and
+# the benchmark check the tolerance only, and 2.16 turns off CW / PG alone. Here Qwen TP2 (LAS) and TP4 (PRO and LAS)
+# at M 4096, the prefill Down_tp, run twice on the same inputs, with ar.prefill_tune and with LAS / PRO off: the same
+# path, the same bits, against the FP32 reference, no error bits.
 STORE_ORDER_TOKENS = 4096
 STORE_ORDER_FIELDS = ("LAS", "PRO")
 

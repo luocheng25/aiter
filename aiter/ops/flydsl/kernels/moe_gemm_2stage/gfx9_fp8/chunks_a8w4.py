@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sorted-block lists of the token chunks of the chunked A8W4 prefill (``moe_a8w4``'s ``prefill_down.chunks``).
+"""Sorted-block lists of the token chunks of the chunked A8W4 prefill (``moe_a8w4._TPHooks.prefill_chunks``).
 
 A chunk descriptor row (int32, ``desc_row_words(grid)`` words, one row per chunk) is passed to the ``CHUNKED``
 Gate/Up and Down in place of ``num_valid_ids``: ``[0]`` the valid count, ``[1]`` / ``[2]`` the chunk's tokens

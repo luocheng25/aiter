@@ -1066,11 +1066,19 @@ def _row_quant_kernel(cols, dtype, device):
     return compile_row_quant_fp8(cols, dtype)
 
 
-def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None):
-    """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120, DOWN_NT_MIN_BYTES
-    (``loc_topk``: the columns of loc_ids when a folded shared expert adds one)."""
-    nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
+def _prefill_two_pass(tokens, topk, experts, block_m, nsplit):
+    """Whether the prefill Down of a call stages its activation tile in two passes (gemm2_a8w4 TWO_PASS): its grid, the
+    estimated sorted blocks times the hidden split ``nsplit``, has more than DOWN_TWO_PASS_MIN_WGS workgroups. The TP
+    layer's prefill Down_tp (``mega_moe_tp_gfx942``) takes it with its own split."""
     blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
+    return blocks * nsplit > DOWN_TWO_PASS_MIN_WGS
+
+
+def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None):
+    """Prefill Down kernel of a call: ``_down_split``, ``_prefill_two_pass``, DOWN_XCD_CHUNK_H5120,
+    DOWN_NT_MIN_BYTES (``loc_topk``: the columns of loc_ids when a folded shared expert adds one).
+    """
+    nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
     extra = {} if loc_topk is None else {"loc_topk": loc_topk}
     if tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
         extra["out_aux"] = 2
@@ -1081,7 +1089,7 @@ def _prefill_down(tokens, topk, experts, hidden, inter, block_m, device, loc_top
         block_m,
         experts,
         nsplit,
-        blocks * nsplit > DOWN_TWO_PASS_MIN_WGS,
+        _prefill_two_pass(tokens, topk, experts, block_m, nsplit),
         _xcd_chunk(DOWN_XCD_CHUNK_H5120, hidden, tokens * topk),
         device,
         _trace_constants(),
@@ -1903,8 +1911,8 @@ def _stream_down_shared(N, K, block_m, rows_lds=False):
 
 
 def _stream_down_constants():
-    """Module constants ``_stream_down_kernel`` reads while building its launcher (the STREAM_DOWN_* tuning and,
-    through ``_stream_down_shared``, ``common_a8w4.LDS_BYTES``); part of its cache key.
+    """Module constants ``_stream_down_kernel`` reads while building its launcher (the STREAM_DOWN_* tuning of
+    ``_stream_down_params`` and, through ``_stream_down_shared``, ``common_a8w4.LDS_BYTES``); part of its cache key.
     """
     return (
         STREAM_DOWN_PREFETCH,
@@ -1914,6 +1922,41 @@ def _stream_down_constants():
         STREAM_DOWN_LDS_ACTS,
         layout.LDS_BYTES,
     )
+
+
+def _stream_down_params(N, K, block_m, *, rows_lds=False, slim=False):
+    """The streaming Down's tile and options for hidden size ``N``, K and blocks of ``block_m`` rows, as
+    ``_stream_down_kernel`` builds it (``rows_lds``: the atomic Down's table of the rows' offsets and factors in LDS;
+    ``slim``: ``_TPHooks.stream_slim``): "shared" (``_stream_down_shared``: four waves of 8 row blocks share the
+    block's activation rows through LDS), "eight" (eight waves of 4 row blocks in their place) and
+    ``compile_a8w4_down_stream``'s "PREFETCH", "W_AUX" and "LDS_ACTS". The TP layer's streamed Down_tp starts from it
+    (``mega_moe_tp_gfx942._stream_down_tp_params``).
+    """
+    # Blocks of 64 from K = 512 on: the block's activation rows (36-40 KiB of LDS at K 512 / 576) allow one workgroup
+    # per CU, and the 4-wave tile holding them in VGPRs needs 313 / 338 (+ 57 / 82 AGPRs): 1 wave per SIMD; eight
+    # waves of 4 row blocks (the same LDS and grid) read the rows from LDS at every 64-K step instead (MiMo TP4 /
+    # DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab). The atomic tiles that share a block's rows then take
+    # the occupancy layout of ``stream_a8w4._LAYOUTS`` where it lists one (a workgroup more per CU, the same bits; its
+    # VGPRs, LDS and times per tile there): the eight waves at K 512 / 576 run a block of four live sub-blocks as one
+    # of three and one of the fourth (128 VGPRs at most: two workgroups per CU), and blocks of 64 at K 192 / 256 / 320
+    # and of 32 at K 192 / 320 / 512 / 576 read all or all but the last sub-block's rows from LDS with the rows' table
+    # there.
+    shared = _stream_down_shared(N, K, block_m, rows_lds)
+    eight = shared and block_m == 64 and K >= 512 and bool(STREAM_DOWN_LDS_ACTS)
+    lds_acts = bool(STREAM_DOWN_LDS_ACTS) and (
+        eight or (K <= 256 if block_m == 64 else block_m == 32 and not 256 < K < 512)
+    )
+    # _TPHooks.stream_slim: a shared tile of blocks of 32 reads its activations from LDS at every 64-K step.
+    lds_acts = lds_acts or (slim and shared and block_m == 32)
+    return {
+        "shared": shared,
+        "eight": eight,
+        "PREFETCH": (
+            STREAM_DOWN_PREFETCH if block_m == 64 else STREAM_DOWN_PREFETCH_SMALL
+        ),
+        "W_AUX": STREAM_DOWN_W_AUX_H5120 if N >= 5120 else STREAM_DOWN_W_AUX,
+        "LDS_ACTS": lds_acts,
+    }
 
 
 @functools.cache
@@ -1934,29 +1977,14 @@ def _stream_down_kernel(
     """Streaming Down launcher (``atomic``: add the routes into the output, what the streaming tier runs; else write
     them by sorted row: ``_TPHooks.stream_routes``). ``device`` (a compiled handle runs on one GPU) and ``constants``
     (``_stream_down_constants()``) only key the cache; ``pipe`` / ``slim``: ``_TPHooks.stream_pipe`` /
-    ``stream_slim``; ``k_real``: ``_unpad_inter`` (``K_REAL``).
+    ``stream_slim``; ``k_real``: ``_unpad_inter`` (``K_REAL``). The tile and options: ``_stream_down_params``.
     """
     # The atomic Down of blocks of 64 at K = 256 keeps the rows' offsets and factors in LDS: with the activations read
     # from LDS that lifts it from 2 to 3 waves per SIMD (178 -> 134 VGPRs; MiMo TP8 M1024 0.90x the Down's time, lab).
-    # Blocks of 64 from K = 512 on: the block's activation rows (36-40 KiB of LDS at K 512 / 576) allow one workgroup
-    # per CU, and the 4-wave tile holding them in VGPRs needs 313 / 338 (+ 57 / 82 AGPRs): 1 wave per SIMD; eight
-    # waves of 4 row blocks (the same LDS and grid) read the rows from LDS at every 64-K step instead (MiMo TP4 /
-    # DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab). The atomic tiles that share a block's rows then take
-    # the occupancy layout of ``stream_a8w4._LAYOUTS`` where it lists one (a workgroup more per CU, the same bits; its
-    # VGPRs, LDS and times per tile there): the eight waves at K 512 / 576 run a block of four live sub-blocks as one
-    # of three and one of the fourth (128 VGPRs at most: two workgroups per CU), and blocks of 64 at K 192 / 256 / 320
-    # and of 32 at K 192 / 320 / 512 / 576 read all or all but the last sub-block's rows from LDS with the rows' table
-    # there.
     rows_lds = atomic and block_m == 64 and K == 256
-    shared = _stream_down_shared(N, K, block_m, rows_lds)
-    eight = shared and block_m == 64 and K >= 512 and bool(STREAM_DOWN_LDS_ACTS)
+    params = _stream_down_params(N, K, block_m, rows_lds=rows_lds, slim=slim)
+    eight, shared = params["eight"], params["shared"]
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
-    w_aux = STREAM_DOWN_W_AUX_H5120 if N >= 5120 else STREAM_DOWN_W_AUX
-    lds_acts = bool(STREAM_DOWN_LDS_ACTS) and (
-        eight or (K <= 256 if block_m == 64 else block_m == 32 and not 256 < K < 512)
-    )
-    # _TPHooks.stream_slim: a shared tile of blocks of 32 reads its activations from LDS at every 64-K step.
-    lds_acts = lds_acts or (slim and shared and block_m == 32)
     return stream_a8w4.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -1964,9 +1992,9 @@ def _stream_down_kernel(
         BLOCK_M=block_m,
         E=experts,
         ATOMIC=atomic,
-        PREFETCH=STREAM_DOWN_PREFETCH if block_m == 64 else STREAM_DOWN_PREFETCH_SMALL,
-        W_AUX=w_aux,
-        LDS_ACTS=lds_acts,
+        PREFETCH=params["PREFETCH"],
+        W_AUX=params["W_AUX"],
+        LDS_ACTS=params["LDS_ACTS"],
         ROWS_LDS=rows_lds,
         **tile,
         **({"PIPE": True} if pipe else {}),
@@ -2462,18 +2490,18 @@ class _TPHooks:
       [M * topk, I] / f32 [M * topk], ``routing`` (sorted_ids, sorted_weights, sorted_experts, num_valid) of ``grid``
       blocks of ``block_m`` rows, ``loc_ids`` filled by the Down (-1 elsewhere; a folded shared expert's column
       stored), ``routes`` uninitialized but for a folded shared expert's rows, ``topk`` the routed experts per token,
-      ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``. If it has an attribute ``chunks`` = (``starts``, ``desc``),
-      the prefill tier runs in token chunks after the sort (``_prefill_chunks``): chunk c takes the tokens from
-      ``starts[c]`` (``starts[0]`` = 0, increasing) to the next chunk's first one (the last one to M) and the sorted
-      blocks whose first route's token is among them (``moe_sorting``, which keeps the token order within an expert,
-      sorts these calls); ``desc(grid)`` returns the chunk descriptors on the device, int32 [chunks,
-      ``chunks_a8w4.desc_row_words(grid)``] (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set
-      by the host, the valid count and the chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk,
-      Gate/Up (``CHUNKED``; persistent from ``_gateup_persist``'s routes of the chunk on) of its blocks, the
-      quantization of the routes from its first token on, then
-      ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in ``routing``
-      and ``grid`` the chunk's block bound (``chunks_a8w4.chunk_bound``): the routes of the tokens below a chunk's end
-      are complete after its call.
+      ``xcd_chunk`` the single-GPU Down's ``XCD_CHUNK``.
+    * ``prefill_chunks`` = (``starts``, ``desc``) with ``prefill_down``: the prefill tier runs in token chunks after
+      the sort (``_prefill_chunks``): chunk c takes the tokens from ``starts[c]`` (``starts[0]`` = 0, increasing) to
+      the next chunk's first one (the last one to M) and the sorted blocks whose first route's token is among them
+      (``moe_sorting``, which keeps the token order within an expert, sorts these calls); ``desc(grid)`` returns the
+      chunk descriptors on the device, int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``]
+      (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set by the host, the valid count and the
+      chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk, Gate/Up (``CHUNKED``; persistent from
+      ``_gateup_persist``'s routes of the chunk on) of its blocks, the quantization of the routes from its first token
+      on, then ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in
+      ``routing`` and ``grid`` the chunk's block bound (``chunks_a8w4.chunk_bound``): the routes of the tokens below a
+      chunk's end are complete after its call. None: one ``prefill_down`` call.
     * ``stream_down(mid, mid_scale, routing, loc_ids, routes, output, weight, block_m, task_num, *, topk)``
       replaces the streaming Down and the last reduction: as ``prefill_down`` with ``task_num`` blocks of
       ``block_m`` rows, ``loc_ids`` stored by the prep; ``routes`` None for the atomic Down (the prep zeroed
@@ -2493,8 +2521,8 @@ class _TPHooks:
       Down weight read in place).
     * ``decode_max_m``: most tokens of the decode tier in this layer (None: the op's ``_decode_range``; the tier also
       stays within it): the cross-rank sum moves the crossover with the streaming tier. A tensor-parallel layer always
-      gives it (``mega_moe_tp_gfx942``: its DECODE_TIER_MAX_M, else ``_decode_max_m``, the decode range by the hidden
-      size alone), and its calls take
+      gives it (``mega_moe_tp_gfx942``: its ``TUNE``'s ``decode_max_m``, else ``_decode_max_m``, the decode range by
+      the hidden size alone), and its calls take
       the mixed decode up to DECODE_SHARED_MIXED_TP_MAX_WORK (``_mixed_decode``), with ``decode_down`` its Gate/Up and
       the slot-pair Down in place of the fold up to DECODE_SHARED_PAIR_TP_MAX_M tokens (``_mixed_pair_decode``).
     * ``x_scale``: f32 [M] row scales of a ``hidden_states`` the caller quantized already (FP8 E4M3FNUZ [M, H], the
@@ -2517,6 +2545,7 @@ class _TPHooks:
 
     reduce: object = None
     prefill_down: object = None
+    prefill_chunks: object = None
     stream_down: object = None
     stream_routes: bool = False
     decode_down: object = None
@@ -3304,6 +3333,7 @@ def _check_routing(topk_ids, experts, shared):
 
 def _prefill_chunks(
     down,
+    chunks,
     gateup_for,
     gateup_name,
     xq,
@@ -3320,7 +3350,7 @@ def _prefill_chunks(
     block_m,
     xcd_chunk,
 ):
-    """The prefill tier after the sort in token chunks (``_TPHooks.prefill_down`` with ``chunks``): the chunks'
+    """The prefill tier after the sort in token chunks (``chunks``: ``_TPHooks.prefill_chunks``): the chunks'
     sorted-block lists (``a8w4_chunk_blocks``, ``gfx9_fp8/chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
     of its blocks (``gateup_for(routes)``: persistent where the chunk's routes reach ``_gateup_persist``'s limit), the
     quantization of the routes from the chunk's first token on (the later ones again with the later chunks: a sorted
@@ -3328,7 +3358,7 @@ def _prefill_chunks(
     of its blocks (``chunks_a8w4.chunk_bound``). A folded shared expert (``shared``) forks after the first Gate/Up
     and joins before the first Down, which may read any token's shared row.
     """
-    starts, chunk_desc = down.chunks
+    starts, chunk_desc = chunks
     sorted_ids, sorted_weights, sorted_experts, num_valid = routing
     M, topk, inter = mid.shape
     rows = M * topk
@@ -3446,9 +3476,11 @@ def _moe_routed(
     tile_k = (128 if M > 2048 else 256) if tile_k is None else tile_k
 
     x_scale = _x_scale(hooks)
-    chunks = None
-    if hooks is not None and hooks.prefill_down is not None:
-        chunks = getattr(hooks.prefill_down, "chunks", None)
+    chunks = (
+        hooks.prefill_chunks
+        if hooks is not None and hooks.prefill_down is not None
+        else None
+    )
     if chunks is None:
         sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs = (
             _stream_prep(
@@ -3519,6 +3551,7 @@ def _moe_routed(
     if chunks is not None:
         return _prefill_chunks(
             hooks.prefill_down,
+            chunks,
             functools.partial(gateup_for, chunked=True),
             gateup_name,
             xq,

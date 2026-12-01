@@ -8,26 +8,26 @@ input rows and routing; ``forward`` runs this rank's slice with the single-GPU A
 and sums the partial outputs over the ranks:
 
 * TP2 / TP4 batches of at most ``DECODE_TP_MAX_M`` rows on the per-route decode kernels (the shared expert's mixed
-  decode and its fold into the slot-pair Down included; the op's decode tier ends at ``DECODE_TIER_MAX_M`` rows in
-  the shapes listed there): the sum is fused into the Down decode kernel
+  decode and its fold into the slot-pair Down included; the op's decode tier ends at ``decode_max_m`` rows in the
+  shapes of ``TUNE`` that set it): the sum is fused into the Down decode kernel
   (``kernels/mega_moe_tp_gfx942/decode_tp.py``, ``a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp``: each workgroup
   sends its f32 partials of 16 channels to the other ranks' inboxes over hipIpc symmetric memory and adds the ranks'
   partials in rank order; the slot-pair ``_pq`` kernel from ``DECODE_TP_PREQUANT_MIN_M`` rows on);
 * TP4 batches past the decode path whose BF16 output has fewer than ``FUSED_MIN_BYTES[world_size]`` bytes (ar: and
-  up to ``MID_MAX_M`` rows of the shapes there), on the op's streaming and prefill tiers that end in a route sum (not
-  after the atomic streaming Down): the route sum and the sum are one kernel
+  up to ``ar.mid_max_m`` rows of the shapes of ``TUNE``), on the op's streaming and prefill tiers that end in a route
+  sum (not after the atomic streaming Down): the route sum and the sum are one kernel
   (``kernels/mega_moe_tp_gfx942/sum_tp.py``, ``a8w4_route_sum_tp``: the custom all-reduce's two-shot push protocol
   over hipIpc symmetric memory);
 * TP2 / TP4 batches of more than ``FUSED_MIN_M - 1`` rows whose BF16 output has at least
-  ``FUSED_MIN_BYTES[world_size]`` bytes (ar: more than ``MID_MAX_M`` rows), on the op's streaming and prefill tiers:
-  the sum is fused into the last kernels (the op's private entry ``moe_a8w4._flydsl_moe_a8w4_ptpc_tp`` with
-  ``moe_a8w4._TPHooks``). On the shapes of ``STREAM_SPEC`` / ``STREAM_TIER_SPEC`` the sum streams out of the Down
+  ``FUSED_MIN_BYTES[world_size]`` bytes (ar: more than ``ar.mid_max_m`` rows), on the op's streaming and prefill
+  tiers: the sum is fused into the last kernels (the op's private entry ``moe_a8w4._flydsl_moe_a8w4_ptpc_tp`` with
+  ``moe_a8w4._TPHooks``). On the shapes with ``ar.prefill`` / ``ar.stream`` the sum streams out of the Down
   kernel (``kernels/mega_moe_tp_gfx942/down_tp.py``, ``a8w4_down_prefill_bm*_tp`` / ``a8w4_down_stream_bm*_tp``:
   workgroups of the Down launch reduce, scatter and gather each column block of the output while the next ones
   compute), and ``a8w4_down_tp_gather`` only copies the rows the other ranks summed into the output; otherwise the
   op's last reduction is ``kernels/mega_moe_tp_gfx942/tp_reduce.py`` (``a8w4_route_sum_tile_tp``, after the atomic
   streaming Down ``a8w4_sum_tile_tp``: route sum, reduce-scatter of token tiles to their owner rank over hipIpc
-  symmetric memory, f32 sum in rank order, all-gather of the BF16 rows). TP2 batches of the shapes in ``CHUNK_SPEC``
+  symmetric memory, f32 sum in rank order, all-gather of the BF16 rows). TP2 batches of the shapes with ``ar.chunks``
   run the prefill tier in token chunks instead (``a8w4_chunk_blocks``, then per chunk the Gate/Up of its sorted
   blocks, the quantization and the one-shot ``a8w4_down_prefill_bm*_tp``): each chunk's Down stores this rank's
   partials, which this device's SDMA queue (``kernels/mega_moe_tp_gfx942/sdma.py``, issued from the Down kernel)
@@ -58,8 +58,8 @@ declines) for the routing. At every M_r the home rank of a token sums the ranks'
 * the batches whose sum the ar mode fuses fuse it the same way, the home rank of each token its owner and nothing
   gathered back (the kernels' names end in ``_rs``): ``decode_tp`` with ``DEST="dp"``
   (``a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp_rs``); ``down_tp`` with ``OWNER=OWN_HOME`` and ``AG=0``
-  (``a8w4_down_prefill_bm*_tp_rs``, then ``a8w4_down_tp_wait_rs`` only waits) on the prefill Down of ``STREAM_SPEC``
-  (column blocks ``DOWN_TUNE_DP``, the route rows' arithmetic ``STREAM_SPEC_DP``); else (the stream path too)
+  (``a8w4_down_prefill_bm*_tp_rs``, then ``a8w4_down_tp_wait_rs`` only waits) on the prefill Down of ``ar.prefill``
+  (column blocks ``dp.prefill_tune``, the route rows' arithmetic ``dp.prefill_fields``); else (the stream path too)
   ``tp_reduce`` with ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_route_sum_tile_tp_rs``, after the atomic streaming Down
   ``a8w4_sum_tile_tp_rs``). Tile ``r + world_size * i`` holds rank r's tokens ``i * TT ..``: the tiles in flight
   together go to every owner; ``sum_tp`` with ``DEST="dp"`` (``a8w4_route_sum_tp_rs``) below the fused Down;
@@ -369,7 +369,7 @@ FUSED_MIN_M = 33
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
 # Decode batches of at most DECODE_TP_MAX_M rows (of the same TP sizes) sum across the ranks in the Down decode
 # kernel (decode_tp): every batch of the decode path (MI308X, bench protocol, paired with the all-reduce: 32 rows
-# TP2 0.972x, TP4 0.997x the time). The op's decode tier ends earlier in these layers (DECODE_TIER_MAX_M, else
+# TP2 0.972x, TP4 0.997x the time). The op's decode tier ends earlier in these layers (TUNE's decode_max_m, else
 # moe_a8w4._decode_max_m: the op's decode range by the hidden size alone): the bound sizes decode_tp's inbox.
 DECODE_TP_MAX_M = 32
 # From DECODE_TP_PREQUANT_MIN_M rows on (below moe_a8w4.DECODE_PREQUANT_MIN_M) the fused Down is the slot-pair kernel
@@ -390,14 +390,14 @@ DECODE_TP_DEFER_MIN_M = 2
 # longer with the sum alone in sum_tp's protocol (TP2 measured with a one-shot variant of it, since dropped), and so
 # did the non-atomic Down with sum_tp at TP4 (``_mid_reducer``).
 #
-# comm_mode "ar": the batches of these layers (world size, hidden size) up to MID_MAX_M rows take sum_tp past
+# comm_mode "ar" (TUNE's ar.mid_max_m): the batches of a layer up to that many rows take sum_tp past
 # FUSED_MIN_BYTES too, in place of the fused Down (tp_reduce, the streaming Down_tp from 513 rows). MI308X, bench
 # protocol, paired in one process (4 rounds), sum_tp / fused Down, DeepSeek-V4.1 TP4 M 128 / 256 / 512 / 1024 / 1536 /
 # 2048: 0.983 / 0.987 / 0.985 / 0.989 / 1.014 / 1.071x the time. ag_rs keeps FUSED_MIN_BYTES: M_r 32 / 48 / 64 (M
 # 128-256) 0.996 / 1.001 / 1.010x.
-MID_MAX_M = {(4, 5120): 1024}
-# The op's decode tier stops at DECODE_TIER_MAX_M[(world size, hidden size)] rows in these layers (other shapes: the
-# op's limit; ``moe_a8w4._TPHooks.decode_max_m``, both modes): with the inter dim sharded the streaming tier and the
+#
+# TUNE's decode_max_m: the op's decode tier stops at that many rows in a layer (None: the op's limit;
+# ``moe_a8w4._TPHooks.decode_max_m``, both modes): with the inter dim sharded the streaming tier and the
 # custom all-reduce overtake the decode kernels with the fused sum (decode_tp) well below the op's DECODE_MAX_M. MI308X,
 # bench protocol, paired in one process (3 rounds), streaming / decode: Qwen3.8 TP2 M 4 / 5 / 6 / 7 / 8 / 10: 1.18 /
 # 1.11 / 1.03 / 0.99 / 0.94 / 0.90x; TP4 M 6 / 8 / 10 / 12 / 14 / 16: 1.23 / 1.11 / 1.09 / 0.99 / 0.94 / 0.89x. With
@@ -405,26 +405,26 @@ MID_MAX_M = {(4, 5120): 1024}
 # (``moe_a8w4._moe_shared``) earlier than the op's DECODE_WIDE_MAX_M: the main TP4 layer M 4 / 5 / 6 / 7 / 8 / 10
 # 1.02 / 1.04 / 0.98 / 0.94 / 0.93 / 0.90x (the base arm skipped, M 6-10: 0.97 / 0.91 / 0.88 / 0.85x), its MTP layer
 # (mixed up to M 6) M 6 / 7 / 8 / 10 1.05 / 0.99 / 0.90 / 0.93x, ag_rs M_r 1 / 2 1.05 / 0.97x.
-DECODE_TIER_MAX_M = {(2, 2560): 6, (4, 2560): 10, (4, 5120): 6}
-# Fused batches on the prefill path stream the sum out of the Down kernel (down_tp, STREAM_SPEC), those on the stream
-# path out of the streaming Down (STREAM_TIER_SPEC) in four waves of STREAM_TP_R row blocks.
+#
+# Fused batches on the prefill path stream the sum out of the Down kernel (down_tp, TUNE's ar.prefill), those on the
+# stream path out of the streaming Down (ar.stream) in four waves of STREAM_TP_R row blocks.
 STREAM_TP_R = 8
-# The streaming Down kernels of these layers (world size, hidden size), the fused one and the op's own under sum_tp /
+# TUNE's stream_pipe: the streaming Down kernels of a layer, the fused one and the op's own under sum_tp /
 # tp_reduce, load the delta dwords two block pairs ahead (``compile_a8w4_down_stream``'s ``PIPE``: blocks of 16 / 32
 # rows; ``moe_a8w4._TPHooks.stream_pipe``). MI308X, bench protocol, paired in one process (4 rounds), PIPE / not,
 # DeepSeek-V4.1 TP4 M 64 / 256 / 512 / 1024: 0.995 / 0.995 / 0.995 / 0.991x the time, ag_rs M_r 32 / 128 / 256:
 # 0.995 / 0.994 / 0.991x; Qwen3.8 TP2 / TP4 M256 1.003 / 1.003x.
-STREAM_DOWN_PIPE = {(4, 5120)}
-# The streaming Down kernels of these layers (as STREAM_DOWN_PIPE), with shared blocks of 32 rows, read the
+#
+# TUNE's stream_slim: the streaming Down kernels of a layer (as stream_pipe), with shared blocks of 32 rows, read the
 # activations from LDS at every 64-K step (``compile_a8w4_down_stream``'s ``LDS_ACTS``; ``moe_a8w4._TPHooks.stream_slim``;
 # the kernel now stages only the channel factors and no loader scratch in LDS for every shared tile): more workgroups
 # per CU (DeepSeek-V4.1 TP4 K 576: LDS 27264 -> 21120 B, 181 -> 120 VGPRs, 2 -> 3 workgroups per CU). Paired as
-# STREAM_DOWN_PIPE, SLIM / not (before the integration of the single-GPU op's occupancy layouts): DeepSeek-V4.1 TP4
+# stream_pipe, SLIM / not (before the integration of the single-GPU op's occupancy layouts): DeepSeek-V4.1 TP4
 # M1024 0.964x, ag_rs M_r 256 0.967x, Qwen3.8 TP2 M1024 0.971x; Qwen3.8 TP4 M1024 1.000x (K 192: already four
 # workgroups per CU), blocks of 64 rows (TP4 M2048) 1.006x. On the single-GPU op's streaming Down (its slim LDS of
 # shared tiles by default; DeepSeek-V4.1's K 576 blocks of 32 read the activations from LDS already), Qwen3.8 TP2
 # M1024 (K 320) 0.983x, paired in one process (3 rounds).
-STREAM_DOWN_SLIM = {(4, 5120), (2, 2560)}
+#
 # With zero-padded weights (I % 64 != 0: Qwen3.8 TP4, I 160 padded to 192) the layer's kernels skip the padding
 # (``moe_a8w4._TPHooks.unpad``): the streaming Gate/Up of blocks of 16 rows covers only the real 16-row blocks
 # (Qwen3.8 TP4 M16 .. 512: 0.90-0.96x) and the streaming Down's last 64-K step only its real 32-K half
@@ -440,38 +440,98 @@ UNPAD_I = True
 STREAM_ROUTES_MIN_I = 512
 
 
-# The streamed Down of a fused prefill batch by (world size, hidden size): (column blocks, reduce workgroups, owner
-# workgroups per block, tokens per tile[, {other DownTP fields}]), or pairs (largest batch, that tuple) in increasing
-# order, the first one the batch fits (None: any). Shapes without an entry keep the Down kernel and tp_reduce.
+# The tuning of the layers by shape: TUNE[(world size, hidden size)], one LayerTune each (``_tune_of``: a shape
+# without an entry takes LayerTune(), none of it). The comments above and below say what each field does, with its
+# measurements, by field name. Every use reads TUNE anew (``_tune_of``): replacing the table takes effect at the next
+# call (the workspace reads ar.mid_max_m once, when it is created).
+@dataclasses.dataclass(frozen=True)
+class DownSpec:
+    """A streamed Down_tp (``down_tp.DownTP``, ``_down_tp``): column blocks, reduce workgroups, owner workgroups per
+    block, tokens per tile and other DownTP fields."""
+
+    NSPLIT: int
+    NX: int
+    NY: int
+    TT: int
+    fields: dict = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class ChunkSpec:
+    """The token chunks of the ar prefill Down_tp (``_chunks``): from ``min_m`` rows on, split points as fractions of
+    M, DownTP fields of the one-shot Down."""
+
+    min_m: int
+    fracs: tuple
+    fields: dict = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class ArTune:
+    """comm_mode "ar": the prefill Down_tp (``prefill``, a DownSpec; ``prefill_tune``, DownTP fields of its compute
+    schedule), the streaming tier's Down_tp (``stream``, a DownSpec), the token chunks (``chunks``) and the batches
+    on sum_tp (up to ``mid_max_m`` rows). ``prefill``, ``prefill_tune`` and ``stream`` may also be pairs (largest
+    batch, value) in increasing order, the first one the batch fits (None: any; ``_by_batch``).
+    """
+
+    prefill: object = None
+    prefill_tune: object = None
+    stream: object = None
+    chunks: ChunkSpec | None = None
+    mid_max_m: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class DpTune:
+    """comm_mode "ag_rs": DownTP fields over those of the ar prefill Down_tp, ``prefill_fields`` (that change its
+    bits) and ``prefill_tune`` (fields or pairs as ``ArTune``'s, the batch: world * M_r rows).
+    """
+
+    prefill_fields: dict = dataclasses.field(default_factory=dict)
+    prefill_tune: object = None
+
+
+@dataclasses.dataclass(frozen=True)
+class LayerTune:
+    """The tuning of one shape: the op's decode tier limit (``decode_max_m``; None: ``moe_a8w4._decode_max_m``), the
+    streaming Down's ``stream_pipe`` / ``stream_slim`` (``moe_a8w4._TPHooks``) and the modes' parts.
+    """
+
+    decode_max_m: int | None = None
+    stream_pipe: bool = False
+    stream_slim: bool = False
+    ar: ArTune = dataclasses.field(default_factory=ArTune)
+    dp: DpTune = dataclasses.field(default_factory=DpTune)
+
+
+# ar.prefill: the streamed Down of a fused prefill batch, a DownSpec (column blocks, reduce workgroups, owner
+# workgroups per block, tokens per tile, other DownTP fields), or pairs (largest batch, DownSpec) in increasing
+# order, the first one the batch fits (None: any). Shapes without one keep the Down kernel and tp_reduce.
 # Paired timing on MI308X against those: TP2 0.87-0.90 (M 2048-32768),
 # TP4 0.96-0.99 (M 4096-32768), DeepSeek-V4.1 TP4 0.93-0.95 (M 2048-32768; 10 column blocks 0.97 at M 2048).
-# DeepSeek-V4.1 TP4 with the compute schedule of DOWN_TUNE: 5 column blocks with 32 / 16 reduce / owner workgroups
-# against 10 column blocks 0.96-0.97 (M 4096-32768) and against 64 / 32 0.98 (M 2048); there 64 / 32 or 96 / 48
-# 0.99-1.04 and 16 / 8, 24 / 12, 32 / 8 or 16 / 16 0.96-1.00 against 10 column blocks, 2 column blocks 1.16-1.20.
-# TP2 / TP4 with fewer reduce / owner workgroups 1.00-1.02. DeepSeek-V4.1 TP4 on the gfx9_fp8 Down (a folded shared
-# expert's column), paired in one process (4 rounds), 4-token tiles in groups of 8 / 4 (the rows per flag of 8-token
-# tiles in groups of 4 / 2) against 8-token tiles: 0.989-0.997x the time at M 2048-32768, ag_rs M_r 1024-8192
-# 0.994-0.997x (4-token tiles alone 0.993-0.998x, 16-token tiles 1.17-1.19x, UX 1 0.993-1.004x, PRO 1.18-1.20x,
-# 64 / 32 reduce / owner workgroups 1.015-1.03x). DeepSeek-V4.1 TP4 with column blocks of 3 / 3 / 2 / 1 / 1 * 512
-# columns (DOWN_TUNE's DownTP.CW: the last block's reduce-scatter and all-gather follow the compute, about half as
-# long): paired in one process (3 rounds) against five of 1024 0.989-0.993x the time at M 2048-8192, 0.996-1.000x at
-# M 16384-32768; 3 / 2 / 2 / 2 / 1 0.992x at M 2048-8192 but 1.008x at M 32768 (block 3's owners then end after the
-# compute: its reduce-scatter and all-gather take longer than block 4's compute), 4 / 3 / 2 / 1 1.009x there. With
-# DownTP.PG (DOWN_TUNE; paired in one process, 3 rounds, against none): 0.992-0.997x at M 2048-32768, ag_rs (with
-# DOWN_TUNE_DP) 0.988-0.998x at M_r 512-2048 but 1.001-1.006x at M_r 4096-8192. DownTP.RTA (the route rows rounded
-# to BF16 to nearest, ties away) and DownTP.XS (the reduce workgroups apply the route rows' row scales) give other
-# bits than without them (the same on every rank and in every run). The Down kernel paired in one process (4 rounds,
-# against neither): DeepSeek-V4.1 TP4 RTA 0.989-0.994x the time at M 2048-32768, with XS (and WPE 2) 0.991-1.002x
-# (XS alone 1.000-1.015x; without WPE 2 276 VGPRs, one wave per SIMD: 1.27-1.48x); ag_rs RTA 0.980-0.998x at M_r
-# 512-8192 (with STREAM_SPEC_DP's XS 0.972-0.997x); Qwen3.8 TP2 / TP4 RTA with XS 0.973-0.981x / 0.972-0.977x at M
-# 4096-16384 / 8192-32768 (RTA alone 1.003-1.008x / 0.990-0.999x).
-STREAM_SPEC = {
-    (2, 2560): (5, 32, 16, 8, {"UX": 1, "RTA": 1, "XS": 1}),
-    (4, 2560): (5, 64, 32, 8, {"UX": 1, "RTA": 1, "XS": 1}),
-    (4, 5120): (5, 32, 16, 4, {"GX": 8, "GY": 4, "RTA": 1}),
-}
-# Schedule of the compute workgroups of the streamed prefill Down (STREAM_SPEC; down_tp.DownTP PRO / LAS / PG with
-# WPE, and ROUTE_AUX: the same bits) by (world, hidden size), or pairs (largest batch, fields) as there. The Down_tp
+# DeepSeek-V4.1 TP4 with the compute schedule of ar.prefill_tune: 5 column blocks with 32 / 16 reduce / owner
+# workgroups against 10 column blocks 0.96-0.97 (M 4096-32768) and against 64 / 32 0.98 (M 2048); there 64 / 32 or
+# 96 / 48 0.99-1.04 and 16 / 8, 24 / 12, 32 / 8 or 16 / 16 0.96-1.00 against 10 column blocks, 2 column blocks
+# 1.16-1.20. TP2 / TP4 with fewer reduce / owner workgroups 1.00-1.02. DeepSeek-V4.1 TP4 on the gfx9_fp8 Down (a
+# folded shared expert's column), paired in one process (4 rounds), 4-token tiles in groups of 8 / 4 (the rows per
+# flag of 8-token tiles in groups of 4 / 2) against 8-token tiles: 0.989-0.997x the time at M 2048-32768, ag_rs M_r
+# 1024-8192 0.994-0.997x (4-token tiles alone 0.993-0.998x, 16-token tiles 1.17-1.19x, UX 1 0.993-1.004x, PRO
+# 1.18-1.20x, 64 / 32 reduce / owner workgroups 1.015-1.03x). DeepSeek-V4.1 TP4 with column blocks of 3 / 3 / 2 / 1 /
+# 1 * 512 columns (ar.prefill_tune's DownTP.CW: the last block's reduce-scatter and all-gather follow the compute,
+# about half as long): paired in one process (3 rounds) against five of 1024 0.989-0.993x the time at M 2048-8192,
+# 0.996-1.000x at M 16384-32768; 3 / 2 / 2 / 2 / 1 0.992x at M 2048-8192 but 1.008x at M 32768 (block 3's owners then
+# end after the compute: its reduce-scatter and all-gather take longer than block 4's compute), 4 / 3 / 2 / 1 1.009x
+# there. With DownTP.PG (ar.prefill_tune; paired in one process, 3 rounds, against none): 0.992-0.997x at M
+# 2048-32768, ag_rs (with dp.prefill_tune) 0.988-0.998x at M_r 512-2048 but 1.001-1.006x at M_r 4096-8192. DownTP.RTA
+# (the route rows rounded to BF16 to nearest, ties away) and DownTP.XS (the reduce workgroups apply the route rows'
+# row scales) give other bits than without them (the same on every rank and in every run). The Down kernel paired in
+# one process (4 rounds, against neither): DeepSeek-V4.1 TP4 RTA 0.989-0.994x the time at M 2048-32768, with XS (and
+# WPE 2) 0.991-1.002x (XS alone 1.000-1.015x; without WPE 2 276 VGPRs, one wave per SIMD: 1.27-1.48x); ag_rs RTA
+# 0.980-0.998x at M_r 512-8192 (with dp.prefill_fields' XS 0.972-0.997x); Qwen3.8 TP2 / TP4 RTA with XS
+# 0.973-0.981x / 0.972-0.977x at M 4096-16384 / 8192-32768 (RTA alone 1.003-1.008x / 0.990-0.999x).
+#
+# ar.prefill_tune: the schedule of the compute workgroups of the streamed prefill Down (ar.prefill; down_tp.DownTP
+# PRO / LAS / PG with WPE, and ROUTE_AUX: the same bits), fields or pairs (largest batch, fields) as there. The Down_tp
 # kernel on the compute body of gfx9_fp8/gemm2_a8w4.py paired against the TP Down's former body of its own
 # (gfx9_fp8/gemm2_tp.py, removed; rocprofv3, ABBA, 2-4 rounds; with the tables of then): DeepSeek-V4.1 TP4
 # 0.94-0.98x the time at M 2048-32768, ag_rs 0.90-0.95x at M_r 512-8192; Qwen3.8 TP2 with LAS and without PRO 1.00 /
@@ -482,47 +542,29 @@ STREAM_SPEC = {
 # down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192, TP2 and DeepSeek-V4.1 TP4 (the reduce
 # workgroups' reads of the rows then miss more; measured on the former body).
 _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
-DOWN_TUNE = {
-    (2, 2560): {"LAS": 1, "WPE": 3},
-    (4, 2560): (
-        (8192, _DOWN_TUNE_TP4),
-        (None, {**_DOWN_TUNE_TP4, "ROUTE_AUX": down_tp.SYS_NT}),
-    ),
-    (4, 5120): {"PG": 1, "CW": (3, 3, 2, 1, 1)},
-}
-# The same for the fused batches on the stream path of comm_mode "ar" (the streaming Down's own column blocks,
-# DownTP.COPY set by the caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 / 0.89 (M
-# 512 / 1024), TP4 0.97 / 0.93 / 0.92 (M 512 / 1024 / 2048) but 1.05 at M 256; DeepSeek-V4.1 TP4 1.01-1.04 (M
-# 128-512) and 0.98 (M 1024), whose batches up to MID_MAX_M now take sum_tp. ag_rs (the home-rank owners) streams none:
-# its fused batches of the stream path end in tp_reduce (a8w4_route_sum_tile_tp_rs, after the atomic streaming Down
-# a8w4_sum_tile_tp_rs). Paired timing on MI308X, DeepSeek-V4.1 DP4 against the ag_rs reduce-scatter: tp_reduce
+#
+# ar.stream: the same for the fused batches on the stream path of comm_mode "ar" (the streaming Down's own column
+# blocks, DownTP.COPY set by the caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 /
+# 0.89 (M 512 / 1024), TP4 0.97 / 0.93 / 0.92 (M 512 / 1024 / 2048) but 1.05 at M 256; DeepSeek-V4.1 TP4 1.01-1.04 (M
+# 128-512) and 0.98 (M 1024), whose batches up to ar.mid_max_m now take sum_tp. ag_rs (the home-rank owners) streams
+# none: its fused batches of the stream path end in tp_reduce (a8w4_route_sum_tile_tp_rs, after the atomic streaming
+# Down a8w4_sum_tile_tp_rs). Paired timing on MI308X, DeepSeek-V4.1 DP4 against the ag_rs reduce-scatter: tp_reduce
 # 0.98-1.00, the streaming Down 1.01-1.06 (M_r 32-256).
-_STREAM_TIER_TP = (5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
-_STREAM_TIER_H5120 = (5, 16, 8, 8, {"NXT": 128, "NYT": 64})
-STREAM_TIER_SPEC = {
-    (2, 2560): _STREAM_TIER_TP,
-    (4, 2560): ((384, None), (None, _STREAM_TIER_TP)),
-    (4, 5120): _STREAM_TIER_H5120,
-}
-# The DownTP fields of the ag_rs layer (module docstring of down_tp, Owners). The prefill Down of STREAM_SPEC
+_STREAM_TIER_TP = DownSpec(5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
+_STREAM_TIER_H5120 = DownSpec(5, 16, 8, 8, {"NXT": 128, "NYT": 64})
+# The DownTP fields of the ag_rs layer (module docstring of down_tp, Owners). The prefill Down of ar.prefill
 # streams the sum out in ag_rs too: 0.92-0.93 against the ag_rs reduce-scatter, tp_reduce 0.95-0.96 (DeepSeek-V4.1
 # DP4 M_r 512-8192).
 _HOME_OWNERS = {"OWNER": down_tp.OWN_HOME, "AG": 0}
-# ag_rs: DownTP fields over those of STREAM_SPEC / DOWN_TUNE for the prefill Down by (world, hidden size), or pairs
+# dp.prefill_tune: DownTP fields over those of ar.prefill / ar.prefill_tune for the ag_rs prefill Down, or pairs
 # (largest batch, fields) as there (the batch: world * M_r rows). Without the all-gather a column block's sum takes
 # less time, so fewer, wider blocks before the narrow last one. Paired in one process (3 rounds), DeepSeek-V4.1 DP4:
 # 4 / 3 / 2 / 1 * 512 columns 0.987-0.991x the time of five blocks of 1024 at M_r 512-8192 (3 / 3 / 2 / 1 / 1
-# 0.992-0.996x); DownTP.PG see STREAM_SPEC.
+# 0.992-0.996x); DownTP.PG see ar.prefill.
 _DOWN_TUNE_DP4 = {"NSPLIT": 4, "CW": (4, 3, 2, 1)}
-DOWN_TUNE_DP = {
-    (4, 5120): (
-        (8192, {**_DOWN_TUNE_DP4, "PG": 1}),
-        (None, {**_DOWN_TUNE_DP4, "PG": 0}),
-    ),
-}
-# ag_rs: DownTP fields over those of STREAM_SPEC for the prefill Down by (world, hidden size) that change its bits,
-# unlike DOWN_TUNE_DP's: DownTP.XS (the reduce workgroups apply the route rows' row scales; timing see STREAM_SPEC).
-STREAM_SPEC_DP = {(4, 5120): {"XS": 1}}
+# dp.prefill_fields: DownTP fields over those of ar.prefill for the ag_rs prefill Down that change its bits, unlike
+# dp.prefill_tune's: DownTP.XS (the reduce workgroups apply the route rows' row scales; timing see ar.prefill).
+#
 # The folded shared expert's FP8 GEMMs (moe_a8w4._shared_gemm, aiter's FlyDSL preshuffle GEMM) by (N, K): pairs (from
 # M rows, (tile_m, tile_n, tile_k, xcd_swizzle)) in increasing order, the last one the batch reaches (none:
 # moe_a8w4._shared_gemm_tiles); the batch: every token the layer computes (ag_rs: world * M_r rows). DeepSeek-V4.1
@@ -540,8 +582,8 @@ SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256, 0)),)}
 # TP4 M 8192 and 32768 and DeepSeek-V4.1 TP4 M 4096 and 16384, unchanged at 640-1280 items.
 GATHER_ITEMS = 4
 GATHER_FROM = 2048
-# Token chunks of the streamed prefill Down with the one-shot cross-rank sum (down_tp rules 11-12) per (world,
-# hidden size): (from M rows, split points as fractions of M[, {DownTP fields of the one-shot Down}]) -- the ar
+# ar.chunks: token chunks of the streamed prefill Down with the one-shot cross-rank sum (down_tp rules 11-12), a
+# ChunkSpec (from M rows, split points as fractions of M, DownTP fields of the one-shot Down) -- the ar
 # batches of at least that many rows run in token chunks (the split points rounded to whole tiles of every rank;
 # chunk c's Gate/Up, quantization and Down after chunk c - 1's Down), and every rank's SDMA queue (on KFD's
 # recommended engine, sdma.push_engine) pushes each chunk's partials into the peer's landing block by block while the
@@ -556,9 +598,48 @@ GATHER_FROM = 2048
 # (M 16384 / 32768): none. The one-shot Down has no owner workgroups
 # (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
 # within 0.3 %).
-CHUNK_SPEC = {
-    (2, 2560): (8192, (0.78,), {"NX": 96}),
+TUNE = {
+    (2, 2560): LayerTune(
+        decode_max_m=6,
+        stream_slim=True,
+        ar=ArTune(
+            prefill=DownSpec(5, 32, 16, 8, {"UX": 1, "RTA": 1, "XS": 1}),
+            prefill_tune={"LAS": 1, "WPE": 3},
+            stream=_STREAM_TIER_TP,
+            chunks=ChunkSpec(8192, (0.78,), {"NX": 96}),
+        ),
+    ),
+    (4, 2560): LayerTune(
+        decode_max_m=10,
+        ar=ArTune(
+            prefill=DownSpec(5, 64, 32, 8, {"UX": 1, "RTA": 1, "XS": 1}),
+            prefill_tune=(
+                (8192, _DOWN_TUNE_TP4),
+                (None, {**_DOWN_TUNE_TP4, "ROUTE_AUX": down_tp.SYS_NT}),
+            ),
+            stream=((384, None), (None, _STREAM_TIER_TP)),
+        ),
+    ),
+    (4, 5120): LayerTune(
+        decode_max_m=6,
+        stream_pipe=True,
+        stream_slim=True,
+        ar=ArTune(
+            prefill=DownSpec(5, 32, 16, 4, {"GX": 8, "GY": 4, "RTA": 1}),
+            prefill_tune={"PG": 1, "CW": (3, 3, 2, 1, 1)},
+            stream=_STREAM_TIER_H5120,
+            mid_max_m=1024,
+        ),
+        dp=DpTune(
+            prefill_fields={"XS": 1},
+            prefill_tune=(
+                (8192, {**_DOWN_TUNE_DP4, "PG": 1}),
+                (None, {**_DOWN_TUNE_DP4, "PG": 0}),
+            ),
+        ),
+    ),
 }
+_NO_TUNE = LayerTune()
 # Analysis only (timing instrumentation of down_tp, the analysis tools of the task directory set them): OS_STAMP, the
 # one-shot path's DownTP.STAMP (needs TRACE_WGS >= down_tp.STAMP_BYTES / 16); TRACE_WGS, room for this many
 # workgroups' timestamps after the counters (DownTP.TRACE; TRACE 2: half as many).
@@ -567,10 +648,15 @@ TRACE_WGS = 0
 
 
 def _by_batch(spec, M):
-    """An entry of the tables above for an M-row batch: of pairs (largest batch, value), the first one M fits."""
+    """A field of TUNE for an M-row batch: of pairs (largest batch, value), the first one M fits."""
     if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple):
         return next((t for up_to, t in spec if up_to is None or M <= up_to), None)
     return spec
+
+
+def _tune_of(world, H):
+    """The LayerTune of the shape (world size, hidden size) in TUNE as it is now, LayerTune() if it has none."""
+    return TUNE.get((world, H), _NO_TUNE)
 
 
 def _shared_gemm_cfg(M, N, K):
@@ -578,24 +664,56 @@ def _shared_gemm_cfg(M, N, K):
     return next((c for m, c in reversed(SHARED_GEMM.get((N, K), ())) if M >= m), None)
 
 
-def _stream_spec(world, H, topk, M, table=None, **over):
-    """The ``down_tp.DownTP`` of an M-row batch of a shape (``table``, default ``STREAM_SPEC`` with ``DOWN_TUNE``;
-    ``over``: more fields, ``NSPLIT`` too), None if it does not stream."""
-    spec = _by_batch((STREAM_SPEC if table is None else table).get((world, H)), M)
-    if spec is None:
+def _down_tp(world, H, topk, M, spec, tune=None, **over):
+    """The ``down_tp.DownTP`` of an M-row batch of a shape from ``spec`` (a DownSpec of TUNE, or pairs: ``_by_batch``)
+    with the fields of ``tune`` (TUNE's fields or pairs) and ``over`` (more fields, ``NSPLIT`` too) over its own; None
+    if the batch does not stream (no spec for it)."""
+    s = _by_batch(spec, M)
+    if s is None:
         return None
-    nsplit, nx, ny, tt, *rest = spec
-    (fields,) = rest or ({},)
-    tune = (_by_batch(DOWN_TUNE.get((world, H)), M) or {}) if table is None else {}
+    tune = _by_batch(tune, M) or {}
     return down_tp.DownTP(
         WORLD=world,
         H=H,
         TOPK=topk,
-        TT=tt,
-        NX=nx,
-        NY=ny,
-        **{"NSPLIT": nsplit, **tune, **fields, **over},
+        TT=s.TT,
+        NX=s.NX,
+        NY=s.NY,
+        **{"NSPLIT": s.NSPLIT, **tune, **s.fields, **over},
     )
+
+
+def _dest(home_out):
+    """Where the fused sums of a batch go, (destination, owner fields, output -> where to store): comm_mode "ar"
+    (``home_out`` None) ("ar", {}, the output itself), every rank storing every token's sum; ag_rs ("dp",
+    ``_HOME_OWNERS``, ``home_out``): the tokens' home ranks own their sums and store them into ``home_out`` ([M /
+    world_size, H]) only (the kernels' ``DEST`` "dp", ``OWNER`` = ``OWN_HOME``, ``AG`` = 0), the reduce-scatter.
+    """
+    if home_out is None:
+        return "ar", {}, lambda out: out
+    return "dp", _HOME_OWNERS, lambda out: home_out
+
+
+def _stream_down_tp_params(N, K, block_m, slim):
+    """``SHARE`` / ``PREFETCH`` / ``LDS_ACTS`` / ``W_AUX`` of ``down_tp.compile_down_stream_tp`` (the streamed Down_tp
+    of hidden size ``N``, K and blocks of ``block_m`` rows; ``slim``: TUNE's stream_slim): the single-GPU op's
+    derivation (``moe_a8w4._stream_down_params``; the rows' table never in LDS) with two overrides of this layer's.
+    """
+    p = moe_a8w4._stream_down_params(N, K, block_m, slim=slim)
+    # (1) No eight-wave tile: compile_down_stream_tp runs four waves of STREAM_TP_R row blocks, which share the block's
+    # rows through LDS where the op's four-wave tile does (SHARE).
+    shared = p["shared"]
+    # (2) LDS_ACTS by this layer's rule: shared blocks of 32 rows with slim, else blocks of 32 at K % 256 == 0 (the
+    # op's rule reads the activations from LDS at more K, which this layer does not take).
+    lds_acts = (slim and shared and block_m == 32) or (
+        bool(moe_a8w4.STREAM_DOWN_LDS_ACTS) and block_m == 32 and K % 256 == 0
+    )
+    return {
+        "SHARE": shared,
+        "PREFETCH": p["PREFETCH"],
+        "LDS_ACTS": lds_acts,
+        "W_AUX": p["W_AUX"],
+    }
 
 
 # Wait bounds of the fused kernels in seconds: every forward, and an instance's first forward of a batch size.
@@ -616,7 +734,7 @@ def _tile_tokens(m, H):
 
 
 def _chunk_starts(M, unit, fracs):
-    """First tokens of the token chunks of an M-row batch (``CHUNK_SPEC``): 0, then each split point rounded to
+    """First tokens of the token chunks of an M-row batch (``ar.chunks``): 0, then each split point rounded to
     a multiple of ``unit`` (empty chunks dropped)."""
     starts = [0]
     for f in fracs:
@@ -667,14 +785,14 @@ class _Workspace:
         rps2 = max(
             (-(-m_max // tt) + world - 1) // world * tt for tt in down_tp.TILE_TOKENS
         )
-        # sum_tp (TP4 only, the comment above MID_MAX_M): every batch below FUSED_MIN_BYTES of BF16 output, and up to
-        # MID_MAX_M rows.
+        # sum_tp (TP4 only, the comment on TUNE's ar.mid_max_m): every batch below FUSED_MIN_BYTES of BF16 output, and
+        # up to ar.mid_max_m rows (read here, once).
         self.mid_m = (
             min(
                 m_max,
                 max(
                     -(-FUSED_MIN_BYTES[world] // (2 * H)) - 1,
-                    MID_MAX_M.get((world, H), 0),
+                    _tune_of(world, H).ar.mid_max_m,
                 ),
             )
             if H % 512 == 0 and world == 4
@@ -996,7 +1114,7 @@ class MegaMoeTPGfx942:
         # Whether the layer has a shared expert (fixed by the constructor's weights).
         self._shared = None
         # Kernels of the most recent forward in launch order (moe_a8w4.last_path; a fused kernel by its symbol,
-        # tp_reduce.tp_name). ar: fused, the last one is "a8w4_route_sum_tile_tp" / "a8w4_sum_tile_tp" (tp_reduce),
+        # common_tp.tp_name). ar: fused, the last one is "a8w4_route_sum_tile_tp" / "a8w4_sum_tile_tp" (tp_reduce),
         # "a8w4_down_tp_gather" / "a8w4_down_tp_pair_sum" (after "a8w4_down_{prefill,stream}_bm<block_m>_tp",
         # down_tp), "a8w4_route_sum_tp" (sum_tp) or "a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp" (decode_tp;
         # the shared expert's mixed decode, pair included, then its step "shared_mixed"); else the all-reduce follows
@@ -1173,7 +1291,6 @@ class MegaMoeTPGfx942:
             self.last_path = ()
             return part
         fused = []
-        fuses = self._fuses(M)
         moe_a8w4._flydsl_moe_a8w4_ptpc_tp(
             x_local,
             self._weights,
@@ -1181,24 +1298,7 @@ class MegaMoeTPGfx942:
             topk_ids,
             output=part,
             swiglu_limit=self._limit,
-            hooks=moe_a8w4._TPHooks(
-                reduce=(
-                    self._reducer(M, fused)
-                    if fuses
-                    else self._mid_reducer(M, fused) if self._mid_fuses(M) else None
-                ),
-                prefill_down=self._prefill_down(M, fused) if fuses else None,
-                stream_down=self._stream_down(M, fused) if fuses else None,
-                decode_down=(
-                    self._decode_down(M, fused) if self._decode_fuses(M) else None
-                ),
-                stream_routes=self._stream_routes(),
-                decode_max_m=self._decode_tier_max_m(),
-                stream_pipe=self._stream_pipe(),
-                stream_slim=self._stream_slim(),
-                shared_gemm=_shared_gemm_cfg,
-                unpad=bool(UNPAD_I),
-            ),
+            hooks=self._hooks(M, fused),
         )
         if fused:
             self._seen.add(M)
@@ -1303,7 +1403,6 @@ class MegaMoeTPGfx942:
             x_scale, entry = None, comm.last_ag
         # Fused: the Down kernels store this rank's tokens' sums into out, the decode Down into part's rows of them.
         fused, decoded = [], []
-        fuses = self._fuses(M)
         moe_a8w4._flydsl_moe_a8w4_ptpc_tp(
             xs,
             self._weights,
@@ -1311,29 +1410,7 @@ class MegaMoeTPGfx942:
             ids,
             output=part,
             swiglu_limit=self._limit,
-            hooks=moe_a8w4._TPHooks(
-                reduce=(
-                    self._reducer(M, fused, out)
-                    if fuses
-                    else (
-                        self._mid_reducer(M, fused, out) if self._mid_fuses(M) else None
-                    )
-                ),
-                prefill_down=self._prefill_down(M, fused, out) if fuses else None,
-                stream_down=self._stream_down(M, fused, out) if fuses else None,
-                decode_down=(
-                    self._decode_down(M, decoded, "dp")
-                    if self._decode_fuses(M)
-                    else None
-                ),
-                stream_routes=self._stream_routes(),
-                decode_max_m=self._decode_tier_max_m(),
-                x_scale=x_scale,
-                stream_pipe=self._stream_pipe(),
-                stream_slim=self._stream_slim(),
-                shared_gemm=_shared_gemm_cfg,
-                unpad=bool(UNPAD_I),
-            ),
+            hooks=self._hooks(M, fused, out, decoded, x_scale),
         )
         if x_scale is not None:
             self._seen.add(M)
@@ -1414,17 +1491,53 @@ class MegaMoeTPGfx942:
             tw = torch.cat([tw, torch.ones_like(tw[:, :1])], dim=1)
         return x, tw, ids.to(torch.int32)
 
+    def _hooks(self, M, fused, home_out=None, decoded=None, x_scale=None):
+        """The ``moe_a8w4._TPHooks`` of an M-row batch in either mode (the hooks that fuse the sum append M to
+        ``fused``). ag_rs: ``home_out`` ([M / world_size, H], ``_dest``) takes this rank's tokens' sums, the decode
+        Down appends to ``decoded`` and writes them into the op's output (decode_tp ``DEST`` "dp"), ``x_scale``: the
+        row scales of the rows the entry quantized (``_quant_gather``)."""
+        fuses = self._fuses(M)
+        reduce = (
+            self._reducer(M, fused, home_out)
+            if fuses
+            else self._mid_reducer(M, fused, home_out) if self._mid_fuses(M) else None
+        )
+        down, chunks = self._prefill(M, fused, home_out) if fuses else (None, None)
+        return moe_a8w4._TPHooks(
+            reduce=reduce,
+            prefill_down=down,
+            prefill_chunks=chunks,
+            stream_down=self._stream_down(M, fused, home_out) if fuses else None,
+            decode_down=(
+                (
+                    self._decode_down(M, fused)
+                    if decoded is None
+                    else self._decode_down(M, decoded, "dp")
+                )
+                if self._decode_fuses(M)
+                else None
+            ),
+            stream_routes=self._stream_routes(),
+            decode_max_m=self._decode_tier_max_m(),
+            x_scale=x_scale,
+            stream_pipe=self._stream_pipe(),
+            stream_slim=self._stream_slim(),
+            shared_gemm=_shared_gemm_cfg,
+            unpad=bool(UNPAD_I),
+        )
+
+    def _tune(self):
+        """This layer's LayerTune (``_tune_of``), read anew at every use."""
+        return _tune_of(self.cfg.world_size, self.cfg.model_dim)
+
     def _fuses(self, M):
-        """Whether an M-row batch fuses the cross-rank sum into its last kernel (ar: past ``MID_MAX_M`` too)."""
+        """Whether an M-row batch fuses the cross-rank sum into its last kernel (ar: past ``ar.mid_max_m`` too)."""
         cfg = self.cfg
         return (
             self._ws is not None
             and M >= FUSED_MIN_M
             and M * cfg.model_dim * 2 >= FUSED_MIN_BYTES[cfg.world_size]
-            and (
-                cfg.comm_mode == "ag_rs"
-                or M > MID_MAX_M.get((cfg.world_size, cfg.model_dim), 0)
-            )
+            and (cfg.comm_mode == "ag_rs" or M > self._tune().ar.mid_max_m)
         )
 
     def _decode_fuses(self, M):
@@ -1432,13 +1545,11 @@ class MegaMoeTPGfx942:
         return self._ws is not None and M <= DECODE_TP_MAX_M
 
     def _decode_tier_max_m(self):
-        """The op's decode tier limit in this layer (``DECODE_TIER_MAX_M``, else ``moe_a8w4._decode_max_m``: the
-        op's decode range by the hidden size alone): never None, so that the op applies its tensor-parallel rules
+        """The op's decode tier limit in this layer (``decode_max_m``, else ``moe_a8w4._decode_max_m``: the op's
+        decode range by the hidden size alone): never None, so that the op applies its tensor-parallel rules
         (``moe_a8w4._TPHooks.decode_max_m``)."""
-        H = self.cfg.model_dim
-        return DECODE_TIER_MAX_M.get(
-            (self.cfg.world_size, H), moe_a8w4._decode_max_m(H)
-        )
+        limit = self._tune().decode_max_m
+        return moe_a8w4._decode_max_m(self.cfg.model_dim) if limit is None else limit
 
     def _mid_fuses(self, M):
         """Whether an M-row batch below the fused Down (``_fuses``) sums across the ranks in its last reduction
@@ -1454,14 +1565,14 @@ class MegaMoeTPGfx942:
     def _mid_reducer(self, M, fused, home_out=None):
         """The ``reduce`` hook (``moe_a8w4._TPHooks``) of the batches of ``_mid_fuses``: sum_tp in place of the op's
         route sum and the all-reduce (appends to ``fused``); after the atomic streaming Down (no route sum, ``loc_ids``
-        None) nothing: the output is this rank's partial, all-reduced by ``forward`` (the comment above ``MID_MAX_M``).
-        ``home_out`` (ag_rs, [M / world_size, H]): the tokens' home ranks own their sums and store them there only
-        (sum_tp's ``DEST`` "dp", ``a8w4_route_sum_tp_rs``), the reduce-scatter.
+        None) nothing: the output is this rank's partial, all-reduced by ``forward`` (the comment on ``ar.mid_max_m``).
+        ``home_out`` (ag_rs, [M / world_size, H], ``_dest``): the tokens' home ranks own their sums and store them
+        there only (sum_tp's ``DEST`` "dp", ``a8w4_route_sum_tp_rs``), the reduce-scatter.
         """
         cfg, ws = self.cfg, self._ws
         limit = self._limit_of(M)
         nwg = -(-M * (cfg.model_dim // 512) // 4)
-        dest = "ar" if home_out is None else "dp"
+        dest, _, target = _dest(home_out)
 
         def reduce(output, loc_ids, routes):
             if loc_ids is None:
@@ -1478,7 +1589,7 @@ class MegaMoeTPGfx942:
                 launch,
                 loc_ids,
                 routes,
-                output if home_out is None else home_out,
+                target(output),
                 ws.mtab,
                 ws.mparity,
                 self._err,
@@ -1608,8 +1719,10 @@ class MegaMoeTPGfx942:
         """Columns of the routing (and of ``loc_ids``): the routed experts, then a shared expert's."""
         return self.cfg.topk + (1 if self._shared else 0)
 
-    def _limit_of(self, M):
-        return _wait_limit(WAIT_S if M in self._seen else FIRST_WAIT_S)
+    def _limit_of(self, key):
+        """The ``limit`` launch argument of a batch's waits by its key in ``_seen`` (M; token chunks: (M, starts)):
+        WAIT_S once this instance ran it fused, else FIRST_WAIT_S."""
+        return _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
 
     def _gather(self, M, spec, output, limit, starts=()):
         """The second kernel after a streamed Down (``down_tp.compile_tp_gather``, ``spec.gather_name()``): copy the
@@ -1662,53 +1775,76 @@ class MegaMoeTPGfx942:
             *extra,
         )
 
-    def _chunks(self, M, spec):
-        """The token chunks of an ar batch (``CHUNK_SPEC``: TP2 shapes): (first token of every chunk, the one-shot
+    def _chunks(self, M, spec=None):
+        """The token chunks of an ar batch (``ar.chunks``: TP2 shapes): (first token of every chunk, the one-shot
         ``spec``), or ((), ``spec``) if the batch takes the path without chunks (or not every rank has its SDMA queue,
-        ``_Workspace.sdma_table``)."""
+        ``_Workspace.sdma_table``). ``spec``: the batch's prefill Down_tp, by default ``_prefill_spec(M)``, the one
+        ``_prefill`` passes."""
         cfg, ws = self.cfg, self._ws
-        entry = CHUNK_SPEC.get((cfg.world_size, cfg.model_dim))
-        if entry is None or M < entry[0] or ws.sdma_table() is None:
+        if spec is None:
+            spec = self._prefill_spec(M)
+        entry = self._tune().ar.chunks
+        if entry is None or M < entry.min_m or ws.sdma_table() is None:
             return (), spec
-        starts = _chunk_starts(M, cfg.world_size * spec.TT, entry[1])
+        starts = _chunk_starts(M, cfg.world_size * spec.TT, entry.fracs)
         spec = dataclasses.replace(
             spec,
             NY=0,
             NYT=0,
             OS=1,
             STAMP=OS_STAMP,
-            **(entry[2] if len(entry) > 2 else {}),
+            **entry.fields,
         )
         return starts, spec
 
-    def _prefill_down(self, M, fused, home_out=None):
-        """The ``prefill_down`` hook (``moe_a8w4._TPHooks``): the prefill Down with the cross-rank sum streamed out
-        of it (down_tp), then ``a8w4_down_tp_gather`` copying the other ranks' rows (appends to ``fused``); None if
-        the batch does not stream (``STREAM_SPEC``). ``home_out`` (ag_rs, [M / world_size, H]): the owners are the
-        tokens' home ranks and store the sums of their own tokens there only (``down_tp.OWN_HOME``, ``AG`` = 0;
-        ``a8w4_down_tp_wait_rs`` only waits), the reduce-scatter. In token chunks (ar, ``CHUNK_SPEC``; attribute
-        ``chunks``): one one-shot Down per chunk (``DownTP.OS``), then ``a8w4_down_tp_pair_sum`` summing both ranks'
-        partials (``compile_tp_gather(OS=1)``). Labels: the kernels' symbols (``DownTP.down_name`` /
-        ``gather_name``)."""
-        cfg, ws = self.cfg, self._ws
-        shape = (cfg.world_size, cfg.model_dim)
+    def _prefill_spec(self, M, home_out=None):
+        """The ``down_tp.DownTP`` of the prefill Down_tp of an M-row batch (``ar.prefill`` with ``ar.prefill_tune``;
+        with ``home_out``, ``_dest``'s owners and ``dp.prefill_fields`` / ``dp.prefill_tune`` over them), None if the
+        batch does not stream."""
+        cfg, t = self.cfg, self._tune()
+        dest, owners, _ = _dest(home_out)
         over = (
             {}
-            if home_out is None
+            if dest == "ar"
             else {
-                **_HOME_OWNERS,
-                **STREAM_SPEC_DP.get(shape, {}),
-                **(_by_batch(DOWN_TUNE_DP.get(shape), M) or {}),
+                **owners,
+                **t.dp.prefill_fields,
+                **(_by_batch(t.dp.prefill_tune, M) or {}),
             }
         )
-        spec = _stream_spec(cfg.world_size, cfg.model_dim, self._width(), M, **over)
+        return _down_tp(
+            cfg.world_size,
+            cfg.model_dim,
+            self._width(),
+            M,
+            t.ar.prefill,
+            t.ar.prefill_tune,
+            **over,
+        )
+
+    def _prefill_down(self, M, fused, home_out=None):
+        """The ``prefill_down`` hook of ``_prefill`` (None if the batch does not stream)."""
+        return self._prefill(M, fused, home_out)[0]
+
+    def _prefill(self, M, fused, home_out=None):
+        """The ``prefill_down`` and ``prefill_chunks`` hooks (``moe_a8w4._TPHooks``): the prefill Down with the
+        cross-rank sum streamed out of it (down_tp), then ``a8w4_down_tp_gather`` copying the other ranks' rows
+        (appends to ``fused``); (None, None) if the batch does not stream (``_prefill_spec``). ``home_out`` (ag_rs,
+        [M / world_size, H], ``_dest``): the owners are the tokens' home ranks and store the sums of their own tokens
+        there only (``down_tp.OWN_HOME``, ``AG`` = 0; ``a8w4_down_tp_wait_rs`` only waits), the reduce-scatter. In
+        token chunks (ar, ``ar.chunks``; ``prefill_chunks`` (starts, desc), else None): one one-shot Down per chunk
+        (``DownTP.OS``), then ``a8w4_down_tp_pair_sum`` summing both ranks' partials (``compile_tp_gather(OS=1)``).
+        Labels: the kernels' symbols (``DownTP.down_name`` / ``gather_name``)."""
+        cfg, ws = self.cfg, self._ws
+        dest, _, target = _dest(home_out)
+        spec = self._prefill_spec(M, home_out)
         if spec is None:
-            return None
+            return None, None
         starts = ()
-        if home_out is None:
+        if dest == "ar":
             starts, spec = self._chunks(M, spec)
         key = (M, starts) if starts else M
-        limit = _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
+        limit = self._limit_of(key)
         tab = ws.tab3 if starts else ws.tab2
 
         def down(
@@ -1726,10 +1862,6 @@ class MegaMoeTPGfx942:
             xcd_chunk,
             c=0,
         ):
-            # The single-GPU Down's activation staging (moe_a8w4._prefill_down) at this hidden split.
-            blocks = min(
-                M * topk, weights.experts * -(-M * topk // (weights.experts * block_m))
-            )
             launch = down_tp.compile_down_tp(
                 N=cfg.model_dim,
                 K=weights.inter_padded,
@@ -1737,11 +1869,14 @@ class MegaMoeTPGfx942:
                 LOC_TOPK=loc_ids.shape[1],
                 BLOCK_TILE_SIZE_M=block_m,
                 E=weights.experts,
-                TWO_PASS=blocks * spec.NSPLIT > moe_a8w4.DOWN_TWO_PASS_MIN_WGS,
+                # The single-GPU Down's activation staging (moe_a8w4._prefill_down) at this hidden split.
+                TWO_PASS=moe_a8w4._prefill_two_pass(
+                    M, topk, weights.experts, block_m, spec.NSPLIT
+                ),
                 XCD_CHUNK=xcd_chunk,
                 tp=spec,
             )
-            dst = output if home_out is None else home_out
+            dst = target(output)
             moe_a8w4._launch(
                 spec.down_name("prefill", block_m),
                 launch,
@@ -1771,12 +1906,12 @@ class MegaMoeTPGfx942:
             if starts:
                 self._seen.add(key)
 
-        if starts:
-            down.chunks = (starts, functools.partial(self._chunk_desc, M, starts))
-        return down
+        if not starts:
+            return down, None
+        return down, (starts, functools.partial(self._chunk_desc, M, starts))
 
     def _chunk_desc(self, M, starts, grid):
-        """The chunk descriptors of ``moe_a8w4._TPHooks.prefill_down.chunks`` for a call of ``grid`` sorted blocks
+        """The chunk descriptors of ``moe_a8w4._TPHooks.prefill_chunks`` for a call of ``grid`` sorted blocks
         (int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``], ``gfx9_fp8/chunks_a8w4.py``; cached per batch size,
         split and grid; the host sets the tokens and indices, the sort's block lists the rest).
         """
@@ -1798,25 +1933,25 @@ class MegaMoeTPGfx942:
         return self._weights.inter_padded >= STREAM_ROUTES_MIN_I
 
     def _stream_pipe(self):
-        """``moe_a8w4._TPHooks.stream_pipe`` of this layer (``STREAM_DOWN_PIPE``)."""
-        return (self.cfg.world_size, self.cfg.model_dim) in STREAM_DOWN_PIPE
+        """``moe_a8w4._TPHooks.stream_pipe`` of this layer (``stream_pipe``)."""
+        return self._tune().stream_pipe
 
     def _stream_slim(self):
-        """``moe_a8w4._TPHooks.stream_slim`` of this layer (``STREAM_DOWN_SLIM``)."""
-        return (self.cfg.world_size, self.cfg.model_dim) in STREAM_DOWN_SLIM
+        """``moe_a8w4._TPHooks.stream_slim`` of this layer (``stream_slim``)."""
+        return self._tune().stream_slim
 
     def _stream_down(self, M, fused, home_out=None):
         """The ``stream_down`` hook (``moe_a8w4._TPHooks``): the streaming Down kernel with the cross-rank sum
         streamed out of it (down_tp, four waves of ``STREAM_TP_R`` row blocks), then ``a8w4_down_tp_gather`` copying
         the other ranks' rows (appends to ``fused``; labels ``DownTP.down_name`` / ``gather_name``); None if the batch
-        does not stream (``STREAM_TIER_SPEC``) and with ``home_out`` (ag_rs: the stream path ends in tp_reduce,
-        ``_reducer``).
+        does not stream (``ar.stream``) and with ``home_out`` (``_dest`` "dp", ag_rs: the stream path ends in
+        tp_reduce, ``_reducer``).
         """
         cfg, ws = self.cfg, self._ws
-        H, width = cfg.model_dim, self._width()
+        world, H, width = cfg.world_size, cfg.model_dim, self._width()
         if (
-            home_out is not None
-            or _stream_spec(cfg.world_size, H, width, M, STREAM_TIER_SPEC) is None
+            _dest(home_out)[0] == "dp"
+            or _down_tp(world, H, width, M, self._tune().ar.stream) is None
         ):
             return None
         limit = self._limit_of(M)
@@ -1837,11 +1972,7 @@ class MegaMoeTPGfx942:
             K = weights.inter_padded
             # The atomic Down (no routes buffer) adds the routes onto output: the owners read its rows (COPY).
             atomic = routes is None
-            share = moe_a8w4._stream_down_shared(H, K, block_m)
-            slim = self._stream_slim() and share and block_m == 32
-            tp = _stream_spec(
-                cfg.world_size, H, width, M, STREAM_TIER_SPEC, COPY=int(atomic)
-            )
+            tp = _down_tp(world, H, width, M, self._tune().ar.stream, COPY=int(atomic))
             launch = down_tp.compile_down_stream_tp(
                 N=H,
                 K=K,
@@ -1850,23 +1981,7 @@ class MegaMoeTPGfx942:
                 E=weights.experts,
                 ATOMIC=atomic,
                 R=STREAM_TP_R,
-                SHARE=share,
-                PREFETCH=(
-                    moe_a8w4.STREAM_DOWN_PREFETCH
-                    if block_m == 64
-                    else moe_a8w4.STREAM_DOWN_PREFETCH_SMALL
-                ),
-                LDS_ACTS=slim
-                or (
-                    bool(moe_a8w4.STREAM_DOWN_LDS_ACTS)
-                    and block_m == 32
-                    and K % 256 == 0
-                ),
-                W_AUX=(
-                    moe_a8w4.STREAM_DOWN_W_AUX_H5120
-                    if H >= 5120
-                    else moe_a8w4.STREAM_DOWN_W_AUX
-                ),
+                **_stream_down_tp_params(H, K, block_m, self._stream_slim()),
                 tp=tp,
                 PIPE=self._stream_pipe(),
                 K_REAL=(weights.inter if UNPAD_I and weights.inter < K else None),
@@ -1900,18 +2015,15 @@ class MegaMoeTPGfx942:
 
     def _reducer(self, M, fused, home_out=None):
         """The ``reduce`` hook (``moe_a8w4._TPHooks``): tp_reduce in place of the op's last reduction (appends to
-        ``fused``; label ``tp_reduce.reduce_name``). ``home_out``: as ``_prefill_down``'s (``tp_reduce.OWN_HOME``,
+        ``fused``; label ``tp_reduce.reduce_name``). ``home_out``: as ``_prefill``'s (``_dest``: ``OWN_HOME``,
         ``AG`` = 0; the kernel names end in ``_rs``).
         """
         cfg, ws = self.cfg, self._ws
         world = cfg.world_size
         tt = _tile_tokens(M, cfg.model_dim)
         limit = self._limit_of(M)
-        if home_out is None:
-            over, dest, tiles = {}, "ar", -(-M // tt)
-        else:
-            over = {"OWNER": tp_reduce.OWN_HOME, "AG": 0}
-            dest, tiles = "dp", world * -(-(M // world) // tt)
+        dest, over, target = _dest(home_out)
+        tiles = -(-M // tt) if dest == "ar" else world * -(-(M // world) // tt)
 
         def reduce(output, loc_ids, routes):
             topk = 0 if loc_ids is None else loc_ids.shape[1]
@@ -1923,7 +2035,7 @@ class MegaMoeTPGfx942:
                 launch,
                 ws.epoch if loc_ids is None else loc_ids,
                 output if routes is None else routes,
-                output if home_out is None else home_out,
+                target(output),
                 ws.tab,
                 ws.epoch,
                 self._err,

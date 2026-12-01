@@ -102,13 +102,13 @@ Rules (in addition to tp_reduce's):
     flight when it starts (``s_waitcnt vmcnt(0)``), so its waits count only the previous step's memory operations;
     a group's flags are stored after ``s_waitcnt vmcnt(0)`` and a barrier, i.e. after the partial / sum stores of
     all of its tiles by every wave (the next step's loads are waited for there too).
-11. Token chunks (``OS``; ``moe_a8w4._prefill_chunks``, ``prefill_down.chunks``): chunk c, the tokens
+11. Token chunks (``OS``; ``moe_a8w4._prefill_chunks``, ``_TPHooks.prefill_chunks``): chunk c, the tokens
     ``[t_lo, t_hi)`` (multiples of ``WORLD * TT`` but the call's end), is a Down launch of its own after chunk c - 1's,
     of the sorted blocks whose first route's token is in the chunk (``CHUNKED``): every route of its tokens is then
     complete (the sort keeps the token order within an expert; a block's routes of later tokens are computed with
     it; a folded shared expert's rows, ``moe_a8w4._SharedFold``, are joined before chunk 0's Down). Its X take the
     chunk's tiles only; its compute workgroups count in its own ``ctr`` words (the final kernel zeroes all).
-12. One-shot sum (``OS``, two ranks, ``mega_moe_tp_gfx942.CHUNK_SPEC``; every chunk the same; peer ``o = 1 - rank``):
+12. One-shot sum (``OS``, two ranks, the layer's ``ar.chunks``; every chunk the same; peer ``o = 1 - rank``):
     no owner workgroups and no inbox. X stores this rank's partials into its own ``out`` (token rows, written
     through, ``SYS``); every X workgroup at its end (``s_waitcnt vmcnt(0)``, barrier) adds 1 to the chunk's
     ``XCN[q]``, the last of block q zeroes it and stores ``TRG[q] = CEP[rank] + 1`` (``| POISON`` if ``err`` is set,
@@ -183,7 +183,7 @@ ERR_TIMEOUT = ERR_REDUCE
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
 # ``SYS`` with the non-temporal hint (nt): route rows written through as a stream (``DownTP.ROUTE_AUX``), the same
 # scope. The Down alone is faster than with ``SYS``, but the reduce workgroups' reads of the rows miss more: a gain at
-# large batches only (mega_moe_tp_gfx942.DOWN_TUNE).
+# large batches only (ar.prefill_tune of mega_moe_tp_gfx942.TUNE).
 SYS_NT = SYS | 2
 # Column blocks the flag / epoch layout has room for (fixed, so calls with another NSPLIT find the same slots).
 NSPLIT_MAX = 16
