@@ -159,10 +159,11 @@ def input_seed(shape, M, g):
 # with a shared expert also its "shared_*" steps or "*_shared" kernels) and then the communication. The tests pin a
 # known first Gate/Up kernel (a8w4_gateup*), whether a shared expert ran, exactly one communication segment -- one
 # all-reduce at the end (CA / RCCL), or fused communication kernels and no all-reduce (the word "tp" in their
-# "_"-separated names, e.g. a8w4_down_decode_tp, a8w4_route_sum_tp, a8w4_tp_reduce) --, and against the rules of the
-# op and of the layer (_want) the tier family of that Gate/Up kernel and the fused kernels in order. Not pinned: the
-# Gate/Up kernel within its tier and the other kernels (the single-GPU op's dispatch, op_tests/test_flydsl_moe_a8w4.py)
-# and which all-reduce an M takes (2.2 tests the all-reduce rule on the communicator itself).
+# "_"-separated names, e.g. a8w4_down_decode_tp, a8w4_route_sum_tp, a8w4_down_tp_gather) --, and against the rules of
+# the op and of the layer (_want) the tier family of that Gate/Up kernel and the fused kernels in order. Not pinned:
+# the Gate/Up kernel within its tier and the other kernels (the single-GPU op's dispatch,
+# op_tests/test_flydsl_moe_a8w4.py) and which all-reduce an M takes (2.2 tests the all-reduce rule on the communicator
+# itself).
 GATEUP_PREFIX, TP_WORD, SHARED_WORD, FUSED_COMM = "a8w4_gateup", "tp", "shared", "fused"
 # Every Gate/Up kernel name of moe_a8w4: decode (plan / pre-quantized / deduplicated / mixed with the shared expert),
 # streaming (block_m; quant: the intermediate quantized inside) and prefill (block_m x block_n x tile_k).
@@ -223,44 +224,31 @@ def _got(path):
     return tier_family(path), tp_kernels(path)
 
 
-# The fused kernels the renaming of the TP kernels relabels (each kernel its own label, its symbol's): by (kernel,
-# comm_mode), (its label before the renaming, its label after). Until the renamed code lands, the rules (_want) accept
-# either label at such a kernel's position (_on_rules); then only the new one.
-TP_RENAMES = {
+# The fused kernels whose labels the renaming of the TP kernels changed (each kernel's label is its symbol, named in
+# its module by tp_reduce.tp_name): by (kernel, comm_mode), the label the rules (_want) give it; _on_rules takes no
+# other label at its position (2.20: the labels before the renaming are off the rules).
+TP_LABELS = {
     # tp_reduce without a Down_tp: summing the route rows, or copying the atomic streaming Down's sums
-    ("route_sum_tile", "ar"): ("a8w4_tp_reduce", "a8w4_route_sum_tile_tp"),
-    ("route_sum_tile", "ag_rs"): ("a8w4_tp_reduce_rs", "a8w4_route_sum_tile_tp_rs"),
-    ("sum_tile", "ar"): ("a8w4_tp_reduce", "a8w4_sum_tile_tp"),
-    ("sum_tile", "ag_rs"): ("a8w4_tp_reduce_rs", "a8w4_sum_tile_tp_rs"),
+    ("route_sum_tile", "ar"): "a8w4_route_sum_tile_tp",
+    ("route_sum_tile", "ag_rs"): "a8w4_route_sum_tile_tp_rs",
+    ("sum_tile", "ar"): "a8w4_sum_tile_tp",
+    ("sum_tile", "ag_rs"): "a8w4_sum_tile_tp_rs",
     # down_tp's gather after a Down_tp: ar copies the owners' rows, ag_rs only waits until the owners have read this
     # rank's partials, TP2's token chunks add the peer's partials
-    ("gather", "ar"): ("a8w4_tp_reduce", "a8w4_down_tp_gather"),
-    ("gather", "ag_rs"): ("a8w4_tp_reduce", "a8w4_down_tp_wait_rs"),
-    ("pair_sum", "ar"): ("a8w4_tp_reduce", "a8w4_down_tp_pair_sum"),
+    ("gather", "ar"): "a8w4_down_tp_gather",
+    ("gather", "ag_rs"): "a8w4_down_tp_wait_rs",
+    ("pair_sum", "ar"): "a8w4_down_tp_pair_sum",
     # the shared expert's pair decode: the mixed Gate/Up, then the slot-pair Down with the shared expert's wave
-    ("pair_decode", "ar"): (
-        "a8w4_down_decode_pq_shared_tp",
-        "a8w4_down_decode_pq_mixed_tp",
-    ),
-    ("pair_decode", "ag_rs"): (
-        "a8w4_down_decode_pq_shared_tp_rs",
-        "a8w4_down_decode_pq_mixed_tp_rs",
-    ),
+    ("pair_decode", "ar"): "a8w4_down_decode_pq_mixed_tp",
+    ("pair_decode", "ag_rs"): "a8w4_down_decode_pq_mixed_tp_rs",
 }
 
 
 def _on_rules(got, want):
-    """Whether what a path shows of the rules (``_got``) is what they give (``_want``): the tier family and, position
-    by position, the fused kernel the rules name there or one of the labels they accept there (a tuple: TP_RENAMES).
-    """
+    """Whether what a path shows of the rules (``_got``) is what they give (``_want``): the tier family and the fused
+    kernels in order, label by label."""
     (tier, kernels), (want_tier, wants) = got, want
-    return (
-        tier == want_tier
-        and len(kernels) == len(wants)
-        and all(
-            k in w if isinstance(w, tuple) else k == w for k, w in zip(kernels, wants)
-        )
-    )
+    return tier == want_tier and tuple(kernels) == tuple(wants)
 
 
 # =====================================================================================================================
@@ -867,11 +855,11 @@ def _assert_cases(rows, shape):
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
-    kernels after it in order; where TP_RENAMES relabels a kernel, the labels accepted there), from the modules'
-    constants and dispatch functions (DECODE_TIER_MAX_M, DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the
-    workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's tier rules). Building the
-    hooks launches nothing; the first batch past a CHUNK_SPEC limit acquires the SDMA queues (collective: every rank
-    of the group evaluates it at the same point)."""
+    kernels after it in order), from the modules' constants and dispatch functions (DECODE_TIER_MAX_M,
+    DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the workspace's mid_m, STREAM_*SPEC*, CHUNK_SPEC, the op's
+    tier rules) and the labels of TP_LABELS. Building the hooks launches nothing; the first batch past a CHUNK_SPEC
+    limit acquires the SDMA queue (collective: every rank of the group evaluates it at the same point).
+    """
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
     from aiter.ops.flydsl import moe_a8w4 as op
 
@@ -895,7 +883,7 @@ def _want_op(layer, M, dp=False):
         if mode == "mixed":
             return tier, (f"a8w4_down_decode_mixed_tp{rs}",)
         if mode == "pair":
-            return tier, (TP_RENAMES["pair_decode", cm],)
+            return tier, (TP_LABELS["pair_decode", cm],)
         pairs = op._slot_pair_offsets_fit(w) and op._decode_fits(H, I, topk, True)
         wide = H in op.DECODE_WIDE_HIDDEN and M >= op.DECODE_WIDE_DEDUP_MIN_M
         first = min(op.DECODE_PREQUANT_MIN_M, tp.DECODE_TP_PREQUANT_MIN_M)
@@ -913,11 +901,11 @@ def _want_op(layer, M, dp=False):
             down, kind = layer._prefill_down(M, [], home), "prefill"
         if down is None:
             # tp_reduce: summing the route rows, or copying the atomic streaming Down's sums
-            return tier, (TP_RENAMES["sum_tile" if atomic else "route_sum_tile", cm],)
+            return tier, (TP_LABELS["sum_tile" if atomic else "route_sum_tile", cm],)
         # token chunks (the layer's CHUNK_SPEC): one one-shot Down per chunk
         chunks = len(getattr(down, "chunks", ((None,),))[0])
         # then down_tp's gather (in token chunks: the sum of both ranks' partials)
-        second = TP_RENAMES["pair_sum" if chunks > 1 else "gather", cm]
+        second = TP_LABELS["pair_sum" if chunks > 1 else "gather", cm]
         return tier, (f"a8w4_down_{kind}_bm{bm}_tp{rs}",) * chunks + (second,)
     if layer._mid_fuses(M) and not atomic:
         return tier, (f"a8w4_route_sum_tp{rs}",)
@@ -1042,7 +1030,7 @@ BASIC = [
     (
         "ds_layer_tp4",
         4,
-    ),  # pair: a8w4_gateup_decode (mixed) > a8w4_row_quant_decode > a8w4_down_decode_pq_shared_tp
+    ),  # pair: a8w4_gateup_decode (mixed) > a8w4_row_quant_decode > a8w4_down_decode_pq_mixed_tp
     (
         "ds_layer_tp4",
         8,
@@ -1050,21 +1038,21 @@ BASIC = [
     # streaming tier: weights streamed once per expert block
     ("tp2", 256),  # the custom all-reduce after the atomic streaming Down
     ("ds_layer_tp4", 64),  # a8w4_route_sum_tp: the route sum and the sum in one kernel
-    ("tp4", 256),  # a8w4_tp_reduce copying the atomic streaming Down's sums
+    ("tp4", 256),  # a8w4_sum_tile_tp copying the atomic streaming Down's sums
     (
         "tp4",
         1024,
-    ),  # a8w4_gateup_stream_bm32 > a8w4_row_quant_fp8 > a8w4_down_stream_bm32_tp > a8w4_tp_reduce
+    ),  # a8w4_gateup_stream_bm32 > a8w4_row_quant_fp8 > a8w4_down_stream_bm32_tp > a8w4_down_tp_gather
     (
         "tp4",
         2048,
     ),  # block 64: the intermediate quantized in a8w4_gateup_quant_stream_bm64
     ("ds_layer_tp4", 1280),  # a8w4_down_stream_bm32_tp, the shared expert folded in
-    # prefill tier: sorted 64-row blocks, a8w4_down_prefill_bm64_tp > a8w4_tp_reduce
+    # prefill tier: sorted 64-row blocks, a8w4_down_prefill_bm64_tp > a8w4_down_tp_gather
     ("tp2", 4096),  # below CHUNK_SPEC's token chunks (M 2048 streams)
     ("tp4", 4096),  # blocks of 64 from the start (TILE_K 128)
     ("ds_layer_tp4", 2048),  # the shared expert's GEMMs ahead of the routed ones
-    ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks): a one-shot Down each, SDMA
+    ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks), SDMA, a8w4_down_tp_pair_sum
 ]
 
 
@@ -1826,12 +1814,12 @@ def test_rejected_arguments(pool, mode):
 # --- 2.10 the path checks themselves (CPU only; and D.8: the ag_rs mode's) -----------------------------------------
 # Why: the benchmark does not check paths, and the tests above only see the paths this code takes (a known Gate/Up
 # kernel, one communication segment at the end, the shared expert's steps); checks that accepted anything would pass
-# them all. Their verdicts on fused communication kernels (a kernel TP_RENAMES relabels under both labels), on the
-# shared expert's steps and on broken paths (no / several / misplaced all-reduces, no / an unknown Gate/Up), and what
-# _got reads off a path for the rules (the tier family, the fused kernels in order), are pinned here; in the ag_rs
-# mode dp_comm's verdicts on fused communication kernels (the "_rs" names), on RCCL's reduce-scatter (rejected: its
-# ring adds in BF16 hop by hop, not the f32 sum in rank order) and on broken paths (no / several / misplaced
-# all-gathers or reduce-scatters, an all-reduce, no Gate/Up). 2.20: the new labels in every check.
+# them all. Their verdicts on fused communication kernels, on the shared expert's steps and on broken paths (no /
+# several / misplaced all-reduces, no / an unknown Gate/Up), and what _got reads off a path for the rules (the tier
+# family, the fused kernels in order), are pinned here; in the ag_rs mode dp_comm's verdicts on fused communication
+# kernels (the "_rs" names), on RCCL's reduce-scatter (rejected: its ring adds in BF16 hop by hop, not the f32 sum in
+# rank order) and on broken paths (no / several / misplaced all-gathers or reduce-scatters, an all-reduce, no
+# Gate/Up). 2.20: the renamed kernels' labels (TP_LABELS) in every check.
 @pytest.mark.parametrize("mode", COMM_MODES)
 def test_path_checks(mode):
     shared_gemms = "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down"
@@ -1881,9 +1869,11 @@ def test_path_checks(mode):
             "a8w4_down_decode_pq_shared"
         )
         fused = "a8w4_gateup_decode>a8w4_down_decode_tp"
-        # tp_reduce copying the atomic streaming Down's sums, under both of its labels
-        stream = f"a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16"
-        stream_fused = {f"{stream}>{k}": k for k in TP_RENAMES["sum_tile", "ar"]}
+        # tp_reduce copying the atomic streaming Down's sums
+        copy = TP_LABELS["sum_tile", "ar"]
+        stream_fused = (
+            f"a8w4_stream_prep>{ST16}>a8w4_row_quant_fp8>a8w4_down_stream_bm16>{copy}"
+        )
         checks = (comm_kind, _known_path, has_shared)
         cases = [  # path, comm_kind, _known_path, has_shared
             (f"{qwen_decode}>{CA}", CA, True, False),
@@ -1892,7 +1882,7 @@ def test_path_checks(mode):
             (f"{ds_side}>{CA}", CA, True, True),
             (f"{ds_prefill}>{RCCL}", RCCL, True, True),
             (fused, FUSED_COMM, True, False),
-            *((p, FUSED_COMM, True, False) for p in stream_fused),
+            (stream_fused, FUSED_COMM, True, False),
             (f"{ds_prefill}_tp", FUSED_COMM, True, True),  # sorted_sum_tp
             (qwen_decode, None, False, False),  # no communication
             (f"{fused}>{CA}", None, False, False),  # fused and an all-reduce
@@ -1941,8 +1931,7 @@ def test_path_checks(mode):
     assert [tier_family(f"{t}>{CA}") for t in tiers] == families
     assert tier_family(f"a8w4_down_decode>{CA}") is None
     assert _got(fused) == ("decode", ("a8w4_down_decode_tp",))
-    for p, k in stream_fused.items():
-        assert _got(p) == ("stream", (k,)), p
+    assert _got(stream_fused) == ("stream", (copy,))
     assert _got(f"{ds_prefill}_tp") == ("prefill", ("sorted_sum_tp",))
     assert _got(f"{qwen_prefill}>{RCCL}") == ("prefill", ())
 
@@ -2117,7 +2106,7 @@ def test_real_shared_experts_tp4(pool, layer):
 # rows) change below BOUNDARY_MAX_M runs on both sides (M - 1 and M; ag_rs each called twice) against the FP32
 # reference and the rules: the op's decode tier limit (DECODE_TIER_MAX_M),
 # the fused decode's limits (DECODE_TP_MAX_M, DECODE_TP_PREQUANT_MIN_M; DeepSeek-V4.1's mixed decode ends at an odd M,
-# its exchange deferred but for the last token), sum_tp's rows (MID_WORLDS, MID_MAX_M, the workspace's mid_m),
+# its exchange deferred but for the last token), sum_tp's rows (TP4 only, MID_MAX_M, the workspace's mid_m),
 # tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, STREAM_SPEC, STREAM_TIER_SPEC; ag_rs
 # with the home-rank owners), TP2's token chunks (CHUNK_SPEC), the ag_rs mode's fused entry (_entry_fuses) and the
 # op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch,
@@ -2133,10 +2122,7 @@ def _boundaries(layer, hi, dp=False):
 
     def rule(m):
         tier, kernels = _want(layer, world * m if dp else m, dp)
-        # (labels TP_RENAMES accepts at a position carry no block size)
-        return tier, tuple(
-            k if isinstance(k, tuple) else re.sub(r"_bm\d+", "", k) for k in kernels
-        )
+        return tier, tuple(re.sub(r"_bm\d+", "", k) for k in kernels)
 
     found, prev = [], rule(1)
     for m in range(2, hi + 1):
@@ -2192,13 +2178,13 @@ PEER_WAIT_CASES = (
 
 
 def _timeout_bit(kernels):
-    """The error bit (ERR_TIMEOUT) of a wait that gave up in these fused kernels (_want's: a position may hold the
-    labels TP_RENAMES accepts there), by the whole label: sum_tp's for its kernel (a8w4_route_sum_tp[_rs]), decode_tp's
-    for a Down decode kernel, else tp_reduce's (tp_reduce's kernels; down_tp sets tp_reduce's): the word "sum" is in
-    other labels too (route_sum_tile, sum_tile, pair_sum)."""
+    """The error bit (ERR_TIMEOUT) of a wait that gave up in these fused kernels (_want's), by the whole label:
+    sum_tp's for its kernel (a8w4_route_sum_tp[_rs]), decode_tp's for a Down decode kernel, else tp_reduce's
+    (tp_reduce's kernels; down_tp sets tp_reduce's): the word "sum" is in other labels too (route_sum_tile,
+    sum_tile, pair_sum)."""
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, sum_tp, tp_reduce
 
-    labels = {n for k in kernels for n in ((k,) if isinstance(k, str) else k)}
+    labels = set(kernels)
     if labels & {"a8w4_route_sum_tp", "a8w4_route_sum_tp_rs"}:
         return sum_tp.ERR_TIMEOUT
     if any("decode" in n.split("_") for n in labels):
@@ -2421,9 +2407,9 @@ def test_tp2_token_chunks(pool):
 # Why: a decode batch with a shared expert takes one of three modes (moe_a8w4._moe_shared): the mixed decode (routed +
 # shared in two kernels), in a TP layer past its work limit the mixed Gate/Up, the intermediate quantized per row and
 # the slot-pair Down that computes the shared expert in one more wave (pair, up to DECODE_SHARED_PAIR_TP_MAX_M
-# tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). Pair and fold
-# launched the same Down kernel label before the renaming (TP_RENAMES), so the basic tests and 2.12's boundaries do
-# not tell them apart by their labels, and the benchmark only times them. Here the batches of _shared_mode_tokens --
+# tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). The basic
+# tests and 2.12's boundaries tell the modes apart by the Down kernel's label alone (pair _pq_mixed_tp, fold
+# _pq_shared_tp) on Gaussian routing, and the benchmark only times them. Here the batches of _shared_mode_tokens --
 # every M on both sides of a mode change on the layer's decode tier (_shared_mode, from the op's rules and the layer's
 # DECODE_TIER_MAX_M; with DeepSeek-V4.1 TP4's limit at 6: 3 / 4, its MTP layer 6, all mixed; ag_rs of world * M_r
 # rows: M_r 1, pair) and the last M of a mode that changes nowhere on it (a tier of one mode) -- run on Gaussian
@@ -2872,7 +2858,7 @@ def test_tp_options(pool, shape):
     assert not any(r["marks"] for r in single), single
 
 
-# --- 2.17 the column widths' checks (CPU only) ----------------------------------------------------------------------
+# --- 2.17 the fused kernels' spec and name checks (CPU only) --------------------------------------------------------
 # Why: only valid column widths (DOWN_TUNE's CW) reach the kernels the other tests run. down_tp.DownTP rejects widths
 # that do not tile H in NSPLIT blocks of 512 columns or that come with the one-shot Down (OS) or the copying owners
 # (COPY), the gather of the one-shot Downs (TP2's token chunks) and the streaming Down_tp reject any widths.
@@ -2913,6 +2899,48 @@ def test_column_width_checks():
             W_AUX=0,
             tp=spec,
         )
+
+
+# Why: the layer's tables give every block of a DownTP reduce workgroups and the last block its own counts (NXT / NYT;
+# 0 no longer stands for NX / NY), the fused kernels two or four ranks (TP8 is not fused) and the streaming Down_tp
+# none of the prefill Down's PRO / LAS / WPE, so no other test builds the specs that must fail: DownTP rejects NXT 0,
+# NYT 0 with owner workgroups in the other blocks and eight ranks, the streaming Down_tp PRO, LAS and WPE (the same
+# spec without them builds its launcher); tp_reduce.tp_name, which names every TP kernel, rejects names without the
+# word "tp" (the path checks' mark of a fused kernel) and destinations other than "ar" / "dp".
+def test_spec_and_name_checks():
+    import dataclasses
+
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp, tp_reduce
+
+    spec = down_tp.DownTP(WORLD=4, H=5120, TOPK=7, TT=4, NSPLIT=5, NX=32, NY=16)
+    for bad in ({"NXT": 0}, {"NYT": 0}, {"WORLD": 8}):
+        with pytest.raises(AssertionError):
+            dataclasses.replace(spec, **bad)
+    stream = {
+        "N": 5120,
+        "K": 576,
+        "TOPK": 6,
+        "BLOCK_M": 32,
+        "E": 384,
+        "ATOMIC": False,
+        "R": 8,
+        "SHARE": True,
+        "PREFETCH": 2,
+        "LDS_ACTS": False,
+        "W_AUX": 0,
+    }
+    assert down_tp.compile_down_stream_tp(**stream, tp=spec) is not None
+    for field, value in (("PRO", 1), ("LAS", 1), ("WPE", 2)):
+        with pytest.raises(AssertionError):
+            down_tp.compile_down_stream_tp(
+                **stream, tp=dataclasses.replace(spec, **{field: value})
+            )
+    assert (
+        tp_reduce.tp_name("a8w4_route_sum_tile_tp", "dp") == "a8w4_route_sum_tile_tp_rs"
+    )
+    for base, dest in (("a8w4_route_sum", "ar"), ("a8w4_route_sum_tp", "ar2")):
+        with pytest.raises(AssertionError):
+            tp_reduce.tp_name(base, dest)
 
 
 # --- 2.18 the prefill Down_tp's route-row arithmetic (DownTP.RTA / XS; and D.16: the ag_rs mode's) ----------------
@@ -3154,13 +3182,15 @@ def test_store_order(pool, shape):
 
 
 # --- 2.20 the renamed fused kernels' labels in the path checks (CPU only) -----------------------------------------
-# Why: the code under test launches the kernels TP_RENAMES relabels under their old labels, so no test above sees the
-# new ones, which the checks must take once the renamed code lands. Real paths of those kernels (the ag_rs mode's
-# included) with each of their labels: comm_kind / dp_comm, _known_path / _dp_known_path and has_shared give the same
-# verdicts (every label has the word "tp"; the pair decode's shared expert shows in its shared_mixed step, not in its
-# new label), _got reads the label, _on_rules accepts it at the kernel's position and the new label at no other
-# kernel's (the five kernels the old a8w4_tp_reduce named tell apart), and _timeout_bit gives the error bit of the
-# kernel's module (sum_tp's for a8w4_route_sum_tp only, though "sum" is in three new labels).
+# Why: the renaming of the TP kernels gave the five kernels that shared the label a8w4_tp_reduce, and the pair decode
+# (labelled as the fold), labels of their own (TP_LABELS, each the kernel's symbol); the tests above see only the
+# labels of the paths they run, never one of before the renaming, and the waits that give up (2.13) in some of them
+# only. Real paths of those kernels (the ag_rs mode's included): with the new label, comm_kind / dp_comm, _known_path
+# / _dp_known_path and has_shared give the verdicts of a fused path (every label has the word "tp"; the pair decode's
+# shared expert shows in its shared_mixed step, not in its label), _got reads the label and _on_rules takes it; with
+# the label before the renaming (RETIRED_LABELS) at its place the path is off the rules; the nine labels differ; and
+# _timeout_bit gives each the error bit of its kernel's module (sum_tp's for a8w4_route_sum_tp only, though "sum" is
+# in three new labels).
 RENAMED_PATHS = {
     # (kernel, comm_mode): (its path with "{k}" for its label, the tier family, the fused kernels, the shared expert)
     ("route_sum_tile", "ar"): (
@@ -3232,70 +3262,76 @@ RENAMED_PATHS = {
 }
 
 
+# the labels before the renaming: one for the five kernels of tp_reduce.py and down_tp.py, the fold's for the pair decode
+RETIRED_LABELS = {
+    ("route_sum_tile", "ar"): "a8w4_tp_reduce",
+    ("route_sum_tile", "ag_rs"): "a8w4_tp_reduce_rs",
+    ("sum_tile", "ar"): "a8w4_tp_reduce",
+    ("sum_tile", "ag_rs"): "a8w4_tp_reduce_rs",
+    ("gather", "ar"): "a8w4_tp_reduce",
+    ("gather", "ag_rs"): "a8w4_tp_reduce",
+    ("pair_sum", "ar"): "a8w4_tp_reduce",
+    ("pair_decode", "ar"): "a8w4_down_decode_pq_shared_tp",
+    ("pair_decode", "ag_rs"): "a8w4_down_decode_pq_shared_tp_rs",
+}
+
+
 def test_renamed_labels():
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, sum_tp, tp_reduce
 
-    assert set(RENAMED_PATHS) == set(TP_RENAMES)
+    assert set(RENAMED_PATHS) == set(TP_LABELS) == set(RETIRED_LABELS)
+    assert len(set(TP_LABELS.values())) == len(TP_LABELS), TP_LABELS
     bad = []
     for (kernel, mode), (path, tier, fused, shared) in RENAMED_PATHS.items():
-        labels = TP_RENAMES[kernel, mode]
-        # the rules at the kernel's position (TP_RENAMES' labels there)
-        want = (tier, tuple(labels if f == "{k}" else f for f in fused))
-        for k in labels:
-            p = path.format(k=k)
-            got = (tier, tuple(k if f == "{k}" else f for f in fused))
-            if mode == "ar":
-                verdicts = (comm_kind(p), _known_path(p), has_shared(p))
-                ok = verdicts == (FUSED_COMM, True, shared)
-            else:
-                entry = FUSED_COMM if fused[0] == "a8w4_quant_ag_tp" else AG_CA
-                verdicts = (dp_comm(p), _dp_known_path(p, shared))
-                ok = verdicts == ((entry, FUSED_COMM), True)
-            if not (ok and _got(p) == got and _on_rules(_got(p), want)):
-                bad.append((kernel, mode, p, verdicts, _got(p), want))
-        # the new label at another kernel's position
-        new = labels[1]
-        for (other, other_mode), other_labels in TP_RENAMES.items():
-            if (
-                other_mode == mode
-                and other != kernel
-                and _on_rules(("decode", (new,)), ("decode", (other_labels,)))
-            ):
-                bad.append((kernel, mode, "accepted for", other))
+        label = TP_LABELS[kernel, mode]
+        # the rules at the kernel's position
+        want = (tier, tuple(label if f == "{k}" else f for f in fused))
+        p = path.format(k=label)
+        if mode == "ar":
+            verdicts = (comm_kind(p), _known_path(p), has_shared(p))
+            ok = verdicts == (FUSED_COMM, True, shared)
+        else:
+            entry = FUSED_COMM if fused[0] == "a8w4_quant_ag_tp" else AG_CA
+            verdicts = (dp_comm(p), _dp_known_path(p, shared))
+            ok = verdicts == ((entry, FUSED_COMM), True)
+        if not (ok and _got(p) == want and _on_rules(_got(p), want)):
+            bad.append((kernel, mode, p, verdicts, _got(p), want))
+        # the label before the renaming at the kernel's position
+        old = path.format(k=RETIRED_LABELS[kernel, mode])
+        if _on_rules(_got(old), want):
+            bad.append((kernel, mode, "takes", old))
     assert not bad, "\n".join(map(str, bad))
-    # the pair decode's new label alone holds no shared expert (its shared_mixed step does)
-    assert not has_shared(TP_RENAMES["pair_decode", "ar"][1])
-    # _on_rules: the tier family, the number of kernels, a single label at a position
-    route = TP_RENAMES["route_sum_tile", "ar"]
-    assert _on_rules(("stream", (route[1],)), ("stream", (route,)))
-    assert not _on_rules(("prefill", (route[1],)), ("stream", (route,)))
-    assert not _on_rules(("stream", (route[1], route[1])), ("stream", (route,)))
+    # the pair decode's label alone holds no shared expert (its shared_mixed step does)
+    assert not has_shared(TP_LABELS["pair_decode", "ar"])
+    # _on_rules: the tier family, the number of kernels, the label at each position
+    route = TP_LABELS["route_sum_tile", "ar"]
+    assert _on_rules(("stream", (route,)), ("stream", (route,)))
+    assert not _on_rules(("prefill", (route,)), ("stream", (route,)))
+    assert not _on_rules(("stream", (route, route)), ("stream", (route,)))
     assert not _on_rules(("stream", ("a8w4_route_sum_tp",)), ("stream", (route,)))
     assert not _on_rules(
         ("decode", ("a8w4_down_decode_tp",)), ("decode", ("a8w4_down_decode_pq_tp",))
     )
-    # _timeout_bit by the whole label, either label of a renamed kernel and the labels a position accepts
+    # _timeout_bit by the whole label
     bits = {
-        (TP_RENAMES[k, m][i],): (
-            decode_tp.ERR_TIMEOUT if k == "pair_decode" else tp_reduce.ERR_TIMEOUT
+        (label,): (
+            decode_tp.ERR_TIMEOUT if kernel == "pair_decode" else tp_reduce.ERR_TIMEOUT
         )
-        for k, m in TP_RENAMES
-        for i in (0, 1)
+        for (kernel, _), label in TP_LABELS.items()
     }
     bits.update(
         {
-            (TP_RENAMES["route_sum_tile", "ag_rs"],): tp_reduce.ERR_TIMEOUT,
             (
                 "a8w4_quant_ag_tp",
-                TP_RENAMES["sum_tile", "ag_rs"],
+                TP_LABELS["sum_tile", "ag_rs"],
             ): tp_reduce.ERR_TIMEOUT,
             (
                 "a8w4_down_stream_bm32_tp",
-                TP_RENAMES["gather", "ar"],
+                TP_LABELS["gather", "ar"],
             ): tp_reduce.ERR_TIMEOUT,
             (
                 "a8w4_quant_ag_tp",
-                TP_RENAMES["pair_decode", "ag_rs"],
+                TP_LABELS["pair_decode", "ag_rs"],
             ): decode_tp.ERR_TIMEOUT,
             ("a8w4_down_decode_mixed_tp_rs",): decode_tp.ERR_TIMEOUT,
             ("a8w4_route_sum_tp",): sum_tp.ERR_TIMEOUT,
@@ -3355,12 +3391,11 @@ EXTRA_SHAPES = {
     },  # DeepSeek-V4.1-Flash MTP layer DP4 + TP4: comm_mode ag_rs
 }
 EXTRA_CASES = (
-    # shape, M (ag_rs: M_r), the fused kernel the case is here for (the labels at its position), its Gate/Up kernel
-    # (None: any)
-    ("ds_layer_tp2", 205, TP_RENAMES["route_sum_tile", "ar"], None),
+    # shape, M (ag_rs: M_r), the fused kernel the case is here for (its label), its Gate/Up kernel (None: any)
+    ("ds_layer_tp2", 205, TP_LABELS["route_sum_tile", "ar"], None),
     ("ds_layer_tp2", 6, "a8w4_down_decode_pq_shared_tp", PQ),
     ("ds_layer_tp2", 8, "a8w4_down_decode_pq_shared_tp", DD),
-    ("tp2_dp2", 205, TP_RENAMES["sum_tile", "ag_rs"], None),
+    ("tp2_dp2", 205, TP_LABELS["sum_tile", "ag_rs"], None),
     ("tp2_dp2", 1, "a8w4_down_decode_tp_rs", None),
     ("tp2_dp2", 2, "a8w4_down_decode_pq_tp_rs", None),
     ("mtp_dp4", 1, "a8w4_down_decode_mixed_tp_rs", None),

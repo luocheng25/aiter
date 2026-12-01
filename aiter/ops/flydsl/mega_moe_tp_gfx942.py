@@ -10,31 +10,31 @@ and sums the partial outputs over the ranks:
 * TP2 / TP4 batches of at most ``DECODE_TP_MAX_M`` rows on the per-route decode kernels (the shared expert's mixed
   decode and its fold into the slot-pair Down included; the op's decode tier ends at ``DECODE_TIER_MAX_M`` rows in
   the shapes listed there): the sum is fused into the Down decode kernel
-  (``kernels/mega_moe_tp_gfx942/decode_tp.py``, ``a8w4_down_decode[_pq[_shared]|_mixed]_tp``: each workgroup sends
-  its f32 partials of 16 channels to the other ranks' inboxes over hipIpc symmetric memory and adds the ranks'
+  (``kernels/mega_moe_tp_gfx942/decode_tp.py``, ``a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp``: each workgroup
+  sends its f32 partials of 16 channels to the other ranks' inboxes over hipIpc symmetric memory and adds the ranks'
   partials in rank order; the slot-pair ``_pq`` kernel from ``DECODE_TP_PREQUANT_MIN_M`` rows on);
 * TP4 batches past the decode path whose BF16 output has fewer than ``FUSED_MIN_BYTES[world_size]`` bytes (ar: and
   up to ``MID_MAX_M`` rows of the shapes there), on the op's streaming and prefill tiers that end in a route sum (not
   after the atomic streaming Down): the route sum and the sum are one kernel
   (``kernels/mega_moe_tp_gfx942/sum_tp.py``, ``a8w4_route_sum_tp``: the custom all-reduce's two-shot push protocol
-  over hipIpc symmetric memory, ``MID_WORLDS``);
+  over hipIpc symmetric memory);
 * TP2 / TP4 batches of more than ``FUSED_MIN_M - 1`` rows whose BF16 output has at least
   ``FUSED_MIN_BYTES[world_size]`` bytes (ar: more than ``MID_MAX_M`` rows), on the op's streaming and prefill tiers:
   the sum is fused into the last kernels (the op's private entry ``moe_a8w4._flydsl_moe_a8w4_ptpc_tp`` with
-  ``moe_a8w4._TPHooks``). On the shapes of ``STREAM_SPEC`` / ``STREAM_TIER_SPEC`` (``STREAM_DOWN``) the sum streams
-  out of the Down kernel (``kernels/mega_moe_tp_gfx942/down_tp.py``, ``a8w4_down_prefill_bm*_tp`` /
-  ``a8w4_down_stream_bm*_tp``: workgroups of the Down launch reduce, scatter and gather each column block of the
-  output while the next ones compute), and ``a8w4_tp_reduce`` only copies the rows the other ranks summed into the
-  output; otherwise the op's last reduction is ``kernels/mega_moe_tp_gfx942/tp_reduce.py`` (``a8w4_tp_reduce``: route
-  sum, reduce-scatter of token tiles to their owner rank over hipIpc symmetric memory, f32 sum in rank order,
-  all-gather of the BF16 rows). TP2 batches of the shapes in ``CHUNK_SPEC`` (``AITER_MEGA_MOE_TP_CHUNK``) run the
-  prefill tier in token chunks instead (``a8w4_chunk_blocks``, then per chunk the Gate/Up of its sorted blocks, the
-  quantization and the one-shot ``a8w4_down_prefill_bm*_tp``): each chunk's Down stores this rank's partials, which
-  this device's SDMA queue (``kernels/mega_moe_tp_gfx942/sdma.py``, issued from the Down kernel) pushes to the peer
-  while the next chunk computes, and ``a8w4_tp_reduce`` adds the two ranks' partials. A shared expert folded into the
-  routed experts' last reduction (``moe_a8w4._SharedFold``) is one more route of that sum.
-* otherwise (the other batches, and the tiers the hooks do not reach: the expert-deduplicated decode and a shared
-  expert added by ATOM's split; other TP sizes): the BF16 partials are all-reduced: aiter's custom all-reduce
+  ``moe_a8w4._TPHooks``). On the shapes of ``STREAM_SPEC`` / ``STREAM_TIER_SPEC`` the sum streams out of the Down
+  kernel (``kernels/mega_moe_tp_gfx942/down_tp.py``, ``a8w4_down_prefill_bm*_tp`` / ``a8w4_down_stream_bm*_tp``:
+  workgroups of the Down launch reduce, scatter and gather each column block of the output while the next ones
+  compute), and ``a8w4_down_tp_gather`` only copies the rows the other ranks summed into the output; otherwise the
+  op's last reduction is ``kernels/mega_moe_tp_gfx942/tp_reduce.py`` (``a8w4_route_sum_tile_tp``, after the atomic
+  streaming Down ``a8w4_sum_tile_tp``: route sum, reduce-scatter of token tiles to their owner rank over hipIpc
+  symmetric memory, f32 sum in rank order, all-gather of the BF16 rows). TP2 batches of the shapes in ``CHUNK_SPEC``
+  run the prefill tier in token chunks instead (``a8w4_chunk_blocks``, then per chunk the Gate/Up of its sorted
+  blocks, the quantization and the one-shot ``a8w4_down_prefill_bm*_tp``): each chunk's Down stores this rank's
+  partials, which this device's SDMA queue (``kernels/mega_moe_tp_gfx942/sdma.py``, issued from the Down kernel)
+  pushes to the peer while the next chunk computes, and ``a8w4_down_tp_pair_sum`` adds the two ranks' partials. A
+  shared expert folded into the routed experts' last reduction (``moe_a8w4._SharedFold``) is one more route of that
+  sum.
+* otherwise (the other batches and TP sizes): the BF16 partials are all-reduced: aiter's custom all-reduce
   (``CustomAllreduce``) below ``AR_RCCL_MIN_BYTES[world_size]`` bytes where its ``should_custom_ar`` accepts the
   tensor, else RCCL (``torch.distributed.all_reduce`` on ``group``).
 
@@ -46,33 +46,33 @@ M_r tokens (the same M_r on every rank) and gets their output. ``forward`` gathe
 of the layer on all M = world_size * M_r rows with the same op and sends each rank the sum of the partials of its
 rows (reduce-scatter). Where the op takes rows its caller quantized (``moe_a8w4._prequant_ok``: a shared expert
 folded into the routed experts, as in DeepSeek-V4.1's layer, or the shared expert's mixed decode) and the workspace
-has them (``_Workspace.add_entry``, ``DP_ENTRY_FUSED``), the all-gather and the op's input quantization are one
-kernel, ``quant_ag_tp`` (``a8w4_quant_ag_tp``): every rank quantizes only its own rows (the op's FP8 rows and
-scales, bitwise) and stores them with the routing into every rank's buffers; the op then runs without quantizing x.
+has them (``_Workspace.add_entry``, by the layers with a shared expert), the all-gather and the op's input
+quantization are one kernel, ``quant_ag_tp`` (``a8w4_quant_ag_tp``): every rank quantizes only its own rows (the
+op's FP8 rows and scales, bitwise) and stores them with the routing into every rank's buffers; the op then runs
+without quantizing x.
 Otherwise the all-gather is one ``custom_all_gatherv`` of x and the routing below ``AG_RCCL_MIN_BYTES[world_size]``
 bytes of x where it takes them, else RCCL for x (``all_gather_into_tensor``) and the custom gather (RCCL where it
 declines) for the routing. At every M_r the home rank of a token sums the ranks' partials of it in f32 in rank order
 0, 1, ... and rounds to BF16 once:
 
 * the batches whose sum the ar mode fuses fuse it the same way, the home rank of each token its owner and nothing
-  gathered back: ``decode_tp`` with ``DEST="dp"`` (``a8w4_down_decode[_pq[_shared]|_mixed]_tp_rs``); ``down_tp``
-  with ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_down_prefill_bm*_tp_rs`` / ``a8w4_down_stream_bm*_tp_rs``, then
-  ``a8w4_tp_reduce`` only waits) on the prefill Down of ``STREAM_SPEC`` (column blocks ``DOWN_TUNE_DP``, the route
-  rows' arithmetic ``STREAM_SPEC_DP``) and the streaming Down of ``STREAM_TIER_SPEC_DP``; else ``tp_reduce`` with
-  ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_tp_reduce_rs``). Tile ``r + world_size * i`` holds rank r's tokens
-  ``i * TT ..``: the tiles in flight together go to every owner; ``sum_tp`` with ``DEST="dp"``
-  (``a8w4_route_sum_tp_rs``) below the fused Down;
+  gathered back (the kernels' names end in ``_rs``): ``decode_tp`` with ``DEST="dp"``
+  (``a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp_rs``); ``down_tp`` with ``OWNER=OWN_HOME`` and ``AG=0``
+  (``a8w4_down_prefill_bm*_tp_rs``, then ``a8w4_down_tp_wait_rs`` only waits) on the prefill Down of ``STREAM_SPEC``
+  (column blocks ``DOWN_TUNE_DP``, the route rows' arithmetic ``STREAM_SPEC_DP``); else (the stream path too)
+  ``tp_reduce`` with ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_route_sum_tile_tp_rs``, after the atomic streaming Down
+  ``a8w4_sum_tile_tp_rs``). Tile ``r + world_size * i`` holds rank r's tokens ``i * TT ..``: the tiles in flight
+  together go to every owner; ``sum_tp`` with ``DEST="dp"`` (``a8w4_route_sum_tp_rs``) below the fused Down;
 * otherwise (``_Comm.reduce_scatter_ordered``) ``custom_reduce_scatter`` where its ``should_custom_rs`` accepts the
   partials (it sums in that order), else an RCCL all-to-all of the ranks' rows (``all_to_all_single``) and the sum
-  on this rank. ``_Comm.reduce_scatter`` (RCCL's ``reduce_scatter_tensor`` from ``RS_RCCL_MIN_BYTES[world_size]``
-  bytes of partials on: its ring adds in BF16 hop by hop) is no longer on the path.
+  on this rank (not RCCL's ``reduce_scatter_tensor``: its ring adds in BF16 hop by hop).
 
 The buffers of the fused sums (``_Workspace``) are allocated once per (communicator, ``model_dim``,
-``max_local_tokens``) and shared by those instances; the SDMA queues of the token chunks once per device, on the
-first batch in token chunks (outside a CUDA graph capture: a batch captured before then takes the path without
-chunks; without queues on every rank, with a warning, every batch does). Both modes are deterministic: the same
-inputs give bitwise the same outputs, but for the streaming Down that adds its routes with BF16 atomics (padded I
-below ``STREAM_ROUTES_MIN_I``; from it on the layers' streaming Down writes the route rows,
+``max_local_tokens``) and shared by those instances; the SDMA queue of the token chunks once per device (and engine,
+``sdma.push_engine``), on the first batch in token chunks (outside a CUDA graph capture: a batch captured before then
+takes the path without chunks; without a queue on every rank, with a warning, every batch does). Both modes are
+deterministic: the same inputs give bitwise the same outputs, but for the streaming Down that adds its routes with
+BF16 atomics (padded I below ``STREAM_ROUTES_MIN_I``; from it on the layers' streaming Down writes the route rows,
 ``moe_a8w4._TPHooks.stream_routes``), as in the single-GPU op.
 
 Weights: the routed experts come in the ``MegaMoeTP`` layout (MXFP4, ``shuffle_weight(16, 16)`` + ``e8m0_shuffle``)
@@ -131,7 +131,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-import os
 import warnings
 
 import torch
@@ -159,13 +158,10 @@ __all__ = ["MegaMoeTPConfig", "MegaMoeTPGfx942", "mega_moe_tp_gfx942_supported"]
 # TP4 11.25 MiB 168 / 168, 12.5 MiB 187 / 188, 13.75 MiB 201 / 198.
 AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
 # ag_rs: the all-gather takes one custom_all_gatherv of x and the routing below AG_RCCL_MIN_BYTES[world_size] bytes of
-# x per rank, RCCL for x from there on (the routing still through the custom gather); the reduce-scatter takes the
-# custom one below RS_RCCL_MIN_BYTES[world_size] bytes of partials (world_size * M_r rows), RCCL from there on. Other
-# TP sizes take the custom collectives wherever they accept. Cold paired timing on idle MI308X, TP4 H5120 (custom /
-# RCCL us): all-gather at M_r 576 / 614 / 640 171 / 173, 184 / 183, 192 / 188 (DeepSeek x: M_r <= 614 custom);
-# reduce-scatter at M_r 640 / 704 / 768 196 / 196, 214 / 213, 233 / 226 (M_r <= 665 custom).
+# x per rank, RCCL for x from there on (the routing still through the custom gather). Other TP sizes take the custom
+# all-gather wherever it accepts. Cold paired timing on idle MI308X, TP4 H5120 (custom / RCCL us): all-gather at M_r
+# 576 / 614 / 640 171 / 173, 184 / 183, 192 / 188 (DeepSeek x: M_r <= 614 custom).
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
-RS_RCCL_MIN_BYTES = {4: 26 << 20}
 COMM_MODES = ("ar", "ag_rs")
 
 
@@ -306,28 +302,12 @@ class _Comm:
         self.last_ag = "rccl_all_gather"
         return (xs, *got)
 
-    def reduce_scatter(self, part, out):
-        """out [m, H] = the sum over the ranks of their rows [rank * m, (rank + 1) * m) of part [world * m, H] (BF16,
-        contiguous; see RS_RCCL_MIN_BYTES) -> out. ``last_rs`` names the collective ("custom_reduce_scatter": each
-        element summed in f32 in rank order, rounded once / "rccl_reduce_scatter": the ring, BF16 per hop).
-        """
-        nbytes = part.numel() * part.element_size()
-        if (
-            self.ca is not None
-            and nbytes < RS_RCCL_MIN_BYTES.get(self.world, math.inf)
-            and self.ca.should_custom_rs(part, 0)
-        ):
-            self.ca.custom_reduce_scatter(part, out, 0)
-            self.last_rs = "custom_reduce_scatter"
-        else:
-            dist.reduce_scatter_tensor(out, part, group=self.group)
-            self.last_rs = "rccl_reduce_scatter"
-        return out
-
     def reduce_scatter_ordered(self, part, out):
-        """``reduce_scatter`` that sums each element in f32 in rank order and rounds once at every size (the ag_rs
+        """out [m, H] = the sum over the ranks of their rows [rank * m, (rank + 1) * m) of part [world * m, H] (BF16,
+        contiguous) -> out, each element summed in f32 in rank order and rounded once at every size (the ag_rs
         layer's batches whose sum no kernel fuses): the custom reduce-scatter wherever its ``should_custom_rs``
-        accepts ``part``, else an RCCL all-to-all of the ranks' rows ("rccl_all_to_all") and the sum on this rank.
+        accepts ``part``, else an RCCL all-to-all of the ranks' rows and the sum on this rank. ``last_rs`` names the
+        collective ("custom_reduce_scatter" / "rccl_all_to_all").
         """
         if self.ca is not None and self.ca.should_custom_rs(part, 0):
             self.ca.custom_reduce_scatter(part, out, 0)
@@ -389,8 +369,8 @@ FUSED_MIN_M = 33
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
 # Decode batches of at most DECODE_TP_MAX_M rows (of the same TP sizes) sum across the ranks in the Down decode
 # kernel (decode_tp): every batch of the decode path (MI308X, bench protocol, paired with the all-reduce: 32 rows
-# TP2 0.972x, TP4 0.997x the time). The op's decode tier ends earlier in these layers (DECODE_TIER_MAX_M, the op's
-# moe_a8w4._decode_max_m): the bound sizes decode_tp's inbox.
+# TP2 0.972x, TP4 0.997x the time). The op's decode tier ends earlier in these layers (DECODE_TIER_MAX_M, else
+# moe_a8w4._decode_max_m: the op's decode range by the hidden size alone): the bound sizes decode_tp's inbox.
 DECODE_TP_MAX_M = 32
 # From DECODE_TP_PREQUANT_MIN_M rows on (below moe_a8w4.DECODE_PREQUANT_MIN_M) the fused Down is the slot-pair kernel
 # on pre-quantized rows (MI308X, bench protocol, single-slot / slot-pair fused: 2 rows TP2 25.7 / 28.6 us, TP4
@@ -403,12 +383,13 @@ DECODE_TP_PREQUANT_MIN_M = 3
 # 0.982x, 4 rows 1.003x).
 DECODE_TP_DEFER_MIN_M = 2
 # The batches between (more than DECODE_TP_MAX_M rows, or past the op's decode path, BF16 output below
-# FUSED_MIN_BYTES) of these TP sizes sum across the ranks in the op's route sum (sum_tp: the route sum, then the
+# FUSED_MIN_BYTES) of TP4 layers sum across the ranks in the op's route sum (sum_tp: the route sum, then the
 # custom all-reduce's two-shot protocol, one launch for both; MI308X, bench protocol, ds_layer_tp4 16 / 32 / 48 / 64
-# rows 0.969 / 0.981 / 0.985 / 0.979x the time with the all-reduce). After the atomic streaming Down (no route sum)
-# they keep the custom all-reduce: tp2 / tp4 48-256 rows took 0.5-1 % longer with the sum alone in sum_tp's protocol
-# (one-shot at TP2), and so did the non-atomic Down with sum_tp at TP4.
-MID_WORLDS = (4,)
+# rows 0.969 / 0.981 / 0.985 / 0.979x the time with the all-reduce; ``_Workspace.mid_m``). TP2 layers and the batches
+# after the atomic streaming Down (no route sum) keep the custom all-reduce: tp2 / tp4 48-256 rows took 0.5-1 %
+# longer with the sum alone in sum_tp's protocol (TP2 measured with a one-shot variant of it, since dropped), and so
+# did the non-atomic Down with sum_tp at TP4 (``_mid_reducer``).
+#
 # comm_mode "ar": the batches of these layers (world size, hidden size) up to MID_MAX_M rows take sum_tp past
 # FUSED_MIN_BYTES too, in place of the fused Down (tp_reduce, the streaming Down_tp from 513 rows). MI308X, bench
 # protocol, paired in one process (4 rounds), sum_tp / fused Down, DeepSeek-V4.1 TP4 M 128 / 256 / 512 / 1024 / 1536 /
@@ -425,10 +406,8 @@ MID_MAX_M = {(4, 5120): 1024}
 # 1.02 / 1.04 / 0.98 / 0.94 / 0.93 / 0.90x (the base arm skipped, M 6-10: 0.97 / 0.91 / 0.88 / 0.85x), its MTP layer
 # (mixed up to M 6) M 6 / 7 / 8 / 10 1.05 / 0.99 / 0.90 / 0.93x, ag_rs M_r 1 / 2 1.05 / 0.97x.
 DECODE_TIER_MAX_M = {(2, 2560): 6, (4, 2560): 10, (4, 5120): 6}
-# Fused batches on the prefill path stream the sum out of the Down kernel (down_tp), those on the stream path out of
-# the streaming Down (four waves of STREAM_TP_R row blocks); 0 in the environment variable keeps the Down kernels and
-# tp_reduce of the other fused batches.
-STREAM_DOWN = os.environ.get("AITER_MEGA_MOE_TP_STREAM_DOWN", "1") != "0"
+# Fused batches on the prefill path stream the sum out of the Down kernel (down_tp, STREAM_SPEC), those on the stream
+# path out of the streaming Down (STREAM_TIER_SPEC) in four waves of STREAM_TP_R row blocks.
 STREAM_TP_R = 8
 # The streaming Down kernels of these layers (world size, hidden size), the fused one and the op's own under sum_tp /
 # tp_reduce, load the delta dwords two block pairs ahead (``compile_a8w4_down_stream``'s ``PIPE``: blocks of 16 / 32
@@ -450,23 +429,21 @@ STREAM_DOWN_SLIM = {(4, 5120), (2, 2560)}
 # (``moe_a8w4._TPHooks.unpad``): the streaming Gate/Up of blocks of 16 rows covers only the real 16-row blocks
 # (Qwen3.8 TP4 M16 .. 512: 0.90-0.96x) and the streaming Down's last 64-K step only its real 32-K half
 # (``compile_a8w4_down_stream``'s ``K_REAL``; its atomic Down M16 .. 256 0.90-0.94x); the decode Gate/Up covers only
-# the real channels (``compile_a8w4_gateup_decode``'s ``I_REAL``) and the decode Down's last 64-K step only its real
-# 32-K half (``decode_tp``'s ``K_REAL``): M1 / 2 / 4 / 8 0.97 / 0.90 / 0.95 / 0.92x (the Down's part 0.99 / 0.97 /
-# 0.99 / 0.98x).
+# the real channels (``compile_a8w4_gateup_decode_mixed``'s ``I_REAL``) and the decode Down's last 64-K step only its
+# real 32-K half (``decode_tp``'s ``K_REAL``): M1 / 2 / 4 / 8 0.97 / 0.90 / 0.95 / 0.92x (the Down's part 0.99 /
+# 0.97 / 0.99 / 0.98x).
 UNPAD_I = True
 # From this padded I on the layers' streaming Down writes the route rows (``moe_a8w4._TPHooks.stream_routes``) for
-# the fused sums (sum_tp, tp_reduce, the streamed Down_tp) instead of adding them with BF16 atomics: the same bits at
-# every call (ag_rs requires it; DeepSeek-V4.1, padded I 576). Below it (Qwen) the single-GPU op's atomic Down.
+# the fused sums (sum_tp, tp_reduce, the streamed Down_tp) instead of adding them with BF16 atomics: only these layers
+# (DeepSeek-V4.1, padded I 576) give the same bits at every call. Below it (Qwen) the single-GPU op's atomic Down in
+# both modes: outputs, ag_rs ones too, may differ in the last bits between calls.
 STREAM_ROUTES_MIN_I = 512
-# ag_rs: gather the rows quantized (quant_ag_tp) where the op takes them so (``_entry_fuses``) instead of all-gathering
-# x and quantizing every rank's rows on every rank; 0 in the environment variable keeps the all-gather.
-DP_ENTRY_FUSED = os.environ.get("AITER_MEGA_MOE_TP_DP_ENTRY", "1") != "0"
 
 
 # The streamed Down of a fused prefill batch by (world size, hidden size): (column blocks, reduce workgroups, owner
-# workgroups per block, tokens per tile[, DownTP.DRY[, DownTP.ROUTE_AUX]][, {other DownTP fields}]), or pairs
-# (largest batch, that tuple) in increasing order, the first one the batch fits (None: any). Shapes without an
-# entry keep the Down kernel and tp_reduce. Paired timing on MI308X against those: TP2 0.87-0.90 (M 2048-32768),
+# workgroups per block, tokens per tile[, {other DownTP fields}]), or pairs (largest batch, that tuple) in increasing
+# order, the first one the batch fits (None: any). Shapes without an entry keep the Down kernel and tp_reduce.
+# Paired timing on MI308X against those: TP2 0.87-0.90 (M 2048-32768),
 # TP4 0.96-0.99 (M 4096-32768), DeepSeek-V4.1 TP4 0.93-0.95 (M 2048-32768; 10 column blocks 0.97 at M 2048).
 # DeepSeek-V4.1 TP4 with the compute schedule of DOWN_TUNE: 5 column blocks with 32 / 16 reduce / owner workgroups
 # against 10 column blocks 0.96-0.97 (M 4096-32768) and against 64 / 32 0.98 (M 2048); there 64 / 32 or 96 / 48
@@ -494,15 +471,16 @@ STREAM_SPEC = {
     (4, 5120): (5, 32, 16, 4, {"GX": 8, "GY": 4, "RTA": 1}),
 }
 # Schedule of the compute workgroups of the streamed prefill Down (STREAM_SPEC; down_tp.DownTP PRO / LAS / PG with
-# WPE, and ROUTE_AUX: the same bits) by (world, hidden size), or pairs (largest batch, fields) as there. On the
-# compute body of gfx9_fp8/gemm2_a8w4.py, the Down_tp kernel paired against the body before it (rocprofv3, ABBA, 2-4
-# rounds; with the old tables): DeepSeek-V4.1 TP4 0.94-0.98x the time at M 2048-32768, ag_rs 0.90-0.95x at M_r
-# 512-8192; Qwen3.8 TP2 with LAS and without PRO 1.00 / 0.98 / 0.97 / 0.97x at M 4096 / 8192 / 16384 / 32768 (PRO
-# and LAS 0.97-0.98x from M 8192, neither 1.00x), TP4 with PRO and LAS 0.98 / 1.01 / 1.00 / 1.00x (LAS -1% at each
-# M). DeepSeek-V4.1 TP4 there: without PG 1.00-1.02x, PRO 1.29-1.41x (its registers live across the half-block
-# branch), five blocks of 1024 columns 0.99-1.01x, four (4 / 3 / 2 / 1) 1.00-1.04x, down_tp.SYS_NT 1.00x.
+# WPE, and ROUTE_AUX: the same bits) by (world, hidden size), or pairs (largest batch, fields) as there. The Down_tp
+# kernel on the compute body of gfx9_fp8/gemm2_a8w4.py paired against the TP Down's former body of its own
+# (gfx9_fp8/gemm2_tp.py, removed; rocprofv3, ABBA, 2-4 rounds; with the tables of then): DeepSeek-V4.1 TP4
+# 0.94-0.98x the time at M 2048-32768, ag_rs 0.90-0.95x at M_r 512-8192; Qwen3.8 TP2 with LAS and without PRO 1.00 /
+# 0.98 / 0.97 / 0.97x at M 4096 / 8192 / 16384 / 32768 (PRO and LAS 0.97-0.98x from M 8192, neither 1.00x), TP4 with
+# PRO and LAS 0.98 / 1.01 / 1.00 / 1.00x (LAS -1% at each M). DeepSeek-V4.1 TP4 there: without PG 1.00-1.02x, PRO
+# 1.29-1.41x (its registers live across the half-block branch), five blocks of 1024 columns 0.99-1.01x, four (4 / 3 /
+# 2 / 1) 1.00-1.04x, down_tp.SYS_NT 1.00x.
 # down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192, TP2 and DeepSeek-V4.1 TP4 (the reduce
-# workgroups' reads of the rows then miss more; measured on the body before).
+# workgroups' reads of the rows then miss more; measured on the former body).
 _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
 DOWN_TUNE = {
     (2, 2560): {"LAS": 1, "WPE": 3},
@@ -512,22 +490,20 @@ DOWN_TUNE = {
     ),
     (4, 5120): {"PG": 1, "CW": (3, 3, 2, 1, 1)},
 }
-# The same for the fused batches on the stream path (the streaming Down's own column blocks, DownTP.COPY set by the
-# caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 / 0.89 (M 512 / 1024), TP4
-# 0.97 / 0.93 / 0.92 (M 512 / 1024 / 2048) but 1.05 at M 256; DeepSeek-V4.1 TP4 1.01-1.04 (M 128-512) and 0.98
-# (M 1024).
+# The same for the fused batches on the stream path of comm_mode "ar" (the streaming Down's own column blocks,
+# DownTP.COPY set by the caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 / 0.89 (M
+# 512 / 1024), TP4 0.97 / 0.93 / 0.92 (M 512 / 1024 / 2048) but 1.05 at M 256; DeepSeek-V4.1 TP4 1.01-1.04 (M
+# 128-512) and 0.98 (M 1024), whose batches up to MID_MAX_M now take sum_tp. ag_rs (the home-rank owners) streams none:
+# its fused batches of the stream path end in tp_reduce (a8w4_route_sum_tile_tp_rs, after the atomic streaming Down
+# a8w4_sum_tile_tp_rs). Paired timing on MI308X, DeepSeek-V4.1 DP4 against the ag_rs reduce-scatter: tp_reduce
+# 0.98-1.00, the streaming Down 1.01-1.06 (M_r 32-256).
 _STREAM_TIER_TP = (5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
 _STREAM_TIER_H5120 = (5, 16, 8, 8, {"NXT": 128, "NYT": 64})
 STREAM_TIER_SPEC = {
     (2, 2560): _STREAM_TIER_TP,
     (4, 2560): ((384, None), (None, _STREAM_TIER_TP)),
-    (4, 5120): ((512, None), (None, _STREAM_TIER_H5120)),
+    (4, 5120): _STREAM_TIER_H5120,
 }
-# ag_rs (OWNER = OWN_HOME, AG = 0: the owners keep the sums of their own tokens, nothing is pushed back): the
-# fused batches of the stream path whose streaming Down streams the sum out (as STREAM_TIER_SPEC); the others end
-# in tp_reduce (a8w4_tp_reduce_rs). Paired timing on MI308X, DeepSeek-V4.1 DP4 against the ag_rs reduce-scatter:
-# tp_reduce 0.98-1.00, the streaming Down 1.01-1.06 (M_r 32-256). TP2 / TP4 (not timed in ag_rs) the same.
-STREAM_TIER_SPEC_DP = {}
 # The DownTP fields of the ag_rs layer (module docstring of down_tp, Owners). The prefill Down of STREAM_SPEC
 # streams the sum out in ag_rs too: 0.92-0.93 against the ag_rs reduce-scatter, tp_reduce 0.95-0.96 (DeepSeek-V4.1
 # DP4 M_r 512-8192).
@@ -568,8 +544,8 @@ GATHER_FROM = 2048
 # hidden size): (from M rows, split points as fractions of M[, {DownTP fields of the one-shot Down}]) -- the ar
 # batches of at least that many rows run in token chunks (the split points rounded to whole tiles of every rank;
 # chunk c's Gate/Up, quantization and Down after chunk c - 1's Down), and every rank's SDMA queue (on KFD's
-# recommended engine, sdma.push_order) pushes each chunk's partials into the peer's landing block by block while the
-# Downs go on; the gather sums both ranks'. Only with SDMA queues on every rank (else the batch takes the path
+# recommended engine, sdma.push_engine) pushes each chunk's partials into the peer's landing block by block while the
+# Downs go on; the gather sums both ranks'. Only with an SDMA queue on every rank (else the batch takes the path
 # without chunks). Paired timing on MI308X against the path without chunks: TP2 0.93 / 0.91 / 0.90 (M 8192 / 16384 /
 # 32768) but 1.01-1.04 at M 4096 and 1.17 at M 2048; one chunk 0.99-1.02. With a chunk's Gate/Up persistent from
 # GATEUP_PERSIST_MIN_ROUTES of its routes on (moe_a8w4._prefill_chunks), paired in one process (3 rounds): 0.955 /
@@ -579,15 +555,14 @@ GATHER_FROM = 2048
 # all-gather of the owners' sums instead: 0.99 at M 32768, 1.01-1.06 at M 8192 - 16384; DeepSeek-V4.1 TP4 1.01-1.04
 # (M 16384 / 32768): none. The one-shot Down has no owner workgroups
 # (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
-# within 0.3 %). AITER_MEGA_MOE_TP_CHUNK=0: no token chunks.
+# within 0.3 %).
 CHUNK_SPEC = {
     (2, 2560): (8192, (0.78,), {"NX": 96}),
 }
-CHUNK_DOWN = os.environ.get("AITER_MEGA_MOE_TP_CHUNK", "1") != "0"
-# Timing analysis of the one-shot path (DownTP.STAMP; needs TRACE_WGS >= down_tp.STAMP_BYTES / 16).
+# Analysis only (timing instrumentation of down_tp, the analysis tools of the task directory set them): OS_STAMP, the
+# one-shot path's DownTP.STAMP (needs TRACE_WGS >= down_tp.STAMP_BYTES / 16); TRACE_WGS, room for this many
+# workgroups' timestamps after the counters (DownTP.TRACE; TRACE 2: half as many).
 OS_STAMP = 0
-# Timing analysis (DownTP.TRACE; DownTP.STAMP needs down_tp.STAMP_BYTES): room for this many workgroups'
-# timestamps after the counters (TRACE 2: half as many).
 TRACE_WGS = 0
 
 
@@ -609,8 +584,8 @@ def _stream_spec(world, H, topk, M, table=None, **over):
     spec = _by_batch((STREAM_SPEC if table is None else table).get((world, H)), M)
     if spec is None:
         return None
-    nsplit, nx, ny, tt, *extra = spec
-    fields = extra.pop() if extra and isinstance(extra[-1], dict) else {}
+    nsplit, nx, ny, tt, *rest = spec
+    (fields,) = rest or ({},)
     tune = (_by_batch(DOWN_TUNE.get((world, H)), M) or {}) if table is None else {}
     return down_tp.DownTP(
         WORLD=world,
@@ -619,13 +594,7 @@ def _stream_spec(world, H, topk, M, table=None, **over):
         TT=tt,
         NX=nx,
         NY=ny,
-        **{
-            "NSPLIT": nsplit,
-            **tune,
-            **dict(zip(("DRY", "ROUTE_AUX"), extra)),
-            **fields,
-            **over,
-        },
+        **{"NSPLIT": nsplit, **tune, **fields, **over},
     )
 
 
@@ -670,10 +639,10 @@ class _Workspace:
     ``ctr``); decode_tp: the symmetric ``dinbox`` (uncached, 0xFF), its address table ``dtab`` and this rank's
     ``parity``; sum_tp (batches of at most ``mid_m`` rows): the symmetric ``minbox`` / ``mland`` (uncached, 0xFF) of
     ``munits`` units, their address table ``mtab`` and this rank's ``mparity``; quant_ag_tp (``add_entry``, ag_rs
-    instances): the symmetric ``qinbox`` / ``qflags`` (uncached, zeroed) of their own heap ``qheap``, their address
-    table ``qtab`` and this rank's ``qepoch``. ``sdma_table`` (the token chunks' SDMA pushes, down_tp rule 12)
-    acquires this device's SDMA queues on first use. Creation, ``add_entry``, ``close`` and the first ``sdma_table``
-    are collective over the communicator's gloo group.
+    instances with a shared expert): the symmetric ``qinbox`` / ``qflags`` (uncached, zeroed) of their own heap
+    ``qheap``, their address table ``qtab`` and this rank's ``qepoch``. ``sdma_table`` (the token chunks' SDMA
+    pushes, down_tp rule 12) acquires this device's SDMA queue on first use. Creation, ``add_entry``, ``close`` and the
+    first ``sdma_table`` are collective over the communicator's gloo group.
     """
 
     def __init__(self, comm, rank, world, H, m_max):
@@ -698,7 +667,8 @@ class _Workspace:
         rps2 = max(
             (-(-m_max // tt) + world - 1) // world * tt for tt in down_tp.TILE_TOKENS
         )
-        # sum_tp: every batch below FUSED_MIN_BYTES of BF16 output, and up to MID_MAX_M rows.
+        # sum_tp (TP4 only, the comment above MID_MAX_M): every batch below FUSED_MIN_BYTES of BF16 output, and up to
+        # MID_MAX_M rows.
         self.mid_m = (
             min(
                 m_max,
@@ -707,7 +677,7 @@ class _Workspace:
                     MID_MAX_M.get((world, H), 0),
                 ),
             )
-            if H % 512 == 0 and world in MID_WORLDS
+            if H % 512 == 0 and world == 4
             else 0
         )
         self.munits = max(1, self.mid_m * (H // 512))
@@ -765,7 +735,6 @@ class _Workspace:
         )
         self.rank, self.world = rank, world
         self.sdma, self.tab3, self._sdma_tried = None, None, False
-        self.sdma_order = self._sdma_desc = None
         self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
         self.parity = torch.zeros(
             DECODE_TP_MAX_M * (H // 16), dtype=torch.int32, device=comm.device
@@ -809,26 +778,24 @@ class _Workspace:
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
     def sdma_table(self):
-        """``tab2`` with a fourth row (``down_tp`` rule 12: the address of this device's
-        ``sdma.SdmaQueues.desc`` in the order ``sdma_order``, queue k the one of peer ``(rank + 1 + k) % world``) if
-        every rank has its SDMA queues, else None (with a warning). The first call acquires them (collective, not
-        while capturing a CUDA graph: None then)."""
+        """``tab2`` with a fourth row (``down_tp`` rule 12: the address of ``sdma.SdmaQueues.desc`` of this device's
+        SDMA queue of the pushes to peer ``(rank + 1) % world``, ``_acquire_sdma``) if every rank has its queue, else
+        None (with a warning). The first call acquires them (collective, not while capturing a CUDA graph: None
+        then)."""
         if not self._sdma_tried and not torch.cuda.is_current_stream_capturing():
             self._sdma_tried = True
-            got = _acquire_sdma(self.comm, self.rank, self.world)
-            if got is not None:
-                self.sdma, self.sdma_order = got
-                self._sdma_desc = self.sdma.ordered(self.sdma_order)
+            self.sdma = _acquire_sdma(self.comm, self.rank, self.world)
+            if self.sdma is not None:
                 row = torch.zeros(
                     self.world, dtype=torch.int64, device=self.comm.device
                 )
-                row[0] = self._sdma_desc.data_ptr()
+                row[0] = self.sdma.desc.data_ptr()
                 self.tab3 = torch.cat([self._tab2, row[None]]).view(torch.int32)
         return self.tab3
 
     def reset(self):
         """Collective: zero the flags, epochs, counters and parities, refill the decode and sum_tp inboxes and
-        recreate the SDMA queues once no kernel of any rank runs, before any rank launches again.
+        recreate the SDMA queue once no kernel of any rank runs, before any rank launches again.
         """
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
@@ -864,36 +831,32 @@ class _Workspace:
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.landing = self.inbox = self.flags = self.tab = self.epoch = None
         self.flags2 = self._tab2 = self.tab2 = self.tab3 = self.epoch2 = self.ctr = None
-        self.dinbox = self.dtab = self.parity = self._sdma_desc = None
+        self.dinbox = self.dtab = self.parity = None
         self.minbox = self.mland = self.mtab = self.mparity = None
 
 
 def _acquire_sdma(comm, rank, world):
-    """Collective: (this device's SDMA queues, the queue order of its pushes: ``sdma.push_order`` for the peers
-    ``(rank + 1 + k) % world``, the identity if ``sdma.ENGINES_ENV`` is set) if every rank got its own queues, else
-    None (with a warning)."""
+    """Collective: this device's SDMA queue of the pushes to peer ``(rank + 1) % world`` (``sdma.acquire``, on
+    ``sdma.push_engine``) if every rank got its own, else None (with a warning)."""
     from .kernels.mega_moe_tp_gfx942 import sdma
 
+    try:
+        gpu_id = sdma.kfd_gpu_id(comm.device)
+    except Exception:  # noqa: BLE001
+        gpu_id = 0  # sdma.acquire below fails the same way and reports it
+    ids = [None] * world
+    dist.all_gather_object(ids, gpu_id, group=comm.cpu_group)
     queues, error = None, None
     try:
-        queues = sdma.acquire(comm.device)
+        engine = sdma.push_engine(gpu_id, ids[(rank + 1) % world])
+        queues = sdma.acquire(comm.device, engine)
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
     errors = [None] * world
-    dist.all_gather_object(
-        errors,
-        (error, queues.gpu_id if queues is not None else 0),
-        group=comm.cpu_group,
-    )
-    failed = [e for e, _ in errors if e is not None]
+    dist.all_gather_object(errors, error, group=comm.cpu_group)
+    failed = [e for e in errors if e is not None]
     if not failed:
-        order = tuple(range(len(queues.engines)))
-        if not os.environ.get(sdma.ENGINES_ENV):
-            peers = [errors[(rank + 1 + k) % world][1] for k in range(world - 1)]
-            order = sdma.push_order(
-                queues.engines, [sdma.recommended(queues.gpu_id, p) for p in peers]
-            )
-        return queues, order
+        return queues
     if queues is not None:
         sdma.release(queues)
     warnings.warn(
@@ -1032,12 +995,15 @@ class MegaMoeTPGfx942:
         self._weights = None
         # Whether the layer has a shared expert (fixed by the constructor's weights).
         self._shared = None
-        # Kernels of the most recent forward in launch order (moe_a8w4.last_path; fused: ending with
-        # "a8w4_tp_reduce", "a8w4_route_sum_tp" or "a8w4_down_decode[_pq[_shared]|_mixed]_tp"), else then its
-        # all-reduce ("custom_all_reduce" / "rccl_all_reduce"); ag_rs: its all-gather ("custom_all_gather" /
-        # "rccl_all_gather"; fused: "a8w4_quant_ag_tp"), the kernels (fused: ending with "a8w4_tp_reduce",
-        # "a8w4_route_sum_tp_rs" or "a8w4_down_decode[_pq[_shared]|_mixed]_tp_rs"), else then its reduce-scatter
-        # ("custom_reduce_scatter" / "rccl_all_to_all"). Tests check the dispatch with it.
+        # Kernels of the most recent forward in launch order (moe_a8w4.last_path; a fused kernel by its symbol,
+        # tp_reduce.tp_name). ar: fused, the last one is "a8w4_route_sum_tile_tp" / "a8w4_sum_tile_tp" (tp_reduce),
+        # "a8w4_down_tp_gather" / "a8w4_down_tp_pair_sum" (after "a8w4_down_{prefill,stream}_bm<block_m>_tp",
+        # down_tp), "a8w4_route_sum_tp" (sum_tp) or "a8w4_down_decode[_pq[_shared|_mixed]|_mixed]_tp" (decode_tp;
+        # the shared expert's mixed decode, pair included, then its step "shared_mixed"); else the all-reduce follows
+        # ("custom_all_reduce" / "rccl_all_reduce"). ag_rs: its all-gather first ("custom_all_gather" /
+        # "rccl_all_gather"; fused: "a8w4_quant_ag_tp"), then the kernels: fused, the same names ending in "_rs"
+        # (down_tp's second kernel "a8w4_down_tp_wait_rs"); else the reduce-scatter follows ("custom_reduce_scatter"
+        # / "rccl_all_to_all"). Tests check the dispatch with it.
         self.last_path: tuple[str, ...] = ()
         self.set_weights(
             w1=w1,
@@ -1061,7 +1027,9 @@ class MegaMoeTPGfx942:
                     cfg.model_dim,
                     cfg.max_local_tokens * world,
                 )
-                if cfg.comm_mode == "ag_rs" and DP_ENTRY_FUSED:
+                # quant_ag_tp's buffers: only a layer with a shared expert gathers its rows quantized
+                # (moe_a8w4._prequant_ok, _entry_fuses).
+                if cfg.comm_mode == "ag_rs" and self._shared:
                     self._ws.add_entry()
             except Exception:
                 if self._ws_key is not None:
@@ -1329,7 +1297,7 @@ class MegaMoeTPGfx942:
         entry = self._entry_fuses(M, width, part)
         if entry:
             xs, x_scale, ids, tw = self._quant_gather(M, x_local, ids32, tw32)
-            entry = "a8w4_quant_ag_tp"
+            entry = quant_ag_tp.NAME
         else:
             xs, ids, tw = comm.all_gather(x_local, ids32, tw32)
             x_scale, entry = None, comm.last_ag
@@ -1392,7 +1360,6 @@ class MegaMoeTPGfx942:
         return (
             ws is not None
             and ws.qinbox is not None
-            and self.cfg.model_dim % 512 == 0
             and width <= quant_ag_tp.WIDTH_MAX
             and moe_a8w4._prequant_ok(
                 M, self._weights, width, output, self._decode_tier_max_m()
@@ -1410,7 +1377,7 @@ class MegaMoeTPGfx942:
         ido = torch.empty((M, width), dtype=torch.int32, device=dev)
         two = torch.empty((M, width), dtype=torch.float32, device=dev)
         moe_a8w4._launch(
-            "a8w4_quant_ag_tp",
+            quant_ag_tp.NAME,
             quant_ag_tp.compile_quant_ag_tp(
                 WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
             ),
@@ -1465,8 +1432,8 @@ class MegaMoeTPGfx942:
         return self._ws is not None and M <= DECODE_TP_MAX_M
 
     def _decode_tier_max_m(self):
-        """The op's decode tier limit in this layer (``DECODE_TIER_MAX_M``, else the op's own,
-        ``moe_a8w4._decode_max_m``): never None, so that the op applies its tensor-parallel rules
+        """The op's decode tier limit in this layer (``DECODE_TIER_MAX_M``, else ``moe_a8w4._decode_max_m``: the
+        op's decode range by the hidden size alone): never None, so that the op applies its tensor-parallel rules
         (``moe_a8w4._TPHooks.decode_max_m``)."""
         H = self.cfg.model_dim
         return DECODE_TIER_MAX_M.get(
@@ -1487,14 +1454,14 @@ class MegaMoeTPGfx942:
     def _mid_reducer(self, M, fused, home_out=None):
         """The ``reduce`` hook (``moe_a8w4._TPHooks``) of the batches of ``_mid_fuses``: sum_tp in place of the op's
         route sum and the all-reduce (appends to ``fused``); after the atomic streaming Down (no route sum, ``loc_ids``
-        None) nothing: the output is this rank's partial, all-reduced by ``forward`` (``MID_WORLDS``). ``home_out``
-        (ag_rs, [M / world_size, H]): the tokens' home ranks own their sums and store them there only (sum_tp's
-        ``DEST`` "dp", ``a8w4_route_sum_tp_rs``), the reduce-scatter.
+        None) nothing: the output is this rank's partial, all-reduced by ``forward`` (the comment above ``MID_MAX_M``).
+        ``home_out`` (ag_rs, [M / world_size, H]): the tokens' home ranks own their sums and store them there only
+        (sum_tp's ``DEST`` "dp", ``a8w4_route_sum_tp_rs``), the reduce-scatter.
         """
         cfg, ws = self.cfg, self._ws
         limit = self._limit_of(M)
         nwg = -(-M * (cfg.model_dim // 512) // 4)
-        dest = "ar2" if home_out is None else "dp"
+        dest = "ar" if home_out is None else "dp"
 
         def reduce(output, loc_ids, routes):
             if loc_ids is None:
@@ -1507,7 +1474,7 @@ class MegaMoeTPGfx942:
                 DEST=dest,
             )
             moe_a8w4._launch(
-                sum_tp.kernel_name(dest),
+                sum_tp.route_sum_name(dest),
                 launch,
                 loc_ids,
                 routes,
@@ -1530,8 +1497,8 @@ class MegaMoeTPGfx942:
         quantizes itself if the op passes the single-slot kernel's inputs. A folded shared expert takes the slot-pair
         kernel that adds it (``_shared``), the mixed decode its mixed Down (``_mixed``; with "ar" from
         DECODE_TP_DEFER_MIN_M rows on with deferred blocks) or, on rows the op quantized (shared "pair"), the slot-pair
-        kernel with the shared expert's FP8 Down in one more wave (``_pq_mixed``, recorded as the folded expert's
-        ``_pq_shared``: it adds the shared expert in the kernel too). ``dest``: decode_tp's
+        kernel with the shared expert's FP8 Down in one more wave (``_pq_mixed``). Labels: the kernels' symbols
+        (``decode_tp.down_name`` / ``mixed_name``). ``dest``: decode_tp's
         ``DEST`` ("dp", ag_rs: the kernel writes only this rank's tokens' rows of the op's output, the reduce-scatter).
         """
         cfg, ws = self.cfg, self._ws
@@ -1556,7 +1523,7 @@ class MegaMoeTPGfx942:
                     DEFER=dest == "ar" and M >= DECODE_TP_DEFER_MIN_M,
                 )
                 moe_a8w4._launch(
-                    decode_tp.kernel_name("a8w4_down_decode_mixed", dest),
+                    decode_tp.mixed_name(dest),
                     launch,
                     mid,
                     topk_ids,
@@ -1583,7 +1550,7 @@ class MegaMoeTPGfx942:
                     MIXED=(weights.experts, weights.shared_w2.shape[1]),
                 )
                 moe_a8w4._launch(
-                    decode_tp.kernel_name("a8w4_down_decode_pq_shared", dest),
+                    decode_tp.down_name(dest, PAIRED=True, MIXED=True),
                     launch,
                     mid,
                     mid_scale,
@@ -1622,12 +1589,7 @@ class MegaMoeTPGfx942:
                 K_REAL=(weights.inter if UNPAD_I and weights.inter < I else None),
             )
             moe_a8w4._launch(
-                decode_tp.kernel_name(
-                    "a8w4_down_decode"
-                    + ("_pq" if paired else "")
-                    + ("_shared" if fold else ""),
-                    dest,
-                ),
+                decode_tp.down_name(dest, PAIRED=paired, SHARED=fold),
                 launch,
                 mid,
                 mid_scale,
@@ -1650,10 +1612,10 @@ class MegaMoeTPGfx942:
         return _wait_limit(WAIT_S if M in self._seen else FIRST_WAIT_S)
 
     def _gather(self, M, spec, output, limit, starts=()):
-        """``a8w4_tp_reduce`` after a streamed Down (``down_tp.compile_tp_gather``): copy the rows the other ranks
-        summed into ``output`` (``spec.AG`` = 0: only wait until the owners have read this rank's partials); after the
-        one-shot Downs of token chunks (``spec.OS``, chunk c from token ``starts[c]`` on): add the peer's pushed
-        partials to this rank's (down_tp rule 12).
+        """The second kernel after a streamed Down (``down_tp.compile_tp_gather``, ``spec.gather_name()``): copy the
+        rows the other ranks summed into ``output`` (``spec.AG`` = 0: only wait until the owners have read this rank's
+        partials); after the one-shot Downs of token chunks (``spec.OS``, chunk c from token ``starts[c]`` on): add
+        the peer's pushed partials to this rank's (down_tp rule 12).
         """
         cfg, ws = self.cfg, self._ws
         if spec.OWNER == down_tp.OWN_HOME:
@@ -1685,7 +1647,7 @@ class MegaMoeTPGfx942:
             **one_shot,
         )
         moe_a8w4._launch(
-            "a8w4_tp_reduce",
+            spec.gather_name(),
             gather,
             output,
             ws.tab3 if spec.OS else ws.tab2,
@@ -1701,18 +1663,12 @@ class MegaMoeTPGfx942:
         )
 
     def _chunks(self, M, spec):
-        """The token chunks of an ar batch (``CHUNK_SPEC``, ``CHUNK_DOWN``): (first token of every chunk, the
-        one-shot ``spec``), or ((), ``spec``) if the batch takes the path without chunks (or not every rank has SDMA
-        queues, ``_Workspace.sdma_table``)."""
+        """The token chunks of an ar batch (``CHUNK_SPEC``: TP2 shapes): (first token of every chunk, the one-shot
+        ``spec``), or ((), ``spec``) if the batch takes the path without chunks (or not every rank has its SDMA queue,
+        ``_Workspace.sdma_table``)."""
         cfg, ws = self.cfg, self._ws
-        entry = CHUNK_SPEC.get((cfg.world_size, cfg.model_dim)) if CHUNK_DOWN else None
-        if (
-            entry is None
-            or M < entry[0]
-            or cfg.world_size != 2
-            or cfg.comm_mode != "ar"
-            or ws.sdma_table() is None
-        ):
+        entry = CHUNK_SPEC.get((cfg.world_size, cfg.model_dim))
+        if entry is None or M < entry[0] or ws.sdma_table() is None:
             return (), spec
         starts = _chunk_starts(M, cfg.world_size * spec.TT, entry[1])
         spec = dataclasses.replace(
@@ -1727,12 +1683,13 @@ class MegaMoeTPGfx942:
 
     def _prefill_down(self, M, fused, home_out=None):
         """The ``prefill_down`` hook (``moe_a8w4._TPHooks``): the prefill Down with the cross-rank sum streamed out
-        of it (down_tp), then ``a8w4_tp_reduce`` copying the other ranks' rows (appends to ``fused``); None if the
-        batch does not stream (``STREAM_DOWN``, ``STREAM_SPEC``). ``home_out`` (ag_rs, [M / world_size, H]): the
-        owners are the tokens' home ranks and store the sums of their own tokens there only (``down_tp.OWN_HOME``,
-        ``AG`` = 0), the reduce-scatter. In token chunks (ar, ``CHUNK_SPEC``; attribute ``chunks``): one one-shot
-        Down per chunk (``DownTP.OS``), then ``a8w4_tp_reduce`` summing both ranks' partials
-        (``compile_tp_gather(OS=1)``)."""
+        of it (down_tp), then ``a8w4_down_tp_gather`` copying the other ranks' rows (appends to ``fused``); None if
+        the batch does not stream (``STREAM_SPEC``). ``home_out`` (ag_rs, [M / world_size, H]): the owners are the
+        tokens' home ranks and store the sums of their own tokens there only (``down_tp.OWN_HOME``, ``AG`` = 0;
+        ``a8w4_down_tp_wait_rs`` only waits), the reduce-scatter. In token chunks (ar, ``CHUNK_SPEC``; attribute
+        ``chunks``): one one-shot Down per chunk (``DownTP.OS``), then ``a8w4_down_tp_pair_sum`` summing both ranks'
+        partials (``compile_tp_gather(OS=1)``). Labels: the kernels' symbols (``DownTP.down_name`` /
+        ``gather_name``)."""
         cfg, ws = self.cfg, self._ws
         shape = (cfg.world_size, cfg.model_dim)
         over = (
@@ -1745,14 +1702,13 @@ class MegaMoeTPGfx942:
             }
         )
         spec = _stream_spec(cfg.world_size, cfg.model_dim, self._width(), M, **over)
-        if not STREAM_DOWN or spec is None:
+        if spec is None:
             return None
         starts = ()
         if home_out is None:
             starts, spec = self._chunks(M, spec)
         key = (M, starts) if starts else M
         limit = _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
-        name = "_tp" if home_out is None else "_tp_rs"
         tab = ws.tab3 if starts else ws.tab2
 
         def down(
@@ -1787,7 +1743,7 @@ class MegaMoeTPGfx942:
             )
             dst = output if home_out is None else home_out
             moe_a8w4._launch(
-                f"a8w4_down_prefill_bm{block_m}{name}",
+                spec.down_name("prefill", block_m),
                 launch,
                 mid,
                 weights.w2,
@@ -1851,17 +1807,16 @@ class MegaMoeTPGfx942:
 
     def _stream_down(self, M, fused, home_out=None):
         """The ``stream_down`` hook (``moe_a8w4._TPHooks``): the streaming Down kernel with the cross-rank sum
-        streamed out of it (down_tp, four waves of ``STREAM_TP_R`` row blocks), then ``a8w4_tp_reduce`` copying the
-        other ranks' rows (appends to ``fused``); None if the batch does not stream (``STREAM_DOWN``,
-        ``STREAM_TIER_SPEC``). ``home_out``: as ``_prefill_down``'s (``STREAM_TIER_SPEC_DP``).
+        streamed out of it (down_tp, four waves of ``STREAM_TP_R`` row blocks), then ``a8w4_down_tp_gather`` copying
+        the other ranks' rows (appends to ``fused``; labels ``DownTP.down_name`` / ``gather_name``); None if the batch
+        does not stream (``STREAM_TIER_SPEC``) and with ``home_out`` (ag_rs: the stream path ends in tp_reduce,
+        ``_reducer``).
         """
         cfg, ws = self.cfg, self._ws
         H, width = cfg.model_dim, self._width()
-        table, over, name = STREAM_TIER_SPEC, {}, "_tp"
-        if home_out is not None:
-            table, over, name = STREAM_TIER_SPEC_DP, _HOME_OWNERS, "_tp_rs"
-        if not STREAM_DOWN or (
-            _stream_spec(cfg.world_size, H, width, M, table, **over) is None
+        if (
+            home_out is not None
+            or _stream_spec(cfg.world_size, H, width, M, STREAM_TIER_SPEC) is None
         ):
             return None
         limit = self._limit_of(M)
@@ -1885,7 +1840,7 @@ class MegaMoeTPGfx942:
             share = moe_a8w4._stream_down_shared(H, K, block_m)
             slim = self._stream_slim() and share and block_m == 32
             tp = _stream_spec(
-                cfg.world_size, H, width, M, table, COPY=int(atomic), **over
+                cfg.world_size, H, width, M, STREAM_TIER_SPEC, COPY=int(atomic)
             )
             launch = down_tp.compile_down_stream_tp(
                 N=H,
@@ -1916,9 +1871,8 @@ class MegaMoeTPGfx942:
                 PIPE=self._stream_pipe(),
                 K_REAL=(weights.inter if UNPAD_I and weights.inter < K else None),
             )
-            dst = output if home_out is None else home_out
             moe_a8w4._launch(
-                f"a8w4_down_stream_bm{block_m}{name}",
+                tp.down_name("stream", block_m),
                 launch,
                 mid,
                 weights.w2,
@@ -1930,7 +1884,7 @@ class MegaMoeTPGfx942:
                 M,
                 task_num,
                 loc_ids,
-                dst,
+                output,
                 ws.ctr,
                 ws.tab2,
                 ws.epoch2,
@@ -1939,35 +1893,33 @@ class MegaMoeTPGfx942:
                 ws.tpq,
                 limit,
             )
-            self._gather(M, tp, dst, limit)
+            self._gather(M, tp, output, limit)
             fused.append(M)
 
         return down
 
     def _reducer(self, M, fused, home_out=None):
         """The ``reduce`` hook (``moe_a8w4._TPHooks``): tp_reduce in place of the op's last reduction (appends to
-        ``fused``). ``home_out``: as ``_prefill_down``'s (``tp_reduce.OWN_HOME``, ``AG`` = 0, ``a8w4_tp_reduce_rs``).
+        ``fused``; label ``tp_reduce.reduce_name``). ``home_out``: as ``_prefill_down``'s (``tp_reduce.OWN_HOME``,
+        ``AG`` = 0; the kernel names end in ``_rs``).
         """
         cfg, ws = self.cfg, self._ws
         world = cfg.world_size
         tt = _tile_tokens(M, cfg.model_dim)
         limit = self._limit_of(M)
         if home_out is None:
-            over, name, tiles = {}, "a8w4_tp_reduce", -(-M // tt)
+            over, dest, tiles = {}, "ar", -(-M // tt)
         else:
             over = {"OWNER": tp_reduce.OWN_HOME, "AG": 0}
-            name, tiles = "a8w4_tp_reduce_rs", world * -(-(M // world) // tt)
+            dest, tiles = "dp", world * -(-(M // world) // tt)
 
         def reduce(output, loc_ids, routes):
+            topk = 0 if loc_ids is None else loc_ids.shape[1]
             launch = tp_reduce.compile_tp_reduce(
-                WORLD=world,
-                H=cfg.model_dim,
-                TOPK=0 if loc_ids is None else loc_ids.shape[1],
-                TT=tt,
-                **over,
+                WORLD=world, H=cfg.model_dim, TOPK=topk, TT=tt, **over
             )
             moe_a8w4._launch(
-                name,
+                tp_reduce.reduce_name(topk, dest),
                 launch,
                 ws.epoch if loc_ids is None else loc_ids,
                 output if routes is None else routes,

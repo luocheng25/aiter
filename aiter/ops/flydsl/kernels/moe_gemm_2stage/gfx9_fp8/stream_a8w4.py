@@ -1659,7 +1659,8 @@ def compile_a8w4_down_stream(
     dwords of the first half), one MFMA per chain and sub-block in place of two, and the activation loads and
     loaders skip the padded half.
 
-    ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``W == 4``, ``TP.COPY == ATOMIC``): the streamed Down of
+    ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``W == 4``, ``TP.COPY == ATOMIC``, none of ``TP.PRO`` / ``LAS``
+    / ``WPE``): the streamed Down of
     ``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``TP.NSPLIT`` column blocks one after the other (the
     ``16 * R * W``-column groups of a column block of one sorted block on consecutive workgroups) and runs the
     cross-rank sum of the finished blocks in workgroups of the same launch inserted between the compute workgroups
@@ -1731,7 +1732,7 @@ def compile_a8w4_down_stream(
         assert TP.COPY == int(ATOMIC) and TP.H == N, TP
         # loc's columns: the routed ones, then a folded shared expert's.
         assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
-        assert not (TP.PRO or TP.LAS), TP
+        assert not (TP.PRO or TP.LAS or TP.WPE), TP
         ROUTE_AUX = TP.ROUTE_AUX
 
     def _tail_act(x_rsrc, r, lane):
@@ -2265,7 +2266,7 @@ def compile_a8w4_down_stream(
     if TP is None:
         return launch
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1], name="a8w4_down_stream_tp")
+    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=TP.down_name("stream", BLOCK_M))
     def a8w4_down_stream_tp(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
@@ -2406,7 +2407,6 @@ def compile_a8w4_down_stream(
         ).launch(grid=(TP.grid(task_pad), 1, 1), block=(64 * W, 1, 1), stream=stream)
 
     launch_tp.compile_hints["target_features"] = "-packed-fp32-ops"
-    waves = TP.WPE or (LAYOUT.waves if LAYOUT else 0)
-    if waves:
-        launch_tp.compile_hints["waves_per_eu"] = waves
+    if LAYOUT and LAYOUT.waves:
+        launch_tp.compile_hints["waves_per_eu"] = LAYOUT.waves
     return launch_tp

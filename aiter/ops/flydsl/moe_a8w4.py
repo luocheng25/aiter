@@ -2493,7 +2493,8 @@ class _TPHooks:
       Down weight read in place).
     * ``decode_max_m``: most tokens of the decode tier in this layer (None: the op's ``_decode_range``; the tier also
       stays within it): the cross-rank sum moves the crossover with the streaming tier. A tensor-parallel layer always
-      gives it (``mega_moe_tp_gfx942``: its DECODE_TIER_MAX_M, else the op's ``_decode_max_m``), and its calls take
+      gives it (``mega_moe_tp_gfx942``: its DECODE_TIER_MAX_M, else ``_decode_max_m``, the decode range by the hidden
+      size alone), and its calls take
       the mixed decode up to DECODE_SHARED_MIXED_TP_MAX_WORK (``_mixed_decode``), with ``decode_down`` its Gate/Up and
       the slot-pair Down in place of the fold up to DECODE_SHARED_PAIR_TP_MAX_M tokens (``_mixed_pair_decode``).
     * ``x_scale``: f32 [M] row scales of a ``hidden_states`` the caller quantized already (FP8 E4M3FNUZ [M, H], the

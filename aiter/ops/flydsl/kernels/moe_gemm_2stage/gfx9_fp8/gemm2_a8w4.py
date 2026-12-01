@@ -252,7 +252,11 @@ def compile_a8w4_gemm2(
         ]
         return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
-    @(flyc.kernel if TP is None else flyc.kernel(name="a8w4_down_prefill_tp"))
+    @(
+        flyc.kernel
+        if TP is None
+        else flyc.kernel(name=TP.down_name("prefill", BLOCK_TILE_SIZE_M))
+    )
     def a8w4_down_prefill(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,

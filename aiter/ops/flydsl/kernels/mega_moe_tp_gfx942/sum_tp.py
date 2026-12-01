@@ -19,20 +19,21 @@ of ``a8w4_route_sum``.
 
 Destinations (``DEST``, compile time):
 
-* "ar2" (two-shot all-reduce): the unit's owner ``u % WORLD`` receives the peers' partials (reduce-scatter), adds the
+* "ar" (all-reduce, two-shot): the unit's owner ``u % WORLD`` receives the peers' partials (reduce-scatter), adds the
   ranks' partials, stores the BF16 sum into its ``out`` and every peer's landing (all-gather); a peer waits for it in
   its landing and copies it into its ``out``.
 * "dp" (reduce-scatter, for a data-parallel caller whose rank r holds the tokens ``[r * M_r, (r + 1) * M_r)``,
   ``M = WORLD * M_r``): the owner is the token's home rank ``t // M_r``, which stores the sum into row ``t - r * M_r``
-  of its ``out`` [M_r, H]; the other ranks only send. Kernel names end in ``_rs``.
+  of its ``out`` [M_r, H]; the other ranks only send. The kernel (``route_sum_name``, ``tp_reduce.tp_name``):
+  ``a8w4_route_sum_tp``, with "dp" ``a8w4_route_sum_tp_rs``.
 
 The sum adds the ranks' BF16 partials in f32 in rank order 0..WORLD-1 and rounds to BF16 once (the custom
 all-reduce's and ``tp_reduce``'s arithmetic).
 
 Buffers: inbox, symmetric (same layout on every rank) uncached int32 ``[2][WORLD][UNITS][256]``: the 16 bytes
-``[b][s][u][4 l .. 4 l + 3]`` hold rank s's partial of lane l's pack of unit u in buffer b; landing ("ar2"), symmetric
+``[b][s][u][4 l .. 4 l + 3]`` hold rank s's partial of lane l's pack of unit u in buffer b; landing ("ar"), symmetric
 uncached int32 ``[2][UNITS][256]``: the owner's sum. Every half-word rests at the sentinel 0xFFFF (a BF16 NaN no
-kernel stores: a computed 0xFFFF is sent, and with "ar2" stored, as 0x7FFF, also a NaN), so a pack has arrived when
+kernel stores: a computed 0xFFFF is sent, and with "ar" stored, as 0x7FFF, also a NaN), so a pack has arrived when
 none of its 8 half-words is the sentinel (a pack may land in pieces: each half-word is checked).
 
 Schedule (one wave, one unit): scalar loads of the unit's buffer ``b = parity[u]``, ``err`` and the address table
@@ -46,13 +47,13 @@ Naming: ``tab`` int64 [2, WORLD] (as int32): the ranks' inbox, then landing addr
 
 Rules:
 
-1. No deadlock: a wave only waits for the waves of its own unit on the peers, which send before they wait ("ar2": the
+1. No deadlock: a wave only waits for the waves of its own unit on the peers, which send before they wait ("ar": the
    owner sends the sum once the peers' partials, sent before their waits, are in); workgroups are dispatched in index
    order on each XCD, so the smallest unit anybody waits for belongs to running workgroups everywhere (decode_tp,
    rule 1).
 2. Two buffers: a rank writes a pack of a peer's buffer b again two calls using the unit later. In the call in
    between it received data from that peer (every rank receives from every peer in every call when every rank owns
-   a unit: "ar2" ``M * CB >= WORLD``, "dp" ``M >= WORLD``), which the peer sent after
+   a unit: "ar" ``M * CB >= WORLD``, "dp" ``M >= WORLD``), which the peer sent after
    its kernel of the earlier call -- sentinel resets included -- completed. The parity of a unit flips once per call
    that uses it, on every rank alike (every rank makes the same calls with the same M): no host state, so CUDA graph
    replays advance it too.
@@ -60,7 +61,7 @@ Rules:
    ``err`` is already set), ORs ``ERR_TIMEOUT`` into ``err`` and goes on: wrong output, never a hang. A timeout can
    leave the buffers dirty (a late peer's pack): later calls are wrong until they are refilled with 0xFF and the
    parities zeroed (``MegaMoeTPGfx942.reset``).
-4. Bitwise equal outputs ("ar2"): only the owner sums, every rank stores its bits.
+4. Bitwise equal outputs ("ar"): only the owner sums, every rank stores its bits.
 """
 
 import functools
@@ -84,18 +85,19 @@ from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
 )
 from .decode_tp import _home, _keep, _pick, _s_load
 from .tp_reduce import (
+    DESTS,
     LIMIT_TICKS,
     SYS,
     _ballot_any,
     _store,
     _sum_bf16,
     _when,
+    tp_name,
 )
 
 # Bit of ``err`` set by a wait of this kernel that gave up (tp_reduce: 1, decode_tp: 2).
 ERR_TIMEOUT = 4
 SENTINEL = -1  # 0xFFFFFFFF: two sentinel half-words
-DESTS = ("ar2", "dp")
 _LIMIT_SHIFT = LIMIT_TICKS.bit_length() - 1
 _UNIT_BYTES = 64 * 16  # one wave, a 16-byte pack per lane
 
@@ -106,13 +108,13 @@ def inbox_words(UNITS, WORLD):
 
 
 def landing_words(UNITS):
-    """int32 words of the symmetric landing of ``compile_sum_tp`` (``DEST`` "ar2")."""
+    """int32 words of the symmetric landing of ``compile_sum_tp`` (``DEST`` "ar")."""
     return 2 * UNITS * (_UNIT_BYTES // 4)
 
 
-def kernel_name(DEST):
-    """``a8w4_route_sum_tp``, ``_rs`` appended for ``DEST`` "dp"."""
-    return "a8w4_route_sum_tp" + ("_rs" if DEST == "dp" else "")
+def route_sum_name(DEST):
+    """``tp_name`` of ``compile_sum_tp``'s kernel for ``DEST``: ``a8w4_route_sum_tp[_rs]``."""
+    return tp_name("a8w4_route_sum_tp", DEST)
 
 
 def _missing(words):
@@ -188,7 +190,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
     ROW = 2 * H
     INBOX = inbox_words(UNITS, WORLD) * 4
     LANDING = landing_words(UNITS) * 4
-    TABLES = 2 if DEST == "ar2" else 1
+    TABLES = 2 if DEST == "ar" else 1
     ONES = [fx.Uint32(0xFFFFFFFF)] * 4
 
     def body(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit):
@@ -280,7 +282,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                     for s in range(WORLD)
                 ]
 
-            if DEST == "ar2":
+            if DEST == "ar":
                 owner = u & (WORLD - 1)
                 landing = [_rsrc(b, LANDING) for b in bases[WORLD:]]
                 own_landing = _rsrc(_pick(bases[WORLD:], rank), LANDING)
@@ -341,7 +343,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
 
         _when(u < M * CB, unit)
 
-    @flyc.kernel(name=kernel_name(DEST), known_block_size=[256, 1, 1])
+    @flyc.kernel(name=route_sum_name(DEST), known_block_size=[256, 1, 1])
     def a8w4_sum_tp(
         p_loc: fx.Pointer,
         p_src: fx.Pointer,

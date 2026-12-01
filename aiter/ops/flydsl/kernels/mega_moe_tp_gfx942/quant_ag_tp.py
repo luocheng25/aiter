@@ -81,10 +81,13 @@ from .tp_reduce import (
     _store,
     _when,
     _when_int,
+    tp_name,
 )
 
 # Bit of ``err`` set by a wait of this kernel that gave up (tp_reduce: 1, decode_tp: 2, sum_tp: 4).
 ERR_TIMEOUT = 8
+# The kernel's symbol and label (``tp_reduce.tp_name``; every rank gets the gathered rows).
+NAME = tp_name("a8w4_quant_ag_tp", "ar")
 # Most workgroups of a launch (flags and epochs per rank).
 NWG_MAX = 256
 # Bytes of an inbox row after its FP8 row: the scale, the ids and the weights, a word each.
@@ -160,10 +163,10 @@ def _fp8_words(values, scale, recip, odd):
 def compile_quant_ag_tp(*, WORLD, H, WIDTH):
     """Launcher ``(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream)`` (module docstring).
 
-    ``WORLD`` ranks (2, 4 or 8), hidden size ``H`` (``% 512 == 0``), ``WIDTH`` routing columns (at most
-    ``WIDTH_MAX``); ``M * (H + META) < 2**31``. Grid: ``nwg = grid(m)`` workgroups of 256 threads.
+    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), ``WIDTH`` routing columns (at most
+    ``WIDTH_MAX``); ``M * (H + META) < 2**31``. Grid: ``nwg = grid(m)`` workgroups of 256 threads. Kernel ``NAME``.
     """
-    assert WORLD in (2, 4, 8), WORLD
+    assert WORLD in (2, 4), WORLD
     assert H % 512 == 0, H
     assert 1 <= WIDTH <= WIDTH_MAX, WIDTH
     REC = H + META
@@ -381,7 +384,7 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         _loop(w, quads, nwg, copy)
         _store(ep_rsrc, [epoch], (tid == 0).select(w * 4, fx.Int32(_DROP)))
 
-    @flyc.kernel(known_block_size=[256, 1, 1])
+    @flyc.kernel(name=NAME, known_block_size=[256, 1, 1])
     def a8w4_quant_ag_tp(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,

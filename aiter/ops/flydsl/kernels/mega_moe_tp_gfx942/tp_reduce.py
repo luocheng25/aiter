@@ -3,12 +3,16 @@
 
 """Cross-rank reduction fused into the last kernel of ``flydsl_moe_a8w4_ptpc`` (``MegaMoeTPGfx942``, M > 32), gfx942.
 
-``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (``a8w4_route_sum`` / ``sorted_sum``, or
-nothing after the atomic streaming Down) **and** the all-reduce after it: every rank enters with the partial
-output of its slice of the intermediate dimension and leaves with the sum over the ranks, bitwise equal on every
-rank. Any M (a masked last tile); the output is not symmetric memory, so an owner pushes the sums into every peer's
-``landing`` and every rank copies them into its output; route row bases are 64-bit (a prefill's routes can exceed
-2 GiB).
+``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (``a8w4_route_sum``, or nothing after the atomic
+streaming Down) **and** the all-reduce after it: every rank enters with the partial output of its slice of the
+intermediate dimension and leaves with the sum over the ranks, bitwise equal on every rank. Any M (a masked last
+tile); the output is not symmetric memory, so an owner pushes the sums into every peer's ``landing`` and every rank
+copies them into its output; route row bases are 64-bit (a prefill's routes can exceed 2 GiB).
+
+Kernel names: ``tp_name`` names every TP kernel of this package (the symbol, which ``MegaMoeTPGfx942`` also records in
+``moe_a8w4.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST`` "dp". This module's
+kernel (``reduce_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp`` (COPY mode), ``_rs`` with
+``OWN_HOME``.
 
 Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked at M) and is owned by rank
 ``i % WORLD`` (tiles in flight together use every link). A workgroup of 4 waves takes the tiles ``w, w + nwg,
@@ -23,8 +27,8 @@ tiles each: tile ``r + WORLD * i`` holds the tokens ``r * M_r + i * TT ..`` mask
 the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
 
 * partial: SUM mode (``TOPK > 0``): ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0),
-  rounded to BF16 -- the arithmetic of ``a8w4_route_sum`` / ``sorted_sum``; COPY mode (``TOPK == 0``): the BF16
-  row of ``src`` (the atomic Down's output, possibly ``out`` itself).
+  rounded to BF16 -- the arithmetic of ``a8w4_route_sum``; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the
+  atomic Down's output, possibly ``out`` itself).
 * reduce-scatter (non-owner): the partial goes to the owner's inbox, region ``(rank - owner - 1) % WORLD``, row
   ``(i // WORLD) * TT + t - i * TT``; then ``RS[i][rank] = epoch`` on the owner.
 * sum + all-gather (owner): waits for the ``WORLD - 1`` RS flags, adds the BF16 partials of ranks 0 .. WORLD-1 in
@@ -102,6 +106,22 @@ _LIMIT_SHIFT = 10
 LIMIT_TICKS = 1 << _LIMIT_SHIFT
 # Owner maps (module docstring, Owners), down_tp's too.
 OWN_TILE, OWN_HOME = 0, 1
+# Destinations of a TP kernel's result (``DEST``, ``tp_name``): "ar" every rank alike (comm_mode "ar"; quant_ag_tp's
+# gathered rows too), "dp" the tokens' home rank only (comm_mode "ag_rs": the reduce-scatter).
+DESTS = ("ar", "dp")
+
+
+def tp_name(base, dest):
+    """The symbol of a TP kernel (``@flyc.kernel(name=)``), also its label in ``moe_a8w4.last_path``: ``base``
+    (a name with the word "tp"), ``_rs`` appended for ``dest`` "dp"."""
+    assert dest in DESTS and "tp" in base.split("_"), (base, dest)
+    return base + ("_rs" if dest == "dp" else "")
+
+
+def reduce_name(TOPK, DEST):
+    """``tp_name`` of ``compile_tp_reduce``'s kernel: ``a8w4_route_sum_tile_tp`` (SUM mode, ``TOPK > 0``) or
+    ``a8w4_sum_tile_tp`` (COPY mode) for ``DEST`` ("dp": ``OWN_HOME``)."""
+    return tp_name("a8w4_route_sum_tile_tp" if TOPK else "a8w4_sum_tile_tp", DEST)
 
 
 def _store(rsrc, words, voffset, aux=0):
@@ -207,16 +227,16 @@ def _sum_bf16(rows):
 def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
     """Launcher ``(loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream)`` (module docstring).
 
-    ``WORLD`` ranks (2, 4 or 8), hidden size ``H`` (``% 512 == 0``), ``TT`` tokens per tile (1, 2 or 4).
+    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), ``TT`` tokens per tile (1, 2 or 4).
     ``TOPK > 0``: ``src`` = routes BF16 by sorted row, ``loc`` int32 [M, TOPK] (negative: no route);
     ``TOPK == 0``: ``src`` = the partial BF16 [M, H] (may be ``out``), ``loc`` unused (any int32 tensor).
     ``tab``: int64 [3, WORLD] as int32; ``epoch`` int32 [slots] with ``tiles <= slots`` (``ceil(M / TT)``;
     ``OWN_HOME``: ``WORLD * ceil(M / WORLD / TT)``); ``err`` int32 [1]. ``OWNER`` / ``AG``: the owner map and
     whether the owners send the sums to every rank (module docstring, Owners; ``AG`` = 0: ``out`` BF16 [M / WORLD,
     H], not ``src``). ``limit``: wait bound in units of ``LIMIT_TICKS`` timer ticks. Grid: ``nwg`` workgroups of
-    256 threads.
+    256 threads. Kernel name: ``reduce_name``.
     """
-    assert WORLD in (2, 4, 8), WORLD
+    assert WORLD in (2, 4), WORLD
     assert H % 512 == 0, H
     assert TT in (1, 2, 4), TT
     assert 0 <= TOPK <= 64, TOPK
@@ -486,8 +506,11 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
         _loop(first, tiles, nwg, tile_body)
         _loop(first, tiles, nwg, copy_body)
 
-    @flyc.kernel(known_block_size=[256, 1, 1])
-    def a8w4_tp_reduce(
+    @flyc.kernel(
+        name=reduce_name(TOPK, "dp" if OWNER == OWN_HOME else "ar"),
+        known_block_size=[256, 1, 1],
+    )
+    def kernel(
         p_loc: fx.Pointer,
         p_src: fx.Pointer,
         p_out: fx.Pointer,
@@ -518,7 +541,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_tp_reduce(
+        kernel(
             p_loc, p_src, p_out, p_tab, p_epoch, p_err, M, rank, slots, limit, nwg
         ).launch(grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream)
 

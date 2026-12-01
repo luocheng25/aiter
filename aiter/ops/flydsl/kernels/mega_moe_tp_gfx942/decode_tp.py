@@ -5,7 +5,8 @@
 
 ``compile_down_decode_tp`` builds the single-slot (``a8w4_down_decode_tp``: the Down that quantizes its rows, one
 wave per routing column) or slot-pair (``a8w4_down_decode_pq_tp``, with a folded shared expert
-``a8w4_down_decode_pq_shared_tp``) Down decode kernel of ``moe_gemm_2stage/gfx9_fp8/decode_a8w4.py``,
+``a8w4_down_decode_pq_shared_tp``, with the mixed decode's shared expert in its last column and wave
+``a8w4_down_decode_pq_mixed_tp``) Down decode kernel of ``moe_gemm_2stage/gfx9_fp8/decode_a8w4.py``,
 ``compile_down_decode_mixed_tp`` its mixed Down (``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last
 routing column) -- the same bodies (``down_decode_mixed_partials`` without / with ``SHARED``,
 ``down_decode_pq_partials``) and grids -- whose last
@@ -30,7 +31,7 @@ Destinations (``DEST``, compile time): "ar" (all-reduce, ``MegaMoeTPGfx942``): e
 peer, every rank sums and writes the block. "dp" (reduce-scatter, ``MegaMoeTPGfx942`` with ``comm_mode="ag_rs"``:
 rank r holds the tokens ``[r * M / WORLD, (r + 1) * M / WORLD)``): only the token's home rank ``token // (M / WORLD)``
 receives, sums and writes it (``out`` [M, N] on every rank, the other rows left as they are), the other ranks send to
-it alone. Kernel names of "dp" end in ``_rs``.
+it alone. Kernel names (``down_name``, ``mixed_name``: ``tp_reduce.tp_name``) of "dp" end in ``_rs``.
 
 Schedule: after the waves' partials are in LDS, the exchanging wave goes on alone: it loads (scalar memory, one batch
 under the LDS reads of the partial; not in the body's head, where they raise the slot-pair kernel's VGPRs past an
@@ -98,13 +99,12 @@ from ..communication_ops_utils import (
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8 import decode_a8w4 as dec
 from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import _address, _pack64
-from .tp_reduce import LIMIT_TICKS, _ballot_any, _when
+from .tp_reduce import DESTS, LIMIT_TICKS, _ballot_any, _when, tp_name
 
 # Bit of ``err`` set by a wait of these kernels that gave up (tp_reduce.ERR_TIMEOUT is 1).
 ERR_TIMEOUT = 2
 SENTINEL = -1  # 0xFFFFFFFF
 _LIMIT_SHIFT = LIMIT_TICKS.bit_length() - 1
-DESTS = ("ar", "dp")
 
 
 def inbox_words(N, WORLD, MAX_M):
@@ -112,9 +112,16 @@ def inbox_words(N, WORLD, MAX_M):
     return 2 * WORLD * MAX_M * N
 
 
-def kernel_name(base, DEST):
-    """Name of the cross-rank variant of the decode Down kernel ``base`` (``a8w4_down_decode...``) for ``DEST``."""
-    return base + "_tp" + ("" if DEST == "ar" else "_rs")
+def down_name(DEST, PAIRED=False, SHARED=False, MIXED=False):
+    """``tp_name`` of ``compile_down_decode_tp``'s kernel (its ``PAIRED`` / ``SHARED`` / ``MIXED``, any true value)
+    for ``DEST``: ``a8w4_down_decode[_pq[_shared|_mixed]]_tp[_rs]``."""
+    pq = ("_pq" if PAIRED else "") + ("_shared" if SHARED else "")
+    return tp_name("a8w4_down_decode" + pq + ("_mixed" if MIXED else "") + "_tp", DEST)
+
+
+def mixed_name(DEST):
+    """``tp_name`` of ``compile_down_decode_mixed_tp``'s kernel for ``DEST``: ``a8w4_down_decode_mixed_tp[_rs]``."""
+    return tp_name("a8w4_down_decode_mixed_tp", DEST)
 
 
 def _s_load(p, offset, count=1):
@@ -136,7 +143,7 @@ def _keep(values):
     """Empty side-effecting asm reading the scalar ``values`` (Int32 / Int64): pins the loads producing them before
     this point. LLVM would otherwise sink these loads (no memory effects) to their first use, apart from each other
     and behind the exchange's branches: their latencies would add up in the tail."""
-    # Raw llvm.inline_asm: FlyDSL has no opaque use of a value (as kernels_common.hold).
+    # Raw llvm.inline_asm: FlyDSL has no opaque use of a value.
     from flydsl._mlir.dialects import llvm
 
     operands = [v.ir_value() for v in values]
@@ -410,7 +417,8 @@ def compile_down_decode_tp(
     stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` without ``SHARED``
     (``WAVES`` = ``TOPK``; ``PAIRED``: ``compile_a8w4_down_decode_pq`` with ``SHARED`` / ``ID_COLS``) with ``N``,
     ``K``, ``TOPK``, ``WAVES``, then the
-    exchange state of ``WORLD`` (2 or 4) ranks for batches of up to ``MAX_M`` rows; ``DEST`` the destination rule.
+    exchange state of ``WORLD`` (2 or 4) ranks for batches of up to ``MAX_M`` rows; ``DEST`` the destination rule
+    (kernel ``down_name``).
     ``MIXED`` = ``(E, KP)`` (``PAIRED``, not ``SHARED``): the slot-pair Down with the mixed decode's shared expert in
     its last column and wave (``decode_a8w4.down_decode_pq_partials``; ``TOPK`` / ``WAVES`` count them, the routing
     has ``TOPK`` columns), launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, shared_w,
@@ -437,11 +445,6 @@ def compile_down_decode_tp(
         ID_COLS = TOPK if ID_COLS is None else ID_COLS
         PREFETCH = dec.down_decode_pq_prefetch(K, TOPK - mixed, WAVES - mixed)
         Storage = dec.down_decode_pq_storage(K, TOPK, WAVES, mixed)
-        base = (
-            "a8w4_down_decode_pq"
-            + ("_shared" if SHARED else "")
-            + ("_mixed" if mixed else "")
-        )
         grid_x = NB
     else:
         # The Down that quantizes its rows: one wave per routing column (decode_a8w4.compile_a8w4_down_decode_mixed
@@ -451,7 +454,6 @@ def compile_down_decode_tp(
         ), f"unsupported Down decode shape K={K} TOPK={TOPK} WAVES={WAVES}"
         PREFETCH = dec.down_decode_mixed_prefetch(K, False)
         Storage = dec.down_decode_mixed_storage(K, TOPK, False)
-        base = "a8w4_down_decode"
         grid_x = N // 32
 
     def body(
@@ -545,7 +547,7 @@ def compile_down_decode_tp(
     # The shared expert's weight pointers: kernel arguments with MIXED only (none otherwise, the arguments unchanged).
     SP = fx.Pointer if mixed else fx.Constexpr
 
-    @flyc.kernel(name=kernel_name(base, DEST))
+    @flyc.kernel(name=down_name(DEST, PAIRED, SHARED, mixed))
     def a8w4_down_decode_tp(
         p_mid: fx.Pointer,
         p_mid_scale: fx.Pointer,
@@ -668,7 +670,8 @@ def compile_down_decode_mixed_tp(
     """Launcher ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` with
     ``N``, ``K``, ``KP``, ``TOPK`` (the shared expert's column included), ``E``, then the exchange state as in
-    ``compile_down_decode_tp``; ``DEFER``: the deferred blocks of the module docstring (``DEST`` "ar").
+    ``compile_down_decode_tp``; ``DEFER``: the deferred blocks of the module docstring (``DEST`` "ar"). Kernel
+    ``mixed_name``.
     """
     assert WORLD in (2, 4), WORLD
     assert DEST in DESTS, DEST
@@ -689,7 +692,7 @@ def compile_down_decode_mixed_tp(
         def exchange(partial, tid, j, token, M, *args):
             _exchange_pair(partial, tid, j, token, WAVES, M, *args)
 
-    @flyc.kernel(name=kernel_name("a8w4_down_decode_mixed", DEST))
+    @flyc.kernel(name=mixed_name(DEST))
     def a8w4_down_decode_mixed_tp(
         p_mid: fx.Pointer,
         p_ids: fx.Pointer,

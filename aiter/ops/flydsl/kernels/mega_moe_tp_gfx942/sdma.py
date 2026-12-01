@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Kernel-driven SDMA copies on gfx942: user-mode SDMA queues whose packets a kernel writes and submits.
+"""Kernel-driven SDMA copies on gfx942: a user-mode SDMA queue whose packets a kernel writes and submits.
 
-Host (``acquire(device)``: one ``SdmaQueues`` per device, shared and refcounted): user-mode SDMA queues created
-with the KFD ioctl ``AMDKFD_IOC_CREATE_QUEUE`` (type ``SDMA_BY_ENG_ID``, one queue on each engine of
-``engines()``). Their ring and 4 KiB pointer page (write pointer at ``WPTR``, read pointer at ``RPTR``, the
-completion word at ``DONE``) come from ROCr's coarse-grained VRAM pool of the device; their doorbell is a word of
-the doorbell page ROCr's thunk already mapped from ``/dev/kfd`` for its own queues (so the device must have run a
-kernel first). The doorbell address works from the GPU as well. ``desc`` (int64 [queues, 4] on the device: ring,
-page, doorbell, 0) or its rows in another order (``ordered``) is what kernels read; ``recreate`` rewrites them in
-place (CUDA graphs stay valid). No library beyond the HIP / HSA runtime torch already loaded.
+Host (``acquire(device, engine)``: one ``SdmaQueues`` per device and engine, shared and refcounted): a user-mode SDMA
+queue created with the KFD ioctl ``AMDKFD_IOC_CREATE_QUEUE`` (type ``SDMA_BY_ENG_ID``) on ``engine`` (the pushes into
+a peer: KFD's recommended engine for them, ``push_engine``). Its ring and 4 KiB pointer page (write pointer at ``WPTR``,
+read pointer at ``RPTR``, the completion word at ``DONE``) come from ROCr's coarse-grained VRAM pool of the device;
+its doorbell is a word of the doorbell page ROCr's thunk already mapped from ``/dev/kfd`` for its own queues (so the
+device must have run a kernel first). The doorbell address works from the GPU as well. ``desc`` (int64 [DESC_ROWS, 4] on
+the device: ring, page, doorbell, 0 in row 0) is what kernels read; ``recreate`` rewrites it in place (CUDA graphs
+stay valid). No library beyond the HIP / HSA runtime torch already loaded.
 
 Device (FlyDSL helpers, one wave per queue, wave-uniform arguments): ``Ring(desc, q, lane)`` loads queue ``q``;
 ``place`` gives the ring offset of a submission (NOP padding up to the ring end when it would wrap, ``Ring.pad``);
@@ -60,16 +60,13 @@ WPTR, RPTR, DONE = 0, 64, 128
 # Cache policy of the stores the engine reads (ring, write pointer, doorbell): system scope (sc0 | sc1).
 SYS = 17
 NOP = 0
-# Engines of the queues (xGMI SDMA engines are 2 .. 7; even ones only: on MI308X the odd ids name fused-off engines
-# and a doorbell on them hangs, MORI anvil.cpp). ENGINES_ENV ("4,2,6": queue q on the q-th engine) reorders them: with
-# every GPU pulling from all its peers at once, the receive bandwidth of the slowest GPU depends on the order and the
-# best order on the set of GPUs (tools/sdma_probe.py phase 6: 88 .. 134 GB/s; KFD's recommended engines do not help).
-# Pushes (down_tp rule 12) put each peer on a queue of KFD's recommended engine (push_order) unless
-# ENGINES_ENV is set.
+# The xGMI SDMA engines a queue can take (2 .. 7; even ones only: on MI308X the odd ids name fused-off engines and a
+# doorbell on them hangs, MORI anvil.cpp). The pushes (down_tp rule 12) take KFD's recommended one (push_engine).
 XGMI_ENGINES = (2, 4, 6)
-ENGINES_ENV = "AITER_MEGA_TP_SDMA_ENGINES"
-# Bytes of a queue's entry in ``desc``.
+# Bytes of a queue's entry in ``desc``, and the rows of ``desc`` (``Ring``'s bound: one per xGMI engine; the queue's
+# entry is row 0, the other rows stay zero).
 DESC_BYTES = 32
+DESC_ROWS = len(XGMI_ENGINES)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -181,11 +178,11 @@ def _ld64(rsrc, offset, aux=0):
 
 
 class Ring:
-    """Queue ``q`` (wave-uniform) of the descriptor table at ``desc`` (int64 address of ``SdmaQueues.desc``) seen
-    by one wave; ``lane`` is the wave's lane id."""
+    """Queue ``q`` (wave-uniform) of the descriptor table at ``desc`` (int64 address of ``SdmaQueues.desc``: its
+    queue is ``q`` = 0) seen by one wave; ``lane`` is the wave's lane id."""
 
     def __init__(self, desc, q, lane):
-        table = _rsrc(desc, len(XGMI_ENGINES) * DESC_BYTES)
+        table = _rsrc(desc, DESC_ROWS * DESC_BYTES)
         self.ring_address = _ld64(table, q * DESC_BYTES)
         self.page_address = _ld64(table, q * DESC_BYTES + 8)
         self.ring = _rsrc(self.ring_address, RING_BYTES)
@@ -386,24 +383,19 @@ def recommended(gpu_id, peer_gpu_id):
     return frozenset()
 
 
-def push_order(engines_, recs):
-    """Queue order of a rank's pushes: ``order[k]`` is the queue (index into ``engines_``) at position k, whose
-    copies go to the peer with recommended engines ``recs[k]`` (``recommended``; positions beyond ``recs`` take the
-    remaining queues): the permutation with the most positions on a recommended engine, ties to the earliest in
-    ``engines_`` order (no recommendation: the identity). Pushing on another engine can slow this GPU's kernels
-    meanwhile at the same copy bandwidth (tools/tcs_engbw.py: 51 GB/s on every engine; the one-shot push of down_tp
-    rule 12 on engine 2 of the second of MI308X GPUs 0 .. 3, where KFD recommends engine 5, folded to 4, makes the
+def push_engine(gpu_id, peer_gpu_id):
+    """The engine of the queue of a rank's pushes into ``peer_gpu_id``'s memory: the first one of ``XGMI_ENGINES``
+    that KFD recommends for those copies (``recommended``), else ``XGMI_ENGINES[0]``. Pushing on another engine can
+    slow this GPU's kernels meanwhile at the same copy bandwidth (MI308X: 51 GB/s on every engine; the one-shot push of
+    down_tp rule 12 on engine 2 of the second of GPUs 0 .. 3, where KFD recommends engine 5, folded to 4, makes the
     whole TP2 layer 5 % slower at M 32768)."""
-    import itertools
+    rec = recommended(gpu_id, peer_gpu_id)
+    return next((e for e in XGMI_ENGINES if e in rec), XGMI_ENGINES[0])
 
-    best, score = tuple(range(len(engines_))), 0
-    for perm in itertools.permutations(range(len(engines_))):
-        hits = sum(
-            engines_[perm[k]] in recs[k] for k in range(min(len(recs), len(perm)))
-        )
-        if hits > score:
-            best, score = perm, hits
-    return best
+
+def kfd_gpu_id(device):
+    """KFD's id of CUDA device ``device`` (torch.device with an index), for ``recommended`` / ``push_engine``."""
+    return _kfd_node(_bdf(device.index))[0]
 
 
 def _agent_pool(key):
@@ -538,95 +530,65 @@ class _Queue:
 
 
 class SdmaQueues:
-    """User-mode SDMA queues of the CUDA device ``device`` (torch.device with an index), one per engine of
-    ``engines``; ``desc``: int64 [len(engines), 4] on the device, per queue (ring, pointer page, doorbell, 0).
-    Not thread-safe; ``recreate`` / ``close`` only while no kernel uses the queues."""
+    """The user-mode SDMA queue of the CUDA device ``device`` (torch.device with an index) on ``engine``; ``desc``:
+    int64 [DESC_ROWS, 4] on the device, row 0 the queue's (ring, pointer page, doorbell, 0). Not thread-safe;
+    ``recreate`` / ``close`` only while no kernel uses the queue."""
 
-    def __init__(self, device, engines=XGMI_ENGINES):
-        self.device, self.engines = device, tuple(engines)
+    def __init__(self, device, engine):
+        self.device, self.engine = device, engine
         key = _bdf(device.index)
         self.gpu_id, xgmi = _kfd_node(key)
-        bad = [e for e in self.engines if not 2 <= e < 2 + xgmi]
-        if bad:
+        if engine not in XGMI_ENGINES or engine >= 2 + xgmi:
             raise RuntimeError(
-                f"SDMA queues: engines {bad} are not xGMI engines (2 .. {1 + xgmi})"
+                f"SDMA queues: engine {engine} is not an xGMI engine (2 .. {1 + xgmi})"
             )
         _, self.pool = _agent_pool(key)
         self.kfd = _kfd_fd()
-        self.queues, self._ordered = [], {}
+        self.queue = None
         self.desc = torch.zeros(
-            len(self.engines), DESC_BYTES // 8, dtype=torch.int64, device=device
+            DESC_ROWS, DESC_BYTES // 8, dtype=torch.int64, device=device
         )
         self._create()
 
     def _create(self):
-        try:
-            for engine in self.engines:
-                self.queues.append(_Queue(self.kfd, self.gpu_id, self.pool, engine))
-        except Exception:
-            self.close()
-            raise
-        rows = [[q.ring, q.page, q.doorbell, 0] for q in self.queues]
-        self.desc.copy_(torch.tensor(rows, dtype=torch.int64))
-        for order, rows in self._ordered.items():
-            rows.copy_(self.desc[list(order)])
+        q = self.queue = _Queue(self.kfd, self.gpu_id, self.pool, self.engine)
+        self.desc[0].copy_(
+            torch.tensor([q.ring, q.page, q.doorbell, 0], dtype=torch.int64)
+        )
         torch.cuda.synchronize(self.device)
 
-    def ordered(self, order):
-        """``desc`` with its rows in the queue order ``order`` (queue indices), kept in step with ``desc`` by
-        ``recreate`` (one tensor per order, shared by the callers)."""
-        order = tuple(order)
-        if order == tuple(range(len(self.engines))):
-            return self.desc
-        rows = self._ordered.get(order)
-        if rows is None:
-            rows = self._ordered[order] = self.desc[list(order)].clone()
-        return rows
-
     def recreate(self):
-        """Fresh queues (empty rings, write pointers 0) in ``desc``, e.g. after a launch that gave up waiting left
+        """A fresh queue (empty ring, write pointer 0) in ``desc``, e.g. after a launch that gave up waiting left
         packets behind."""
         self.close()
         self._create()
 
     def close(self):
-        queues, self.queues = self.queues, []
-        for q in queues:
-            q.destroy()
+        queue, self.queue = self.queue, None
+        if queue is not None:
+            queue.destroy()
 
 
 _SHARED: dict = {}
 
 
-def engines():
-    """The engines of the queues, in queue order: ``XGMI_ENGINES`` or the permutation of them in ``ENGINES_ENV``."""
-    text = os.environ.get(ENGINES_ENV, "")
-    if not text:
-        return XGMI_ENGINES
-    order = tuple(int(x) for x in text.split(","))
-    if sorted(order) != sorted(XGMI_ENGINES):
-        raise ValueError(
-            f"{ENGINES_ENV}={text!r}: a permutation of {XGMI_ENGINES} expected"
-        )
-    return order
-
-
-def acquire(device):
-    """The ``SdmaQueues`` of CUDA device ``device`` on ``engines()``, shared by the callers (``release``)."""
+def acquire(device, engine):
+    """The ``SdmaQueues`` of CUDA device ``device`` on ``engine``, shared by the callers (``release``)."""
     index = device.index if device.index is not None else torch.cuda.current_device()
-    entry = _SHARED.get(index)
+    key = (index, engine)
+    entry = _SHARED.get(key)
     if entry is None:
-        entry = _SHARED[index] = [SdmaQueues(torch.device("cuda", index), engines()), 0]
+        entry = _SHARED[key] = [SdmaQueues(torch.device("cuda", index), engine), 0]
     entry[1] += 1
     return entry[0]
 
 
 def release(queues):
-    """Drop one reference of ``acquire``; the last one destroys the queues (no kernel may use them any more)."""
-    for index, entry in list(_SHARED.items()):
+    """Drop one reference of ``acquire``; the last one destroys the queue (no kernel may use it any more)."""
+    for key, entry in list(_SHARED.items()):
         if entry[0] is queues:
             entry[1] -= 1
             if entry[1] == 0:
-                del _SHARED[index]
+                del _SHARED[key]
                 queues.close()
             return
