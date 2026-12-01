@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 
 <!-- mf:summary -->
-> 由 mf 生成（12-01 00:08）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 3 个里程碑（含本提交 M2） · 最佳累计 1.020× · 下一步：写报告
+> 由 mf 生成（12-01 03:27）· 目标：把 luocheng/moe-a8w4-roofline（bc082d630，M29）上单卡 A8W4 MoE 的优化集成进 TP 版 MegaMoeTPGfx942（起点 mega-tp-a8w4-shared-M5 d4a286a9c9），让 TP 整层更快：沿用 shared 任务的 66 例 TP bench（AR 51、DP 15），冻结基线 B = M5 代码 + bench DP 对照臂补丁，66 例几何平均 ≥1.02×（速算上限 1.033×），逐例不慢于 M5（≥0.99×）；TP 钩子关闭时单卡 kernel 最终 ISA 与 bc082d630 相同，单卡 bench 与 TP 同形状的 58 例逐例 ≤ roofline ×1.02（同卡 ABBA）（1.02× 相对冻结基线）· 已完成 4 个里程碑（含本提交 M2b） · 最佳累计 1.020× · 下一步：M3 TP 专有流式 Down 吸收 roofline 原子版的收尾与占用改法（DS 非原子流式 Down、Qwen 融合档流式 Down_tp）+ tp2 分块路径改用保持 token 序的 prep 排序 + ds AR 的 Down_tp 开 XS
 <!-- /mf:summary -->
 
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
@@ -237,9 +237,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - 里程碑（每个提交写了改了什么、为什么）：本分支提交历史。
 <!-- mf:roadmap -->
 - M1 ✅ 已推送 · 维护 · 功能集成：roofline（bc082d630）的单卡 A8W4 优化逐文件三… · 1.012× 对基线（预期 1×） · [提交](https://github.com/luocheng25/aiter/commit/fd51f3143bdab766bcf507610b2744167423cd5d)
-- M2 ✅ 本提交 · 维护 · TP 专有路径吸收 roofline 改动并按新 kernel 重调：pref… · 1.007× 对 M1a（预期 1.007×）
-- M3 · 暂定 · 性能 · （待 M2 结果定）同链连发多约 8 µs 的原因（前一调用跑同一串 stre… · 预期 1.003×
+- M2 ✅ 已推送 · 维护 · TP 专有路径吸收 roofline 改动并按新 kernel 重调：pref… · 1.007× 对 M1a（预期 1.007×） · [提交](https://github.com/luocheng25/aiter/commit/cdf48a3bd9546780f3b8fac62d0a42ec8a4ad5fb)
+- M3 ⏳ 承诺 · 性能 · TP 专有流式 Down 吸收 roofline 原子版的收尾与占用改法（DS… · 预期 1.003×
 - M1a ✅ 已推送 · 维护 · 用例维护：2.15 / D.14 的 shared decode 模式改为按规… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/265dc9a886d6bef17c11b23b6253130e06ea6192)
+- M2a ✖ 放弃 · 维护 · 用例维护：2.18 的 ROUTE_ROWS 改为按 TP 层实际用的 STR… · 预期 1×
+- M2b ✅ 本提交 · 维护 · 用例维护：2.16 的流式 Down_tp 探针改用与代码相同的单卡 LDS … · 预期 1×
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M3 TP 专有流式 Down 吸收 roofline 原子版的收尾与占用改法（DS 非原子流式 Down、Qwen 融合档流式 Down_tp）+ tp2 分块路径改用保持 token 序的 prep 排序 + ds AR 的 Down_tp 开 XS
 <!-- /mf:roadmap -->

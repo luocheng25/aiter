@@ -2291,11 +2291,11 @@ def test_shared_decode_modes(pool, shape):
 # (OPTION_SINGLE) takes none of them.
 OPTION_TOKENS = {
     # M -> options besides the padding's: the op's streaming Down with sum_tp (bm16, bm32), the summed streaming Down
-    # (bm32) and the prefill Down_tp
+    # (bm32; at K 576 it reads the activations from LDS by the op's rule, so SLIM adds nothing) and the prefill Down_tp
     "ds_layer_tp4": {
         256: {"pipe"},
         1024: {"pipe", "slim"},
-        1280: {"pipe", "slim"},
+        1280: {"pipe"},
         1600: {"cw", "pg"},
     },
     "tp2": {1024: {"slim"}},
@@ -2344,10 +2344,16 @@ def _option_probes(marks):
         return real[op, "_stream_down_kernel"](N, K, topk, block_m, *a, **kw)
 
     def stream_down_tp(**kw):
-        # slim: activations from LDS where the shared blocks of 32 would hold them in VGPRs otherwise
-        lds = (
-            bool(op.STREAM_DOWN_LDS_ACTS) and kw["BLOCK_M"] == 32 and kw["K"] % 256 == 0
-        )
+        # slim: activations from LDS where the op's rule for the block's tile holds them in VGPRs
+        # (_stream_down_lds_acts; where the op has no such function, the same test inline in _stream_down_kernel)
+        K, bm = kw["K"], kw["BLOCK_M"]
+        rule = getattr(op, "_stream_down_lds_acts", None)
+        if rule is not None:
+            lds = rule(K, bm)
+        else:
+            lds = bool(op.STREAM_DOWN_LDS_ACTS) and (
+                K <= 256 if bm == 64 else bm == 32 and not 256 < K < 512
+            )
         note(kw.get("PIPE"), kw["LDS_ACTS"] and not lds, kw.get("K_REAL"))
         return real[down_tp, "compile_down_stream_tp"](**kw)
 
