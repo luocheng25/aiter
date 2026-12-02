@@ -21,7 +21,8 @@ quantizes the input and zeroes the output, the Gate/Up writes SiLU(gate) * up (w
 the same kernel), and the Down adds each route into the output with BF16x2 atomics. The rest run the prefill kernels:
 the streaming path's prep (sorting into blocks of ``block_m`` rows, the FP8 input and ``loc_ids``), the A8W4 Gate/Up
 kernel (SiLU(gate) * up -> f32, optionally with the DeepSeek-V4.1 SwiGLU limit), per-row FP8 quantization of the
-intermediate, the A8W4 Down kernel (routing weight applied; it writes the routes by sorted row and records each
+intermediate (where ``_down_quant_a`` holds, the Gate/Up writes it in BF16 and the Down quantizes those rows itself,
+``last_mid_quant``), the A8W4 Down kernel (routing weight applied; it writes the routes by sorted row and records each
 route's sorted row in ``loc_ids``) and ``a8w4_route_sum``, which adds every token's routes; below hidden
 ``DOWN_ATOMIC_MAX_HIDDEN`` with many routes and an output below ``DOWN_ATOMIC_MAX_BYTES`` (``_prefill_atomic``) the
 prep zeroes the output and the Down adds each route into it with BF16x2 atomics instead (no routes, no
@@ -276,6 +277,23 @@ DOWN_NT_MIN_BYTES = 768 << 20
 DOWN_ATOMIC_MAX_HIDDEN = 5120
 DOWN_ATOMIC_MIN_ROUTES = 16384
 DOWN_ATOMIC_MAX_BYTES = 384 << 20
+# Below hidden DOWN_QUANT_A_MAX_HIDDEN, where ``_down_quant_a`` holds (PREFILL_MID_QUANT "bf16", no folded shared expert,
+# a lane's share of a row at most DOWN_QUANT_A_MAX_PIECES 16-byte f32 pieces, padded I / (4 * 256 / block_m), and the
+# other conditions there), the prefill Gate/Up writes its intermediate in BF16 (gemm1_a8w4 MID_BF16, round to nearest
+# even) and the Down quantizes it per row itself (gemm2_a8w4 QUANT_A: the bytes of a8w4_row_quant_fp8 on the BF16 rows):
+# no a8w4_row_quant_fp8 and half the intermediate's bytes. The quantization points are the BF16 values' (the test
+# reference's "bf16" intermediate, ``last_mid_quant``), as accurate against the unquantized intermediate as per-row FP8
+# of the f32 one (Qwen TP2 / TP4 M4096-32768, 25 inputs each: relative RMS error 2.380% against 2.374%). Measured in one
+# process against the f32 intermediate, a8w4_row_quant_fp8 and the atomic FP8 Down (the benchmark's protocol, 4 and 6
+# pairs): Qwen TP2 M4096-32768 0.971-0.982x the time, TP4 0.969-0.978x (the row quantization's 2.2-2.9% of the call
+# saved, the Gate/Up up to 2% faster, the atomic Down +1.3-3.4% at TP2 and within 1% at TP4); quantizing the f32
+# intermediate in the Down instead (M31, the bytes of the row quantization) reached 0.992x only (4-byte rows: the Down
+# +3.7-6.0% at M32768). Hidden 5120 (I 576, two-pass staging) and MiMo (TP4 I 512: 32 pieces; TP8 I 256: the row
+# scales would cost a workgroup per CU) keep the row quantization of the f32 intermediate.
+DOWN_QUANT_A_MAX_HIDDEN = 5120
+DOWN_QUANT_A_MAX_PIECES = 20
+# "row": the f32 intermediate, a8w4_row_quant_fp8 and the FP8 Down on every prefill call (M30, ``last_mid_quant`` "row").
+PREFILL_MID_QUANT = "bf16"
 # Token counts up to this, while M * routed topk * padded I stays within DECODE_SHARED_MIXED_MAX_WORK, run the shared
 # expert as one more route of the per-route decode kernels (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weights
 # feed the MFMA directly; two launches, no side stream, no final add) when the routed experts take the decode tier
@@ -347,6 +365,11 @@ DEBUG_CHECKS = os.environ.get("AITER_MOE_A8W4_DEBUG", "0") == "1"
 # side stream between the markers ``shared_fork`` and ``shared_join``), or ``shared_mixed`` after the two kernels
 # of the mixed decode (``a8w4_gateup_decode``, ``a8w4_down_decode``), which runs the shared expert inside them.
 last_path = []
+# How the most recent ``flydsl_moe_a8w4_ptpc`` call quantized the intermediate for its Down (host-side record, every
+# call sets it, as ``last_path``): "bf16" where the prefill Gate/Up wrote it in BF16 and the Down quantized those rows
+# per row (``_down_quant_a``), "row" for per-row FP8 of the f32 intermediate (every other path: decode, streaming,
+# MiMo, DeepSeek, the row quantization kernel). The test reference models the intermediate's quantization by it.
+last_mid_quant = "row"
 
 # The device kernels of the most recent ``flydsl_moe_a8w4_ptpc`` call made inside ``recording_launches()``, in launch
 # order, one ``KernelLaunch`` each (host-side record; every call clears it, as ``last_path``, and only a recording call
@@ -991,10 +1014,12 @@ def _gateup_kernel(
     constants,
     *,
     persist=False,
+    mid_bf16=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
     (``_trace_constants()``) only key the cache; ``persist``: gemm1_a8w4's PERSIST (``_gateup_persist``), which
-    takes no XCD_CHUNK."""
+    takes no XCD_CHUNK; ``mid_bf16``: gemm1_a8w4's MID_BF16 (the intermediate in BF16, ``_down_quant_a``).
+    """
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -1006,6 +1031,7 @@ def _gateup_kernel(
         SWIGLU_LIMIT=limit,
         XCD_CHUNK=xcd_chunk,
         PERSIST=int(persist),
+        **({"MID_BF16": True} if mid_bf16 else {}),
     )
 
 
@@ -1025,10 +1051,12 @@ def _down_kernel(
     loc_topk=None,
     out_aux=0,
     atomic=False,
+    quant_a=False,
 ):
     """Prefill Down launcher. ``device`` and ``constants`` (``_trace_constants()``) only key the cache; ``loc_topk``:
     the columns of loc_ids (default topk; one more with a folded shared expert); ``out_aux``: the routes stores'
-    cache policy bits (``DOWN_NT_MIN_BYTES``); ``atomic``: gemm2_a8w4 ATOMIC (``_prefill_atomic``).
+    cache policy bits (``DOWN_NT_MIN_BYTES``); ``atomic``: gemm2_a8w4 ATOMIC (``_prefill_atomic``); ``quant_a``:
+    gemm2_a8w4's QUANT_A (``_down_quant_a``: the BF16 intermediate quantized per row in the Down).
     """
     return gemm2_a8w4.compile_a8w4_gemm2(
         N=N,
@@ -1042,6 +1070,7 @@ def _down_kernel(
         LOC_TOPK=loc_topk,
         OUT_AUX=out_aux,
         **({"ATOMIC": True} if atomic else {}),
+        **({"QUANT_A": True} if quant_a else {}),
     )
 
 
@@ -1052,11 +1081,21 @@ def _row_quant_kernel(cols, dtype, device):
 
 
 def _prefill_down(
-    tokens, topk, experts, hidden, inter, block_m, device, loc_topk=None, atomic=False
+    tokens,
+    topk,
+    experts,
+    hidden,
+    inter,
+    block_m,
+    device,
+    loc_topk=None,
+    atomic=False,
+    quant_a=False,
 ):
     """Prefill Down kernel of a call: ``_down_split``, DOWN_TWO_PASS_MIN_WGS, DOWN_XCD_CHUNK_H5120, DOWN_NT_MIN_BYTES
     (``loc_topk``: the columns of loc_ids when a folded shared expert adds one; ``atomic``: the routes added into the
-    output, ``_prefill_atomic``)."""
+    output, ``_prefill_atomic``; ``quant_a``: the Down quantizes the BF16 intermediate itself, ``_down_quant_a``).
+    """
     nsplit = _down_split(tokens, topk, experts, hidden, inter, block_m)
     blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
     extra = {} if loc_topk is None else {"loc_topk": loc_topk}
@@ -1064,6 +1103,8 @@ def _prefill_down(
         extra["atomic"] = True
     elif tokens * topk * hidden * 2 >= DOWN_NT_MIN_BYTES:
         extra["out_aux"] = 2
+    if quant_a:
+        extra["quant_a"] = True
     return _down_kernel(
         hidden,
         inter,
@@ -1092,6 +1133,34 @@ def _prefill_atomic(tokens, topk, hidden):
         hidden < DOWN_ATOMIC_MAX_HIDDEN
         and tokens * topk >= DOWN_ATOMIC_MIN_ROUTES
         and tokens * hidden * 2 < DOWN_ATOMIC_MAX_BYTES
+    )
+
+
+def _down_quant_a(tokens, topk, experts, hidden, inter, block_m):
+    """Whether the prefill Gate/Up of a call without a folded shared expert writes its intermediate in BF16 and the
+    Down quantizes it per row itself (gemm1_a8w4 MID_BF16, gemm2_a8w4 QUANT_A; PREFILL_MID_QUANT "bf16", see
+    DOWN_QUANT_A_MAX_HIDDEN) instead of a8w4_row_quant_fp8: ``inter`` the padded I, ``block_m`` a power of two from
+    16 to 256 (QA_LANES lanes per row, whole 16-byte pieces of 8 values each), one-pass staging, one workgroup per
+    sorted block (with a split of the hidden dimension every part would read and quantize the rows again), as many
+    workgroups per CU by LDS as without it (the row scales after the activation tile: at I 256 the tile fills the
+    16 KiB of the output buffers and 4 more bytes a row leave room for 3 workgroups instead of 4, MiMo TP8 M32768
+    1.01x the time), the BF16 intermediate's bytes within its 32-bit offsets.
+    """
+    out = (
+        2 * block_m * 64 * 2
+    )  # C[2]: two bm x 64 BF16 tiles, in the activation tile's bytes
+    lds = max(block_m * inter, out)
+    lds_quant = max(block_m * inter + 4 * block_m, out)
+    return (
+        PREFILL_MID_QUANT == "bf16"
+        and hidden < DOWN_QUANT_A_MAX_HIDDEN
+        and block_m in (16, 32, 64, 128, 256)
+        and inter <= gemm2_a8w4.A_TWO_PASS_MIN_K
+        and inter // (4 * (256 // block_m)) <= DOWN_QUANT_A_MAX_PIECES
+        and inter % (8 * (256 // block_m)) == 0
+        and layout.LDS_BYTES // lds_quant == layout.LDS_BYTES // lds
+        and _down_split(tokens, topk, experts, hidden, inter, block_m) == 1
+        and tokens * topk * inter * 2 < 1 << 31
     )
 
 
@@ -2154,6 +2223,7 @@ def flydsl_moe_a8w4_ptpc(
     with its ``swiglu_limit`` normalized as on aiter's other SiLU paths and without tile options: it takes only the
     automatic ``block_size_M``, so pinning the prefill tile (``block_m``) needs this function.
     """
+    global last_mid_quant
     _require_supported_gfx()
     _check_inputs(hidden_states, weight, topk_weight, topk_ids, output)
     limit = _swiglu_limit(swiglu_limit)
@@ -2161,6 +2231,7 @@ def flydsl_moe_a8w4_ptpc(
         output = torch.empty_like(hidden_states)
     last_path.clear()
     last_launches.clear()
+    last_mid_quant = "row"
     if hidden_states.shape[0] == 0:
         return output
     routed_topk = topk_ids.shape[1] - (1 if weight.has_shared else 0)
@@ -2770,6 +2841,7 @@ def _moe_routed(
     ``_routed_tier``'s) and its kernels. With a folded shared expert (``shared``, ``_SharedFold``) the routing tensors
     keep its column, the last: the routed experts take the others, and each tier starts the shared expert's chain on
     its FP8 input and joins it before its last reduction."""
+    global last_mid_quant
     M, H = hidden_states.shape
     cols = topk_ids.shape[1]
     topk = cols - (shared is not None)
@@ -2821,7 +2893,16 @@ def _moe_routed(
     if shared is not None:
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
-    mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
+    # The Gate/Up writes the intermediate in BF16 and the Down quantizes it per row itself (not with a folded shared
+    # expert, whose layer the reference grades with the per-row quantization of the f32 intermediate).
+    quant_a = shared is None and _down_quant_a(M, topk, E, H, I, block_m)
+    if quant_a:
+        last_mid_quant = "bf16"
+    mid = torch.empty(
+        (M, topk, I),
+        dtype=torch.bfloat16 if quant_a else torch.float32,
+        device=device,
+    )
     tile = (block_m, block_n, tile_k)
     persist = _gateup_persist(H, I, E, M * topk, tile)
     gateup = _gateup_kernel(
@@ -2837,6 +2918,7 @@ def _moe_routed(
         device.index,
         _trace_constants(),
         **({"persist": True} if persist else {}),
+        **({"mid_bf16": True} if quant_a else {}),
     )
     _launch(
         f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}",
@@ -2860,7 +2942,11 @@ def _moe_routed(
         )
     if shared is not None:
         shared.fork()
-    mq, ms = _quantize(mid, M * topk, I, "f32")
+    if quant_a:
+        # The Down quantizes mid per row itself and reads no scales: its x_scale argument (an f32 pointer) is not read.
+        mq, ms = mid, topk_weight
+    else:
+        mq, ms = _quantize(mid, M * topk, I, "f32")
     down = _prefill_down(
         M,
         topk,
@@ -2871,6 +2957,7 @@ def _moe_routed(
         device.index,
         loc_topk=None if shared is None else cols,
         atomic=atomic,
+        quant_a=quant_a,
     )
     _launch(
         f"a8w4_down_prefill_{'atomic_' if atomic else ''}bm{block_m}",
@@ -2894,7 +2981,10 @@ def _moe_routed(
             _down_cost(
                 weight,
                 M * topk,
-                _nbytes(mq, ms) + 8 * M * topk + 8 + written,
+                _nbytes(*((mid,) if quant_a else (mq, ms)))
+                + 8 * M * topk
+                + 8
+                + written,
                 blocks=True,
             )
         )

@@ -20,7 +20,9 @@ One file, four regions:
      quantization, dedup plan, streaming prep and fused quantization, decode dispatch boundaries (per route and
      expert-deduplicated), streaming boundaries and variants (the atomic Down's epilogue branches and LDS budget
      among them), the prefill sorting front end, prefill tile options and the half-block / XCD / few-waves / two-pass
-     / Down-split variants, the atomic prefill Down (bit for bit and its dispatch bounds), CUDA graph, input errors and
+     / Down-split variants, the atomic prefill Down (bit for bit and its dispatch bounds), the prefill intermediate in
+     BF16 (the Gate/Up's rounding and the Down's own row quantization bit for bit, its dispatch bounds and the mode a
+     call records), CUDA graph, input errors and
      the gfx942 gate, compile-cache
      keys, repeated expert ids, in-place output, routing input dtypes, M = 0, the SwiGLU limit, the
      ``aiter.fused_moe`` entry: its tiers, arguments and errors, untagged weights, CUDA graph, the weight tag, and the
@@ -823,8 +825,11 @@ def _layer_check(
 # while H 5120 decodes M 8, else the streaming kernels (_assert_h5120 follows the H 5120 decode limit
 # DECODE_WIDE_MAX_M).
 # The prefill cases above stay below 16384 routes, where the prefill Down writes the routes for a8w4_route_sum; Qwen
-# TP2 M 1500 (16500 routes, test_tp2_prefill_atomic) takes the prefill Down that adds them into the output the prep
-# zeroed instead (a8w4_down_prefill_atomic, no a8w4_route_sum: moe_a8w4._prefill_atomic).
+# TP4 M 1500 (16500 routes, test_tp4_prefill_atomic_bf16) takes the benchmark's prefill path instead: the Gate/Up
+# writes the intermediate in BF16 for the Down to quantize per row (last_mid_quant "bf16", no a8w4_row_quant_fp8:
+# moe_a8w4._down_quant_a, which TP4 M 257 takes as well) and the Down adds the routes into the output the prep zeroed
+# (a8w4_down_prefill_atomic, no a8w4_route_sum: moe_a8w4._prefill_atomic). TP2 M 1031 splits the Down's hidden
+# dimension and keeps the row quantization of the f32 intermediate.
 # The aiter.fused_moe entry (test_fused_moe_entry): fused_moe on the tagged w1 / w2 of a prepared weight with
 # activation=Silu, quant_type=per_1x32 and quant_type_a=per_Token runs flydsl_moe_a8w4_ptpc (one Qwen decode case).
 # DeepSeek-V4.1-Flash layers with the shared expert (test_layer, test_fused_moe_shared_entry; LAYER_SHAPES with their
@@ -941,14 +946,22 @@ def test_tp2(tokens, tier):
 def test_tp4_padded():
     prepared = _a8w4_check(160, 257, seed=21, tier="_prefill_")
     assert (prepared.inter, prepared.inter_padded) == (160, 192)
+    # The row quantization kernel runs exactly when the call quantized the f32 intermediate (whichever mode it took).
+    path = moe_a8w4.last_path
+    assert ("a8w4_row_quant_fp8" in path) == (moe_a8w4.last_mid_quant == "row"), path
 
 
 @pytest.mark.basic
-def test_tp2_prefill_atomic():
-    """Qwen TP2 M 1500 (the weights of test_tp2): the prefill Down adds every route into the output that the prep
-    zeroed, with no routes buffer and no a8w4_route_sum."""
-    _a8w4_check(320, 1500, seed=11, tier="a8w4_down_prefill_atomic")
-    assert "a8w4_route_sum" not in moe_a8w4.last_path, moe_a8w4.last_path
+def test_tp4_prefill_atomic_bf16():
+    """Qwen TP4 M 1500 (the weights of test_tp4_padded; 16500 routes): the benchmark's prefill path. The Gate/Up writes
+    the intermediate in BF16 and the Down quantizes it per row itself (``last_mid_quant`` "bf16", no
+    a8w4_row_quant_fp8), and adds every route into the output that the prep zeroed, with no routes buffer and no
+    a8w4_route_sum."""
+    _a8w4_check(160, 1500, seed=21, tier="a8w4_down_prefill_atomic")
+    path = moe_a8w4.last_path
+    assert "a8w4_route_sum" not in path, path
+    assert moe_a8w4.last_mid_quant == "bf16"
+    assert "a8w4_row_quant_fp8" not in path, path
 
 
 @pytest.mark.basic
@@ -1129,7 +1142,10 @@ def test_layer_masked_routes():
 # They assert the Gate/Up and Down kernels (_assert_path); the sorting front end (the streaming prep at every H and M)
 # is asserted by the streaming and front-end cases of 2.4. The prefill Down that adds the routes into the output
 # (_prefill_atomic) runs in one basic case and 15 benchmark cases; here its rows, blocks and parts bit for bit, its
-# dispatch bounds, in-place output and CUDA graph replay, its compile-cache key and its launch record.
+# dispatch bounds, in-place output and CUDA graph replay, its compile-cache key and its launch record. The prefill
+# tier's BF16 intermediate (_down_quant_a: the Gate/Up rounds it to BF16, the Down quantizes it per row itself) runs
+# in two basic cases and the benchmark's 8 Qwen prefill cases; here both kernels bit for bit against torch, the
+# dispatch bounds with the mode each call records (last_mid_quant) and the compile-cache keys.
 # Cases about the per-route decode kernels use shapes and token counts of the decode tier (below hidden 4096 while the
 # Gate/Up grid stays below DECODE_MAX_WGS workgroups, H 4096 up to DECODE_MAX_M = 7, DeepSeek H 5120 up to M 7) and
 # assert the decode kernels by name; the MiMo shapes cut E to 12. The expert-deduplicated Gate/Up (DeepSeek H 5120
@@ -4119,6 +4135,309 @@ def test_gateup_persist_dispatch(monkeypatch):
     assert torch.equal(_bits(outs[4]), _bits(outs[5]))
 
 
+# The prefill tier's BF16 intermediate (moe_a8w4._down_quant_a): the Gate/Up writes SiLU(gate) * up rounded to BF16
+# (gemm1_a8w4 MID_BF16) and the Down quantizes those rows per row itself while gathering them (gemm2_a8w4 QUANT_A),
+# with no a8w4_row_quant_fp8; every call records its mode in moe_a8w4.last_mid_quant, which the gradings follow. Two
+# basic cases and the benchmark's 8 Qwen prefill cases take it, graded within the tolerance; here both kernels bit for
+# bit and the dispatch bounds.
+
+
+@pytest.mark.parametrize("inter", [192, 320], ids=["h2560_i192", "h2560_i320"])
+def test_gateup_mid_bf16_bitexact(inter):
+    """The prefill Gate/Up that writes the intermediate in BF16 (``_gateup_kernel(mid_bf16=True)``, gemm1_a8w4
+    MID_BF16: each f32 value rounded to nearest even by the rounding bias, NaN as 0x7FC0, two values packed per dword,
+    8-byte stores; in the persistent kernel the rounding and packing in the compute stages of the next item's head, the
+    store in a memory stage, the last item's after the loop) writes the bits of torch's ``.to(torch.bfloat16)`` of the
+    f32 kernel's intermediate, 4-wave and persistent alike, and nothing outside it (0xFFFF sentinels before and after
+    stay). One sort and one input per shape: Qwen TP4 / TP2 at H 2560 (I 192 / 320, the shapes that take it), the
+    "many" routing of _GATEUP_PERSIST_COUNTS (E 24, topk 6, 2810 tokens: blocks of 60 and 56 valid rows, whose padding
+    rows the stores must drop; several items per persistent stream) and one token's input all NaN (its routes'
+    intermediate: 0x7FC0, not the sentinel); the f32 intermediate holds exact ties (low half 0x8000) with both even and
+    odd high halves (round to nearest even and rounding half up differ on the even ones).
+
+    The basic tests and the benchmark grade end to end within the tolerance, where a value rounded the other way, a NaN
+    turned into another value or a write past the intermediate can pass.
+    """
+    E, topk = DS_EXPERTS, DS_TOPK
+    _, prepared = _weights(E, HIDDEN, inter, 480)
+    assert prepared.inter_padded == inter
+    device, constants = torch.cuda.current_device(), moe_a8w4._trace_constants()
+    args = (2 * inter, HIDDEN, topk, 64, 128, 128, E, 0.0, 0, device, constants)
+    flat = torch.repeat_interleave(
+        torch.arange(E), torch.tensor(_GATEUP_PERSIST_COUNTS["many"])
+    )
+    tokens = flat.numel() // topk
+    # The routes sorted by expert, folded into topk columns: the topk experts of a token differ.
+    topk_ids = flat.view(topk, tokens).T.to(torch.int32).contiguous()
+    x, topk_weight, _ = make_inputs(tokens, HIDDEN, E, topk, seed=590, shared=False)
+    nan_token = tokens // 3
+    x[nan_token] = float("nan")
+    sorted_ids, sorted_weights, sorted_experts, num_valid, _, xq, xs = (
+        moe_a8w4._stream_prep(
+            x, topk_weight, topk_ids, E, 64, torch.empty_like(x), zero=False
+        )
+    )
+    size, pad = tokens * topk * inter, 1024
+
+    def gateup(mid, **options):
+        moe_a8w4._launch(
+            "gateup",
+            moe_a8w4._gateup_kernel(*args, **options),
+            xq,
+            prepared.w1,
+            prepared.w1_delta,
+            mid.view(tokens, topk, inter),
+            sorted_ids,
+            sorted_weights,
+            sorted_experts,
+            num_valid,
+            prepared.w1_scale,
+            xs,
+            tokens,
+            sorted_experts.numel(),
+        )
+
+    mid = torch.full((size,), float("nan"))
+    gateup(mid)
+    mid = mid.view(tokens, topk, inter)
+    others = torch.arange(tokens) != nan_token
+    assert bool(mid[nan_token].isnan().all())
+    assert not bool(mid[others].isnan().any())
+    bits = mid[others].view(torch.int32)
+    ties, even = (bits & 0xFFFF) == 0x8000, (bits & 0x10000) == 0
+    assert bool((ties & even).any()) and bool((ties & ~even).any())
+    want = torch.full((pad + size + pad,), -1, dtype=torch.int16)
+    want[pad : pad + size] = mid.flatten().to(torch.bfloat16).view(torch.int16)
+    assert bool((want[pad : pad + size].view(mid.shape)[nan_token] == 0x7FC0).all())
+    for options in ({"mid_bf16": True}, {"mid_bf16": True, "persist": True}):
+        got = torch.full((pad + size + pad,), -1, dtype=torch.int16)
+        gateup(got[pad : pad + size].view(torch.bfloat16), **options)
+        assert torch.equal(got, want), options
+
+
+def _quant_a_rows(cols, gen):
+    """Eight BF16 rows [8, cols], one of each kind that takes another branch or rounding of the per-row FP8
+    quantization: all zero (scale 1); random times 2**-70 (scale < 2**-64: the per-value division); 240 and negative
+    values below 2**-12 (scale 1: quotients rounding to -0, stored as +0); 240 and FP8 values and midpoints with random
+    signs (scale 1: exact ties, round to nearest even); 240 and the nonzero ones below 240 moved by one BF16 unit or
+    not (scale 1: just off the ties); random with BF16 subnormals between; random with a negative abs-max; random in
+    [0, 1.7) (a scale that is no power of two)."""
+    fp8 = torch.arange(0, 128, dtype=torch.uint8).view(torch.float8_e4m3fnuz).float()
+    values = torch.cat([fp8, (fp8[:-1] + fp8[1:]) / 2])
+
+    def pick(pool):
+        sign = torch.where(torch.rand(cols, generator=gen) < 0.5, -1.0, 1.0)
+        return pool[torch.randint(0, pool.numel(), (cols,), generator=gen)] * sign
+
+    ties = pick(values)
+    step = torch.randint(-1, 2, (cols,), generator=gen, dtype=torch.int16)
+    off = pick(values[(values > 0) & (values < 240)]).to(torch.bfloat16)
+    off = (off.view(torch.int16) + step).view(torch.bfloat16).float()
+    tiny_neg = -torch.rand(cols, generator=gen) * 2.0**-12
+    for row in (tiny_neg, ties, off):
+        row[0] = 240.0
+    subnormal = torch.randn(cols, generator=gen)
+    subnormal[::3], subnormal[1::7] = 1e-40, -1e-40
+    negmax = torch.randn(cols, generator=gen)
+    negmax[cols // 2] = -50.0
+    return torch.stack(
+        [
+            torch.zeros(cols),
+            torch.randn(cols, generator=gen) * 2.0**-70,
+            tiny_neg,
+            ties,
+            off,
+            subnormal,
+            negmax,
+            torch.rand(cols, generator=gen) * 1.7,
+        ]
+    ).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("inter", [192, 320], ids=["k192", "k320"])
+def test_prefill_down_quant_a_bitexact(inter):
+    """The prefill Down that quantizes the BF16 intermediate itself (``_down_kernel(quant_a=True)``, gemm2_a8w4
+    QUANT_A: each row gathered by QA_LANES lanes, its abs-max over them by DPP, scale = amax / 240, the quotient by one
+    reciprocal and two FMA corrections or per value below 2**-64, FP8 with -0 as +0, the row scale times the routing
+    weight through LDS after A, a wave whose first row is padding writing zeros) writes the routes and loc_ids of the
+    FP8 Down on torch's per-row FP8 quantization of the same BF16 rows (_ieee_quant: IEEE quotient, round to nearest
+    even), bit for bit. Qwen TP4 / TP2's K 192 / 320 (at K 192 the output buffers overlap the row scales, read before
+    them), H 512, the routes of _PREFILL_ATOMIC_COUNTS sorted in blocks of 64 (half blocks of 1, 2, 8 and 17 valid rows,
+    blocks of 33 and 50, so waves partly and wholly padding), a random BF16 intermediate with every third row one of
+    _quant_a_rows' eight kinds.
+
+    The basic tests and the benchmark grade end to end within the tolerance, where a few FP8 values rounded the other
+    way or a misplaced row scale of a small row pass; random rows rarely hold ties, -0 or a tiny scale.
+    """
+    rows = {min(64, c - s) for c in _PREFILL_ATOMIC_COUNTS for s in range(0, c, 64)}
+    assert rows == {1, 2, 8, 17, 33, 50, 64}, rows
+    H = 512
+    _, prepared = _weights(len(_PREFILL_ATOMIC_COUNTS), H, inter, 530)
+    assert prepared.inter_padded == inter
+    E = prepared.experts
+    flat = torch.repeat_interleave(
+        torch.arange(E), torch.tensor(_PREFILL_ATOMIC_COUNTS)
+    )
+    M = flat.numel() // 2
+    topk_ids = flat.view(2, M).T.to(torch.int32).contiguous()
+    x, topk_weight, _ = make_inputs(M, H, E, 2, seed=595, shared=False)
+    gen = torch.Generator(device="cuda").manual_seed(596)
+    mid = torch.randn((2 * M, inter), generator=gen).to(torch.bfloat16)
+    special = torch.arange(0, 2 * M, 3)
+    kinds = torch.cat(
+        [_quant_a_rows(inter, gen) for _ in range(-(-special.numel() // 8))]
+    )
+    mid[special] = kinds[: special.numel()]
+    mq, ms = _ieee_quant(mid)
+    q = mq.view(torch.uint8)
+    assert not bool((q == 0x80).any())
+    assert bool(((q == 0) & (mid.float() < 0)).any())
+    assert bool((ms < 2.0**-64).any()) and bool((ms == 1).any())
+    sorted_ids, sorted_weights, sorted_experts, num_valid, _, _, _ = (
+        moe_a8w4._stream_prep(
+            x, topk_weight, topk_ids, E, 64, torch.empty_like(x), zero=False
+        )
+    )
+    task_num = sorted_experts.numel()
+    device, constants = x.device.index, moe_a8w4._trace_constants()
+
+    def down(act, act_scale, **options):
+        routes = torch.full((task_num * 64, H), float("nan"), dtype=torch.bfloat16)
+        loc = torch.full((M, 2), -1, dtype=torch.int32)
+        kernel = moe_a8w4._down_kernel(
+            H, inter, 2, 64, E, 1, False, 0, device, constants, **options
+        )
+        moe_a8w4._launch(
+            "down",
+            kernel,
+            act,
+            prepared.w2,
+            prepared.w2_delta,
+            routes,
+            sorted_ids,
+            sorted_weights,
+            sorted_experts,
+            num_valid,
+            prepared.w2_scale,
+            act_scale,
+            loc,
+            M,
+            task_num,
+        )
+        return routes, loc
+
+    want, want_loc = down(mq, ms.view(-1))
+    # As the dispatch: the BF16 [M, topk, I] intermediate, and an f32 pointer the kernel does not read for x_scale.
+    got, loc = down(mid.view(M, 2, inter), topk_weight, quant_a=True)
+    assert torch.equal(loc, want_loc) and bool((loc >= 0).all())
+    live = loc.flatten().long()
+    assert not bool(want[live].isnan().any()) and bool((want[live] != 0).any())
+    assert torch.equal(_bits(got[live]), _bits(want[live]))
+
+
+def test_prefill_mid_quant_dispatch(monkeypatch):
+    """Where the prefill Gate/Up writes its intermediate in BF16 and the Down quantizes it per row (``_down_quant_a``:
+    PREFILL_MID_QUANT "bf16", hidden below DOWN_QUANT_A_MAX_HIDDEN, no folded shared expert, one workgroup per sorted
+    block, at most DOWN_QUANT_A_MAX_PIECES 16-byte pieces of a row per lane, as many workgroups per CU by LDS as the
+    FP8 Down), and the mode each call records in ``moe_a8w4.last_mid_quant``: "bf16" there, "row" on every other call.
+
+    On the rule: the benchmark's Qwen TP2 / TP4 prefill cases take it; MiMo TP8 (I 256: the row scales would cost a
+    workgroup per CU; I 192 and 320 at H 4096 take it), MiMo TP4 (I 512: 32 pieces), DeepSeek TP4 (H 5120), the small
+    folded layer of test_prefill_atomic_dispatch (whose routed shape alone takes it) and blocks of 16 at I 192 (I % 128)
+    do not; the pieces bound decides alone at I 320 (20 pieces; DOWN_QUANT_A_MAX_PIECES 20 and 19). Then calls, each
+    graded against the reference of the mode it recorded, and a prefill call with a8w4_row_quant_fp8 exactly when it
+    recorded "row": the Qwen TP2 call of test_tp2[m1031] (E 33: 198 sorted blocks) with the Down's hidden dimension
+    split in 2 (DOWN_MIN_WGS 199, as by default in 4) and unsplit (198), unsplit also with PREFILL_MID_QUANT "row"; H 5120
+    (E 5, I 320, M 100, block_m=64, unsplit) at and one past DOWN_QUANT_A_MAX_HIDDEN; H 4096 with I 256 and I 512
+    (unsplit); and after a call that took BF16 (H 512, I 64, M 100, block_m=64) a decode call (M 4), a streaming call
+    (test_tp2[m64]) and an empty one each record "row".
+
+    The basic tests and the benchmark grade every call against the reference of the mode it recorded: that shows that
+    the kernels follow the mode, not which shapes take it (a shape falling back to the row quantization passes, slower);
+    the basic tests assert the mode of TP4 M 1500 only.
+    """
+    rule = moe_a8w4._down_quant_a
+    for shape, takes in (
+        ("tp2", True),
+        ("tp4", True),
+        ("mimo_tp8", False),
+        ("mimo_tp4", False),
+        ("ds_tp4", False),
+    ):
+        hidden, experts, topk, _, inter, _, _ = BENCH_SHAPES[shape]
+        for tokens in (4096, 32768):
+            assert rule(tokens, topk, experts, hidden, inter, 64) == takes, shape
+    assert rule(40, 2, 8, 512, 64, 64)
+    assert rule(1500, TOPK, EXPERTS, HIDDEN, 192, 64)
+    assert not rule(1500, TOPK, EXPERTS, HIDDEN, 192, 16)
+    with monkeypatch.context() as patch:
+        patch.setattr(moe_a8w4, "DOWN_MIN_WGS", 1)
+        assert rule(100, 2, 5, MIMO_HIDDEN, 192, 64)
+        assert rule(100, 2, 5, MIMO_HIDDEN, 320, 64)
+        assert not rule(100, 2, 5, MIMO_HIDDEN, 256, 64)
+        for pieces, takes in ((20, True), (19, False)):
+            patch.setattr(moe_a8w4, "DOWN_QUANT_A_MAX_PIECES", pieces)
+            assert rule(100, 2, 5, HIDDEN, 320, 64) == takes, pieces
+
+    def run(w, prepared, x, topk_weight, topk_ids, mode, **options):
+        out, ref = _a8w4_run(w, prepared, x, topk_weight, topk_ids, **options)
+        path = list(moe_a8w4.last_path)
+        assert moe_a8w4.last_mid_quant == mode, (mode, path)
+        if _path_tier(path) == "prefill":
+            assert ("a8w4_row_quant_fp8" in path) == (mode == "row"), path
+        assert_close(out, ref)
+        return path
+
+    tokens = 1031
+    w, prepared = _weights(EXPERTS, HIDDEN, 320, 11)
+    x, topk_weight, topk_ids = make_inputs(tokens, HIDDEN, EXPERTS, TOPK, seed=12)
+    assert moe_a8w4._down_split(tokens, TOPK, EXPERTS, HIDDEN, 320, 64) == 4
+    for min_wgs, setting, nsplit, mode in (
+        (199, "bf16", 2, "row"),
+        (198, "bf16", 1, "bf16"),
+        (198, "row", 1, "row"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(moe_a8w4, "DOWN_MIN_WGS", min_wgs)
+            patch.setattr(moe_a8w4, "PREFILL_MID_QUANT", setting)
+            split = moe_a8w4._down_split(tokens, TOPK, EXPERTS, HIDDEN, 320, 64)
+            assert split == nsplit, (min_wgs, split)
+            path = run(w, prepared, x, topk_weight, topk_ids, mode)
+        assert _path_tier(path) == "prefill", path
+
+    monkeypatch.setattr(moe_a8w4, "DOWN_MIN_WGS", 1)
+    w, prepared = _small_weights(DS_HIDDEN, 320)
+    x, topk_weight, topk_ids = make_inputs(100, DS_HIDDEN, 5, 2, seed=597, shared=False)
+    for bound, mode in ((DS_HIDDEN, "row"), (DS_HIDDEN + 1, "bf16")):
+        with monkeypatch.context() as patch:
+            patch.setattr(moe_a8w4, "DOWN_QUANT_A_MAX_HIDDEN", bound)
+            run(w, prepared, x, topk_weight, topk_ids, mode, block_m=64)
+    for inter in (256, 512):
+        w, prepared = _small_weights(MIMO_HIDDEN, inter)
+        x, topk_weight, topk_ids = make_inputs(
+            100, MIMO_HIDDEN, 5, 2, seed=598, shared=False
+        )
+        run(w, prepared, x, topk_weight, topk_ids, "row", block_m=64)
+
+    w, prepared = _small_weights(512, 64)
+    x, topk_weight, topk_ids = make_inputs(100, 512, 5, 2, seed=599, shared=False)
+    # A decode call (H 512, M 4) and a streaming one (test_tp2[m64]: Qwen TP2, E 33, M 64), each after a BF16 call.
+    qwen = (
+        *_weights(EXPERTS, HIDDEN, 320, 11),
+        *make_inputs(64, HIDDEN, EXPERTS, TOPK, seed=12),
+    )
+    decode = (w, prepared, x[:4], topk_weight[:4], topk_ids[:4])
+    for case, tier in ((decode, "decode"), (qwen, "stream"), (None, None)):
+        run(w, prepared, x, topk_weight, topk_ids, "bf16", block_m=64)
+        if case is not None:
+            path = run(*case, "row")
+            assert _path_tier(path) == tier, path
+        else:
+            out = flydsl_moe_a8w4_ptpc(x[:0], prepared, topk_weight[:0], topk_ids[:0])
+            assert out.shape == (0, 512) and moe_a8w4.last_path == []
+            assert moe_a8w4.last_mid_quant == "row"
+
+
 @pytest.mark.parametrize(
     "hidden, inter, tokens, options, path, shared, max_rows",
     [
@@ -4450,8 +4769,9 @@ def test_compile_cache_keys(monkeypatch):
     kernels, by the kernel-module constants read while building and tracing (``common_a8w4.XCDS``,
     ``gemm2_a8w4.A_TWO_PASS_MIN_K``): another device or another constant gets its own launcher, and a call passes
     its inputs' device and the current constants. The persistent Gate/Up (``persist``, at K 2560) has a launcher of its
-    own too, and so have the Down storing its routes non-temporal (``out_aux``) and the Down adding them into the
-    output (``atomic``). Building a launcher does not trace it,
+    own too, and so have the Gate/Up writing the intermediate in BF16 (``mid_bf16``), the Down storing its routes
+    non-temporal (``out_aux``), the Down adding them into the output (``atomic``) and the Down quantizing the BF16
+    intermediate itself (``quant_a``). Building a launcher does not trace it,
     so the other device need not exist. The call passes block_m=64 to run the prefill launchers (pyhip M17 decodes
     M 16 by default), a8w4_route_sum's (``_stream_sum_kernel``, keyed by the device too: test_stream_compile_cache_keys)
     included.
@@ -4459,8 +4779,9 @@ def test_compile_cache_keys(monkeypatch):
     The basic tests and the benchmark run one GPU with the default constants, where a cache keyed by shape alone
     passes as well; the benchmark builds the persistent Gate/Up only for its shapes and M where the dispatch takes it,
     never the 4-wave one of the same shape and M, the non-temporal Down only from DOWN_NT_MIN_BYTES of routes on,
-    whose output bits do not show which stores ran, and the atomic Down only where ``_prefill_atomic`` holds, never
-    the routes one of the same shape and M.
+    whose output bits do not show which stores ran, the atomic Down only where ``_prefill_atomic`` holds, never
+    the routes one of the same shape and M, and the BF16 Gate/Up and the Down quantizing it only where
+    ``_down_quant_a`` holds, never the f32 ones of the same shape and M.
     """
     constants = moe_a8w4._trace_constants()
     gateup = (512, 512, 2, 64, 128, 256, 5, 0.0, 0)
@@ -4468,6 +4789,9 @@ def test_compile_cache_keys(monkeypatch):
     first = moe_a8w4._gateup_kernel(*gateup, 0, constants)
     assert moe_a8w4._gateup_kernel(*gateup, 0, constants) is first
     assert moe_a8w4._gateup_kernel(*gateup, 1, constants) is not first
+    bf16 = moe_a8w4._gateup_kernel(*gateup, 0, constants, mid_bf16=True)
+    assert bf16 is not first
+    assert moe_a8w4._gateup_kernel(*gateup, 0, constants, mid_bf16=True) is bf16
     # K 2560 with the K tile 128: a shape the persistent Gate/Up builds.
     wide_args = (gateup[0], 2560, *gateup[2:5], 128, *gateup[6:], 0, constants)
     persistent = moe_a8w4._gateup_kernel(*wide_args, persist=True)
@@ -4479,6 +4803,9 @@ def test_compile_cache_keys(monkeypatch):
     atomic = moe_a8w4._down_kernel(*down, 0, constants, atomic=True)
     assert atomic is not cached
     assert moe_a8w4._down_kernel(*down, 0, constants, atomic=True) is atomic
+    quant = moe_a8w4._down_kernel(*down, 0, constants, quant_a=True)
+    assert quant is not cached
+    assert moe_a8w4._down_kernel(*down, 0, constants, quant_a=True) is quant
     assert moe_a8w4._row_quant_kernel(512, "bf16", 1) is not moe_a8w4._row_quant_kernel(
         512, "bf16", 0
     )

@@ -28,15 +28,33 @@ Packed FP32 VALU ops are disabled (``-packed-fp32-ops``, as in ``gemm2_8x1``): a
 MFMA (thread trace at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
 one VGPR per tile instead of a C fragment.
 
+QUANT_A (prefill without the separate row quantization): the input is the Gate/Up's BF16 intermediate (``gemm1_a8w4``
+MID_BF16) and the workgroup quantizes its block's rows itself while gathering them, with the bytes of ``quant_a8w4``'s
+row quantization of BF16 rows (each value exactly an f32 by a shift; ``scale = amax / 240``, the reciprocal and two
+FMA corrections, FP8 E4M3FNUZ, ``-0`` stored as +0), so A in LDS, and everything after it, is bit for bit that of the
+FP8 rows ``quant_a8w4`` makes of the same intermediate. Row r of the block belongs to the QA_LANES = 256 / BM
+consecutive lanes ``QA_LANES r ..`` (one wave holds whole rows): lane ``sub`` of them loads the 16-byte pieces
+``sub + QA_LANES j`` of the row (8 values each, QA_PIECES of them; one row segment of 16 QA_LANES bytes per load), the
+row's abs-max meets in DPP maxima, and each piece is written as two FP8 dwords (one ds_write_b64) into A's swizzled
+layout. Each row scale (the quantization scale x the routing weight, the product of the FP8 path) goes through LDS
+after A (RS, 4 BM bytes) to the epilogue's lanes. A wave whose first row is padding (valid rows lead a block) loads
+nothing and writes zeros. The gather runs at s_setprio QA_PRIO, above the compute stages (QA_COMPUTE_PRIO; 3 in the
+other Downs) of the CU's other workgroups: the BF16 rows (2 bytes an element instead of 1) lengthen the workgroup's
+prologue, which the other workgroups of the CU do not cover (their blocks are latency bound), and their weight loads
+and atomics would otherwise go first. Measured against the atomic FP8 Down after a8w4_row_quant_fp8 (same process,
+Qwen TP2 / TP4 M4096-32768): the ``ATOMIC`` Down +1.3-3.4% / -0.2-0.9%, less than the row quantization it replaces
+(M32768: 7.3% / 6.3% of the atomic Down's time); an f32 intermediate (4 bytes an element) took +6.0% / +3.7% at
+M32768. The VALU of the quantization itself costs nothing measurable.
+
 Schedule: grid (NSPLIT, sorted blocks): NSPLIT > 1 splits the hidden dimension over NSPLIT workgroups per sorted
 block (each gathers the block's activations again), so few sorted blocks still fill the machine. XCD_CHUNK > 0: a
 1-D grid ordered as in ``a8w4_gemm1`` (chunks of XCD_CHUNK consecutive sorted blocks, all their parts, dealt to the
 XCDs in turn, so that blocks of one expert share its weights in L2).
 
-K step: the compute stage of block n (weights in slot s = n % 2, s_setprio 3) is KB steps, each fenced by
-sched_barrier, plus a head and a tail; sched_group_barrier issues each MFMA of a step, then one of the step's loads
-(while any is left), late: in step WRITE_AT the LDS writes of the BF16 tile after the first MFMAs, then the MFMA's
-share of the step's VALU::
+K step: the compute stage of block n (weights in slot s = n % 2, s_setprio 3, with QUANT_A QA_COMPUTE_PRIO) is KB
+steps, each fenced by sched_barrier, plus a head and a tail; sched_group_barrier issues each MFMA of a step, then one
+of the step's loads (while any is left), late: in step WRITE_AT the LDS writes of the BF16 tile after the first MFMAs,
+then the MFMA's share of the step's VALU::
 
     step   MFMA (bm/8)              VALU                                     VMEM -> slot 1 - s     LDS write
     head   -                        decode W(n, 0)                           -                      -
@@ -63,7 +81,9 @@ Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / 
 ``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes, or with ``ATOMIC`` added into
 the output; ``store_rows`` some rows of it); LOAD_ORDER / LOAD_AT, EPI_AT and WRITE_AT are the trace-time tables of the
 loads, epilogue tiles and the BF16 tile's LDS write per step, STORE_AT the rows of the atomic store stage per step;
-``row_off`` the output byte offset of each of the lane's rows (its token's row plus its channel pair).
+``row_off`` the output byte offset of each of the lane's rows (its token's row plus its channel pair);
+QUANT_A: ``quant_gather_g2s`` (BF16 rows -> FP8 A and RS), QA_LANES lanes per row, QA_PIECES 16-byte pieces per lane,
+RS_BASE the byte offset of RS, QA_PRIO / QA_COMPUTE_PRIO the s_setprio of the gather / of the compute stages.
 
 Pipeline rules, to keep when editing the kernel body:
 
@@ -94,18 +114,59 @@ Pipeline rules, to keep when editing the kernel body:
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
+from flydsl._mlir.dialects import rocdl as rocdl_dialect
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.utils.arith import _to_raw as _raw
 
 from . import common as fxh
 from . import common_a8w4 as a8w4
-from .quant_a8w4 import _buffer_rsrc, _store
+from .quant_a8w4 import _SMALL_SCALE, _buffer_rsrc, _pack_fp8x4, _store
 from .stream_a8w4 import _atomic_add_bf16x2
 
 # Larger K stages the activation tile in two passes when it exceeds 32 KiB (see compile_a8w4_gemm2).
 A_TWO_PASS_MIN_K = 512
+# DPP controls of the QUANT_A row abs-max over QA_LANES consecutive lanes: quad_perm xor 1, quad_perm xor 2,
+# row_half_mirror (the other quad of 8 lanes), row_mirror (the other 8 of 16).
+_QA_DPP = (0xB1, 0x4E, 0x141, 0x140)
+# s_setprio of the QUANT_A gather and of the QUANT_A Down's compute stages (other Downs: 3; the rest at 0): the gather
+# above the compute stages of the CU's other workgroups, whose weight loads and atomics would otherwise go first
+# (atomic Down, same process, Qwen TP2 / TP4 M32768, rows of an f32 intermediate: the Down 2.1% / 1.6% faster than with
+# the gather at 2 under compute stages at 3; with BF16 rows the whole call measured the same at 3 / 3 and 2 / 3).
+QA_PRIO = 3
+QA_COMPUTE_PRIO = 2
+
+
+def _dpp_max(value, ctrl):
+    """``max(value, value of the lane that DPP control ctrl selects)`` (non-negative f32)."""
+    # Raw DPP move: FlyDSL 0.5.3 has no typed DPP operand (as decode_a8w4._wave_max).
+    bits = value.bitcast(fx.Int32)
+    moved = fx.rocdl.update_dpp(
+        fx.Int32.ir_type, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False
+    )
+    return fx.maxnumf(value, fx.Int32(moved).bitcast(fx.Float32))
+
+
+def _lds_store_at(ptr, value, elem, align):
+    """Store the vector ``value`` of ``elem`` through the LDS pointer ``ptr`` (any element type)."""
+    fx.ptr_store(
+        value,
+        fx.recast_iter(
+            fx.PointerType.get(elem.ir_type, fx.AddressSpace.Shared, align), ptr
+        ),
+    )
+
+
+def _lds_load_at(ptr, elem, align):
+    """One ``elem`` loaded through the LDS pointer ``ptr`` (any element type)."""
+    return fx.ptr_load(
+        fx.recast_iter(
+            fx.PointerType.get(elem.ir_type, fx.AddressSpace.Shared, align), ptr
+        ),
+        result_type=Vec.make_type(1, elem),
+    )[0]
 
 
 def compile_a8w4_gemm2(
@@ -121,6 +182,7 @@ def compile_a8w4_gemm2(
     LOC_TOPK=None,
     OUT_AUX=0,
     ATOMIC=False,
+    QUANT_A=False,
 ):
     """Build the A8W4 Down launcher.
 
@@ -138,6 +200,11 @@ def compile_a8w4_gemm2(
     ``OUT_AUX``: the cache policy bits of the BF16 output stores (0: the default policy; 2: non-temporal).
     ``ATOMIC``: out is the BF16 [M, N] output, zeroed by the caller, and each route is added into its token's row
     with agent-scope BF16x2 atomics (the sum is not bit-reproducible); loc is left alone (``OUT_AUX`` must be 0).
+    ``QUANT_A``: x is the BF16 intermediate [M, TOPK, K] (``gemm1_a8w4`` MID_BF16; M * TOPK * K * 2 < 2**31 bytes),
+    which the kernel quantizes per row itself with the bytes of ``quant_a8w4.compile_row_quant_fp8(K, "bf16")`` (the
+    module docstring); x_scale (an f32 pointer) is not read. One-pass staging only (``K <= A_TWO_PASS_MIN_K`` or
+    ``TWO_PASS=False``), ``K % (8 * 256 / BLOCK_TILE_SIZE_M) == 0``. With ``ATOMIC`` too, A and the row scales are the
+    same bytes; only the sum into out differs (atomic, not bit-reproducible).
     Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
     """
     BM = BLOCK_TILE_SIZE_M
@@ -166,6 +233,14 @@ def compile_a8w4_gemm2(
     assert all(
         BM * c % (256 * 16) == 0 for c in A_COLS
     ), f"Down A gather passes {A_COLS} need BM * cols % 4096 == 0"
+    # QUANT_A: QA_LANES consecutive lanes per row of the block (whole rows per wave), QA_PIECES 16-byte pieces of 8 BF16
+    # values per lane, the row scales RS (f32 [BM]) at byte RS_BASE of the LDS, after A.
+    QA_LANES = 256 // BM
+    QA_PIECES = K // (8 * QA_LANES)
+    RS_BASE = BM * max(A_COLS)
+    if QUANT_A:
+        assert one_pass, f"QUANT_A stages A in one pass (K={K})"
+        assert 256 % BM == 0 and QA_LANES <= 16 and K % (8 * QA_LANES) == 0, (BM, K)
     KQ = a8w4.delta_dwords(K)
     W_BYTES = a8w4.weight_bytes(N, K)
     D_BYTES = a8w4.delta_bytes(N, K)
@@ -206,6 +281,22 @@ def compile_a8w4_gemm2(
     def _part(part):
         """This workgroup's part of the hidden dimension (grid x without XCD_CHUNK)."""
         return part if XCD_CHUNK > 0 else fx.Int32(fx.gpu.block_idx.x)
+
+    # LDS: A, then the output double buffer C[2] in the same bytes; QUANT_A also the row scales RS after A.
+    if QUANT_A:
+
+        @fx.union
+        class SharedStorage:
+            A: fx.Array[fp8, BM * max(A_COLS)]
+            C: fx.Array[fx.BFloat16, 2 * BM * 64]
+            RS: fx.Array[fx.Uint8, RS_BASE + 4 * BM]
+
+    else:
+
+        @fx.union
+        class SharedStorage:
+            A: fx.Array[fp8, BM * max(A_COLS)]
+            C: fx.Array[fx.BFloat16, 2 * BM * 64]
 
     def _rne_bits(value):
         bits = value.bitcast(fx.Uint32)
@@ -275,11 +366,6 @@ def compile_a8w4_gemm2(
             BLOCK_K = 64
             swz = fx.SwizzleType.get(3, 4, 3)
 
-            @fx.union
-            class SharedStorage:
-                A: fx.Array[fp8, BM * max(A_COLS)]
-                C: fx.Array[fx.BFloat16, 2 * BM * BLOCK_N]
-
             lds = fx.SharedAllocator().allocate(SharedStorage)
 
             def lds_A(cols):
@@ -321,7 +407,118 @@ def compile_a8w4_gemm2(
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
-            gather_A(ldsA0, 0)
+            # QUANT_A: A's bytes through a plain pointer (the swizzle is ldsA0's layout), RS after them.
+            ldsA_ptr = lds.A.peek().ptr
+
+            def quant_gather_g2s():
+                """QUANT_A: the block's BM BF16 intermediate rows quantized per row (``quant_a8w4``'s bytes) -> A in
+                ldsA0's layout, their row scales (quantization scale x routing weight) -> RS, then a barrier.
+                """
+                # The gather is on the critical path of the workgroup (its MFMAs wait for A) while the other
+                # workgroups of the CU run their blocks: priority QA_PRIO for its loads and VALU, above their compute
+                # stages (QA_COMPUTE_PRIO; routes Down with f32 rows, Qwen TP4 / TP2 M32768: the Down 2.5% / 1.9%
+                # faster at 2 than at priority 0). Block 0's loads after it go at 0: kept at QA_PRIO the atomic Down
+                # measured up to 1.2% slower.
+                rocdl.s_setprio(QA_PRIO)
+                row = fx.Int32(tid) // QA_LANES
+                sub = fx.Int32(tid) % QA_LANES
+                sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
+                rs_ptr = ldsA_ptr + RS_BASE + row * 4
+                # Piece j of the lane: columns 8 (sub + QA_LANES j) .. +7, two FP8 dwords of A.
+                a_ptrs = [
+                    ldsA_ptr + ldsA0.layout(row, 8 * (sub + QA_LANES * j))
+                    for j in range_constexpr(QA_PIECES)
+                ]
+                # Raw readfirstlane (as the half-block branch): valid rows lead a block, so a wave whose first row
+                # is padding holds padding rows only and takes the scalar branch that writes zeros.
+                lead = fx.Int32(rocdl.readfirstlane(T.i32, token))
+                if lead < M:
+                    # Raw 16-byte buffer loads at a per-lane byte offset (quant_a8w4's); padding rows (token M)
+                    # read zeros past the end.
+                    in_rsrc = _buffer_rsrc(p_input, fx.Int64(M) * (TOPK * K * 2))
+                    base = (token * TOPK + fx.Int32(sid >> 24)) * (K * 2) + sub * 16
+                    values = []
+                    for j in range_constexpr(QA_PIECES):
+                        raw = Vec(
+                            rocdl_dialect.RawPtrBufferLoadOp(
+                                ir.VectorType.get([4], fx.Int32.ir_type),
+                                in_rsrc,
+                                (base + j * (16 * QA_LANES)).ir_value(),
+                                fx.Int32(0).ir_value(),
+                                aux=ir.IntegerAttr.get(fx.Int32.ir_type, 0),
+                            ).result
+                        ).bitcast(fx.Uint32)
+                        for i in range_constexpr(4):
+                            # BF16 -> f32 exactly: the low value by a shift, the high one by a mask.
+                            values.append((raw[i] << 16).bitcast(fx.Float32))
+                            values.append(
+                                (raw[i] & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)
+                            )
+                    amax = abs(values[0])
+                    for v in range_constexpr(1, len(values)):
+                        amax = fx.maxnumf(amax, abs(values[v]))
+                    for d in range_constexpr(QA_LANES.bit_length() - 1):
+                        amax = _dpp_max(amax, _QA_DPP[d])
+                    scale = amax / 240.0
+                    scale = (scale == 0.0).select(fx.Float32(1.0), scale)
+                    _lds_store_at(
+                        rs_ptr,
+                        Vec.from_elements(
+                            [scale * arg_p_sorted_weights[row]], fx.Float32
+                        ),
+                        fx.Float32,
+                        4,
+                    )
+
+                    def emit(quotient):
+                        for j in range_constexpr(QA_PIECES):
+                            dwords = []
+                            for w in range_constexpr(2):
+                                q = [
+                                    quotient(values[8 * j + 4 * w + i])
+                                    for i in range_constexpr(4)
+                                ]
+                                dwords.append(_pack_fp8x4(q))
+                            _lds_store_at(
+                                a_ptrs[j],
+                                Vec.from_elements(dwords, fx.Uint32),
+                                fx.Uint32,
+                                8,
+                            )
+
+                    if scale >= fx.Float32(_SMALL_SCALE):
+                        y = 1.0 / scale
+
+                        def markstein(x):
+                            q = x * y
+                            q = fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
+                            return fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
+
+                        emit(markstein)
+                    else:
+                        emit(lambda x: x / scale)
+                else:
+                    for j in range_constexpr(QA_PIECES):
+                        _lds_store_at(
+                            a_ptrs[j],
+                            Vec.from_elements([fx.Uint32(0)] * 2, fx.Uint32),
+                            fx.Uint32,
+                            8,
+                        )
+                    _lds_store_at(
+                        rs_ptr,
+                        Vec.from_elements([fx.Float32(0.0)], fx.Float32),
+                        fx.Float32,
+                        4,
+                    )
+                fx.gpu.barrier()
+                rocdl.s_setprio(0)
+
+            if const_expr(QUANT_A):
+                quant_gather_g2s()
+            else:
+                gather_A(ldsA0, 0)
 
             nBN = N // BLOCK_N // NSPLIT
             # First 64-row block of this workgroup's part of the hidden dimension.
@@ -386,6 +583,17 @@ def compile_a8w4_gemm2(
                             copy_atom_bits=128,
                         )
                     )
+                if const_expr(QUANT_A):
+                    # The row scales from RS, read ahead of the barrier: RS shares its bytes with C.
+                    qa_lane = fx.Int32(tid) % 64
+                    rs_rows = [
+                        _lds_load_at(
+                            ldsA_ptr + RS_BASE + (qa_lane % 16 + t * 16) * 4,
+                            fx.Float32,
+                            4,
+                        )
+                        for t in range_constexpr(bm // 16)
+                    ]
                 fx.gpu.barrier()  # Finish reading ldsA before ldsC reuses its storage.
 
                 # One row scale (activation scale x routing weight) per 16-row MMA tile, as every value of a lane's
@@ -393,13 +601,16 @@ def compile_a8w4_gemm2(
                 lane = fx.Int32(tid) % 64
                 row_scale = []
                 for t in range_constexpr(bm // 16):
-                    row = lane % 16 + t * 16
-                    sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
-                    a_sc = arg_a_scale_flat[
-                        fx.Int32(sorted_id & 0xFFFFFF) * TOPK
-                        + fx.Int32(sorted_id >> 24)
-                    ]
-                    row_scale.append(a_sc * arg_p_sorted_weights[row])
+                    if const_expr(QUANT_A):
+                        row_scale.append(rs_rows[t])
+                    else:
+                        row = lane % 16 + t * 16
+                        sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                        a_sc = arg_a_scale_flat[
+                            fx.Int32(sorted_id & 0xFFFFFF) * TOPK
+                            + fx.Int32(sorted_id >> 24)
+                        ]
+                        row_scale.append(a_sc * arg_p_sorted_weights[row])
 
                 # Decoded FP8 weight operand of one 64-row block: (8, 1, 2, KB).
                 w_fake = fx.make_view(
@@ -612,7 +823,7 @@ def compile_a8w4_gemm2(
                     """
                     acc = fragC[slot]
                     rocdl.sched_barrier(0)
-                    rocdl.s_setprio(3)
+                    rocdl.s_setprio(QA_COMPUTE_PRIO if QUANT_A else 3)
                     decode(slot, 0)
                     acc.fill(0)
                     for k in range_constexpr(KB):
