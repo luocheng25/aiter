@@ -27,6 +27,9 @@ DP 版加 `_rs`）。
 [moe_a8w4.py](../../moe_a8w4.py) 的 TP 块（`_TPHooks`、TP 入口与 TP 专用规则，块首列出共用函数里的挂载点）。
 各 kernel 的跨卡缓冲、地址表、parity / epoch / ctr 与 SDMA 队列由主机侧 [layer_workspace.py](layer_workspace.py) 的
 `Workspace` 建立和复位，同一（通信器、H、m_max）的层共用一份（`acquire` / `release`）；err 归层的实例。
+没有 kernel 融合的集合通信（AR 的 all_reduce、DP 的 all_gather 与 reduce_scatter_ordered）由主机侧
+[layer_comm.py](layer_comm.py) 的通信器 `Comm` 在 custom 与 RCCL 间选择（阈值 `AR_RCCL_MIN_BYTES` / `AG_RCCL_MIN_BYTES`）；
+同一（group、cpu_group、设备）的层共用一个（`acquire` / `release`）。
 
 ## 先读：Gluon 风格的分阶段写法
 每个 kernel 一节，先给一段 Gluon 风格的函数，一个 program = 一个 CTA。写法与计算部分的记号（M、H、TOPK、route、loc_ids、
@@ -165,7 +168,7 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #     ws.mid_m = min(m_max, max(输出 < FUSED_MIN_BYTES 的最大 M, ar.mid_max_m))，WORLD ≠ 4 或 H % 512 ≠ 0 时为 0
 #     （层的 _mid_rows，新建 ws 时定下）；只 (4, 5120) 设 ar.mid_max_m = 1024：这些层到 1024 行越过 FUSED_MIN_BYTES 也走这里
 #     写 route 行的 Down（prefill；流式 stream_routes）→ sum_tp "ar"（a8w4_route_sum_tp）；原子流式 Down 之后 → all_reduce
-#   其余：op 原样 → all_reduce（custom all-reduce；输出 ≥ AR_RCCL_MIN_BYTES 时 RCCL）
+#   其余：op 原样 → all_reduce（layer_comm.Comm：custom all-reduce；输出 ≥ AR_RCCL_MIN_BYTES 或 CA 不收时 RCCL）
 # DP：汇集 → 同一个 op（M = WORLD·M_r，条件同上），融合 kernel 换成只写 home 的版本（名字加 _rs）：
 #   汇集（_entry_fuses：ws 有 qinbox、路由列数 ≤ quant_ag_tp.WIDTH_MAX = 15、op 在该批的档收预量化行，
 #     即 moe_a8w4._prequant_ok）：a8w4_quant_ag_tp，op 经 hook 的 x_scale 收 FP8 行、不再量化；不成立时 all_gather(x, ids, w)
@@ -177,7 +180,7 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   融合（_fuses 不看 ar.mid_max_m：仍以 FUSED_MIN_BYTES 为界）：prefill Down 且 ar.prefill：down_tp（_dest 的 OWN_HOME、
 #     AG = 0，字段再叠 dp.prefill_fields 与 dp.prefill_tune，…_tp_rs，不分块）→ gather（只等 AG：a8w4_down_tp_wait_rs）；
 #     流式 Down 不融合 → tp_reduce（OWN_HOME、AG = 0：a8w4_route_sum_tile_tp_rs；原子流式 Down 之后为 a8w4_sum_tile_tp_rs）
-#   其余：reduce_scatter_ordered（custom reduce-scatter，或 all_to_all 后本卡按 rank 序 f32 相加）
+#   其余：reduce_scatter_ordered（layer_comm.Comm：custom reduce-scatter，或 all_to_all 后本卡按 rank 序 f32 相加）
 ```
 
 上面的伪操作在 [common_tp.py](common_tp.py) 里的实现（Python 层的发射函数：op 在各 kernel 的调用处展开，不是设备函数调用）：

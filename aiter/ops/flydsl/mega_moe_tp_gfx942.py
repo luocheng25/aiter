@@ -63,9 +63,9 @@ declines) for the routing. At every M_r the home rank of a token sums the ranks'
   ``tp_reduce`` with ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_route_sum_tile_tp_rs``, after the atomic streaming Down
   ``a8w4_sum_tile_tp_rs``). Tile ``r + world_size * i`` holds rank r's tokens ``i * TT ..``: the tiles in flight
   together go to every owner; ``sum_tp`` with ``DEST="dp"`` (``a8w4_route_sum_tp_rs``) below the fused Down;
-* otherwise (``_Comm.reduce_scatter_ordered``) ``custom_reduce_scatter`` where its ``should_custom_rs`` accepts the
-  partials (it sums in that order), else an RCCL all-to-all of the ranks' rows (``all_to_all_single``) and the sum
-  on this rank (not RCCL's ``reduce_scatter_tensor``: its ring adds in BF16 hop by hop).
+* otherwise (``layer_comm.Comm.reduce_scatter_ordered``) ``custom_reduce_scatter`` where its ``should_custom_rs``
+  accepts the partials (it sums in that order), else an RCCL all-to-all of the ranks' rows (``all_to_all_single``)
+  and the sum on this rank (not RCCL's ``reduce_scatter_tensor``: its ring adds in BF16 hop by hop).
 
 The buffers of the fused sums (``layer_workspace.Workspace``) are allocated once per (communicator, ``model_dim``,
 ``max_local_tokens``) and shared by those instances; the SDMA queue of the token chunks once per device (and engine,
@@ -142,26 +142,23 @@ from . import moe_a8w4
 from .kernels.mega_moe_tp_gfx942 import (
     decode_tp,
     down_tp,
+    layer_comm,
     layer_workspace,
     quant_ag_tp,
     sum_tp,
     tp_reduce,
+)
+
+# The RCCL thresholds are layer_comm's (its Comm reads them there: patch them there), re-exported for the tests.
+from .kernels.mega_moe_tp_gfx942.layer_comm import (
+    AG_RCCL_MIN_BYTES,  # noqa: F401
+    AR_RCCL_MIN_BYTES,  # noqa: F401
 )
 from .kernels.moe_gemm_2stage.gfx9_fp8 import chunks_a8w4
 from .mega_moe_tp import MegaMoeTPConfig
 
 __all__ = ["MegaMoeTPConfig", "MegaMoeTPGfx942", "mega_moe_tp_gfx942_supported"]
 
-# The all-reduce of the BF16 partials: aiter's custom all-reduce below AR_RCCL_MIN_BYTES[world_size] bytes (where its
-# should_custom_ar accepts the tensor), RCCL from there on; other TP sizes take the custom all-reduce wherever it
-# accepts. Cold paired timing on MI308X (CA / RCCL us): TP2 5 MiB 136 / 143, 6.25 MiB 173 / 173, 7.5 MiB 202 / 200;
-# TP4 11.25 MiB 168 / 168, 12.5 MiB 187 / 188, 13.75 MiB 201 / 198.
-AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
-# ag_rs: the all-gather takes one custom_all_gatherv of x and the routing below AG_RCCL_MIN_BYTES[world_size] bytes of
-# x per rank, RCCL for x from there on (the routing still through the custom gather). Other TP sizes take the custom
-# all-gather wherever it accepts. Cold paired timing on idle MI308X, TP4 H5120 (custom / RCCL us): all-gather at M_r
-# 576 / 614 / 640 171 / 173, 184 / 183, 192 / 188 (DeepSeek x: M_r <= 614 custom).
-AG_RCCL_MIN_BYTES = {4: 6 << 20}
 COMM_MODES = ("ar", "ag_rs")
 
 
@@ -207,154 +204,6 @@ def _check_weight(name, w, shape):
         raise ValueError(
             f"MegaMoeTPGfx942: {name} must have shape {shape}, got {tuple(w.shape)}"
         )
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# communicators: one gloo group + CustomAllreduce per (TP group, device), shared by the instances
-# ---------------------------------------------------------------------------------------------------------------
-def _align_ipc_pool_seq(cpu_group):
-    """Make the per-process ``IPCBufferPool`` sequence number equal on every rank of ``cpu_group`` (collective).
-
-    The custom all-reduce keys its store exchange on that counter, which only advances in the processes that
-    create a pool. A rank that already joined another group's pool (TP2 and TP4 layers in one process) would
-    otherwise wait on other keys than its peers and hang.
-    """
-    from aiter.dist.device_communicators.custom_all_reduce import IPCBufferPool
-
-    seq = torch.tensor([IPCBufferPool._pool_seq], dtype=torch.int64)
-    dist.all_reduce(seq, op=dist.ReduceOp.MAX, group=cpu_group)
-    IPCBufferPool._pool_seq = int(seq.item())
-
-
-class _Comm:
-    def __init__(self, group, cpu_group, device):
-        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
-
-        if cpu_group is None:
-            ranks = (
-                dist.get_process_group_ranks(group)
-                if group is not None
-                else list(range(dist.get_world_size()))
-            )
-            # Collective over the default group, as torch.distributed.new_group (every rank of the job enters).
-            cpu_group = self._own_cpu_group = dist.new_group(
-                ranks=ranks, backend="gloo"
-            )
-        else:
-            self._own_cpu_group = None
-        self.group, self.cpu_group, self.device, self.refs = group, cpu_group, device, 0
-        self.world = dist.get_world_size(group=group)
-        _align_ipc_pool_seq(cpu_group)
-        ca = CustomAllreduce(group=cpu_group, device=device)
-        self.ca = None if ca.disabled else ca
-        self.last = None
-        self.last_ag = self.last_rs = None
-
-    def uses_custom(self, y):
-        """Whether ``all_reduce(y)`` takes the custom all-reduce (see AR_RCCL_MIN_BYTES), else RCCL."""
-        nbytes = y.numel() * y.element_size()
-        return (
-            self.ca is not None
-            and nbytes < AR_RCCL_MIN_BYTES.get(self.world, math.inf)
-            and self.ca.should_custom_ar(y)
-        )
-
-    def all_reduce(self, y):
-        """Sum of ``y`` over the group: a new tensor (custom all-reduce) or ``y`` itself (RCCL, in place), whichever
-        ``uses_custom`` picks. ``last`` names the one used."""
-        if self.uses_custom(y):
-            self.last = "custom_all_reduce"
-            return self.ca.custom_all_reduce(y)
-        self.last = "rccl_all_reduce"
-        dist.all_reduce(y, group=self.group)
-        return y
-
-    def all_gather(self, x, topk_ids, topk_weights):
-        """Every rank's rows of x [m, H] BF16, topk_ids [m, K] int32 and topk_weights [m, K] float32 (contiguous, the
-        same m on every rank) -> three new tensors [world * m, ...], rank r's rows at r * m (see AG_RCCL_MIN_BYTES).
-        ``last_ag`` names the collective that gathered x ("custom_all_gather" / "rccl_all_gather").
-        """
-        world, m = self.world, x.shape[0]
-        if self.ca is not None and x.numel() * x.element_size() < AG_RCCL_MIN_BYTES.get(
-            world, math.inf
-        ):
-            # None (on every rank alike) where one launch cannot take them
-            got = self.ca.custom_all_gatherv([x, topk_ids, topk_weights])
-            if got is not None:
-                self.last_ag = "custom_all_gather"
-                return tuple(got)
-        xs = x.new_empty((world * m, x.shape[1]))
-        dist.all_gather_into_tensor(xs, x, group=self.group)
-        got = (
-            self.ca.custom_all_gatherv([topk_ids, topk_weights])
-            if self.ca is not None
-            else None
-        )
-        if got is None:
-            k = topk_ids.shape[1]
-            packed = torch.cat([topk_ids, topk_weights.view(torch.int32)], dim=1)
-            every = packed.new_empty((world * m, 2 * k))
-            dist.all_gather_into_tensor(every, packed, group=self.group)
-            got = (
-                every[:, :k].contiguous(),
-                every[:, k:].contiguous().view(torch.float32),
-            )
-        self.last_ag = "rccl_all_gather"
-        return (xs, *got)
-
-    def reduce_scatter_ordered(self, part, out):
-        """out [m, H] = the sum over the ranks of their rows [rank * m, (rank + 1) * m) of part [world * m, H] (BF16,
-        contiguous) -> out, each element summed in f32 in rank order and rounded once at every size (the ag_rs
-        layer's batches whose sum no kernel fuses): the custom reduce-scatter wherever its ``should_custom_rs``
-        accepts ``part``, else an RCCL all-to-all of the ranks' rows and the sum on this rank. ``last_rs`` names the
-        collective ("custom_reduce_scatter" / "rccl_all_to_all").
-        """
-        if self.ca is not None and self.ca.should_custom_rs(part, 0):
-            self.ca.custom_reduce_scatter(part, out, 0)
-            self.last_rs = "custom_reduce_scatter"
-            return out
-        m = out.shape[0]
-        rows = torch.empty_like(part)
-        dist.all_to_all_single(rows, part, group=self.group)
-        acc = rows[:m].float()
-        for s in range(1, self.world):
-            acc += rows[s * m : (s + 1) * m].float()
-        out.copy_(acc)
-        self.last_rs = "rccl_all_to_all"
-        return out
-
-    def close(self):
-        """Collective: no peer may still read this rank's buffers when they are freed."""
-        if self.ca is not None:
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.cpu_group)
-            self.ca.close()
-            self.ca = None
-        if self._own_cpu_group is not None:
-            dist.destroy_process_group(self._own_cpu_group)
-            self._own_cpu_group = None
-
-
-_COMMS: dict = {}
-
-
-def _acquire_comm(group, cpu_group, device):
-    key = (id(group), id(cpu_group), device.index)
-    comm = _COMMS.get(key)
-    if comm is None:
-        comm = _COMMS[key] = _Comm(group, cpu_group, device)
-    comm.refs += 1
-    return key, comm
-
-
-def _release_comm(key):
-    comm = _COMMS.get(key)
-    if comm is None:
-        return
-    comm.refs -= 1
-    if comm.refs <= 0:
-        comm.close()
-        del _COMMS[key]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -884,7 +733,7 @@ class MegaMoeTPGfx942:
             shared_w2=shared_w2,
             shared_w2_scale=shared_w2_scale,
         )
-        self._comm_key, self._comm = _acquire_comm(group, cpu_group, device)
+        self._comm_key, self._comm = layer_comm.acquire(group, cpu_group, device)
         self._ws_key, self._ws = None, None
         if world in FUSED_WORLDS:
             try:
@@ -908,7 +757,7 @@ class MegaMoeTPGfx942:
                 if self._ws_key is not None:
                     layer_workspace.release(self._ws_key)
                     self._ws_key, self._ws = None, None
-                _release_comm(self._comm_key)
+                layer_comm.release(self._comm_key)
                 self._comm = None
                 raise
         # Sticky watchdog bits of this instance's fused launches (tp_reduce.ERR_TIMEOUT, decode_tp.ERR_TIMEOUT,
@@ -1900,5 +1749,5 @@ class MegaMoeTPGfx942:
             layer_workspace.release(self._ws_key)
             self._ws = None
         if self._comm is not None:
-            _release_comm(self._comm_key)
+            layer_comm.release(self._comm_key)
             self._comm = None
