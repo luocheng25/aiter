@@ -3820,6 +3820,99 @@ def test_off_table_shapes(pool, shape, M, tier):
     assert all(r["want"][0] == tier for r in rows), f"not the {tier} tier: {rows}"
 
 
+# --- 2.25 the folded shared expert's GEMMs in row chunks (CPU only) -------------------------------------------------
+# Why: the op launches the folded shared expert's GEMMs once per chunk of rows -- the Gate/Up past
+# SHARED_GEMM_CHUNK_BYTES of input (_shared_chunk: 40960 rows at hidden 5120), both past the preshuffle GEMM's
+# gemm_kernels.PRESHUFFLE_M_MAX (65536) rows --, more rows than any batch of the benchmark (32768) or of the other
+# tests. Here fake launchers record what _shared_gemm (a chunk given and the default one; pick's tiles, a pick giving
+# None and none) and _shared_down (per chunk its own kernel or the preshuffle GEMM, as _shared_down_config gives that
+# chunk's rows) launch: row views of the operands, at most a chunk each, covering the rows once and in order, the
+# weights and their scales whole, each chunk with the tiles of its rows (pick's, else _shared_gemm_tiles) or its
+# kernel; the calls return nothing.
+def test_shared_gemm_row_chunks(monkeypatch):
+    from aiter.ops.flydsl import gemm_kernels
+
+    op = _a8w4_op()
+    max_rows = gemm_kernels.PRESHUFFLE_M_MAX
+    N, K, inter, KP = 8, 16, 16, 32
+    launches = []
+
+    def gemm(xq, wq, x_scale, w_scale, out, tile_m, tile_n, tile_k, xcd_swizzle=0):
+        launches.append(
+            (xq, wq, x_scale, w_scale, out, (tile_m, tile_n, tile_k, xcd_swizzle))
+        )
+
+    def run_compiled(kernel, mq, m_scale, wq, w_scale, out, M, stream):
+        assert M == mq.shape[0]
+        launches.append((mq, wq, m_scale, w_scale, out, kernel))
+
+    def down_config(M, N, K):
+        # odd rows: the preshuffle GEMM; even rows: the shared Down kernel, with and without its WAVES
+        return None if M % 2 else ((4, 2) if M > 64 else (10, 2, 8))
+
+    def pick_tiles(M, N, K):
+        return 16, 32, 128, 2
+
+    def pick_none(M, N, K):
+        return None
+
+    monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", gemm)
+    monkeypatch.setattr(op, "_run_compiled", run_compiled)
+    monkeypatch.setattr(op, "_arg", lambda t: t)
+    monkeypatch.setattr(op, "current_stream_arg", lambda device: None)
+    monkeypatch.setattr(op, "_shared_down_kernel", lambda *config: config)
+    monkeypatch.setattr(op, "_shared_down_config", down_config)
+
+    def operands(M, cols):
+        return (
+            torch.zeros((M, cols), dtype=torch.uint8),
+            torch.zeros((N, cols), dtype=torch.uint8),
+            torch.zeros((M, 1), dtype=torch.float32),
+            torch.zeros((N, 1), dtype=torch.float32),
+            torch.zeros((M, N), dtype=torch.bfloat16),
+        )
+
+    def gemm_launch(rows, cols, pick):
+        tiles = pick and pick(rows, N, cols)
+        return tiles or (*op._shared_gemm_tiles(rows, N, cols), 0)
+
+    def down_launch(rows, pick):
+        config = down_config(rows, N, inter)
+        if config is None:
+            return gemm_launch(rows, KP, pick)
+        return (N, inter, KP, *config[:2], None, *config[2:])
+
+    def check(case, args, chunk, want, *params):
+        x, w, xs, ws, out = args
+        r = 0
+        for a, wq, a_scale, w_scale, o, got in launches:
+            rows = a.shape[0]
+            assert 0 < rows <= chunk and wq is w and w_scale is ws, (case, r)
+            assert (a_scale.shape[0], o.shape[0]) == (rows, rows), (case, r)
+            got_ptrs = [t.data_ptr() for t in (a, a_scale, o)]
+            assert got_ptrs == [t[r:].data_ptr() for t in (x, xs, out)], (case, r)
+            assert got == want(rows, *params), (case, r, got)
+            r += rows
+        assert r == x.shape[0], (case, r)
+        launches.clear()
+
+    for M, chunk, pick in (
+        (10, 4, pick_tiles),
+        (10, 4, None),
+        (2 * max_rows + 7, None, None),
+        (max_rows + 1, None, pick_none),
+    ):
+        args = operands(M, K)
+        assert op._shared_gemm(*args, chunk, pick) is None
+        check(("gemm", M, chunk), args, chunk or max_rows, gemm_launch, K, pick)
+    for M, pick in itertools.product(
+        (2 * max_rows + 3, max_rows + 64), (None, pick_tiles)
+    ):
+        args = operands(M, KP)
+        assert op._shared_down(*args, inter, pick) is None
+        check(("down", M, pick), args, max_rows, down_launch, pick)
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this

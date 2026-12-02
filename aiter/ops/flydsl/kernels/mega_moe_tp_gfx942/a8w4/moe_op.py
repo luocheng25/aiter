@@ -54,13 +54,11 @@ entry and what only the hooked tiers use sit in one tensor-parallel block after 
 where the shared functions take the hooks).
 """
 
-import contextlib
 import functools
 import math
 import numbers
 import os
 from dataclasses import dataclass
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -69,7 +67,6 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
-    current_raw_stream,
     current_stream_arg,
     ptr_arg,
 )
@@ -328,172 +325,11 @@ DEBUG_CHECKS = os.environ.get("AITER_MOE_A8W4_DEBUG", "0") == "1"
 # of the mixed decode (``a8w4_gateup_decode``, ``a8w4_down_decode``), which runs the shared expert inside them.
 last_path = []
 
-# The device kernels of the most recent ``_flydsl_moe_a8w4_ptpc_tp`` call inside ``recording_launches()``, in launch
-# order, one ``KernelLaunch`` each (host-side record; every call clears it, as ``last_path``, and only a recording call
-# fills it): the steps of ``last_path`` that are one kernel, one entry per kernel of the steps that launch several and
-# of the copies and small ops ``last_path`` does not name; its markers (``shared_fork``, ``shared_join``,
-# ``shared_mixed``) launch nothing. Only ``DEBUG_CHECKS``' host checks of the routing are left out. The benchmark's
-# per-kernel roofline lines read it (the minimal bytes and useful FLOPs of each kernel). Recording reads no GPU data
-# and synchronizes nothing, so a call under CUDA graph capture records its kernels too.
-last_launches = []
-# Whether calls fill ``last_launches`` (``recording_launches``). Off, each launch site only tests it (``if _recording:``
-# after the launch) and computes nothing: a call costs the host what it did without the record.
-_recording = False
 
-
-@contextlib.contextmanager
-def recording_launches():
-    """Context in which ``_flydsl_moe_a8w4_ptpc_tp`` calls record their device kernels in ``last_launches`` (each call
-    replaces the record of the previous one); yields that list. Outside it calls record nothing (``last_launches``
-    stays empty) and pay one flag test per launch for it; inside it each kernel costs a few microseconds of host time
-    (its bytes and FLOPs, its stream). Nests; not thread-safe (as ``last_path``)."""
-    global _recording
-    outer, _recording = _recording, True
-    try:
-        yield last_launches
-    finally:
-        _recording = outer
-
-
-class KernelLaunch(NamedTuple):
-    """One device kernel of a ``_flydsl_moe_a8w4_ptpc_tp`` call (``last_launches``), recorded on the host as the call
-    launches it inside ``recording_launches()``: its stream, minimal bytes and useful FLOPs (the roofline model of the
-    kernel's interface).
-
-    - ``name``: the step's name in ``last_path`` for a step of one kernel; ``<step>/<part>`` for each kernel of a step
-      that launches several (a shared GEMM in row chunks: ``<step>/chunk<i>``)
-      and for kernels of steps ``last_path`` does not name (``routing_copy/*``: routing tensors made contiguous int32 /
-      float32).
-    - ``stream``: ``"main"``, the stream current at the call, or ``"side"``, the device's side stream of the folded
-      shared expert's chain (``_side_stream``).
-    - ``expert_bytes``: minimal bytes per distinct routed expert of the call's routing (the caller counts the distinct
-      ids >= 0 of the routed columns): the kernel's weights, deltas and channel scales of one expert in storage format
-      (I padded), plus 4 bytes of a sorting block's expert id where the kernel writes or reads sorting blocks (at least
-      one block per expert).
-    - ``shared_bytes``: the shared expert's FP8 weights and per-row scales the kernel reads, in storage format (I padded,
-      the Down's K padded to 128; a shared GEMM run in row chunks counts them on its first chunk only, so that a call
-      counts each byte once).
-    - ``fixed_bytes``: the rest of the kernel's interface traffic, every distinct byte once however often the kernel
-      touches it, no cache hit subtracted: activations, intermediates and outputs in their stored dtypes (x BF16, xq
-      FP8 and xs f32, mid f32, mq FP8 and ms f32, routes BF16, out BF16; an output the kernel also reads first counts
-      as a read and a write, an atomic add into it as one write), the routing tensors' columns it reads (int32 ids,
-      f32 weights), the sorting metadata at its minimum (4 bytes per route of sorted ids and of sorted weights, 8 of
-      num_valid; no padding rows), loc_ids, the dedup plan.
-    - ``flops``: useful FLOPs, 2 * rows * N * K of each GEMM: rows = M * topk routes (masked ids included: the host
-      does not read the ids) or M for the shared expert, N and K at the padded I (the shared expert's padded I, its
-      Down's K padding to 128 not counted), MXFP4 counted as the FP8 MFMA it is decoded for, sorting-block and MFMA
-      padding not counted; 0 for every other kernel. A call sums to 6 * M * H * (topk * I_pad + I_shared) (I_shared the
-      shared expert's padded I, 0 without one).
-    """
-
-    name: str
-    stream: str
-    expert_bytes: int
-    shared_bytes: int
-    fixed_bytes: int
-    flops: int
-
-    def bytes(self, experts):
-        """Minimal bytes of the kernel when the call's routing selects ``experts`` distinct routed experts."""
-        return experts * self.expert_bytes + self.shared_bytes + self.fixed_bytes
-
-
-class _Cost(NamedTuple):
-    """The bytes and FLOPs of a ``KernelLaunch`` (its fields after ``stream``)."""
-
-    expert: int = 0
-    shared: int = 0
-    fixed: int = 0
-    flops: int = 0
-
-
-def _nbytes(*tensors):
-    """Bytes of ``tensors`` (None skipped), each read or written once in full."""
-    total = 0
-    for t in tensors:
-        if t is not None:
-            total += t.nbytes
-    return total
-
-
-def _expert_bytes(q, delta, scale):
-    """Bytes of one expert of a weight's per-expert tensors [E, ...]: codes, deltas and channel scales."""
-    return (
-        q.nbytes // q.shape[0]
-        + delta.nbytes // delta.shape[0]
-        + scale.nbytes // scale.shape[0]
-    )
-
-
-def _gateup_cost(weight, routes, fixed, blocks=False, shared_rows=0):
-    """``_Cost`` of a routed Gate/Up kernel of ``routes`` routes: one expert's w1, deltas and channel scales (and a
-    sorting block's expert id with ``blocks``), ``fixed`` bytes, 2 * routes * 2I * H FLOPs; with ``shared_rows`` also the
-    shared expert's on that many rows (its w1 and scales, 2 * rows * 2I_s * H FLOPs)."""
-    H = weight.hidden
-    shared = flops = 0
-    if shared_rows:
-        shared = _nbytes(weight.shared_w1, weight.shared_w1_scale)
-        flops = 2 * shared_rows * weight.shared_w1.shape[0] * H
-    return _Cost(
-        _expert_bytes(weight.w1, weight.w1_delta, weight.w1_scale) + 4 * blocks,
-        shared,
-        fixed,
-        flops + 4 * routes * weight.inter_padded * H,
-    )
-
-
-def _down_cost(weight, routes, fixed, blocks=False, shared_rows=0):
-    """``_Cost`` of a routed Down kernel of ``routes`` routes: one expert's w2, deltas and channel scales (and a
-    sorting block's expert id with ``blocks``), ``fixed`` bytes, 2 * routes * H * I FLOPs; with ``shared_rows`` also the
-    shared expert's on that many rows (its w2 and scales, 2 * rows * H * I_s FLOPs, I_s its padded I).
-    """
-    H = weight.hidden
-    shared = flops = 0
-    if shared_rows:
-        shared = _nbytes(weight.shared_w2, weight.shared_w2_scale)
-        flops = 2 * shared_rows * H * (weight.shared_w1.shape[0] // 2)
-    return _Cost(
-        _expert_bytes(weight.w2, weight.w2_delta, weight.w2_scale) + 4 * blocks,
-        shared,
-        fixed,
-        flops + 2 * routes * H * weight.inter_padded,
-    )
-
-
-def _record(device, name, cost=None):
-    """Append the ``KernelLaunch`` of a kernel just launched on the current stream of ``device`` to ``last_launches``
-    (callers check ``_recording`` first). ``cost``: its ``_Cost``, None for zeros (``_launch``, whose caller sets them
-    with ``_cost``). The stream is "side" on the device's side stream (``_side_stream``), else "main".
-    """
-    side = _SIDE_STREAMS.get(device.index)
-    label = (
-        "side"
-        if side is not None and side.cuda_stream == current_raw_stream(device)
-        else "main"
-    )
-    last_launches.append(KernelLaunch(name, label, *(cost or _Cost())))
-
-
-def _cost(cost):
-    """Set the bytes and FLOPs of the kernel recorded last (by ``_launch``) to ``cost``, a ``_Cost``. Callers check
-    ``_recording`` first, right after the launch: outside the recording nothing is computed.
-    """
-    last_launches[-1] = KernelLaunch(*last_launches[-1][:2], *cost)
-
-
-def _routing_input(t, dtype, name):
-    """Routing tensor ``t`` as a contiguous ``dtype`` tensor (``t.to(dtype).contiguous()``; callers take this path only
-    when ``t`` is not one already), recording each copy kernel this launches as ``routing_copy/<name>``.
-    """
-    if t.dtype != dtype:
-        src, t = t, t.to(dtype)
-        if _recording:
-            _record(t.device, f"routing_copy/{name}", _Cost(fixed=_nbytes(src, t)))
-    if not t.is_contiguous():
-        src, t = t, t.contiguous()
-        if _recording:
-            _record(t.device, f"routing_copy/{name}", _Cost(fixed=_nbytes(src, t)))
-    return t
+def _routing_input(t, dtype):
+    """Routing tensor ``t`` as a contiguous ``dtype`` tensor (callers take this path only when ``t`` is not one
+    already)."""
+    return t.to(dtype).contiguous()
 
 
 @dataclass(frozen=True)
@@ -1200,9 +1036,6 @@ def _fused_moe_decode_wide_dd(
             plan,
             M,
         )
-        if _recording:
-            # The routed columns' ids: 4 bytes per route.
-            _cost(_Cost(fixed=_nbytes(hidden_states, xq, xs, plan) + 4 * M * topk))
     if shared is not None:
         shared.start(xq, xs, output)
     _launch(
@@ -1218,8 +1051,6 @@ def _fused_moe_decode_wide_dd(
         mid,
         M,
     )
-    if _recording:
-        _cost(_gateup_cost(weight, M * topk, _nbytes(xq, xs, plan, mid) + 4 * M * topk))
     if shared is not None:
         shared.fork()
     mq, ms = _quantize_decode(mid, M * topk, I, False)
@@ -1250,17 +1081,6 @@ def _fused_moe_decode_wide_dd(
         output,
         M,
     )
-    if _recording:
-        # The SHARED variant reads the shared expert's output from ``output`` before writing it.
-        _cost(
-            _down_cost(
-                weight,
-                M * topk,
-                _nbytes(mq, ms)
-                + 8 * M * topk
-                + _nbytes(output) * (1 + (shared is not None)),
-            )
-        )
     return output
 
 
@@ -1383,15 +1203,6 @@ def _fused_moe_decode(
         mid,
         M,
     )
-    if _recording:
-        # Without pre-quantized rows the kernel reads x (xs is a placeholder); the routed columns' ids.
-        _cost(
-            _gateup_cost(
-                weight,
-                M * topk,
-                _nbytes(xq, xs if gateup_pq else None, mid) + 4 * M * topk,
-            )
-        )
     if shared is not None:
         shared.fork()
     if down_pq:
@@ -1427,18 +1238,6 @@ def _fused_moe_decode(
         output,
         M,
     )
-    if _recording:
-        # The Down that quantizes its rows reads the f32 intermediate (ms is the routing weight); the SHARED variant
-        # reads the shared expert's output from ``output`` before writing it.
-        _cost(
-            _down_cost(
-                weight,
-                M * topk,
-                _nbytes(mq, ms if down_pq else None)
-                + 8 * M * topk
-                + _nbytes(output) * (1 + (shared is not None)),
-            )
-        )
     return output
 
 
@@ -1458,9 +1257,9 @@ def _fused_moe_decode_mixed(
     I = weight.inter_padded
     x_scale = _x_scale(hooks)
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
+        topk_ids = _routing_input(topk_ids, torch.int32)
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+        topk_weight = _routing_input(topk_weight, torch.float32)
     gateup, down = _decode_mixed_kernels(
         2 * I,
         H,
@@ -1487,16 +1286,6 @@ def _fused_moe_decode_mixed(
         mid,
         M,
     )
-    if _recording:
-        # The routed columns' GEMMs plus the shared expert's on the M rows; both kernels read every column.
-        _cost(
-            _gateup_cost(
-                weight,
-                M * (topk - 1),
-                _nbytes(hidden_states, topk_ids, mid),
-                shared_rows=M,
-            )
-        )
     if pair:
         mq, ms = _quantize_decode(mid, M * topk, I, False)
         hooks.decode_down(
@@ -1528,15 +1317,6 @@ def _fused_moe_decode_mixed(
             output,
             M,
         )
-        if _recording:
-            _cost(
-                _down_cost(
-                    weight,
-                    M * (topk - 1),
-                    _nbytes(mid, topk_ids, topk_weight, output),
-                    shared_rows=M,
-                )
-            )
     # The shared expert ran inside the two kernels (their SHARED variants, named as the per-route ones): a marker,
     # named as the fold's steps are.
     last_path.append("shared_mixed")
@@ -1561,8 +1341,6 @@ def _quantize_decode(x, rows, cols, bf16):
         scale,
         rows,
     )
-    if _recording:
-        _cost(_Cost(fixed=_nbytes(x, q, scale)))
     return q, scale
 
 
@@ -1718,18 +1496,6 @@ def _stream_prep(
         n_sort,
         rows,
     )
-    if _recording:
-        # Reads the sorted columns' ids and weights and x; writes each route's sorted id and weight, the blocks'
-        # experts, num_valid, loc_ids, xq / xs and, with ``zero``, the output.
-        _cost(
-            _Cost(
-                4,
-                0,
-                16 * M * (routed if shared else topk)
-                + 8
-                + _nbytes(hidden_states, loc_ids, xq, xs, output if zero else None),
-            )
-        )
     return sorted_ids, sorted_weights, sorted_experts, num_valid, loc_ids, xq, xs
 
 
@@ -1896,8 +1662,6 @@ def _quantize(x, rows, cols, dtype, out=None):
         q, scale = out
     kernel = _row_quant_kernel(cols, dtype, x.device.index)
     _launch("a8w4_row_quant_fp8", kernel, x, q, scale, rows)
-    if _recording:
-        _cost(_Cost(fixed=_nbytes(x, q, scale)))
     return q, scale
 
 
@@ -1907,10 +1671,8 @@ def _arg(t):
 
 
 def _launch(name, kernel, *args):
-    """Launch ``kernel`` on the current stream of the first tensor argument's device; record ``name`` in ``last_path``
-    and, inside ``recording_launches()``, its ``KernelLaunch`` in ``last_launches`` with zero bytes and FLOPs, which
-    the caller then sets with ``_cost`` under ``if _recording:`` (so that a call outside the recording computes
-    nothing for it)."""
+    """Launch ``kernel`` on the current stream of the first tensor argument's device and record ``name`` in
+    ``last_path``."""
     device = next(a.device for a in args if isinstance(a, torch.Tensor))
     _run_compiled(
         kernel,
@@ -1918,8 +1680,6 @@ def _launch(name, kernel, *args):
         current_stream_arg(device),
     )
     last_path.append(name)
-    if _recording:
-        _record(device, name)
 
 
 def _fused_moe_stream(
@@ -2016,16 +1776,6 @@ def _fused_moe_stream(
             M,
             task_num,
         )
-        if _recording:
-            # The routes' sorted ids (4 bytes each) and num_valid (8 bytes).
-            _cost(
-                _gateup_cost(
-                    weight,
-                    M * topk,
-                    _nbytes(xq, xs, mid) + 4 * M * topk + 8,
-                    blocks=True,
-                )
-            )
         if shared is not None:
             shared.fork()
         mq, ms = _quantize(mid, M * topk, I, "f32")
@@ -2046,15 +1796,6 @@ def _fused_moe_stream(
             M,
             task_num,
         )
-        if _recording:
-            _cost(
-                _gateup_cost(
-                    weight,
-                    M * topk,
-                    _nbytes(xq, xs, mq, ms) + 4 * M * topk + 8,
-                    blocks=True,
-                )
-            )
         if shared is not None:
             shared.fork()
     down_args = (
@@ -2114,17 +1855,6 @@ def _fused_moe_stream(
         output if atomic else routes,
         *down_args,
     )
-    if _recording:
-        # The routes' sorted ids and weights (8 bytes each) and num_valid; the atomic adds are one write of the
-        # output.
-        _cost(
-            _down_cost(
-                weight,
-                M * topk,
-                _nbytes(mq, ms, output) + 8 * M * topk + 8,
-                blocks=True,
-            )
-        )
     if shared is not None and not atomic:
         shared.join()
     if hooks is not None and hooks.reduce is not None:
@@ -2408,7 +2138,7 @@ def _flydsl_moe_a8w4_ptpc_tp(
     ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of blocks of 64 quantizes the intermediate; from padded I 512 on
     at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS`` where the Down's tile of blocks of 64 does not fit in LDS)
     or a padded I above 1024 (the prefill Down's LDS limit) the streaming kernels and the rest the prefill kernels
-    (blocks of 64 rows, Gate/Up N tile 128, TILE_K 128 when chosen for having more rows per expert, else 256).
+    (blocks of 64 rows, Gate/Up N tile 128, TILE_K 128).
 
     ``swiglu_limit`` is the SwiGLU limit of DeepSeek-V4.1 (config ``swiglu_limit``, 10 for V4.1-Flash; the ``Expert``
     of its inference/model.py): when > 0 every Gate/Up kernel computes ``SiLU(gate.clamp(max=L)) * up.clamp(-L, L)``
@@ -2444,7 +2174,6 @@ def _flydsl_moe_a8w4_ptpc_tp(
     if output is None:
         output = torch.empty_like(hidden_states)
     last_path.clear()
-    last_launches.clear()
     if hidden_states.shape[0] == 0:
         return output
     if DEBUG_CHECKS:
@@ -2461,8 +2190,6 @@ def _flydsl_moe_a8w4_ptpc_tp(
     if dst is not output:
         output.copy_(dst)
         last_path.append("output_copy")
-        if _recording:
-            _record(output.device, "output_copy", _Cost(fixed=2 * _nbytes(output)))
     return output
 
 
@@ -2699,7 +2426,7 @@ def _shared_chunk(M, hidden):
 def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
     """``out`` = BF16 (xq @ wq.T) * x_scale * w_scale.T with aiter's FlyDSL preshuffle FP8 GEMM (the operands of
     ``gemm_a8w8_bpreshuffle``: wq in ``shuffle_weight(layout=(16, 16))``, scales [M, 1] / [N, 1]; tiles of
-    ``_shared_gemm_tiles``, no split-K) on the current stream; returns the rows of each launch. The GEMM views A and C
+    ``_shared_gemm_tiles``, no split-K) on the current stream. The GEMM views A and C
     through a layout of at most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows (``kernels/preshuffle_gemm.py``), so
     more than ``chunk`` rows (default and at most that many; the fold's Gate/Up: ``_shared_chunk``) take one GEMM per
     chunk of that many rows (row views of xq, x_scale and out, the last chunk shorter).
@@ -2716,10 +2443,9 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
     M, K = xq.shape
     chunk = chunk or PRESHUFFLE_M_MAX
     if M > chunk:
-        rows = []
         for r in range(0, M, chunk):
             part = slice(r, min(r + chunk, M))
-            rows += _shared_gemm(
+            _shared_gemm(
                 xq[part],
                 wq,
                 x_scale[part],
@@ -2727,7 +2453,7 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
                 out[part],
                 **({} if pick is None else {"pick": pick}),
             )
-        return rows
+        return
     N = wq.shape[0]
     cfg = None if pick is None else pick(M, N, K)
     tile_m, tile_n, tile_k, xcd = cfg or (*_shared_gemm_tiles(M, N, K), 0)
@@ -2741,7 +2467,6 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
         flydsl_preshuffle_gemm_a8(*args, xcd_swizzle=xcd)
     else:
         flydsl_preshuffle_gemm_a8(*args)
-    return [M]
 
 
 def _shared_down_config(M, N, K):
@@ -2836,7 +2561,7 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
     of ``_shared_gemm``; ``inter`` = the padded shared I, the columns of mq that ``shared_a8w4.compile_shared_mid``
     fills; the rest up to the weight's K is zero) on the current stream, in chunks of at most
     ``gemm_kernels.PRESHUFFLE_M_MAX`` rows as ``_shared_gemm``; each chunk runs ``shared_a8w4.compile_shared_down``
-    where ``_shared_down_config`` picks it, else the preshuffle GEMM. Returns the rows of each launch. Both give the
+    where ``_shared_down_config`` picks it, else the preshuffle GEMM. Both give the
     same values bit for bit (the same MFMA order and epilogue rounding; the zero K tail adds +0). ``pick``: the
     preshuffle GEMM's (``_shared_gemm``)."""
     from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
@@ -2844,10 +2569,9 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
     M, KP = mq.shape
     N = wq.shape[0]
     if M > PRESHUFFLE_M_MAX:
-        rows = []
         for r in range(0, M, PRESHUFFLE_M_MAX):
             chunk = slice(r, min(r + PRESHUFFLE_M_MAX, M))
-            rows += _shared_down(
+            _shared_down(
                 mq[chunk],
                 wq,
                 m_scale[chunk],
@@ -2856,12 +2580,13 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
                 inter,
                 **({} if pick is None else {"pick": pick}),
             )
-        return rows
+        return
     config = _shared_down_config(M, N, inter)
     if config is None:
-        return _shared_gemm(
+        _shared_gemm(
             mq, wq, m_scale, w_scale, out, **({} if pick is None else {"pick": pick})
         )
+        return
     _run_compiled(
         _shared_down_kernel(N, inter, KP, *config[:2], mq.device.index, *config[2:]),
         _arg(mq),
@@ -2872,21 +2597,6 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
         M,
         current_stream_arg(mq.device),
     )
-    return [M]
-
-
-def _record_shared_gemm(device, name, rows, shared, fixed, flops):
-    """``last_launches`` entries of a shared GEMM of ``sum(rows)`` rows launched per chunk as ``_shared_gemm`` returned
-    ``rows`` (``name``, or ``<name>/chunk<i>`` for several): the first chunk counts the weight (``shared`` bytes; a
-    call counts each byte once), every chunk its rows' share of the ``fixed`` bytes and of the ``flops`` of all rows.
-    """
-    M = sum(rows)
-    for i, m in enumerate(rows):
-        _record(
-            device,
-            name if len(rows) == 1 else f"{name}/chunk{i}",
-            _Cost(0, shared if i == 0 else 0, fixed * m // M, flops * m // M),
-        )
 
 
 class _SharedFold:
@@ -2927,7 +2637,7 @@ class _SharedFold:
         gate_up = torch.empty(
             (M, w.shared_w1.shape[0]), dtype=torch.bfloat16, device=device
         )
-        rows = _shared_gemm(
+        _shared_gemm(
             xq,
             w.shared_w1,
             xs.view(M, 1),
@@ -2937,15 +2647,6 @@ class _SharedFold:
             self.pick,
         )
         last_path.append("shared_fold_gemm_gateup")
-        if _recording:
-            _record_shared_gemm(
-                device,
-                "shared_fold_gemm_gateup",
-                rows,
-                _nbytes(w.shared_w1, w.shared_w1_scale),
-                _nbytes(xq, xs, gate_up),
-                2 * M * gate_up.shape[1] * xq.shape[1],
-            )
         kp = w.shared_w2.shape[1]
         mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=device)
         ms = torch.empty((M, 1), dtype=torch.float32, device=device)
@@ -2974,21 +2675,12 @@ class _SharedFold:
             M,
             base,
         )
-        if _recording:
-            # Per token: the first and the last id, the last weight (12 bytes) and, with ``loc``, its last column.
-            _cost(
-                _Cost(
-                    fixed=_nbytes(gate_up, mq, ms)
-                    + 12 * M
-                    + (0 if loc is None else 4 * M)
-                )
-            )
         return mq, ms
 
     def _down(self, mq, ms, out):
         w = self.weight
         dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
-        rows = _shared_down(
+        _shared_down(
             mq,
             w.shared_w2,
             ms,
@@ -2998,21 +2690,9 @@ class _SharedFold:
             self.pick,
         )
         last_path.append("shared_fold_gemm_down")
-        if _recording:
-            # Useful K: the shared expert's padded I, not the weight's K padded to 128.
-            _record_shared_gemm(
-                mq.device,
-                "shared_fold_gemm_down",
-                rows,
-                _nbytes(w.shared_w2, w.shared_w2_scale),
-                _nbytes(mq, ms, dst),
-                2 * mq.shape[0] * dst.shape[1] * (w.shared_w1.shape[0] // 2),
-            )
         if dst is not out:
             out.copy_(dst)
             last_path.append("shared_fold_copy")
-            if _recording:
-                _record(out.device, "shared_fold_copy", _Cost(fixed=2 * _nbytes(out)))
 
     def start(self, xq, xs, out, loc=None, base=0):
         """Run the chain, or with a side stream make the side stream wait for the current stream's kernels so far and
@@ -3090,9 +2770,9 @@ def _moe_shared_fold(
     # issuing them first: decode M4-32 0.89-0.98x the time, streaming M64 / 256 0.97-1.00x).
     M = hidden_states.shape[0]
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
+        topk_ids = _routing_input(topk_ids, torch.int32)
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+        topk_weight = _routing_input(topk_weight, torch.float32)
     tier = _fold_tier(M, weight, topk_ids.shape[1] - 1, _decode_max_of(hooks))
     side = _side_stream(hidden_states.device) if tier != "prefill" else None
     fold = _SharedFold(
@@ -3260,9 +2940,9 @@ def _moe_routed(
     E, I = weight.experts, weight.inter_padded
     device = hidden_states.device
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = _routing_input(topk_ids, torch.int32, "topk_ids")
+        topk_ids = _routing_input(topk_ids, torch.int32)
     if topk_weight.dtype != torch.float32 or not topk_weight.is_contiguous():
-        topk_weight = _routing_input(topk_weight, torch.float32, "topk_weight")
+        topk_weight = _routing_input(topk_weight, torch.float32)
     if tier is None:
         tier = _routed_tier(M, H, I, topk, E, _decode_max_of(hooks))
     if tier == "decode":
@@ -3287,10 +2967,11 @@ def _moe_routed(
             shared,
             hooks=hooks,
         )
-    block_m, block_n = 64, 128
+    # The prefill tier always has more rows per expert than the streaming kernels take (_routed_tier: _many_rows), the
+    # case its Gate/Up's TILE_K 128 was chosen for.
+    block_m, block_n, tile_k = 64, 128, 128
     # _routed_tier streams every padded I whose block_m x I FP8 tile the prefill Down (gemm2_a8w4) cannot stage in LDS.
     assert block_m * I <= layout.LDS_BYTES, f"padded I {I} on the prefill tier"
-    tile_k = 128 if _many_rows(M, H, I, topk, E) else 256
 
     x_scale = _x_scale(hooks)
     chunks = (
@@ -3397,13 +3078,6 @@ def _moe_routed(
         M,
         grid,
     )
-    if _recording:
-        # The routes' sorted ids (4 bytes each) and num_valid (8 bytes).
-        _cost(
-            _gateup_cost(
-                weight, M * topk, _nbytes(xq, xs, mid) + 4 * M * topk + 8, blocks=True
-            )
-        )
     if shared is not None:
         shared.fork()
     mq, ms = _quantize(mid, M * topk, I, "f32")
@@ -3449,15 +3123,6 @@ def _moe_routed(
         M,
         grid,
     )
-    if _recording:
-        _cost(
-            _down_cost(
-                weight,
-                M * topk,
-                _nbytes(mq, ms) + 12 * M * topk + 8 + 2 * M * topk * H,
-                blocks=True,
-            )
-        )
     if shared is not None:
         shared.join()
     if hooks is not None and hooks.reduce is not None:
@@ -3472,7 +3137,4 @@ def _moe_routed(
         M,
         routes.shape[0],
     )
-    if _recording:
-        # loc_ids and the rows it points to (the routes and the folded shared expert's), the output.
-        _cost(_Cost(fixed=_nbytes(loc_ids, output) + 2 * M * cols * H))
     return output

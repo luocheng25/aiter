@@ -133,45 +133,12 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
 #       发出；prefill 档在当前流上串行），最后一次规约前 join
 ```
 
-## 逐 kernel 的 roofline 口径（[moe_op.py](moe_op.py) 的 `KernelLaunch`）
-在 `moe_op.recording_launches()` 里（默认关闭）调用时，发射的每个 device kernel 在 host 侧登记一条 `KernelLaunch`
-（`moe_op.last_launches`，与 `last_path` 并列；每次调用都清空它，只有开关内的调用写入）：名字、stream、最少字节的三项与有用
-运算量；不读 GPU 数据、不同步（graph 捕获时照样登记）。关闭时发射点只多一次 `if _recording` 判断，不求字节与运算量（eager
-调用的 host 时间不变）；打开时每个 kernel 多约 4–9 µs host 时间。kernel 改名 / 合并时随代码改登记与本节，bench 不用改。
-外部 kernel 也逐个登记：preshuffle GEMM（按行分块时每块一条，`<名>/chunk<i>`）、未对齐输出的
-拷贝（`shared_fold_copy`）、路由张量的转换拷贝（`routing_copy/*`）；fork / join / mixed 标记与 `DEBUG_CHECKS` 的 host 检查不登记。
-
-**字节** = 唯一 routed expert 数 × 每 expert 字节 + shared 字节 + 固定字节（唯一 expert 数由调用方在 host 上从路由列数出）。
-按 kernel 接口的必需流量，每个不同字节算一次，不扣 cache 命中：权重、delta、通道因子按存储格式（含 I 补零）；激活、中间量、
-输出按存储 dtype（x bf16、xq fp8 + xs f32、mid f32、mq fp8 + ms f32、routes bf16、out bf16）；先读后写的 out 算读 + 写，
-原子加算一次写；排序元数据取最少（每条路由的 sorted id、sorted weight 各 4 B，num_valid 8 B，每个 expert 一个块的 expert 号
-4 B，不计填充行）。**运算量**只算 GEMM 的有用部分 2·行数·N·K：routed 的行数为 M·topk，含屏蔽的路由（host 不读 ids），
-shared 为 M；MXFP4 按解码后的 FP8 MFMA 算；N、K 用 I_pad，shared 用它自己的 I_pad，Down 的 K 补到 128 的部分不算；不计排序块
-与 MFMA 列的填充；其余 kernel 为 0。一次调用合计 6·M·H·(topk·I_pad + I_s)（I_s 为 shared 的 I_pad，无 shared 时为 0）。
-两种 shared I 口径：登记用 I_pad（TP8 为 320），bench 整层例的 MF_METRIC flops 仍用 shared 的原始 I（TP8 为 288），所以 TP8
-层例的登记合计比 MF_METRIC 的 flops 多 6·M·H·32。
-
-记号：R = M·topk 条 routed 路由，C 为路由张量列数（带 shared 时 topk+1），W1 / W2 = 一个 expert 的 w1 / w2 及其 delta、通道因子，
-S1 / S2 = shared_w1 / shared_w2 及其行 scale，B = 4 B（块的 expert 号）。每个家族：每 expert 字节；shared 字节；固定字节；运算量。
-- Gate/Up（decode、去重、流式、prefill）：W1（流式、prefill 加 B）；0；读 x 2MH 或 xq MH + xs 4M、ids 4R（去重加 plan 16R，
-  流式与 prefill 换成 sorted id 4R + num_valid 8），写 mid 4RI 或尾部量化的 mq RI + ms 4R；4·R·I·H。
-- Down（decode、流式、prefill）：W2（流式、prefill 加 B）；0；读 mq + ms 或 mid 4RI、ids 与 weights 各 4R（流式与 prefill 为
-  sorted 8R + 8），写 out 2MH（SHARED 版先读后写，计 2 份）或 routes 2RH（prefill Down 另写 loc 4R）；2·R·H·I。
-- 混合 Gate/Up / Down：W1 / W2；S1 / S2；x 2MH + ids 4MC + 写 mid 4MCI / 读 mid、ids、weights + 写 out；routed 部分 +
-  4·M·I_s·H / 2·M·H·I_s。
-- 行量化（decode、prefill、计划）：0；0；输入 + q + scale，计划版加 ids 4R、plan 16R；0。
-- 流式 prep：B；0；读 ids、weights 8R 与 x 2MH，写 sorted 8R + 8、loc 4MC、xq + xs，清零时加 out 2MH；0。
-- route_sum：0；0；loc 4MC + 它指向的 routes 2MCH（含 shared 行）+ out 2MH；0。
-- shared 折叠（GEMM、shared_mid、GEMM）：0；S1 / 0 / S2；xq + xs + gate_up、gate_up + mq + ms + 12M（+ loc 4M）、mq + ms + out；
-  2·M·2I_s·H / 0 / 2·M·H·I_s。GEMM 分块时（Gate/Up 按字节、Down 过 65536 行）每块一条：S1 / S2 只记在第一块（一次调用每个字节只计一次），固定字节与运算量按块的行数分。
-- 小 kernel（routing_copy、shared_fold_copy）：0；0；读 + 写；0。
-
-bench 计时的调用都不登记：计时之后在开关内再调一次 a8w4 取登记（`_recorded_launches`；kernel 只取决于形状、选项与模块常量，
-与计时的调用相同）。`_kernel_us` 把它与 run_perftest 那一遍的 profiler 事件对齐：每个 stream 的事件按 profile 的顺序
-（对不上再按开始时间），登记的 main / side / aux 各取一个 stream，每次调用的条数相同、kernel 名序列与多数调用相同才算对上；
-几种取法都对得上时，最后结束的 stream 为 main（调用在末个 kernel 之前 join 侧流）。profiler 停止时丢了末尾几次调用的记录、
-或个别调用的记录错位时，这些调用不用（`INFO kernel_map ... dropped_calls`），能用的不到一半就打印 `mismatch`；时间取能用的
-调用去掉首次（多于 30 次时再去掉总时间的 IQR 离群）后的均值。bound：运算量 / 字节 < 112.5（450 TF ÷ 4 TB/s）为 mem。
+## 逐 kernel 的 roofline 口径
+各节末「roofline 与分解」是单卡口径：时长取单卡 op（moe-a8w4-roofline）bench 的逐 kernel 计时（见「分解方法」），本目录不做逐 kernel 计量。
+**字节** = 唯一 routed expert 数 × 每 expert 字节 + shared 字节 + 固定字节：按 kernel 接口的必需流量，每个不同字节算一次、
+不扣 cache 命中；权重、delta、通道因子按存储格式（含 I 补零），激活、中间量、输出按存储 dtype，排序元数据取最少（不计填充行）。
+**运算量**只算 GEMM 的有用部分 2·行数·N·K（routed 行数 M·topk，shared 为 M；N、K 用 I_pad），其余 kernel 为 0；
+一次调用合计 6·M·H·(topk·I_pad + I_s)（I_s 为 shared 的 I_pad）。bound：运算量 / 字节 < 112.5（450 TF ÷ 4 TB/s）为 mem。
 
 ### 本机校准（MI308X，PTL Enabled、VECTOR,F8；诊断：HIP / FlyDSL 微基准与 ATT 的时钟计数，3 轮中位）
 | 项 | 本机值 | 在分解里的用法 |
@@ -302,7 +269,7 @@ epilogue  ds_bpermute 交换偶 / 奇行累加器 → × 通道因子 × xs → 
 [指令排布](gemm1_a8w4.py#L663)、[一拍](gemm1_a8w4.py#L690)、[序言](gemm1_a8w4.py#L740)、[主循环](gemm1_a8w4.py#L752)、
 [反量化与截断](gemm1_a8w4.py#L766)、[SiLU 与写出](gemm1_a8w4.py#L328)、[1-D grid](gemm1_a8w4.py#L2076)。
 
-**资源**：LDS 2·BM·TILE_K（BM64 时 TILE_K128 为 16 KiB、TILE_K256 为 32 KiB，排序行号的 1 KiB 与之复用）；VGPR 128（每 SIMD 4 wave，
+**资源**：LDS 2·BM·TILE_K（分派的 BM64·TILE_K128 为 16 KiB，排序行号的 1 KiB 与之复用）；VGPR 128（每 SIMD 4 wave，
 溢出 2–5 个）。
 
 #### 持久化 8 wave 双组乒乓（`PERSIST=1`，kernel [a8w4_gateup_prefill_pt](gemm1_a8w4.py#L1817)）
