@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sorted-block lists of the token chunks of the chunked A8W4 prefill (``moe_a8w4._TPHooks.prefill_chunks``).
+"""Sorted-block lists of the token chunks of the chunked A8W4 prefill (``moe_op._TPHooks.prefill_chunks``).
 
 A chunk descriptor row (int32, ``desc_row_words(grid)`` words, one row per chunk) is passed to the ``CHUNKED``
 Gate/Up and Down in place of ``num_valid_ids``: ``[0]`` the valid count, ``[1]`` / ``[2]`` the chunk's tokens
@@ -29,7 +29,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+
 from .stream_a8w4 import _DROP, _address, _load, _rsrc, _store, _uniform
 
 DESC_WORDS = 8

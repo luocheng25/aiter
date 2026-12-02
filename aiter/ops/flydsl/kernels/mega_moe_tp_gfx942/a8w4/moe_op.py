@@ -4,19 +4,19 @@
 """gfx942 A8W4 MoE (FlyDSL): FP8 per-token activations x MXFP4 weights, BF16 in and out.
 
 ``prepare_moe_a8w4_ptpc_weight`` converts standard MXFP4 MoE weights once (at load time) into the private layout
-of ``kernels/moe_gemm_2stage/gfx9_fp8/common_a8w4.py``. ``flydsl_moe_a8w4_ptpc`` runs the whole MoE. Few tokens
-skip the sorting and use the decode kernels of ``gfx9_fp8/decode_a8w4.py`` when they support the shape (Gate/Up per
+of ``common_a8w4.py``. ``flydsl_moe_a8w4_ptpc`` runs the whole MoE. Few tokens
+skip the sorting and use the decode kernels of ``decode_a8w4.py`` when they support the shape (Gate/Up per
 route, Down per token summing its routes in the workgroup and writing BF16; activations quantized inside the kernels
 or by a row kernel): below hidden 4096 while the Gate/Up grid stays below ``DECODE_MAX_WGS`` workgroups, other hidden
 sizes up to ``DECODE_MAX_M`` tokens, the ``DECODE_WIDE_HIDDEN`` sizes up to ``DECODE_WIDE_MAX_M`` (their Gate/Up reads
 each expert's weights once per pair of its routes from ``DECODE_WIDE_DEDUP_MIN_M`` tokens on,
-``gfx9_fp8/decode_dedup_a8w4.py``). Larger token
+``decode_dedup_a8w4.py``). Larger token
 counts with at most ``STREAM_MAX_ROWS`` rows per expert (M * topk / E; ``STREAM_MAX_ROWS_WIDE`` for hidden >= 4096,
 ``STREAM_MAX_ROWS_H5120`` for hidden >= 5120 with many routes, ``STREAM_MAX_ROWS_H5120_NARROW`` there below padded I
 512, ``STREAM_MAX_ROWS_FUSED_QUANT`` when the Gate/Up of
 blocks of 64 quantizes the intermediate; from padded I 512 on at most ``STREAM_MAX_ROWS``, or ``STREAM_BM32_ROWS``
 where the Down's tile of blocks of 64 does not fit in LDS) use the
-weight-streaming kernels of ``gfx9_fp8/stream_a8w4.py``: one prep launch sorts the routes into small blocks,
+weight-streaming kernels of ``stream_a8w4.py``: one prep launch sorts the routes into small blocks,
 quantizes the input and zeroes the output, the Gate/Up writes SiLU(gate) * up (with larger blocks quantized to FP8 in
 the same kernel), and the Down adds each route into the output with BF16x2 atomics. The rest run the prefill kernels:
 the streaming path's prep (sorting into blocks of ``block_m`` rows, the FP8 input and ``loc_ids``), the A8W4 Gate/Up
@@ -45,7 +45,7 @@ of two decode launches (``decode_a8w4``'s mixed Gate/Up and Down: its FP8 weight
 alone; ``_fold_tier``) and the shared expert is folded into their last reduction (``_SharedFold``): two FlyDSL FP8 GEMMs
 in chunks of at most 65536 rows (the Gate/Up's also of at most SHARED_GEMM_CHUNK_BYTES of input, ``_shared_chunk``;
 aiter's preshuffle GEMM, ``_shared_gemm``; the Down from SHARED_DOWN_MIN_M_SHORT_K / SHARED_DOWN_MIN_M rows on
-``gfx9_fp8/shared_a8w4.py``'s own, below 8192 rows at padded I 576 the tile of the least estimated time from its
+``shared_a8w4.py``'s own, below 8192 rows at padded I 576 the tile of the least estimated time from its
 rounds of workgroups on the CUs, ``_shared_down``) on the routed path's FP8 input with
 ``shared_a8w4``'s mid kernel between them, on a side stream when the routed experts take the decode or the streaming
 tier (on the current stream behind the prefill tier), write its weighted output where ``a8w4_route_sum`` adds it as
@@ -73,8 +73,15 @@ import torch
 import torch.nn.functional as F
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    _run_compiled,
+    current_raw_stream,
+    current_stream_arg,
+    ptr_arg,
+)
 
-from .kernels.moe_gemm_2stage.gfx9_fp8 import (
+from . import (
     chunks_a8w4,
     decode_a8w4,
     decode_dedup_a8w4,
@@ -82,16 +89,9 @@ from .kernels.moe_gemm_2stage.gfx9_fp8 import (
     shared_a8w4,
     stream_a8w4,
 )
-from .kernels.moe_gemm_2stage.gfx9_fp8 import common_a8w4 as layout
-from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
-from .kernels.moe_gemm_2stage.gfx9_fp8.gemm1_a8w4 import compile_a8w4_gemm1
-from .kernels.moe_gemm_2stage.gfx9_fp8.quant_a8w4 import compile_row_quant_fp8
-from .kernels.tensor_shim import (
-    _run_compiled,
-    current_raw_stream,
-    current_stream_arg,
-    ptr_arg,
-)
+from . import common_a8w4 as layout
+from .gemm1_a8w4 import compile_a8w4_gemm1
+from .quant_a8w4 import compile_row_quant_fp8
 
 __all__ = [
     "MoeA8W4PtpcWeight",
@@ -2482,7 +2482,7 @@ class _TPHooks:
       the next chunk's first one (the last one to M) and the sorted blocks whose first route's token is among them
       (``moe_sorting``, which keeps the token order within an expert, sorts these calls); ``desc(grid)`` returns the
       chunk descriptors on the device, int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``]
-      (``gfx9_fp8/chunks_a8w4.py``: per chunk its first token, its end and c set by the host, the valid count and the
+      (``chunks_a8w4.py``: per chunk its first token, its end and c set by the host, the valid count and the
       chunk's sorted-block list stored by ``a8w4_chunk_blocks``). Per chunk, Gate/Up (``CHUNKED``; persistent from
       ``_gateup_persist``'s routes of the chunk on) of its blocks, the quantization of the routes from its first token
       on, then ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in
@@ -2684,7 +2684,7 @@ def _prefill_chunks(
     xcd_chunk,
 ):
     """The prefill tier after the sort in token chunks (``chunks``: ``_TPHooks.prefill_chunks``): the chunks'
-    sorted-block lists (``a8w4_chunk_blocks``, ``gfx9_fp8/chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
+    sorted-block lists (``a8w4_chunk_blocks``, ``chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
     of its blocks (``gateup_for(routes)``: persistent where the chunk's routes reach ``_gateup_persist``'s limit), the
     quantization of the routes from the chunk's first token on (the later ones again with the later chunks: a sorted
     block of the chunk may hold routes of later tokens) and ``prefill_down``; the kernels of a chunk launch the bound
@@ -2864,7 +2864,7 @@ def _shared_chunk(M, hidden):
     """Rows per launch of the folded shared expert's Gate/Up GEMM over M rows of ``hidden`` FP8 bytes (the ``chunk`` of
     ``_shared_gemm``; SHARED_GEMM_CHUNK_BYTES): the fewest chunks whose input fits that many bytes, of equal rows, at
     most ``gemm_kernels.PRESHUFFLE_M_MAX`` (65536) rows."""
-    from .gemm_kernels import PRESHUFFLE_M_MAX
+    from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
 
     chunks = -(-M // max(1, SHARED_GEMM_CHUNK_BYTES // hidden))
     return min(PRESHUFFLE_M_MAX, -(-M // max(1, chunks)))
@@ -2882,7 +2882,10 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None, pick=None):
     ``pick``: ``_TPHooks.shared_gemm`` (a launch's (tile_m, tile_n, tile_k, xcd_swizzle), or None for the tiles
     here).
     """
-    from .gemm_kernels import PRESHUFFLE_M_MAX, flydsl_preshuffle_gemm_a8
+    from aiter.ops.flydsl.gemm_kernels import (
+        PRESHUFFLE_M_MAX,
+        flydsl_preshuffle_gemm_a8,
+    )
 
     M, K = xq.shape
     chunk = chunk or PRESHUFFLE_M_MAX
@@ -3010,7 +3013,7 @@ def _shared_down(mq, wq, m_scale, w_scale, out, inter, pick=None):
     where ``_shared_down_config`` picks it, else the preshuffle GEMM. Returns the rows of each launch. Both give the
     same values bit for bit (the same MFMA order and epilogue rounding; the zero K tail adds +0). ``pick``: the
     preshuffle GEMM's (``_shared_gemm``)."""
-    from .gemm_kernels import PRESHUFFLE_M_MAX
+    from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
 
     M, KP = mq.shape
     N = wq.shape[0]

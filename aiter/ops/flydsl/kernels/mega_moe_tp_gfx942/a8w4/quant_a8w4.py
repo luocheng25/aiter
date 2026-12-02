@@ -5,7 +5,7 @@
 
 Matches ``torch`` exactly (IEEE quotient, round-to-nearest-even conversion, ``-0 -> +0``), so the
 activation quantization points agree bit for bit with the fp32 reference of
-``op_tests/test_flydsl_moe_a8w4.py``.
+``op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py``.
 
 A row is split into 16-byte chunks shared by ``L`` lanes: lane ``l`` takes chunks ``l, l + L, ...``
 (at least 4 when the row allows), so every load / store instruction covers contiguous memory. The quotient
@@ -27,7 +27,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
 
 _ESIZE = {"bf16": 2, "f32": 4}
 _SMALL_SCALE = 2.0**-64
@@ -77,7 +77,7 @@ def compile_row_quant_fp8(cols, in_dtype):
     """Launcher ``(x, q, scale, rows, stream)``: x ``in_dtype`` [rows, cols] -> q FP8 [rows, cols], scale f32 [rows].
 
     ``in_dtype`` is ``"bf16"`` or ``"f32"``; ``cols % 64 == 0``. All-zero rows get scale 1.
-    Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
+    Not cached here: ``moe_op`` caches the launcher per device.
     """
     assert cols % 64 == 0, f"cols={cols} must be a multiple of 64"
     esize = _ESIZE[in_dtype]

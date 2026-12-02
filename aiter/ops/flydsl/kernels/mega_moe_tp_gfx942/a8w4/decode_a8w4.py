@@ -3,7 +3,7 @@
 
 """A8W4 MoE decode kernels for small token counts (gfx942): no moe_sorting, one workgroup per route / token.
 
-``aiter.ops.flydsl.moe_a8w4`` runs them in its decode tier (``_decode_range``). The kernels read the ``common_a8w4``
+``moe_op`` runs them in its decode tier (``_decode_range``). The kernels read the ``common_a8w4``
 weight layout, decode MXFP4 to FP8 in registers and run MFMA 16x16x32 FP8 with the activation of one token
 broadcast to all 16 rows of the A operand. One Gate/Up kernel and two Down kernels:
 
@@ -67,7 +67,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+
 from . import common_a8w4 as a8w4
 
 FP8_MAX = 240.0
@@ -84,7 +85,7 @@ _LUT_BYTES = 8 * (_MAX_DELTA + 1)
 # DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), per-route kernel M 1 / 2 / 4 0.88x / 0.88x / 0.93x the time of all 20
 # pairs first; Qwen TP2 (H 2560, 10 pairs) 0.97x / 0.94x / 0.97x. With PREQUANT it gains nothing (Qwen TP2 M 16 / 32
 # within 1%) and keeps all pairs first; decode_dedup_a8w4's deduplicated kernel takes it where
-# moe_a8w4.DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I says.
+# moe_op.DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I says.
 GATEUP_PREFETCH_PAIRS = 6
 
 
@@ -798,7 +799,7 @@ def compile_a8w4_down_decode_pq(
     "Slot pairs" in the module docstring): grid ``(N / 16, M)``, a workgroup sums 16 output channels of one token over
     all its routes. ``WAVES`` waves per workgroup (default ``_down_pq_waves``), pairs in rounds. Every expert's w2 bytes
     plus one expert's must fit in 2**32 (32-bit offsets, the range check ending below expert -1's). With ``SHARED``
-    ``out`` holds BF16 values on entry (a fused shared expert's output, ``moe_a8w4._SharedFold``) and each output
+    ``out`` holds BF16 values on entry (a fused shared expert's output, ``moe_op._SharedFold``) and each output
     element is the f32 sum of the routes plus that value, rounded to BF16 once (each workgroup reads its 16 elements
     with its first loads). topk_ids / topk_weight have ``ID_COLS`` (default TOPK) columns per token, those past TOPK
     unread (``common_a8w4.id_index``).
@@ -1249,7 +1250,7 @@ def compile_a8w4_gateup_decode_mixed(
     sharing the row (``BLOCKS`` = 2, without ``SHARED`` only: one quantization of the row per 32 channels instead of 16;
     the outputs are the same bits, each channel's sums unchanged).
 
-    The tensor-parallel options (``moe_a8w4._TPHooks``): ``PREQUANT`` with ``SHARED`` (the mixed Gate/Up on rows its
+    The tensor-parallel options (``moe_op._TPHooks``): ``PREQUANT`` with ``SHARED`` (the mixed Gate/Up on rows its
     caller quantized, FP8 [M, K] with x_scale f32 [M]): the launcher is ``(x, x_scale, topk_ids, w, w_delta, w_scale,
     shared_w, shared_scale, out, M, stream)``. ``I_REAL`` (< I, a multiple of ``16 * BLOCKS``, without ``SHARED``):
     the real I of zero-padded weights; the grid covers only the channel blocks of real channels and the last one's

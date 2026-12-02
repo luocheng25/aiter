@@ -155,17 +155,16 @@ def input_seed(shape, M, g):
     return SEED * 1000 + 500 + 37 * SHAPE_INDEX[shape] + 4 * M + g
 
 
-# Path checks. A forward's path (layer.last_path joined by ">") holds the single-GPU op's kernels (moe_a8w4.last_path:
+# Path checks. A forward's path (layer.last_path joined by ">") holds the single-GPU op's kernels (moe_op.last_path:
 # with a shared expert also its "shared_*" steps or "*_shared" kernels) and then the communication. The tests pin a
 # known first Gate/Up kernel (a8w4_gateup*), whether a shared expert ran, exactly one communication segment -- one
 # all-reduce at the end (CA / RCCL), or fused communication kernels and no all-reduce (the word "tp" in their
 # "_"-separated names, e.g. a8w4_down_decode_tp, a8w4_route_sum_tp, a8w4_down_tp_gather) --, and against the rules of
 # the op and of the layer (_want) the tier family of that Gate/Up kernel and the fused kernels in order. Not pinned:
-# the Gate/Up kernel within its tier and the other kernels (the single-GPU op's dispatch,
-# op_tests/test_flydsl_moe_a8w4.py) and which all-reduce an M takes (2.2 tests the all-reduce rule on the communicator
-# itself).
+# the Gate/Up kernel within its tier and the other kernels (the op's dispatch within a tier) and which all-reduce an M
+# takes (2.2 tests the all-reduce rule on the communicator itself).
 GATEUP_PREFIX, TP_WORD, SHARED_WORD, FUSED_COMM = "a8w4_gateup", "tp", "shared", "fused"
-# Every Gate/Up kernel name of moe_a8w4: decode (plan / pre-quantized / deduplicated / mixed with the shared expert),
+# Every Gate/Up kernel name of moe_op: decode (plan / pre-quantized / deduplicated / mixed with the shared expert),
 # streaming (block_m; quant: the intermediate quantized inside) and prefill (block_m x block_n x tile_k).
 GATEUP_KERNEL = re.compile(
     r"a8w4_gateup_(decode(_plan)?(_pq|_dd|_mixed)?|(quant_)?stream_bm\d+|prefill_bm\d+_bn\d+_tk\d+)"
@@ -204,7 +203,7 @@ def _known_path(path):
 
 
 def tier_family(path):
-    """The tier family of a path's first Gate/Up kernel: "decode", "stream" or "prefill" (moe_a8w4._routed_tier's
+    """The tier family of a path's first Gate/Up kernel: "decode", "stream" or "prefill" (moe_op._routed_tier's
     names), None without one."""
     tier = gateup_tier(path)
     if tier is None:
@@ -946,7 +945,7 @@ def _strip_fields(entry, names):
 
 def _chunk_count(layer, M):
     """The token chunks of the ar prefill Down_tp of an M-row batch (one one-shot Down each), at least 1: the starts of
-    ``layer._chunks(M)``, the ones its hooks pass as ``moe_a8w4._TPHooks.prefill_chunks``.
+    ``layer._chunks(M)``, the ones its hooks pass as ``moe_op._TPHooks.prefill_chunks``.
     """
     starts, _ = layer._chunks(M)
     return max(1, len(starts))
@@ -970,13 +969,13 @@ def _assert_no_timeouts(rows):
 
 
 def _a8w4_op():
-    """The A8W4 op module the layer itself calls: the layer module's ``moe_op`` (a8w4/moe_op.py under
-    kernels/mega_moe_tp_gfx942), before that move its ``moe_a8w4`` (aiter/ops/flydsl/moe_a8w4.py). The tests read the
-    op's rules and constants and set its globals (DEBUG_CHECKS, _option_probes' launchers) on this very module object,
-    never on another import of its file."""
+    """The A8W4 op module the layer itself calls: the layer module's ``moe_op``
+    (aiter/ops/flydsl/kernels/mega_moe_tp_gfx942/a8w4/moe_op.py). The tests read the op's rules and constants and set
+    its globals (DEBUG_CHECKS, _option_probes' launchers) on this very module object, never on another import of its
+    file."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
 
-    return tp.moe_op if hasattr(tp, "moe_op") else tp.moe_a8w4
+    return tp.moe_op
 
 
 def _tiles(rule):
@@ -995,7 +994,7 @@ def _tiles(rule):
 
 
 def _want_op(layer, M, dp=False):
-    """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
+    """What the rules of the op (moe_op) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
     kernels after it in order), from the modules' constants and dispatch functions (TUNE's decode_max_m,
     DECODE_TP_MAX_M, FUSED_MIN_*, STREAM_ROUTES_MIN_I, the workspace's mid_m, TUNE's ar.prefill / ar.stream /
@@ -1014,7 +1013,7 @@ def _want_op(layer, M, dp=False):
     cm = "ag_rs" if dp else "ar"
     mode = None
     if layer._shared:
-        # the op's shared modes (moe_a8w4._moe_shared, _shared_mode): the mixed decode, the mixed Gate/Up with the
+        # the op's shared modes (moe_op._moe_shared, _shared_mode): the mixed decode, the mixed Gate/Up with the
         # slot-pair Down (pair), else folded on _fold_tier's tier
         mode = _shared_mode(layer, M)
         tier = (
@@ -1216,10 +1215,10 @@ def test_basic(pool, shape, M):
 
 # =====================================================================================================================
 # Region 2: other coverage (-m "not basic"). Not here: full-precision checks of the 51 SPEC cases -- the benchmark
-# verifies every timed output against the reference (and the cross-rank identity) and fails otherwise --, and the
-# dispatch boundaries of the single-GPU op (op_tests/test_flydsl_moe_a8w4.py tests both sides of each). This layer's
-# own dispatch -- the op's decode tier limit (TUNE's decode_max_m) and the batches each fused kernel takes -- is tested
-# on both sides of each boundary in 2.12 (D.10 in the ag_rs mode), the all-reduce rule in 2.2.
+# verifies every timed output against the reference (and the cross-rank identity) and fails otherwise --, and the op's
+# dispatch within a tier (the streaming block size, which Gate/Up or Down kernel of the tier; the rules pin the tier
+# family only). This layer's own dispatch -- the op's decode tier limit (TUNE's decode_max_m) and the batches each fused
+# kernel takes -- is tested on both sides of each boundary in 2.12 (D.10 in the ag_rs mode), the all-reduce rule in 2.2.
 # =====================================================================================================================
 # --- 2.1 DeepSeek-V4.1's MTP layer ----------------------------------------------------------------------------------
 # Why: the benchmark and the basic tests take the SPEC shapes only; the MTP layer (128 routed experts, topk 3 + the
@@ -1646,7 +1645,7 @@ def test_default_communicators(pool):
 # partial set, an argument that is no tensor, no FP8 / two FP8 formats, two scale formats, scales of another shape
 # or dtype, other shapes than [2I, H] / [H, I], another device, NaN elements / E8M0 codes / scales; set_weights that
 # adds or drops the shared expert; a routing of the routed width only. ag_rs: rank 0 alone calls forward with each
-# wrong argument (a rank waiting in a collective would hang the job); then with moe_a8w4.DEBUG_CHECKS every rank calls
+# wrong argument (a rank waiting in a collective would hang the job); then with moe_op.DEBUG_CHECKS every rank calls
 # forward and the last one passes one token more: every rank raises (the counts are compared over the gloo group);
 # afterwards the layer still runs.
 def _error_cases(state):
@@ -2101,8 +2100,8 @@ def test_path_checks(mode):
 # 8 routed experts with routing weight 0, so the output is the shared expert's). The relative L2 error against the FP32
 # expert on the same block weights (x and the intermediate not quantized; the ranks' terms summed) is at most 1.5
 # times that of the model's own quantization (x and the intermediate in FP8 with one UE8M0 scale per 32, as
-# DeepSeek-V4.1 runs it), as op_tests/test_flydsl_moe_a8w4.py grades rank 0's slice alone on one GPU. Reads the
-# checkpoint at AITER_MEGA_MOE_TP_DSV41_DIR (default /models/DeepSeek-V4.1-Flash-1017-partial); skipped without it.
+# DeepSeek-V4.1 runs it). Reads the checkpoint at AITER_MEGA_MOE_TP_DSV41_DIR (default
+# /models/DeepSeek-V4.1-Flash-1017-partial); skipped without it.
 DSV41_DIR = os.environ.get(
     "AITER_MEGA_MOE_TP_DSV41_DIR", "/models/DeepSeek-V4.1-Flash-1017-partial"
 )
@@ -2266,9 +2265,8 @@ def test_real_shared_experts_tp4(pool, layer):
 # its exchange deferred but for the last token), sum_tp's rows (TP4 only, ar.mid_max_m, the workspace's mid_m),
 # tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, ar.prefill, ar.stream; ag_rs with
 # the home-rank owners), TP2's token chunks (ar.chunks), the ag_rs mode's fused entry (_entry_fuses) and the
-# op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch,
-# op_tests/test_flydsl_moe_a8w4.py). The boundaries come from the modules' constants and TUNE, so changing a limit
-# moves the cases with it.
+# op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch within the
+# tier). The boundaries come from the modules' constants and TUNE, so changing a limit moves the cases with it.
 BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048, "ds_dp4": 512}
 
 
@@ -2353,7 +2351,7 @@ def _job_peer_wait(state, shape, M):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import quant_ag_tp, sum_tp
 
-    moe_a8w4 = _a8w4_op()
+    op = _a8w4_op()
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -2397,10 +2395,10 @@ def _job_peer_wait(state, shape, M):
     ref = None if dp else _group_reference(state, shape, raw, shared, full)
     torch.cuda.synchronize(dev)
     dist.barrier(group=cpu)
-    saved = mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS
+    saved = mod.WAIT_S, mod.FIRST_WAIT_S, op.DEBUG_CHECKS
     mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
     if dp:  # DEBUG_CHECKS' M_r check is a collective the skipping rank would not join
-        moe_a8w4.DEBUG_CHECKS = False
+        op.DEBUG_CHECKS = False
     try:
         began = time.perf_counter()
         if not laggard:
@@ -2422,7 +2420,7 @@ def _job_peer_wait(state, shape, M):
             res["skip_bits"] = layer.poll_errors()
             res["skip_raised"] = raised(layer.check_errors)
     finally:
-        mod.WAIT_S, mod.FIRST_WAIT_S, moe_a8w4.DEBUG_CHECKS = saved
+        mod.WAIT_S, mod.FIRST_WAIT_S, op.DEBUG_CHECKS = saved
     layer.reset()
     rows += [verified("reset", g) for g in (0, 3)]
     res["reset_bits"] = layer.poll_errors()
@@ -2501,7 +2499,7 @@ def test_peer_waits_and_timeouts(pool, shape, M):
 # --- 2.14 TP2's token chunks ----------------------------------------------------------------------------------------
 # Why: the benchmark takes TP2's token chunks (ar.chunks) at multiples of 8192 rows only and always chunked; 2.12
 # tests the first chunked M. Here M 8192 and 9999 (its split rounded to a tile: chunks of 7792 and 2207 tokens; only
-# the first chunk's Gate/Up persistent, moe_a8w4._prefill_chunks) and 32768 (both chunks' Gate/Up persistent) take
+# the first chunk's Gate/Up persistent, moe_op._prefill_chunks) and 32768 (both chunks' Gate/Up persistent) take
 # the rules' path (one one-shot Down per chunk, then the sum of both ranks' partials) with right sums, and each is
 # bitwise the same as the path without chunks (ar.chunks None: the rules' path then, one prefill Down whose owners
 # sum and the gather of their rows), as itself again after that path (the modes share down_tp's flags, epochs and
@@ -2560,7 +2558,7 @@ def test_tp2_token_chunks(pool):
 
 
 # --- 2.15 the shared expert's decode modes (and D.14: the ag_rs mode's) -------------------------------------------
-# Why: a decode batch with a shared expert takes one of three modes (moe_a8w4._moe_shared): the mixed decode (routed +
+# Why: a decode batch with a shared expert takes one of three modes (moe_op._moe_shared): the mixed decode (routed +
 # shared in two kernels), in a TP layer past its work limit the mixed Gate/Up, the intermediate quantized per row and
 # the slot-pair Down that computes the shared expert in one more wave (pair, up to DECODE_SHARED_PAIR_TP_MAX_M
 # tokens), else the shared expert folded into the slot-pair Down with its GEMMs on a side stream (fold). The basic
@@ -2591,7 +2589,7 @@ SHARED_MODE_STEPS = {
 
 
 def _shared_mode(layer, M):
-    """The mode the op's rules (moe_a8w4._moe_shared) give an M-row decode batch of a layer with a shared expert:
+    """The mode the op's rules (moe_op._moe_shared) give an M-row decode batch of a layer with a shared expert:
     "mixed", "pair" or "fold"."""
     op = _a8w4_op()
     w, topk = layer._weights, layer.cfg.topk
@@ -3002,7 +3000,7 @@ def test_tp_options(pool, shape):
 # bits, so the basic tests and the benchmark would pass with other ones, and the probe above takes this layer's
 # derivation (_stream_down_tp_params) as its baseline. Here (CPU only) the derivation at the hidden size and padded I
 # of the layers with a streamed Down_tp, blocks of 16 / 32 / 64, SLIM off and on: SHARE, PREFETCH and W_AUX are the
-# single-GPU op's (moe_a8w4._stream_down_params, the rows' table never in LDS) and there are no other options (four
+# single-GPU op's (moe_op._stream_down_params, the rows' table never in LDS) and there are no other options (four
 # waves: not the op's eight-wave tile, STREAM_TP_EIGHT), LDS_ACTS is this layer's rule (blocks of 32 at K % 256 == 0,
 # or SLIM on a shared tile), which on purpose holds the activations in VGPRs where the op's reads them from LDS
 # (STREAM_TP_OWN_LDS).
@@ -3650,6 +3648,169 @@ def test_timeout_verdicts():
         _assert_dp_verified([dict(cases[1][1], err=0, repeatable=False)])
 
 
+# --- 2.23 the ar mode's routing and out as the op takes them ------------------------------------------------------
+# Why: the ar mode hands the caller's routing and out to the op unchanged, and the basic tests and the benchmark pass
+# contiguous int32 ids and float32 weights with every route live, into a new output. Masked routes run elsewhere only
+# on the decode tier with a shared expert (2.15) and in the ag_rs mode (D.3), which converts the routing itself before
+# its all-gather (D.9) and stores its sums straight into out. Here one M per exit of the ar mode (AR_ROUTING_TOKENS:
+# Qwen3.8 TP2's decode per route and by slot pair, the atomic streaming Down with the custom all-reduce, the streamed
+# and the prefill Down_tp, the token chunks sorted by aiter's moe_sorting; DeepSeek-V4.1 TP4's mixed decode, sum_tp
+# after the folded shared expert, the streamed and the prefill Down_tp) runs on routing with a padding token, a masked
+# first route, masked middle routes and a masked last column (_pad_routing; the weights rounded to BF16): against the
+# FP32 reference and the rules, the padding token's output 0. Then the same values as int64 ids with BF16 weights and
+# as column views of wider buffers (the op converts both at its entry), and into an out 2 bytes past a 4-byte boundary
+# between NaN sentinels (the op computes into an aligned buffer and copies it, output_copy): each bitwise the first
+# call's output (after the atomic streaming Down, which adds in a varying order, within the reference's tolerance),
+# the sentinels still NaN, no error bits; the M of a shape take as many exits.
+AR_ROUTING_TOKENS = {
+    "tp2": (2, 4, 64, 1024, 4096, 8192),
+    "ds_layer_tp4": (3, 64, 1280, 2048),
+}
+# NaN sentinels on each side of the out off a 4-byte boundary (an odd count: 2 bytes past one)
+AR_ROUTING_SENTINELS = 9
+
+
+def _ar_routing_same(got, first, ref, atomic):
+    """Whether a variant's output ``got`` is the first call's ``first``: bitwise, or within the reference's tolerance
+    after the atomic streaming Down (``atomic``)."""
+    return check(got, ref)["ok"] if atomic else torch.equal(got, first)
+
+
+def _job_ar_routing(state, shape):
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    group = state.tp[SHAPES[shape]["world"]][0]
+    H, n = SHAPES[shape]["H"], AR_ROUTING_SENTINELS
+    rows = []
+    for M in AR_ROUTING_TOKENS[shape]:
+        x, tw, ids = _batch(state, shape, M, 3)[1]
+        tw16, ids = tw.to(torch.bfloat16), _pad_routing(ids)
+        full = (x, tw16.float(), ids)
+        y = layer.forward(*full).clone()
+        path = ">".join(layer.last_path)
+        want = _want(layer, M)
+        ref = _group_reference(state, shape, raw, shared, full)
+        atomic = want[0] == "stream" and not layer._stream_routes()
+        width = ids.shape[1]
+        wide_tw, wide_ids = torch.cat([full[1]] * 2, dim=1), torch.cat([ids] * 2, dim=1)
+        variants = {
+            "int64 ids, bf16 weights": (x, tw16, ids.long()),
+            "column views": (x, wide_tw[:, :width], wide_ids[:, :width]),
+        }
+        same = {
+            name: _ar_routing_same(layer.forward(*args), y, ref, atomic)
+            for name, args in variants.items()
+        }
+        buf = torch.full(
+            (M * H + 2 * n,), float("nan"), dtype=torch.bfloat16, device=state.device
+        )
+        out = buf[n : n + M * H].view(M, H)
+        returned = layer.forward(*full, out=out) is out
+        same["out off a 4-byte boundary"] = (
+            returned
+            and out.data_ptr() % 4 == 2
+            and "output_copy" in layer.last_path
+            and bool(buf[:n].isnan().all())
+            and bool(buf[n + M * H :].isnan().all())
+            and _ar_routing_same(out, y, ref, atomic)
+        )
+        rows.append(
+            dict(
+                M=M,
+                path=path,
+                err=layer.poll_errors(),
+                want=want,
+                got=_got(path),
+                pad_zero=bool((y[-1] == 0).all()),
+                same=same,
+                **check(y, ref),
+                identical=_identical(y, group),
+                inputs_identical=all(_identical(t, group) for t in full),
+            )
+        )
+    return rows
+
+
+@pytest.mark.parametrize("shape", list(AR_ROUTING_TOKENS))
+def test_ar_routing_and_out(pool, shape):
+    rows = _member_rows(pool.run("ar_routing", shape=shape), shape)
+    _assert_cases(rows, shape)
+    bad = [r for r in rows if not (r["pad_zero"] and all(r["same"].values()))]
+    assert not bad, "padding not 0, or a variant off the first call:\n" + "\n".join(
+        map(str, bad)
+    )
+    exits = {(r["got"], comm_kind(r["path"])) for r in rows if r["rank"] == 0}
+    assert len(exits) == len(AR_ROUTING_TOKENS[shape]), sorted(exits)
+
+
+# --- 2.24 hidden sizes outside the layer's tables: the op's limits by shape ----------------------------------------
+# Why: the layer takes any model_dim % 512 == 0 and inter_dim % 32 == 0 (shapes without a TUNE entry take the rules'
+# defaults), but the benchmark and the other tests run hidden sizes 2560 and 5120 only, where the op's limits by shape
+# do not bind: from hidden 4096 on the decode tier ends at DECODE_MAX_M tokens (5120: DECODE_WIDE_MAX_M), the decode
+# Gate/Up takes no hidden size above 4096 but 5120 (a batch within the decode tier's tokens then runs the prefill
+# kernels), and a padded I whose 64-row FP8 tile does not fit in the prefill Down's LDS (above 1024) streams where the
+# rows per expert would take the prefill kernels. Here TP2 layers (OFF_TABLE_SHAPES, joined to SHAPES at run time
+# after EXTRA_SHAPES) of hidden 4096 with padded I 1088 at M 7 (the decode tier's last) and 300 (75 rows per expert,
+# streaming), and of hidden 4608 at M 7 (prefill), against the FP32 reference and the rules (_want, the tier pinned
+# per case), bitwise the same on every rank.
+OFF_TABLE_SHAPES = {
+    "h4096_tp2": {
+        "world": 2,
+        "H": 4096,
+        "E": 16,
+        "topk": 4,
+        "I": 1088,
+        "routing": "qwen",
+        "shared": False,
+        "limit": None,
+    },
+    "h4608_tp2": {
+        "world": 2,
+        "H": 4608,
+        "E": 16,
+        "topk": 4,
+        "I": 64,
+        "routing": "qwen",
+        "shared": False,
+        "limit": None,
+    },
+}
+# shape, M, the tier the op's rules give it
+OFF_TABLE_CASES = (
+    ("h4096_tp2", 7, "decode"),
+    ("h4096_tp2", 300, "stream"),
+    ("h4608_tp2", 7, "prefill"),
+)
+
+
+def _off_table_shapes():
+    """Add OFF_TABLE_SHAPES to SHAPES (and to SHAPE_INDEX, for their seeds) in this process, once, after EXTRA_SHAPES
+    (whose seeds stay as they are)."""
+    _extra_shapes()
+    for name, spec in OFF_TABLE_SHAPES.items():
+        if name not in SHAPES:
+            SHAPES[name] = spec
+            SHAPE_INDEX[name] = len(SHAPE_INDEX)
+
+
+def _job_off_table(state, shape, M):
+    _off_table_shapes()
+    return _job_extra(state, shape, M)
+
+
+@pytest.mark.parametrize(
+    "shape,M,tier",
+    OFF_TABLE_CASES,
+    ids=[f"{s}_m{m}" for s, m, _ in OFF_TABLE_CASES],
+)
+def test_off_table_shapes(pool, shape, M, tier):
+    _off_table_shapes()
+    rows = _member_rows(pool.run("off_table", shape=shape, M=M), shape)
+    _assert_cases(rows, shape)
+    assert all(r["want"][0] == tier for r in rows), f"not the {tier} tier: {rows}"
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -4079,26 +4240,25 @@ def _dp_error_cases(state):
 
 
 def _job_dp_mismatch(state):
-    moe_a8w4 = _a8w4_op()
+    op = _a8w4_op()
     layer = state.get(DP_SHAPE)[0]
     m = 4 + int(state.rank == SHAPES[DP_SHAPE]["world"] - 1)
     x, tw, ids = state.inputs(DP_SHAPE, m, 0, share=False)
-    saved, moe_a8w4.DEBUG_CHECKS = moe_a8w4.DEBUG_CHECKS, True
+    saved, op.DEBUG_CHECKS = op.DEBUG_CHECKS, True
     try:
         layer.forward(x, tw, ids)
     except ValueError as e:
         return str(e)
     finally:
-        moe_a8w4.DEBUG_CHECKS = saved
+        op.DEBUG_CHECKS = saved
     return None
 
 
 # --- D.9 routing dtypes and strides -------------------------------------------------------------------------------
 # Why: the benchmark and the tests above pass contiguous int32 ids and float32 weights only. Callers may pass int64
 # ids, BF16 weights or column views of a wider buffer; the ag_rs mode converts the routing to contiguous int32 /
-# float32 before its all-gather (the ar mode hands it to the single-GPU op unchanged, which
-# op_tests/test_flydsl_moe_a8w4.py covers). Each variant must give bitwise the output of the contiguous int32 /
-# float32 routing of the same values (M_r 8).
+# float32 before its all-gather (the ar mode hands it to the op unchanged, which converts it at its entry: 2.23). Each
+# variant must give bitwise the output of the contiguous int32 / float32 routing of the same values (M_r 8).
 DP_DTYPE_TOKENS = 8
 
 
@@ -4131,7 +4291,7 @@ def test_dp_routing_dtypes(pool):
 # RCCL's ring reduce-scatter, which adds in BF16 hop by hop). One M_r per fused exit -- 1 (decode), 4 and 25 (sum_tp,
 # 25 its largest), 300 (tp_reduce) and 700 (the prefill Down_tp) --: the output must equal bitwise that sum of the
 # partials the exit adds. sum_tp and tp_reduce add every rank's single-GPU op output on the whole batch with the
-# layer's route rows (its BF16 partial: moe_a8w4._flydsl_moe_a8w4_ptpc_tp with _TPHooks.stream_routes alone, whose
+# layer's route rows (its BF16 partial: moe_op._flydsl_moe_a8w4_ptpc_tp with _TPHooks.stream_routes alone, whose
 # last reduction is the op's a8w4_route_sum; the op's own streaming Down adds atomically). The prefill Down_tp's
 # reduce workgroups sum the route rows into the partials themselves, and its DownTP may round or scale those rows
 # otherwise than the single-GPU op's Down: there the partials are those in this rank's down_tp inbox, read right
@@ -4147,7 +4307,7 @@ def _job_dp_sum_rule(state):
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
     from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
-    moe_a8w4 = _a8w4_op()
+    op = _a8w4_op()
     layer, raw, shared = state.get(DP_SHAPE)
     world, dev = SHAPES[DP_SHAPE]["world"], state.device
     group, cpu = state.tp[world]
@@ -4200,14 +4360,14 @@ def _job_dp_sum_rule(state):
                 ref, want = "ar", ar.forward(*full)[mine]
             else:
                 part = torch.empty_like(x)
-                moe_a8w4._flydsl_moe_a8w4_ptpc_tp(
+                op._flydsl_moe_a8w4_ptpc_tp(
                     x,
                     layer._weights,
                     tw.float().contiguous(),
                     ids.int().contiguous(),
                     output=part,
                     swiglu_limit=layer._limit,
-                    hooks=moe_a8w4._TPHooks(stream_routes=True),
+                    hooks=op._TPHooks(stream_routes=True),
                 )
                 parts = [torch.empty_like(part) for _ in range(world)]
                 dist.all_gather(parts, part, group=group)
@@ -4245,7 +4405,7 @@ def test_dp_sum_rule(pool):
 # tolerance (D.11 bitwise, on such rows only): none has a row whose scale takes quant_ag_tp's IEEE division (below
 # SCALE_MIN, huge or NaN) or one dense in FP8 rounding ties, where a one-ulp slip of its corrected quotient shows.
 # Here the rows a8w4_quant_ag_tp gathers on every rank (each rank's rows quantized by itself, with their routing) must
-# be bitwise the op's input quantization of the whole batch (moe_a8w4._quantize, the single-GPU entry) and its
+# be bitwise the op's input quantization of the whole batch (moe_op._quantize, the op's own entry) and its
 # routing, with no error bits: rows of 0, -0, huge, tiny, inf and NaN peaks, rows peaking on both sides of
 # 240 * SCALE_MIN and at mantissas 1.875 and 1.5 (some 300 quotients a row on FP8 rounding ties, some 50 within one
 # f32 ulp of one), the rest at scales spread over e^(3 N(0, 1)); M_r 1, 5 and 1100 (more than one row quad per
@@ -4254,7 +4414,7 @@ DP_ENTRY_TOKENS = (1, 5, 1100)
 
 
 def _job_dp_entry_bitwise(state):
-    moe_a8w4 = _a8w4_op()
+    op = _a8w4_op()
     layer = state.get(DP_SHAPE)[0]
     world, dev = SHAPES[DP_SHAPE]["world"], state.device
     cpu = state.tp[world][1]
@@ -4285,7 +4445,7 @@ def _job_dp_entry_bitwise(state):
         torch.cuda.synchronize(dev)
         dist.barrier(group=cpu)
         xq, xs, ido, two = layer._quant_gather(M, x[mine], ids32[mine], tw32[mine])
-        ref_q, ref_s = moe_a8w4._quantize(x, M, layer.cfg.model_dim, "bf16")
+        ref_q, ref_s = op._quantize(x, M, layer.cfg.model_dim, "bf16")
         rows.append(
             {
                 "M": m,

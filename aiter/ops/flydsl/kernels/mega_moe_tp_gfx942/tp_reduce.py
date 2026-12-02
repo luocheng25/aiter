@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Cross-rank reduction fused into the last kernel of ``flydsl_moe_a8w4_ptpc`` (``MegaMoeTPGfx942``, M > 32), gfx942.
+"""Cross-rank reduction fused into the last kernel of ``moe_op._flydsl_moe_a8w4_ptpc_tp`` (``MegaMoeTPGfx942``,
+M > 32), gfx942.
 
 ``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (``a8w4_route_sum``, or nothing after the atomic
 streaming Down) **and** the all-reduce after it: every rank enters with the partial output of its slice of the
@@ -10,7 +11,7 @@ tile); the output is not symmetric memory, so an owner pushes the sums into ever
 copies them into its output; route row bases are 64-bit (a prefill's routes can exceed 2 GiB).
 
 Kernel names: ``tp_name`` (``common_tp``) names every TP kernel of this package (the symbol, which ``MegaMoeTPGfx942``
-also records in ``moe_a8w4.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST``
+also records in ``moe_op.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST``
 "dp". This module's kernel (``reduce_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp`` (COPY
 mode), ``_rs`` with ``OWN_HOME``.
 

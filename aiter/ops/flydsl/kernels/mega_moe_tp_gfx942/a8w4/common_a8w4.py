@@ -3,7 +3,7 @@
 
 """A8W4 MoE (FP8 activation x MXFP4 weight, gfx942): private weight layout, FP4 -> FP8 decode, device helpers.
 
-``aiter.ops.flydsl.moe_a8w4.prepare_moe_a8w4_ptpc_weight`` writes the layout once at load time; per expert,
+``moe_op.prepare_moe_a8w4_ptpc_weight`` writes the layout once at load time; per expert,
 for a weight with ``N`` output rows and reduction ``K`` (``N % 16 == 0``, ``K % 64 == 0``):
 
 * ``q`` uint8 ``[N/16, K/64, 4, 16, 8]``: 16-row block, 64-K block ``kb``, lane group ``b``
@@ -31,8 +31,8 @@ from flydsl._mlir.dialects import rocdl as rocdl_dialect
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
-from .common import BufferTensor
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import BufferTensor
 
 # Bytes of one 16-row x 64-K block of ``q`` and of one 16-row x 256-K block of ``d``.
 W_BLOCK_BYTES = 512
@@ -183,7 +183,7 @@ def swiglu_kernel_name(base, limit):
 
 def id_index(route, topk, id_cols):
     """Element of route ``route`` (= token * topk + slot) in routing tensors of ``id_cols`` columns per token
-    (``id_cols`` > topk: a fused shared expert's column follows the topk routed ones, ``moe_a8w4._SharedFold``, and
+    (``id_cols`` > topk: a fused shared expert's column follows the topk routed ones, ``moe_op._SharedFold``, and
     the decode kernels leave it unread); trace-time identity for ``id_cols == topk``."""
     if id_cols == topk:
         return route

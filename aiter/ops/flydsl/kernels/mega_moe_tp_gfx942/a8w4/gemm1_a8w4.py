@@ -120,7 +120,7 @@ PT9. Weight lanes as gemm_1x4 (lanes 0..7 / 8..15 of a lane group read 128 conti
      lanes holding a channel's gate and up without the swap read two 64-byte segments per lane quad (1.05x).
 PT10. The next item's buffers and N offsets are built in tail memory stage T0 through ``_sgpr_pin`` (LLVM would
      hoist them to the item start).
-PT11. ``CHUNKED`` (``moe_a8w4._prefill_chunks``): the item positions are those of the token chunk's block list
+PT11. ``CHUNKED`` (``moe_op._prefill_chunks``): the item positions are those of the token chunk's block list
      (``chunks_a8w4``; dealt to the XCDs and N tiles as the sorted blocks are, bounded by its length ``desc[4]``).
      The prologue looks up the sorted blocks of items 0 and 1; an item looks up the one two items ahead with one
      more metadata load in head memory stage 0 (``PT_META_LATE``) and reads it into an SGPR in compute stage 2: memory
@@ -140,10 +140,11 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
+
 from . import common_a8w4 as a8w4
 from .chunks_a8w4 import DESC_WORDS
-from .common import make_gemm_helpers
 
 # Prefetch distance of the persistent Gate/Up in K tiles (rule PT2): A and W of tile k + PT_AHEAD are issued in
 # memory stage k. 2 keeps a CU at about 32 loads in flight (ATT of M21's ping-pong: load latency 1120 cycles, VMEM
@@ -278,7 +279,7 @@ def compile_a8w4_gemm1(
     ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
     positions are those of its block list (``common_a8w4.chunk_block``; with ``PERSIST`` rule PT11), task_num its
     bound (``chunks_a8w4.chunk_bound``).
-    Not cached here: ``aiter.ops.flydsl.moe_a8w4`` caches the launcher per device.
+    Not cached here: ``moe_op`` caches the launcher per device.
     """
     BM, BN = BLOCK_TILE_SIZE_M, BLOCK_TILE_SIZE_N
     assert BN in (128, 256), "BLOCK_TILE_SIZE_N must be 128 or 256"

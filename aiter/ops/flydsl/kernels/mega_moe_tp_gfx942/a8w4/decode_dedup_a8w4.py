@@ -4,7 +4,7 @@
 """A8W4 MoE decode Gate/Up (gfx942) that reads each expert's weights once per pair of its routes (expert
 deduplication).
 
-``aiter.ops.flydsl.moe_a8w4`` runs it in its decode path from ``DECODE_WIDE_DEDUP_MIN_M`` tokens on for the
+``moe_op`` runs it in its decode path from ``DECODE_WIDE_DEDUP_MIN_M`` tokens on for the
 ``DECODE_WIDE_HIDDEN`` sizes, between ``compile_a8w4_row_quant_plan`` and the row kernel and slot-pair Down of
 ``decode_a8w4``.
 
@@ -41,7 +41,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+
 from . import common_a8w4 as a8w4
 from .decode_a8w4 import (
     _LOG2E,
@@ -67,7 +68,7 @@ from .stream_a8w4 import _DROP, _address, _load, _rsrc, _store
 
 _NONE = 0x7FFFFFFF  # "no further route" in a plan entry
 # Routes per group of the plan, and waves of the deduplicated Gate/Up (gate / up times two halves of K). Measured at
-# DeepSeek-V4.1 H5120 (moe_a8w4.DECODE_WIDE_DEDUP_MIN_M): an expert rarely takes three of M <= 10 tokens' routes, and 8
+# DeepSeek-V4.1 H5120 (moe_op.DECODE_WIDE_DEDUP_MIN_M): an expert rarely takes three of M <= 10 tokens' routes, and 8
 # waves (four parts of K) were 3-11% slower.
 GROUP = 2
 WAVES = 4
@@ -310,7 +311,7 @@ def compile_a8w4_row_quant_plan(*, COLS, TOPK, MAX_M, ID_COLS=None):
 
 def compile_a8w4_row_plan(*, TOPK, MAX_M, ID_COLS=None):
     """Launcher ``(topk_ids, plan, rows, stream)``: the plan workgroups of ``compile_a8w4_row_quant_plan`` alone (the
-    same plan entries), for rows quantized elsewhere (``moe_a8w4._TPHooks.x_scale``)."""
+    same plan entries), for rows quantized elsewhere (``moe_op._TPHooks.x_scale``)."""
     ID_COLS = TOPK if ID_COLS is None else ID_COLS
     assert ID_COLS >= TOPK
     SEGS = (MAX_M * TOPK + 63) // 64

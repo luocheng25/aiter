@@ -3,10 +3,10 @@
 
 """The A8W4 MoE's shared FP8 expert kernels (gfx942): the step between its two dense GEMMs and its Down GEMM.
 
-``aiter.ops.flydsl.moe_a8w4`` runs a shared expert in FP8 with per-row scales (DeepSeek-V4.1-Flash, chosen by every
+``moe_op`` runs a shared expert in FP8 with per-row scales (DeepSeek-V4.1-Flash, chosen by every
 token) as two FP8 GEMMs on the routed path's quantized input and folds the second one's BF16 output into the routed
-path's last reduction (``_SharedFold``): the Gate/Up GEMM is aiter's preshuffle GEMM (``moe_a8w4._shared_gemm``), the
-Down GEMM ``compile_shared_down`` from enough rows on (else the preshuffle GEMM, ``moe_a8w4._shared_down``; the same
+path's last reduction (``_SharedFold``): the Gate/Up GEMM is aiter's preshuffle GEMM (``moe_op._shared_gemm``), the
+Down GEMM ``compile_shared_down`` from enough rows on (else the preshuffle GEMM, ``moe_op._shared_down``; the same
 values bit for bit), for many rows its persistent 8-wave ping-pong tile ``compile_shared_down_pp``.
 ``compile_shared_mid`` sits between them: it reads the Gate/Up GEMM's BF16 [M, 2I], computes SiLU(gate) * up in f32
 (with DeepSeek-V4.1's SwiGLU limit), quantizes each row to FP8 for the Down GEMM (zero-padded to the K of its weight,
@@ -31,7 +31,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+
 from . import common_a8w4 as a8w4
 from .decode_a8w4 import (
     _FAST_DIV_MAX,
@@ -70,7 +71,7 @@ _ROW_DPP = (0xB1, 0x4E, 0x141, 0x140)
 def mid_row_lanes(I):
     """Lanes per row of ``compile_shared_mid`` for many rows of ``I`` values: 8 up to 40 pieces of 8 values
     (I <= 320), else 16 (at most 5 pieces per lane for I <= 640; DeepSeek-V4.1's I 320 and 576 then leave no lane / 8
-    of 80 slots idle). Few rows take 64 (one row per wave, the shortest latency; ``moe_a8w4``'s
+    of 80 slots idle). Few rows take 64 (one row per wave, the shortest latency; ``moe_op``'s
     SHARED_MID_WAVE_ROW_MAX_M)."""
     return 8 if I // 8 <= 40 else 16
 

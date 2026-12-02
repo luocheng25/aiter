@@ -7,9 +7,9 @@
 gathered rows that the op runs first: every rank quantizes only its own M_r rows, stores them with their routing into
 its own outputs and into every peer's inbox over hipIpc symmetric memory, then copies the peers' rows from its inbox
 into its outputs. The bytes are ``stream_a8w4.compile_stream_prep``'s (``scale = amax / 240``, 1 for a zero row;
-``q = RNE(clamp(x / scale, +-240))``, -0 -> +0: the bytes of every input quantization of ``moe_a8w4``; the quotient
+``q = RNE(clamp(x / scale, +-240))``, -0 -> +0: the bytes of every input quantization of ``moe_op``; the quotient
 comes from a corrected reciprocal product, ``_fp8_words``), so the op on the gathered FP8 rows
-(``moe_a8w4._TPHooks.x_scale``) gives bitwise the output of the all-gather followed by the op.
+(``moe_op._TPHooks.x_scale``) gives bitwise the output of the all-gather followed by the op.
 
 Tile: a row quad, rows ``4 q .. 4 q + 3`` of a rank's M_r. Workgroup ``w`` (4 waves) takes the quads ``w, w + nwg,
 ..`` (``nwg = grid(M_r)``, the same on every rank); wave ``i`` takes row ``4 q + i``. A row is read in 1024-column

@@ -3,7 +3,7 @@
 
 """A8W4 MoE weight-streaming Gate/Up and Down kernels (gfx942) for the memory-bound token range.
 
-``aiter.ops.flydsl.moe_a8w4`` uses them above the decode range while each routed expert sees at most a few dozen
+``moe_op`` uses them above the decode range while each routed expert sees at most a few dozen
 tokens on average (``STREAM_MAX_ROWS`` rows per expert there), where the cost is reading the MXFP4 weights once.
 Both kernels walk moe_sorting blocks of ``BLOCK_M`` (16/32/64) rows in sub-blocks of 16
 and use MFMA 16x16x32 FP8 with the weights as A and 16 sorted rows as B. Every wave owns a few 16-row
@@ -37,7 +37,7 @@ I) it quantizes those rows to FP8 itself, exchanging the row maxima through LDS.
 its rows' FP8 activations (all of K = I) in VGPRs (with ``LDS_ACTS`` it reads them from the shared LDS rows
 at every 64-K step), stages its ``R * 16`` channel factors in LDS and
 streams ``R`` 16-row blocks of the hidden dimension, writing BF16 rows by sorted position (padding
-rows are not written), or, with ``ATOMIC`` (what ``moe_a8w4`` dispatches), adding each route into its token's output
+rows are not written), or, with ``ATOMIC`` (what ``moe_op`` dispatches), adding each route into its token's output
 row with BF16x2 atomics. The atomic Down that shares a block's rows takes, for the tiles of ``_LAYOUTS``, a layout
 that fits one more workgroup per CU, always with the rows' table in LDS: the eight-wave tile of blocks of 64 at
 K 512 / 576 (two workgroups instead of one) holds the rows of three sub-blocks in LDS and runs a block with four live
@@ -555,7 +555,7 @@ def compile_a8w4_gateup_stream(
     (``K % 64 == 0``), ``BLOCK_M`` the sorting block (16, 32 or 64). ``I_REAL`` (< I): the checkpoint's I, the gate and
     up rows from it on zero padding (``prepare_moe_a8w4_ptpc_weight``): the waves cover only the 16-row blocks holding
     real channels (``ceil(I_REAL / 16)`` in place of ``I / 16`` in the rules here) and the owners of the last real
-    blocks store zeros into the padded channels of ``out`` (``moe_a8w4._TPHooks.unpad``). Launch arguments: x FP8 [M, K],
+    blocks store zeros into the padded channels of ``out`` (``moe_op._TPHooks.unpad``). Launch arguments: x FP8 [M, K],
     w and w_delta (``common_a8w4`` layout, uint8), out, sorted_ids, sorted_expert_ids, num_valid_ids,
     w_scale f32 [E, N], x_scale f32 [M], out_scale, then M, task_num, stream. Without ``QUANT`` out is
     f32 [M, TOPK, I] and out_scale unused; with ``QUANT`` one workgroup covers all I of its block
@@ -1248,8 +1248,8 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
     ``-0`` -> ``+0``) through one reciprocal per row and one FMA correction per value (``decode_a8w4._quant_fast``,
     exact for BF16 rows within ``_fast_div_ok``), other rows (NaN, Inf, a tiny abs-max) dividing per value. With
     ``ZERO`` the waves also zero their rows of out. With ``SHARED`` the last of the TOPK columns is a fused shared
-    expert's (``moe_a8w4._SharedFold``): it is never sorted, whatever its id, and its loc_ids is -1. Without ``QUANT``
-    only the sorting workgroups run (x, xq, xs and out unread: rows quantized elsewhere, ``moe_a8w4._TPHooks.x_scale``).
+    expert's (``moe_op._SharedFold``): it is never sorted, whatever its id, and its loc_ids is -1. Without ``QUANT``
+    only the sorting workgroups run (x, xq, xs and out unread: rows quantized elsewhere, ``moe_op._TPHooks.x_scale``).
     """
     assert H % 512 == 0, f"H={H} must be a multiple of 512"
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
@@ -1647,7 +1647,7 @@ def compile_a8w4_down_stream(
     but the last sub-block's rows from LDS at every step (as ``LDS_ACTS``) and hold the last one's in VGPRs, or only add
     the rows' table. Every route's MFMAs and epilogue are unchanged, and so are the bits.
 
-    The tensor-parallel options (``moe_a8w4._TPHooks``; without them the kernel above):
+    The tensor-parallel options (``moe_op._TPHooks``; without them the kernel above):
 
     ``PIPE``: with a single block pair of weights in flight (and no rolled weights) and K > 256 the delta dwords of
     pair u are loaded during pair u - 2, not u - 1: there the swap that resolves them waits for a load issued in the

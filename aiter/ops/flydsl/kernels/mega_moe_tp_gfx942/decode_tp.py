@@ -6,7 +6,7 @@
 ``compile_down_decode_tp`` builds the single-slot (``a8w4_down_decode_tp``: the Down that quantizes its rows, one
 wave per routing column) or slot-pair (``a8w4_down_decode_pq_tp``, with a folded shared expert
 ``a8w4_down_decode_pq_shared_tp``, with the mixed decode's shared expert in its last column and wave
-``a8w4_down_decode_pq_mixed_tp``) Down decode kernel of ``moe_gemm_2stage/gfx9_fp8/decode_a8w4.py``,
+``a8w4_down_decode_pq_mixed_tp``) Down decode kernel of ``a8w4/decode_a8w4.py``,
 ``compile_down_decode_mixed_tp`` its mixed Down (``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last
 routing column) -- the same bodies (``down_decode_mixed_partials`` without / with ``SHARED``,
 ``down_decode_pq_partials``) and grids -- whose last
@@ -19,7 +19,7 @@ single-slot or mixed workgroup (grid ``(N / 32, M)``, 32 channels) owns blocks `
 channels 0..15 and 16..31), which its waves 0 and 1 exchange side by side (a one-wave workgroup: one after the other).
 
 Partial: the f32 value the single-GPU kernel rounds to BF16 -- this rank's routes summed in the kernel's order; with a
-folded shared expert (``SHARED``, ``moe_a8w4._SharedFold``) plus this rank's shared expert output that it finds in
+folded shared expert (``SHARED``, ``moe_op._SharedFold``) plus this rank's shared expert output that it finds in
 ``out``; in the mixed kernel the shared expert is the last route.
 
 Inbox: symmetric (same layout on every rank) uncached int32 ``[2][WORLD][MAX_M * NB][16]``: word ``[b][s][blk][c]``
@@ -92,7 +92,7 @@ from ..communication_ops_utils import (
     store_i32_global_system_monotonic,
 )
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
-from ..moe_gemm_2stage.gfx9_fp8 import decode_a8w4 as dec
+from .a8w4 import decode_a8w4 as dec
 
 # The noqa ones: common_tp's, kept as attributes of this module.
 from .common_tp import (

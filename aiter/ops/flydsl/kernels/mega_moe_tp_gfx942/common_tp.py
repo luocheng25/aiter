@@ -32,7 +32,7 @@ from ..communication_ops_utils import atomic_or_global_at, memrealtime
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 
 # The noqa ones: the FP8 quantization's pieces, used by quant_ag_tp only.
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import (
+from .a8w4.stream_a8w4 import (
     _DROP,
     _abs_bits_max,  # noqa: F401
     _address,
@@ -70,7 +70,7 @@ DESTS = ("ar", "dp")
 
 
 def tp_name(base, dest):
-    """The symbol of a TP kernel (``@flyc.kernel(name=)``), also its label in ``moe_a8w4.last_path``: ``base``
+    """The symbol of a TP kernel (``@flyc.kernel(name=)``), also its label in ``moe_op.last_path``: ``base``
     (a name with the word "tp"), ``_rs`` appended for ``dest`` "dp"."""
     assert dest in DESTS and "tp" in base.split("_"), (base, dest)
     return base + ("_rs" if dest == "dp" else "")

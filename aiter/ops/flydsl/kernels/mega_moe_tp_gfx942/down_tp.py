@@ -3,8 +3,8 @@
 
 """Down with the cross-rank sum streamed out of it (``MegaMoeTPGfx942``, fused batches), gfx942.
 
-``DownTP`` makes the Down kernel -- the prefill one (``gfx9_fp8.gemm2_a8w4``, ``TP=``, ``compile_down_tp``) or the
-streaming one (``gfx9_fp8.stream_a8w4``, ``TP=``, ``compile_down_stream_tp``) -- the first of the two kernels of the
+``DownTP`` makes the Down kernel -- the prefill one (``a8w4.gemm2_a8w4``, ``TP=``, ``compile_down_tp``) or the
+streaming one (``a8w4.stream_a8w4``, ``TP=``, ``compile_down_stream_tp``) -- the first of the two kernels of the
 fused cross-rank sum, which it hides under the Down: while the compute workgroups produce the hidden dimension one
 column block after the other, workgroups of the same launch (inserted between them) reduce the finished blocks over
 the routes, send the partials to their owners (reduce-scatter) and, on the owner, sum them and push the result to
@@ -13,7 +13,7 @@ every rank (all-gather). The second kernel, ``compile_tp_gather``, copies the ro
 ``POISON``, ``ERR_TIMEOUT``): with route rows the output is bitwise that of ``tp_reduce``;
 with ``COPY`` (the atomic streaming Down has summed the routes into this rank's ``out`` itself, in the order its
 atomics land) it is that of the atomic Down followed by ``tp_reduce``'s copy mode up to that order. A shared expert
-folded into the routed experts' last reduction (``moe_a8w4._SharedFold``) is one more route: its rows follow the
+folded into the routed experts' last reduction (``moe_op._SharedFold``) is one more route: its rows follow the
 routed ones in ``routes`` and its column is the last of ``loc`` (``TOPK`` = the columns of ``loc``), both stored
 before the launch; with ``COPY`` it has written ``out`` before the launch, onto which the Down adds the routes. With
 ``OS`` (two ranks, rules 11-12) the prefill Down runs as token chunks without owners: the reduce workgroups store this
@@ -102,11 +102,11 @@ Rules (in addition to tp_reduce's):
     flight when it starts (``s_waitcnt vmcnt(0)``), so its waits count only the previous step's memory operations;
     a group's flags are stored after ``s_waitcnt vmcnt(0)`` and a barrier, i.e. after the partial / sum stores of
     all of its tiles by every wave (the next step's loads are waited for there too).
-11. Token chunks (``OS``; ``moe_a8w4._prefill_chunks``, ``_TPHooks.prefill_chunks``): chunk c, the tokens
+11. Token chunks (``OS``; ``moe_op._prefill_chunks``, ``_TPHooks.prefill_chunks``): chunk c, the tokens
     ``[t_lo, t_hi)`` (multiples of ``WORLD * TT`` but the call's end), is a Down launch of its own after chunk c - 1's,
     of the sorted blocks whose first route's token is in the chunk (``CHUNKED``): every route of its tokens is then
     complete (the sort keeps the token order within an expert; a block's routes of later tokens are computed with
-    it; a folded shared expert's rows, ``moe_a8w4._SharedFold``, are joined before chunk 0's Down). Its X take the
+    it; a folded shared expert's rows, ``moe_op._SharedFold``, are joined before chunk 0's Down). Its X take the
     chunk's tiles only; its compute workgroups count in its own ``ctr`` words (the final kernel zeroes all).
 12. One-shot sum (``OS``, two ranks, the layer's ``ar.chunks``; every chunk the same; peer ``o = 1 - rank``):
     no owner workgroups and no inbox. X stores this rank's partials into its own ``out`` (token rows, written
@@ -146,9 +146,9 @@ from flydsl.expr import gpu, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 from ..communication_ops_utils import atomic_add_global_at, memrealtime
-from ..moe_gemm_2stage.gfx9_fp8.gemm2_a8w4 import compile_a8w4_gemm2
-from ..moe_gemm_2stage.gfx9_fp8.stream_a8w4 import compile_a8w4_down_stream
 from . import sdma
+from .a8w4.gemm2_a8w4 import compile_a8w4_gemm2
+from .a8w4.stream_a8w4 import compile_a8w4_down_stream
 from .common_tp import (
     _DROP,
     _EPOCH_BITS,

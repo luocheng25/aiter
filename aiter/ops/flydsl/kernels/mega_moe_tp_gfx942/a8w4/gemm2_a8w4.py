@@ -89,7 +89,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from . import common as fxh
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
+
 from . import common_a8w4 as a8w4
 from .quant_a8w4 import _buffer_rsrc, _store
 
@@ -132,7 +133,7 @@ def compile_a8w4_gemm2(
     ``CHUNKED`` (with ``TP``): ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the
     sorted-block positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
     (``chunks_a8w4.chunk_bound``); the TP roles take the chunk's tokens (``TPArgs.t_lo`` / ``t_hi`` / ``chunk``).
-    Not cached here: ``aiter.ops.flydsl.moe_a8w4`` (``down_tp.compile_down_tp`` with ``TP``) caches the launcher.
+    Not cached here: ``moe_op`` (``down_tp.compile_down_tp`` with ``TP``) caches the launcher.
     """
     BM = BLOCK_TILE_SIZE_M
     LOC_TOPK = TOPK if LOC_TOPK is None else LOC_TOPK
