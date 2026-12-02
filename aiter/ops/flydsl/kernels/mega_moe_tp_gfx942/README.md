@@ -1,6 +1,6 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（12-02 21:38）· 目标：从 mega-tp-a8w4-roofline-M7（d77ffa0ea6）出发，推送到同一分支：① TP 用到的 A8W4 kernel 与 op 逻辑搬进 TP 目录，删除单卡专用入口/路径/用例/文档，moe_gemm_2stage 与 fused_moe / flydsl 导出恢复上游原样（维护型，逐例不回退，TP kernel ISA 不变）；② 移植 roofline M32（f495a13d7）的 bf16 中间结果到 Down_tp，Qwen prefill 8 例 ≥1.015×，探索 DS prefill；66 例逐例不回退；M30 原子收尾不做（1.002× 相对冻结基线）· 已完成 4 个里程碑（含本提交 M2b） · 最佳累计 1.001× · 下一步：M3a TP 用例精度参考按派发语义（mid bf16 / 按行量化）判分；之后：M3 Qwen prefill：GU 写 bf16 中间结果（移植 roofline M32 的 GU 部分）+ TP4 M>8192 的 Down_tp 列块 2/1/1/1（承诺）
+> 由 mf 生成（12-02 22:14）· 目标：从 mega-tp-a8w4-roofline-M7（d77ffa0ea6）出发，推送到同一分支：① TP 用到的 A8W4 kernel 与 op 逻辑搬进 TP 目录，删除单卡专用入口/路径/用例/文档，moe_gemm_2stage 与 fused_moe / flydsl 导出恢复上游原样（维护型，逐例不回退，TP kernel ISA 不变）；② 移植 roofline M32（f495a13d7）的 bf16 中间结果到 Down_tp，Qwen prefill 8 例 ≥1.015×，探索 DS prefill；66 例逐例不回退；M30 原子收尾不做（1.002× 相对冻结基线）· 已完成 5 个里程碑（含本提交 M3a） · 最佳累计 1.001× · 下一步：M3 Qwen prefill：GU 写 bf16 中间结果（移植 roofline M32 的 GU 部分）+ TP4 M>8192 的 Down_tp 列块 2/1/1/1
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -15,7 +15,7 @@
 - 形状：DeepSeek-V4.1-Flash 主干 TP4（H5120、E384 + 1 个 FP8 shared、topk 6 + 1、每卡 I576、SwiGLU limit 10）。
 - 本卡 op 与 kernel 在 [a8w4/](a8w4/README.md)，与 moe-a8w4-roofline 的单卡 op 同源，钩子关时 ISA 相同（曾验收单卡 bench 不慢 2%，今不再验收）。
 - 验收：66 case（AR 51、DP 15）对冻结基线（mega-tp-a8w4-roofline-M7 的代码）逐 case ≥ 0.99×；中间结果改 bf16 的 Qwen prefill 8 例几何均值 ≥ 1.015×。
-- 精度：过 FP32 参考；AR 各卡逐位相同；DP 每个 token 由 home 卡按 rank 0..3 的顺序 f32 相加、只舍入一次（全部 M_r）。
+- 精度：过 FP32 参考（中间结果按派发语义量化，见第 4 节）；AR 各卡逐位相同；DP 每个 token 由 home 卡按 rank 0..3 的顺序 f32 相加、只舍入一次（全部 M_r）。
 - 不做：fused tail、gfx950 字段、非 bf16 的 x（都明确报错）；TP8 能跑但不融合、未测；Qwen 流式档（原子加）AR / ag_rs 两次调用都不保证逐位相同。
 ## 2. 总体设计
 本卡计算在 [a8w4/](a8w4/README.md)（op 与 kernel）；TP 层经 `_TPHooks` 把末个 kernel 换成带跨卡求和的融合 kernel，不划算的档才单独通信。
@@ -94,7 +94,7 @@ AR 1.017–1.020×、DP 1.017–1.024×；提升在大 M（AR M ≥ 1024、DP M_
 - M7 各档：M ≤ 16 decode_tp，tp2 32–256 / tp4 32–128 CA，tp4 256 tp_reduce，其后 Down_tp（tp2 ≥ 8192 分块 + SDMA）。
 - 对照单卡（bench 的 a8w4_shared_ar / agrs）：moe-a8w4-roofline M32（f495a13d7）的单卡 op（走它自己的档）+ CA（大时 RCCL）AR / AG + RS，同进程交替。
 - 计时：调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I 切片（DP 计 4·M_r 行）。
-- 精度参考：独立 FP32 参考（torch），calc_diff ≤ 1e-3 且 max 误差 ≤ 4.5%·max|ref|；AR 最大 9.0e-5 / 1.9%，DP 9.1e-5 / 1.9%。
+- 精度参考：独立 FP32 参考，中间结果随 op 记的方式按行量化（row：f32；bf16：先舍入，守护其误差 ≤ row × 1.05）；calc_diff ≤ 1e-3、误差 ≤ 4.5%·max|ref|（实测 ≤ 1.9%）。
 <!-- mf:perf -->
 基线来源（mf 记录）：12-02 14:18 冻结于提交 `c265408c6b`，bench 跑 3 次取中位数，GPU0,1,2,3，噪声 ±0.22%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py`。对照实现与精度参考的来源见本节手写部分。
 
@@ -176,13 +176,12 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 </details>
 <!-- /mf:perf -->
 ## 5. 测试覆盖
-三类用例都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（107 例全过）；按 FP32 参考判据校验，`_want` 由分派规则推期望 kernel；本卡 op 经 TP 层测（shared GEMM 分块除外）。\
+三类用例都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（110 例全过）；按 FP32 参考判据校验，`_want` 由分派规则推期望 kernel；本卡 op 经 TP 层测（shared GEMM 分块除外）。\
 **基本功能测试**（`commands.correctness` = `pytest <文件> -m basic`，21 例约 2 min）
 | 覆盖什么 | 用例 | 结果 |
 |---|---|---|
 | decode_tp：Qwen 单槽 / 槽对（tp4 去补零）、TP2 上限 6；ds 混合、DEFER、槽对加 shared | tp2_m1、tp4_m8、tp2_m6；ds_layer_tp4_m1 / m2 / m4 | 过 |
-| 原子流式 Down + CA（块 16）；tp_reduce COPY | tp2_m256；tp4_m256 | 过 |
-| sum_tp（ds：流式 Down 写 route 行，shared 在侧流） | ds_layer_tp4_m8、m64（同档，冗余保留） | 过 |
+| 原子流式 Down + CA（块 16）；tp_reduce COPY；sum_tp（ds，shared 在侧流） | tp2_m256；tp4_m256；ds_layer_tp4_m8、m64（同档，冗余保留） | 过 |
 | 流式 Down_tp：块 32（tp4 去补零）/ 64，ds 带 shared | tp4_m1024、tp4_m2048、ds_layer_tp4_m1280 | 过 |
 | prefill Down_tp（本卡 Down 体的 TP 变体），ds 带 shared | tp2_m4096、tp4_m4096、ds_layer_tp4_m2048 | 过 |
 | TP2 分块 + SDMA（moe_sorting；首块 Gate/Up 持久化） | tp2_m8192 | 过 |
@@ -195,7 +194,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | ds 主干 + shared，流式 Down_tp 档除外 | ds_layer_tp4_m*（17） | 0.988–1.111× | 单卡 0.85–0.99 | 2.73 / 298 |
 | DP（4·M_r 行）的全部档 | ds_dp4_m*（15） | 0.988–1.075× | 单卡 0.76–0.96 | 2.63 / 302 |
 
-**其他覆盖测试**（`commands.verify_extra` = `pytest <文件> -m "not basic"`，86 例约 5.5 min）
+**其他覆盖测试**（`commands.verify_extra` = `pytest <文件> -m "not basic"`，89 例约 5 min）
 | 覆盖什么 | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | 分档交界两侧（M − 1 / M，含分块 8191 / 8192） | 只取 2 的幂，交界不在两侧 | test_dispatch_boundaries（4，含 ds_dp4） | 过 |
@@ -210,6 +209,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 非法参数在首个集合操作前报错（含 DP 各卡 M_r 不同） | 只走合法输入 | test_rejected_arguments（ar / ag_rs） | 过 |
 | DownTP、流式 Down_tp、`tp_name` 拒收非法字段与名字（纯 CPU） | 表里只有合法值 | test_column_width_checks、test_spec_and_name_checks | 过 |
 | 判定本身（纯 CPU）：路径、9 个改名标签、错误位先报超时 | 放行一切也过 | test_path_checks（2）、test_renamed_labels、test_timeout_verdicts | 过 |
+| 参考本身（不跑 kernel）：bf16 对真值误差 ≤ row × 1.05、≠ row；复制逐位同原参考 | 参考随模式一起偏，掉精度看不出 | test_reference_mid_quant_precision（3） | 过 |
 | MTP 层（E128）M4、M1280；真实 shared 权重（误差 ≤ 量化 1.5 倍） | SPEC 形状、随机权重 | test_mtp_layer、test_real_shared_experts_tp4（2） | 过 |
 | 表外形状的路径：ds TP2 的 tp_reduce SUM、折叠 decode；Qwen / MTP ag_rs 的 COPY、`_rs` decode | 只有 SPEC 形状 | test_extra_paths（7） | 过 |
 | 表外 hidden 的档：H4096 decode 止于 M7、I_pad 1088 流式；H4608 / 6144 都流式 | 只有 H2560 / 5120 | test_off_table_shapes（8） | 过 |
@@ -239,9 +239,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M1a ✅ 已推送 · 维护 · 用例去耦：多卡用例在搬移前后两种布局下都成立 · [提交](https://github.com/luocheng25/aiter/commit/bd5912ee8e3b0d961041a33bb8778a1a946dfb2d)
 - M1 ✅ 已推送 · 维护 · A8W4 kernel 与 op 搬进 kernels/mega_moe_tp… · 1.001× 对 M1a · [提交](https://github.com/luocheng25/aiter/commit/7f1c4a2986795fd78dab3e377ff24426189b6130)
 - M2 ✅ 已推送 · 维护 · 删单卡专用代码：公共入口、tile 选项、fused_moe 路由与 WEIG… · 1.000× 对 M1 · [提交](https://github.com/luocheng25/aiter/commit/31ffa9a520af5a05c640a71de34782f3f733dc8d)
-- M2b ✅ 本提交 · 维护 · 删单卡计量（recording_launches / KernelLaunch… · 1.000× 对 M2
-- M3a · 暂定 · 维护 · TP 用例精度参考按派发语义（mid bf16 / 按行量化）判分
+- M2b ✅ 已推送 · 维护 · 删单卡计量（recording_launches / KernelLaunch… · 1.000× 对 M2 · [提交](https://github.com/luocheng25/aiter/commit/f1847b7eabf9b23b146d4699904bcb53349426d3)
+- M3a ✅ 本提交 · 维护 · TP 用例精度参考按派发语义（mid bf16 / 按行量化）判分
 - M3 ⏳ 承诺 · 维护 · Qwen prefill：GU 写 bf16 中间结果（移植 roofline… · 预期 1.002×
 
-下一步（本提交的承诺）：M3a TP 用例精度参考按派发语义（mid bf16 / 按行量化）判分；之后：M3 Qwen prefill：GU 写 bf16 中间结果（移植 roofline M32 的 GU 部分）+ TP4 M>8192 的 Down_tp 列块 2/1/1/1（承诺）
+下一步（本提交的承诺）：M3 Qwen prefill：GU 写 bf16 中间结果（移植 roofline M32 的 GU 部分）+ TP4 M>8192 的 Down_tp 列块 2/1/1/1
 <!-- /mf:roadmap -->

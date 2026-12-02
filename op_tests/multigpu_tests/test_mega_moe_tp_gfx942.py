@@ -22,7 +22,9 @@ every rank passes its own M_r tokens and gets their output; see the DP section).
 Every rank of a TP group gets the same input rows and routing (generated on rank 0 and broadcast; asserted bitwise
 identical) and its own weight slice (independent random weights per rank). The reference is independent FP32 torch:
 per rank the exact MXFP4 / FP8 dequantization, FP8 per-token activations and FP8 per-(token, slot) intermediate
-activations (scale = amax / 240), the shared expert weighted by ATOM's rule, summed over the ranks of the group.
+activations (scale = amax / 240, of the f32 values; the tests' reference of a call that recorded a BF16 intermediate,
+``_mid_quant``, quantizes the routed experts' BF16 rounding instead), the shared expert weighted by ATOM's rule,
+summed over the ranks of the group.
 Acceptance: finite, calc_diff <= 1e-3 and max|y - ref| <= 4.5% max|ref|; the outputs of all ranks are bitwise
 identical.
 
@@ -781,11 +783,121 @@ def _group_reference(state, shape, raw, shared, inputs):
     return ref
 
 
-def _verify(state, shape, raw, shared, inputs, y):
-    """Check this rank's output y against the FP32 reference summed over the group; bitwise identity of y and of
-    the inputs over the group (collective)."""
+def _reference_mid(
+    x,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weight,
+    topk_ids,
+    *,
+    swiglu_limit=0.0,
+    mid_quant,
+):
+    """``reference`` (a copy: the benchmark's takes no mode) with the intermediate -- each route's f32 SiLU(gate) * up
+    -- quantized to FP8 per (token, slot) row from the values ``mid_quant`` names, as moe-a8w4-roofline M32's
+    ``reference(mid_quant=)``:
+      "row": the f32 values, ``quant_rows_fp8(mid)``, as the op quantizes its f32 intermediate: ``reference``'s bits
+        (test_reference_mid_quant_precision checks the copy);
+      "bf16": the values rounded to BF16 (round to nearest even), ``quant_rows_fp8(mid.to(torch.bfloat16).float())``,
+        as a call whose Gate/Up writes the intermediate in BF16 for the row quantization or the Down to quantize per
+        row (the same algorithm on BF16 inputs; the op's ``last_mid_quant`` "bf16");
+      "none": not quantized, Down on the f32 values: the unquantized truth that test_reference_mid_quant_precision
+        measures the other two against; it models no call.
+    """
+    if mid_quant not in ("row", "bf16", "none"):
+        raise ValueError(f"mid_quant is 'row', 'bf16' or 'none', not {mid_quant!r}")
+    M, H = x.shape
+    E, n1 = w1.shape[0], w1.shape[1]
+    I, topk = n1 // 2, topk_ids.shape[1]  # noqa: E741,RUF100
+    xa = quant_rows_fp8(x)
+    flat = topk_ids.reshape(-1).long()
+    # Masked routes sort last, as expert E, which the groups leave out.
+    flat = torch.where(flat < 0, E, flat)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=E + 1).tolist()[:E]
+    tokens, slots = order // topk, order % topk
+    groups, start = [], 0
+    for e, n in enumerate(counts):
+        if n:
+            groups.append((e, tokens[start : start + n], slots[start : start + n]))
+        start += n
+    mid = torch.zeros((M, topk, I), dtype=torch.float32, device=x.device)
+    for e, t, s in groups:
+        h = xa[t] @ dequant_mxfp4(w1[e], w1_scale[e]).T
+        gate, up = h[:, :I], h[:, I:]
+        if swiglu_limit > 0:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+        mid[t, s] = torch.nn.functional.silu(gate) * up
+    if mid_quant == "row":
+        mid = quant_rows_fp8(mid)
+    elif mid_quant == "bf16":
+        mid = quant_rows_fp8(mid.to(torch.bfloat16).float())
+    out = torch.zeros((M, H), dtype=torch.float32, device=x.device)
+    for e, t, s in groups:
+        y = mid[t, s] @ dequant_mxfp4(w2[e], w2_scale[e]).T
+        out.index_add_(0, t, y * topk_weight[t, s].float().unsqueeze(-1))
+    return out
+
+
+def _reference_rank_mid(shape, raw, shared, x, topk_weight, topk_ids, *, mid_quant):
+    """``reference_rank`` (a copy) with its routed experts' intermediate quantized as ``mid_quant`` names
+    (``_reference_mid``); a shared expert's slice per row as there (``reference_shared``: the op's ``last_mid_quant``
+    names the routed experts' intermediate only). "row" gives reference_rank's bits (test_reference_mid_quant_precision
+    checks the copy)."""
+    s = SHAPES[shape]
+    k, limit = s["topk"], s["limit"] or 0.0
+    out = _reference_mid(
+        x,
+        raw["w1"],
+        raw["w1_scale"],
+        raw["w2"],
+        raw["w2_scale"],
+        topk_weight[:, :k],
+        topk_ids[:, :k],
+        swiglu_limit=limit,
+        mid_quant=mid_quant,
+    )
+    if shared is not None:
+        weight = shared_route_weight(topk_weight, topk_ids, s["E"])
+        out += reference_shared(x, *shared, swiglu_limit=limit) * weight.unsqueeze(-1)
+    return out
+
+
+def _mid_quant():
+    """The intermediate quantization the op's last call recorded, the mode of the reference that grades it
+    (``mid_quant`` of _verify, _verify_case, _dp_verify, _group_reference_mq): the op module's ``last_mid_quant``
+    (_a8w4_op(); "bf16": its Gate/Up wrote the routed experts' intermediate in BF16 to be quantized per row, "row":
+    the f32 one quantized per row, as moe-a8w4-roofline M32 records it), "row" where the op records none (every call
+    quantizes the f32 intermediate). Never derived from the shapes. The record is the module's, overwritten by any
+    later call of the op (another layer's, a warmup's): read right after the graded call, for a CUDA graph's replays
+    after its capture."""
+    return getattr(_a8w4_op(), "last_mid_quant", "row")
+
+
+def _group_reference_mq(state, shape, raw, shared, inputs, mid_quant):
+    """The FP32 reference of the layer for a call that recorded the intermediate quantization ``mid_quant``
+    (_mid_quant): "row" is ``_group_reference`` itself (the same function, arguments and collective, so a grading of
+    such a call is bitwise as before the op recorded a mode); another mode ``_reference_rank_mid`` of it -- the routed
+    experts' intermediate in that mode, a shared expert's still per row (DeepSeek-V4.1: routed "bf16", shared per
+    row) -- summed over the shape's group the same way (collective: one all_reduce either way).
+    """
+    if mid_quant == "row":
+        return _group_reference(state, shape, raw, shared, inputs)
+    ref = _reference_rank_mid(shape, raw, shared, *inputs, mid_quant=mid_quant)
+    dist.all_reduce(ref, group=state.tp[SHAPES[shape]["world"]][0])
+    return ref
+
+
+def _verify(state, shape, raw, shared, inputs, y, *, mid_quant):
+    """Check this rank's output y against the FP32 reference summed over the group, of the intermediate quantization
+    its call recorded (``mid_quant``, _mid_quant right after the call; _group_reference_mq); bitwise identity of y and
+    of the inputs over the group (collective)."""
     group = state.tp[SHAPES[shape]["world"]][0]
-    res = check(y, _group_reference(state, shape, raw, shared, inputs))
+    res = check(y, _group_reference_mq(state, shape, raw, shared, inputs, mid_quant))
+    res["mid_quant"] = mid_quant
     res["identical"] = _identical(y, group)
     res["inputs_identical"] = all(_identical(t, group) for t in inputs)
     return res
@@ -818,11 +930,12 @@ def _batch(state, shape, M, g):
     return _local_rows(state, shape, full), full
 
 
-def _verify_case(state, shape, raw, shared, full, y):
-    """This rank's output y of a case on the batch ``full`` checked in its comm_mode (_verify, _dp_verify)."""
+def _verify_case(state, shape, raw, shared, full, y, *, mid_quant):
+    """This rank's output y of a case on the batch ``full`` checked in its comm_mode (_verify, _dp_verify), against the
+    reference of the intermediate quantization its call recorded (``mid_quant``)."""
     if _comm_mode(shape) == "ar":
-        return _verify(state, shape, raw, shared, full, y)
-    return _dp_verify(state, raw, shared, full, y, shape)
+        return _verify(state, shape, raw, shared, full, y, mid_quant=mid_quant)
+    return _dp_verify(state, raw, shared, full, y, shape, mid_quant=mid_quant)
 
 
 def _want_case(layer, shape, M):
@@ -1054,7 +1167,8 @@ def _want(layer, M, dp=False):
 
 def _job_check(state, shape, tokens):
     """forward + verify of input group 0 for each M in tokens; the path and what the rules give it (_want); the
-    layer's watchdog bits after the call (``err``)."""
+    layer's watchdog bits after the call (``err``); the intermediate quantization the call recorded (_mid_quant), whose
+    reference grades it."""
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -1063,6 +1177,7 @@ def _job_check(state, shape, tokens):
         inputs = state.inputs(shape, M, 0)
         y = layer.forward(*inputs)
         path = ">".join(layer.last_path)
+        mq = _mid_quant()
         rows.append(
             dict(
                 M=M,
@@ -1070,7 +1185,7 @@ def _job_check(state, shape, tokens):
                 err=layer.poll_errors(),
                 want=_want(layer, M),
                 got=_got(path),
-                **_verify(state, shape, raw, shared, inputs, y),
+                **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
             )
         )
     return rows
@@ -1297,6 +1412,7 @@ def _job_out_arg(state, mode):
             device=state.device,
         )
         y = layer.forward(*args, out=out)
+        mq = _mid_quant()
         rows.append(
             dict(
                 shape=shape,
@@ -1304,7 +1420,7 @@ def _job_out_arg(state, mode):
                 path=">".join(layer.last_path),
                 err=layer.poll_errors(),
                 returned_out=y is out,
-                **_verify_case(state, shape, raw, shared, full, out),
+                **_verify_case(state, shape, raw, shared, full, out, mid_quant=mq),
             )
         )
     for shape in OUT_ARG_EMPTY[mode]:
@@ -1356,13 +1472,14 @@ def _job_repeat(state):
             for g in (0, 1):
                 inputs = state.inputs(shape, M, g)
                 y = layer.forward(*inputs)
+                mq = _mid_quant()
                 rows.append(
                     dict(
                         M=M,
                         g=g,
                         path=">".join(layer.last_path),
                         err=layer.poll_errors(),
-                        **_verify(state, shape, raw, shared, inputs, y),
+                        **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
                     )
                 )
             layer.reset()
@@ -1422,13 +1539,14 @@ def _job_alternate(state, order):
         layer, raw, shared = state.get(shape)
         args, full = _batch(state, shape, M, 3)
         y = layer.forward(*args)
+        mq = _mid_quant()
         rows.append(
             dict(
                 shape=shape,
                 M=M,
                 path=">".join(layer.last_path),
                 err=layer.poll_errors(),
-                **_verify_case(state, shape, raw, shared, full, y),
+                **_verify_case(state, shape, raw, shared, full, y, mid_quant=mq),
             )
         )
     return rows
@@ -1464,26 +1582,28 @@ def _job_set_weights(state):
             for M in tokens:
                 inputs = state.inputs(shape, M, 2)
                 y = layer.forward(*inputs)
+                mq = _mid_quant()
                 rows.append(
                     dict(
                         weights=2,
                         M=M,
                         path=">".join(layer.last_path),
                         err=layer.poll_errors(),
-                        **_verify(state, shape, raw2, shared2, inputs, y),
+                        **_verify(state, shape, raw2, shared2, inputs, y, mid_quant=mq),
                     )
                 )
         finally:
             layer.set_weights(**to_megamoe_layout(raw), **shared_kwargs(shared))
         inputs = state.inputs(shape, tokens[0], 2)
         y = layer.forward(*inputs)
+        mq = _mid_quant()
         rows.append(
             dict(
                 weights=1,
                 M=tokens[0],
                 path=">".join(layer.last_path),
                 err=layer.poll_errors(),
-                **_verify(state, shape, raw, shared, inputs, y),
+                **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
             )
         )
         res[shape] = rows
@@ -1548,6 +1668,8 @@ def _job_graph(state, shape, M):
     with torch.cuda.graph(graph):
         layer.forward(xs, tws, idss, out=ys)
     path = ">".join(layer.last_path)
+    # the replays run the captured kernels: the capture's dispatch, and its record
+    mq = _mid_quant()
     want = _want_case(layer, shape, M)
     rows = []
     for g in (1, 2):
@@ -1564,7 +1686,7 @@ def _job_graph(state, shape, M):
                 err=layer.poll_errors(),
                 want=want,
                 got=_got(path),
-                **_verify_case(state, shape, raw, shared, full, ys),
+                **_verify_case(state, shape, raw, shared, full, ys, mid_quant=mq),
             )
         )
     graph.reset()
@@ -1599,12 +1721,13 @@ def _job_default_comm(state):
         for M in DEFAULT_COMM_TOKENS:
             inputs = state.inputs(shape, M, 0)
             y = layer.forward(*inputs)
+            mq = _mid_quant()
             rows.append(
                 dict(
                     M=M,
                     path=">".join(layer.last_path),
                     err=layer.poll_errors(),
-                    **_verify(state, shape, raw, None, inputs, y),
+                    **_verify(state, shape, raw, None, inputs, y, mid_quant=mq),
                 )
             )
         return rows
@@ -2352,7 +2475,8 @@ def _job_peer_wait(state, shape, M):
                 time.sleep(0.5)
         y = layer.forward(*args)
         path = ">".join(layer.last_path)
-        res = _verify_case(state, shape, raw, shared, full, y)
+        mq = _mid_quant()
+        res = _verify_case(state, shape, raw, shared, full, y, mid_quant=mq)
         return dict(step=step, M=M, path=path, want=want, got=_got(path), **res)
 
     def raised(fn):
@@ -2371,9 +2495,11 @@ def _job_peer_wait(state, shape, M):
     # a rank 0.5 s late, within the wait bound
     rows.append(verified("late", 1, late=laggard))
     res["late_bits"] = layer.poll_errors()
-    # a rank that skips the call (wait bound 50 ms), then calls after the others gave up
+    # a rank that skips the call (wait bound 50 ms), then calls after the others gave up; its reference (collective,
+    # so before the call) of the intermediate quantization the late call of this M recorded
     args, full = _batch(state, shape, M, 2)
-    ref = None if dp else _group_reference(state, shape, raw, shared, full)
+    res["late_mid_quant"] = late_mq = rows[-1]["mid_quant"]
+    ref = None if dp else _group_reference_mq(state, shape, raw, shared, full, late_mq)
     torch.cuda.synchronize(dev)
     dist.barrier(group=cpu)
     saved = mod.WAIT_S, mod.FIRST_WAIT_S, op.DEBUG_CHECKS
@@ -2397,6 +2523,7 @@ def _job_peer_wait(state, shape, M):
             res["took"] = time.perf_counter() - began
         elif laggard:
             y = layer.forward(*args)
+            res["skip_mid_quant"] = _mid_quant()
             res["skip_ok"] = check(y, ref)["ok"]
             res["skip_bits"] = layer.poll_errors()
             res["skip_raised"] = raised(layer.check_errors)
@@ -2462,6 +2589,8 @@ def test_peer_waits_and_timeouts(pool, shape, M):
                     res["skip_ok"] or res["skip_bits"] or not res["late_call_checked"]
                 ), res
                 assert (res["skip_raised"] is not None) == bool(res["skip_bits"]), res
+                # graded against the reference of the mode it recorded
+                assert res["skip_mid_quant"] == res["late_mid_quant"], res
         elif dp:  # the entry's bit; besides it only the exit's
             either = res["entry_bit"] | res["exit_bit"]
             assert res["bits"] & res["entry_bit"] and not res["bits"] & ~either, res
@@ -2501,10 +2630,12 @@ def _job_chunks(state):
         want = _want(layer, M)
         y = layer.forward(*inputs).clone()
         path = ">".join(layer.last_path)
+        mq = _mid_quant()
         with _set_tune(mod, None, ar_chunks=None):
             plain_want = _want(layer, M)
             plain = layer.forward(*inputs).clone()
             plain_path = ">".join(layer.last_path)
+            plain_mq = _mid_quant()
         again = layer.forward(*inputs).clone()
         err = layer.poll_errors()  # the calls before reset(), which clears the bits
         layer.reset()
@@ -2518,9 +2649,10 @@ def _job_chunks(state):
                 got=_got(path),
                 plain=_got(plain_path),
                 plain_want=plain_want,
+                plain_mid_quant=plain_mq,
                 same=all(torch.equal(y, t) for t in (plain, again, after)),
                 bits=layer.poll_errors(),
-                **_verify(state, shape, raw, shared, inputs, y),
+                **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
             )
         )
     return rows
@@ -2535,6 +2667,8 @@ def test_tp2_token_chunks(pool):
         # the path without chunks: the rules' with ar.chunks None, one prefill Down_tp and its gather
         assert _on_rules(r["plain"], r["plain_want"]), f"chunked without chunks: {r}"
         assert len(r["plain_want"][1]) == 2, r
+        # the same intermediate quantization with chunks and without (and so the same bits)
+        assert r["plain_mid_quant"] == r["mid_quant"], r
         assert r["same"] and r["bits"] == 0, r
 
 
@@ -2649,6 +2783,7 @@ def _job_shared_modes(state, shape):
             args = _local_rows(state, shape, full)
             y = layer.forward(*args).clone()
             path = ">".join(layer.last_path)
+            mq = _mid_quant()
             again = layer.forward(*args) if dp else None
             row = {
                 "M": M,
@@ -2664,7 +2799,8 @@ def _job_shared_modes(state, shape):
                 row["repeatable"] = torch.equal(y, again)
             mine = _local_rows(state, shape, (pad,))[0] if padded else None
             row["pad_zero"] = not padded or bool((y[mine] == 0).all())
-            rows.append(dict(row, **_verify_case(state, shape, raw, shared, full, y)))
+            res = _verify_case(state, shape, raw, shared, full, y, mid_quant=mq)
+            rows.append(dict(row, **res))
     return rows
 
 
@@ -2877,14 +3013,22 @@ def _job_tp_options(state, shape):
         with _option_probes(on):
             y = layer.forward(*args).clone()
         path = ">".join(layer.last_path)
+        mq = _mid_quant()
         want = _want_case(layer, shape, M)
         layer._seen.clear()
         with _options_off(), _option_probes(off):
             y_off = layer.forward(*args)
         path_off = ">".join(layer.last_path)
-        ref = _group_reference(state, shape, raw, shared, full)
+        mq_off = _mid_quant()
+        # the references of the modes the two calls recorded (one when they agree)
+        refs = {
+            m: _group_reference_mq(state, shape, raw, shared, full, m)
+            for m in dict.fromkeys((mq, mq_off))
+        }
         if dp:  # this rank's rows
-            ref = ref[state.rank * M : (state.rank + 1) * M]
+            refs = {
+                m: t[state.rank * M : (state.rank + 1) * M] for m, t in refs.items()
+            }
         row = {
             "kind": "case",
             "M": M,
@@ -2894,13 +3038,15 @@ def _job_tp_options(state, shape):
             "got": _got(path),
             "on": sorted(on),
             "off": sorted(off),
+            "mid_quant": mq,
+            "mid_quant_off": mq_off,
             "same": torch.equal(y, y_off),
-            "ok_off": check(y_off, ref)["ok"],
+            "ok_off": check(y_off, refs[mq_off])["ok"],
         }
         if not dp:  # (ag_rs: every rank's own rows)
             row["identical"] = _identical(y, group)
         row["inputs_identical"] = all(_identical(t, group) for t in full)
-        rows.append(dict(row, **check(y, ref)))
+        rows.append(dict(row, **check(y, refs[mq])))
     for M in OPTION_SINGLE.get(shape, ()):
         x, tw, ids = state.inputs(shape, M, 3)
         marks = set()
@@ -3149,10 +3295,11 @@ def _route_rows_off():
     )
 
 
-def _route_row_runs(layer, args, ref):
+def _route_row_runs(layer, args, ref_of):
     """Two calls of ``layer`` on ``args`` with the tables' fields ("on") and two with _route_rows_off ("off"): per
-    variant a row (the (RTA, XS) of every prefill Down_tp compiled, the path, the check against ``ref``, the same bits
-    twice, other bits than the other variant) and its first output.
+    variant a row (the (RTA, XS) of every prefill Down_tp compiled, the path, the check of the first call against
+    ``ref_of`` of the intermediate quantization it recorded (_mid_quant; collective), the same bits twice, other bits
+    than the other variant) and its first output.
     """
     import contextlib
 
@@ -3171,6 +3318,7 @@ def _route_row_runs(layer, args, ref):
         try:
             with _route_rows_off() if variant == "off" else contextlib.nullcontext():
                 y = layer.forward(*args).clone()
+                mq = _mid_quant()
                 again = layer.forward(*args)
         finally:
             down_tp.compile_down_tp = real
@@ -3182,7 +3330,8 @@ def _route_row_runs(layer, args, ref):
                 calls=len(specs),
                 path=">".join(layer.last_path),
                 repeatable=torch.equal(y, again),
-                **check(y, ref),
+                mid_quant=mq,
+                **check(y, ref_of(mq)),
             )
         )
     for r in rows:
@@ -3238,10 +3387,21 @@ def _job_route_rows(state, case):
         dp = mode == "ag_rs"
         full = state.inputs(shape, world * M if dp else M, 1)
         mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(None)
-        ref = _group_reference(state, shape, raw, shared, full)[mine]
+        # this rank's rows of the reference of each intermediate quantization a call records (_mid_quant), each
+        # computed once (collective: every rank's calls record the same): "row" ahead of the calls, another one when
+        # a call first records it
+        refs = {}
+
+        def ref_of(mq):
+            if mq not in refs:
+                ref = _group_reference_mq(state, shape, raw, shared, full, mq)
+                refs[mq] = ref[mine]
+            return refs[mq]
+
+        ref_of("row")
         same = all(_identical(t, group) for t in full)
         args = tuple(t[mine] for t in full) if dp else full
-        rows, outs = _route_row_runs(layer, args, ref)
+        rows, outs = _route_row_runs(layer, args, ref_of)
         if dp:  # every rank's own rows
             return [dict(r, M=M, inputs_identical=same) for r in rows]
         return [
@@ -3296,11 +3456,13 @@ def _job_store_order(state, shape):
     layer._seen.clear()  # a first call's wait bound: either run may compile
     y = layer.forward(*inputs).clone()
     path = ">".join(layer.last_path)
+    mq = _mid_quant()
     layer._seen.clear()
     with _set_tune(
         mod, None, ar_prefill_tune=lambda v: _strip_fields(v, STORE_ORDER_FIELDS)
     ):
         y_off = layer.forward(*inputs)
+    mq_off = _mid_quant()
     return [
         dict(
             M=M,
@@ -3309,9 +3471,10 @@ def _job_store_order(state, shape):
             want=_want(layer, M),
             got=_got(path),
             fields=sorted(set(spec) & set(STORE_ORDER_FIELDS)),
+            mid_quant_off=mq_off,
             same=torch.equal(y, y_off),
             bits=layer.poll_errors(),
-            **_verify(state, shape, raw, shared, inputs, y),
+            **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
         )
     ]
 
@@ -3324,6 +3487,8 @@ def test_store_order(pool, shape):
     for r in rows:
         assert "LAS" in r["fields"] and r["path_off"] == r["path"], r
         assert re.search(r"a8w4_down_prefill_bm\d+_tp", r["path"]), r
+        # the same intermediate quantization with LAS / PRO and without (and so the same bits)
+        assert r["mid_quant_off"] == r["mid_quant"], r
         assert r["same"] and r["bits"] == 0, r
 
 
@@ -3565,6 +3730,7 @@ def _job_extra(state, shape, M):
     args, full = _batch(state, shape, M, 0)
     y = layer.forward(*args).clone()
     path = ">".join(layer.last_path)
+    mq = _mid_quant()
     again = layer.forward(*args) if dp else None
     want = _want_case(layer, shape, M)
     batch = SHAPES[shape]["world"] * M if dp else M
@@ -3580,7 +3746,8 @@ def _job_extra(state, shape, M):
         row["repeatable"] = torch.equal(y, again)
         # the atomic streaming Down's sums (BF16 atomics) differ from call to call
         row["atomic"] = want[0] == "stream" and not layer._stream_routes()
-    return [dict(row, **_verify_case(state, shape, raw, shared, full, y))]
+    res = _verify_case(state, shape, raw, shared, full, y, mid_quant=mq)
+    return [dict(row, **res)]
 
 
 @pytest.mark.parametrize(
@@ -3670,8 +3837,9 @@ def _job_ar_routing(state, shape):
         full = (x, tw16.float(), ids)
         y = layer.forward(*full).clone()
         path = ">".join(layer.last_path)
+        mq = _mid_quant()
         want = _want(layer, M)
-        ref = _group_reference(state, shape, raw, shared, full)
+        ref = _group_reference_mq(state, shape, raw, shared, full, mq)
         atomic = want[0] == "stream" and not layer._stream_routes()
         width = ids.shape[1]
         wide_tw, wide_ids = torch.cat([full[1]] * 2, dim=1), torch.cat([ids] * 2, dim=1)
@@ -3679,15 +3847,18 @@ def _job_ar_routing(state, shape):
             "int64 ids, bf16 weights": (x, tw16, ids.long()),
             "column views": (x, wide_tw[:, :width], wide_ids[:, :width]),
         }
-        same = {
-            name: _ar_routing_same(layer.forward(*args), y, ref, atomic)
-            for name, args in variants.items()
-        }
+        # each variant's intermediate quantization (_mid_quant): the first call's, whose reference grades them too
+        same, modes = {}, {}
+        for name, args in variants.items():
+            got = layer.forward(*args)
+            modes[name] = _mid_quant()
+            same[name] = _ar_routing_same(got, y, ref, atomic)
         buf = torch.full(
             (M * H + 2 * n,), float("nan"), dtype=torch.bfloat16, device=state.device
         )
         out = buf[n : n + M * H].view(M, H)
         returned = layer.forward(*full, out=out) is out
+        modes["out off a 4-byte boundary"] = _mid_quant()
         same["out off a 4-byte boundary"] = (
             returned
             and out.data_ptr() % 4 == 2
@@ -3705,6 +3876,8 @@ def _job_ar_routing(state, shape):
                 got=_got(path),
                 pad_zero=bool((y[-1] == 0).all()),
                 same=same,
+                mid_quant=mq,
+                variant_mid_quant=modes,
                 **check(y, ref),
                 identical=_identical(y, group),
                 inputs_identical=all(_identical(t, group) for t in full),
@@ -3719,6 +3892,11 @@ def test_ar_routing_and_out(pool, shape):
     _assert_cases(rows, shape)
     bad = [r for r in rows if not (r["pad_zero"] and all(r["same"].values()))]
     assert not bad, "padding not 0, or a variant off the first call:\n" + "\n".join(
+        map(str, bad)
+    )
+    # the variants graded against the first call's reference recorded its intermediate quantization
+    bad = [r for r in rows if set(r["variant_mid_quant"].values()) != {r["mid_quant"]}]
+    assert not bad, "a variant's mid_quant off the first call's:\n" + "\n".join(
         map(str, bad)
     )
     exits = {(r["got"], comm_kind(r["path"])) for r in rows if r["rank"] == 0}
@@ -3913,6 +4091,74 @@ def test_shared_gemm_row_chunks(monkeypatch):
         check(("down", M, pick), args, max_rows, down_launch, pick)
 
 
+# --- 2.26 the reference's intermediate quantization modes (torch only) ----------------------------------------------
+# Why: every grading takes the reference of the intermediate quantization its call recorded (_mid_quant,
+# _group_reference_mq: "row", the f32 intermediate quantized per row; "bf16", its BF16 rounding quantized per row,
+# routed experts only), within the tolerance. So the basic tests and the benchmark show that the kernels follow the
+# mode, not whether the mode itself lost precision (a less precise mode moves the reference along with the kernels),
+# nor that _reference_mid / _reference_rank_mid stayed copies of the benchmark's reference / reference_rank. Here, on
+# the benchmark's M 4096 case of Qwen3.8 TP2 / TP4 (their first prefill case) and of DeepSeek-V4.1 TP4 (routed "bf16",
+# its shared expert per row), with the benchmark's weights and inputs at MF_SEED 0, 1 and 2, every rank of the group
+# its own slice: the relative L2 error of the "bf16" reference against the unquantized one ("none") is at most 1.05
+# times that of "row" -- rounding to BF16 (8 significant bits) before FP8 E4M3 (4) moves a value by at most 2**-8 of
+# it, a sixteenth of FP8's own bound, which adds about 1/256 of FP8's rounding variance (moe-a8w4-roofline M32: ratio
+# 1.0021-1.0028 single-GPU) --, the two references differ, and each rank's "row" share is reference_rank's bits.
+def _job_mid_quant_precision(state, shape, seeds, M):
+    """Per seed of ``seeds`` (the benchmark's MF_SEED): this rank's slice of the benchmark's weights and its input
+    group 0 of M rows (the module's SEED set to the seed meanwhile: ``weight_seed`` / ``input_seed`` as the benchmark
+    takes them), the references of "none", "row" and "bf16" summed over the group (_group_reference_mq; collective),
+    their relative L2 errors against "none", whether "bf16" differs from "row" and whether this rank's
+    ``_reference_rank_mid`` "row" share is ``reference_rank``'s bits."""
+    global SEED
+    if not state.member(shape):
+        return None
+    rows, saved = [], SEED
+    try:
+        for seed in seeds:
+            SEED = seed
+            raw, shared = state.weights(shape)
+            inputs = state.inputs(shape, M, 0)
+            share = _reference_rank_mid(shape, raw, shared, *inputs, mid_quant="row")
+            copied = torch.equal(share, reference_rank(shape, raw, shared, *inputs))
+            refs = {
+                mq: _group_reference_mq(state, shape, raw, shared, inputs, mq)
+                for mq in ("none", "row", "bf16")
+            }
+            rows.append(
+                {
+                    "seed": seed,
+                    "copied": copied,
+                    "differs": not torch.equal(refs["bf16"], refs["row"]),
+                    "l2_row": _rel_l2(refs["row"], refs["none"]),
+                    "l2_bf16": _rel_l2(refs["bf16"], refs["none"]),
+                }
+            )
+    finally:
+        SEED = saved
+    return rows
+
+
+@pytest.mark.parametrize("shape", ["tp2", "tp4", "ds_layer_tp4"])
+def test_reference_mid_quant_precision(pool, shape):
+    seeds, max_ratio = (0, 1, 2), 1.05
+    rows = _member_rows(
+        pool.run("mid_quant_precision", shape=shape, seeds=seeds, M=4096), shape
+    )
+    world = SHAPES[shape]["world"]
+    assert [(r["rank"], r["seed"]) for r in rows] == [
+        (rank, s) for rank in range(world) for s in seeds
+    ], rows
+    for r in rows:
+        if r["rank"] == 0:  # the group's sums: the same on every rank
+            print(
+                f"{shape}_m4096 seed {r['seed']}: relative L2 against 'none': row {r['l2_row']:.4%}, bf16 "
+                f"{r['l2_bf16']:.4%}, bf16 / row {r['l2_bf16'] / r['l2_row']:.4f}"
+            )
+        assert r["copied"], f"_reference_rank_mid 'row' is not reference_rank: {r}"
+        assert r["differs"], f"the 'bf16' reference is the 'row' one: {r}"
+        assert r["l2_bf16"] <= max_ratio * r["l2_row"], f"'bf16' less precise: {r}"
+
+
 # =====================================================================================================================
 # DP section: comm_mode="ag_rs" (DP4 attention + TP4 MoE), shape ds_dp4. Every rank passes its own M_r tokens (the
 # same M_r on every rank); the layer gathers all world * M_r rows (rank r's at [r * M_r, (r + 1) * M_r)), runs this
@@ -3992,13 +4238,15 @@ def _dp_reference(state, raw, shared, full):
     return ref[state.rank * m : (state.rank + 1) * m]
 
 
-def _dp_verify(state, raw, shared, full, y, shape=DP_SHAPE):
-    """Check this rank's output y against its rows of the reference (``_dp_reference`` of an ag_rs shape); whether the
-    whole batch is bitwise the same on every rank (collective)."""
+def _dp_verify(state, raw, shared, full, y, shape=DP_SHAPE, *, mid_quant):
+    """Check this rank's output y against its rows of the reference (``_dp_reference`` of an ag_rs shape, of the
+    intermediate quantization its call recorded: ``mid_quant``, _group_reference_mq); whether the whole batch is
+    bitwise the same on every rank (collective)."""
     world = SHAPES[shape]["world"]
     m = full[0].shape[0] // world
-    ref = _group_reference(state, shape, raw, shared, full)
+    ref = _group_reference_mq(state, shape, raw, shared, full, mid_quant)
     res = check(y, ref[state.rank * m : (state.rank + 1) * m])
+    res["mid_quant"] = mid_quant
     res["inputs_identical"] = all(_identical(t, state.tp[world][0]) for t in full)
     return res
 
@@ -4037,6 +4285,7 @@ def _job_dp_check(state, tokens):
         full = _dp_full(state, m, 0)
         y = layer.forward(*_dp_mine(state, full)).clone()
         path = ">".join(layer.last_path)
+        mq = _mid_quant()
         again = layer.forward(*_dp_mine(state, full))
         rows.append(
             dict(
@@ -4047,7 +4296,7 @@ def _job_dp_check(state, tokens):
                 want=_want(layer, world * m, dp=True),
                 got=_got(path),
                 repeatable=torch.equal(y, again),
-                **_dp_verify(state, raw, shared, full, y),
+                **_dp_verify(state, raw, shared, full, y, mid_quant=mq),
             )
         )
     return rows
@@ -4203,6 +4452,7 @@ def _job_dp_padding(state):
         full = _dp_full(state, m, 1)
         pad = _dp_mine(state, (_dp_pad(full, m),))[0]
         y = layer.forward(*_dp_mine(state, full))
+        mq = _mid_quant()
         rows.append(
             dict(
                 M=m,
@@ -4210,7 +4460,7 @@ def _job_dp_padding(state):
                 pads=int(pad.sum()),
                 pad_zero=bool((y[pad] == 0).all()),
                 err=layer.poll_errors(),
-                **_dp_verify(state, raw, shared, full, y),
+                **_dp_verify(state, raw, shared, full, y, mid_quant=mq),
             )
         )
     return rows
@@ -4445,6 +4695,8 @@ def _job_dp_sum_rule(state):
             finally:
                 down_tp.compile_down_tp = compile_down_tp
             path = ">".join(layer.last_path)
+            # before the calls below (the ar layer's, the op's), which record their own
+            mq = _mid_quant()
             mine = slice(state.rank * m, (state.rank + 1) * m)
             tier = _want(layer, world * m, dp=True)[0]
             if any(
@@ -4482,7 +4734,7 @@ def _job_dp_sum_rule(state):
                     path=path,
                     rule=torch.equal(y, want),
                     bits=layer.poll_errors() | ar.poll_errors(),
-                    **_dp_verify(state, raw, shared, full, y),
+                    **_dp_verify(state, raw, shared, full, y, mid_quant=mq),
                 )
             )
     finally:
