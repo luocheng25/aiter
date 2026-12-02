@@ -9,8 +9,10 @@ in FP8 with per-row scales (DeepSeek-V4.1-Flash), expert E of the weight.
 One file, four regions:
   0. shared: the independent fp32 reference (a port of pyhip's ``testing/moe_a8w4.py``: weights and inputs drawn
      with the same generators and seeds as pyhip's benchmark, exact MXFP4 dequantization, per-row FP8
-     activations; the shared expert's FP8 weights in both checkpoint formats and the reference of a whole layer) and
-     the grading (``calc_diff <= 1e-3`` and every element within 4.5% of ``max|ref|``);
+     activations, the intermediate's from its f32 values or, where the graded call recorded so
+     (``moe_a8w4.last_mid_quant``), from their BF16 rounding; the shared expert's FP8 weights in both checkpoint
+     formats and the reference of a whole layer) and the grading (``calc_diff <= 1e-3`` and every element within 4.5%
+     of ``max|ref|``);
   1. basic functionality (``@pytest.mark.basic``): one case per target shape and token-count tier, per routed tier of
      the layers with the shared expert, and one for each ``aiter.fused_moe`` call form, the first thing to run after
      every change: ``pytest op_tests/test_flydsl_moe_a8w4.py -m basic``;
@@ -25,9 +27,10 @@ One file, four regions:
      shared expert: prepare's bit-exact conversions, the real checkpoints, errors, graph, in-place output, the mixed
      decode: its boundaries with the fold, the FP8 bytes of its fast row quantization, masks, reads and other shapes,
      the fold: every tier with masks, in place and under graph replay, its fallback to the streaming tier, GEMMs in
-     row chunks and unaligned outputs, and the launch records behind the benchmark's per-kernel roofline: kernels per
+     row chunks and unaligned outputs, the launch records behind the benchmark's per-kernel roofline: kernels per
      stream against the profiler, FLOPs, bytes, graph capture, and the benchmark's matching of the profiled events
-     onto them): ``pytest op_tests/test_flydsl_moe_a8w4.py -m "not basic"``;
+     onto them, and the precision of the reference's BF16 intermediate against its per-row one):
+     ``pytest op_tests/test_flydsl_moe_a8w4.py -m "not basic"``;
   3. benchmark (``main``, not collected by pytest): Qwen3.8 TP2 / TP4 (against aiter's FP8 per-token
      ``fused_moe``), MiMo-V2.6-Flash TP8 / TP4 and DeepSeek-V4.1-Flash TP4 x M = 1, 2, 4, ..., 32768 and 48 (85
      cases), then the DeepSeek-V4.1-Flash main and MTP layers with the shared expert, TP4 / TP8, at the same token
@@ -76,7 +79,9 @@ from aiter.test_common import benchmark, checkAllclose
 # Port of pyhip src/pyhip/testing/moe_a8w4.py (tag moe-ptpc-a8w4-r2-M17): weights and inputs are drawn exactly
 # as there (same generators, seeds and draw order), so the benchmark's inputs equal pyhip's. The reference
 # uses torch only and never calls the kernels under test: exact MXFP4 dequantization, the input and the
-# intermediate quantized per row to FP8 E4M3FNUZ (scale = amax / 240, the quantization points of the op).
+# intermediate quantized per row to FP8 E4M3FNUZ (scale = amax / 240, the quantization points of the op). Where a
+# call writes the intermediate in BF16 and quantizes those values, so does the reference (``reference``'s
+# ``mid_quant``): every grading of a routed call reads the mode the call recorded (_mid_quant) after the call.
 # =================================================================================================
 
 SUPPORTED_GFX = ["gfx942"]
@@ -291,18 +296,37 @@ def quant_rows_fp8(t):
 
 
 def reference(
-    x, w1, w1_scale, w2, w2_scale, topk_weight, topk_ids, *, swiglu_limit=0.0
+    x,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weight,
+    topk_ids,
+    *,
+    swiglu_limit=0.0,
+    mid_quant="row",
 ):
     """Independent fp32 MoE reference, float32 [M, H].
 
     Weights in standard MXFP4 (``make_weights``' format), SiLU(gate) * up, the routing weight applied after Down
-    and summed per token. The input and the intermediate are quantized to FP8 with one scale per token row and
-    per (token, slot) row. ``swiglu_limit`` = L > 0 applies DeepSeek-V4.1's SwiGLU limit (``Expert`` in its
-    inference/model.py, config ``swiglu_limit``, 10 for V4.1-Flash) to the f32 gate / up (the product of the
-    quantized input and the dequantized weights): gate = min(gate, L), up = clamp(up, -L, L), then
-    SiLU(gate) * up; 0 (default) means no limit and gives the same bits as not passing it. An id of -1 masks its
-    route: it adds nothing, whatever its weight.
+    and summed per token. The input is quantized to FP8 with one scale per token row; the intermediate (each route's
+    f32 SiLU(gate) * up) with one scale per (token, slot) row, from the values ``mid_quant`` names:
+      "row" (default): the f32 values, ``quant_rows_fp8(mid)``, as the op quantizes its f32 intermediate (the row
+        kernel, or the kernels quantizing it themselves); the same bits as not passing it;
+      "bf16": the values rounded to BF16 (round to nearest even), ``quant_rows_fp8(mid.to(torch.bfloat16).float())``,
+        as a call whose Gate/Up writes the intermediate in BF16 and whose Down quantizes those per row (the same
+        algorithm on BF16 inputs; from M32 on, ``moe_a8w4.last_mid_quant`` "bf16");
+      "none": not quantized, Down on the f32 values: the unquantized truth that test_reference_mid_quant_precision
+        measures the other two against; it models no call.
+    A grading passes the mode the graded call recorded (_mid_quant). ``swiglu_limit`` = L > 0 applies
+    DeepSeek-V4.1's SwiGLU limit (``Expert`` in its inference/model.py, config ``swiglu_limit``, 10 for V4.1-Flash)
+    to the f32 gate / up (the product of the quantized input and the dequantized weights): gate = min(gate, L),
+    up = clamp(up, -L, L), then SiLU(gate) * up; 0 (default) means no limit and gives the same bits as not passing
+    it. An id of -1 masks its route: it adds nothing, whatever its weight.
     """
+    if mid_quant not in ("row", "bf16", "none"):
+        raise ValueError(f"mid_quant is 'row', 'bf16' or 'none', not {mid_quant!r}")
     M, H = x.shape
     E, n1 = w1.shape[0], w1.shape[1]
     I, topk = n1 // 2, topk_ids.shape[1]
@@ -326,12 +350,34 @@ def reference(
             gate = gate.clamp(max=swiglu_limit)
             up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
         mid[t, s] = torch.nn.functional.silu(gate) * up
-    mid = quant_rows_fp8(mid)
+    if mid_quant == "row":
+        mid = quant_rows_fp8(mid)
+    elif mid_quant == "bf16":
+        mid = quant_rows_fp8(mid.to(torch.bfloat16).float())
     out = torch.zeros((M, H), dtype=torch.float32, device=x.device)
     for e, t, s in groups:
         y = mid[t, s] @ dequant_mxfp4(w2[e], w2_scale[e]).T
         out.index_add_(0, t, y * topk_weight[t, s].float().unsqueeze(-1))
     return out
+
+
+def _mid_quant():
+    """The ``mid_quant`` of ``reference`` that models the op's last call: ``moe_a8w4.last_mid_quant`` ("row" or
+    "bf16"), written by M32's dispatch on every call (the prefill Gate/Up writing the intermediate in BF16 for the Down
+    to quantize per row: "bf16"); "row" where the op does not record it (through M31 every call quantizes the f32
+    intermediate). Read after the call whose output is graded (for a CUDA graph's replays: after its capture), never
+    derived from the shapes, so that the grading follows whatever the dispatch did."""
+    return getattr(moe_a8w4, "last_mid_quant", "row")
+
+
+def _assert_layer_mid_quant():
+    """The op's last call, a layer with the shared expert graded against ``reference_layer``, quantized the
+    intermediate from its f32 values (_mid_quant "row"), the only mode reference_layer models (DeepSeek-V4.1's layers,
+    H 5120, never take the BF16 intermediate): a layer call that recorded another mode fails here instead of being
+    graded against a reference of other quantization points. Called after the call, before its grading.
+    """
+    mode = _mid_quant()
+    assert mode == "row", f"reference_layer is per row only, the call ran {mode!r}"
 
 
 def calc_diff(x, y):
@@ -637,14 +683,22 @@ def _weights(experts, hidden, inter, seed):
 
 
 def _a8w4_run(w, prepared, x, topk_weight, topk_ids, **options):
-    """One call into a NaN-filled output buffer, and the reference of the same inputs."""
+    """One call into a NaN-filled output buffer, and the reference of the same inputs with the intermediate
+    quantization the call recorded (_mid_quant)."""
     out = torch.full_like(x, float("nan"))
     assert (
         flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, output=out, **options)
         is out
     )
     ref = reference(
-        x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight, topk_ids
+        x,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight,
+        topk_ids,
+        mid_quant=_mid_quant(),
     )
     return out, ref
 
@@ -742,6 +796,7 @@ def _layer_check(
         **options,
     )
     assert result is out
+    _assert_layer_mid_quant()
     ref = reference_layer(
         x, w, shared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
     )
@@ -867,6 +922,7 @@ def _a8w4_swiglu_check(
         topk_weight,
         topk_ids,
         swiglu_limit=SWIGLU_LIMIT,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -1095,7 +1151,8 @@ def test_layer_masked_routes():
 # fused_moe's shared_expert_id and raw shared tensors. The layer cases check that the shared expert ran and grade the
 # output, but not how it ran (_assert_shared / _assert_layer_path): later milestones change where the op runs it. The
 # mixed decode (2.12) and the fold (2.13) have their own sections, and so have the launch records behind the
-# benchmark's per-kernel roofline lines (2.14).
+# benchmark's per-kernel roofline lines (2.14) and the precision of the reference's intermediate quantization modes
+# (2.15: the gradings follow the mode a call records, which cannot show whether a mode itself lost precision).
 # =================================================================================================
 
 
@@ -1160,7 +1217,14 @@ def test_delta_flush_boundary():
         exact, _a8w4_prepare(exact), probe_x, topk_weight, topk_ids
     )
     ref_flushed = reference(
-        probe_x, _pack(flushed), codes, w["w2"], w["w2_scale"], topk_weight, topk_ids
+        probe_x,
+        _pack(flushed),
+        codes,
+        w["w2"],
+        w["w2_scale"],
+        topk_weight,
+        topk_ids,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref_flushed)
     assert not check(out, ref_exact)["ok"]
@@ -2243,6 +2307,7 @@ def test_decode_gateup_block_pairs_dispatch(monkeypatch):
         else:
             _assert_folded("decode")
             assert built == [{"shared": True}], built
+        _assert_layer_mid_quant()
         assert_close(
             out,
             reference_layer(
@@ -2837,6 +2902,7 @@ def test_prefill_atomic_dispatch(monkeypatch):
     _assert_folded("prefill")
     path = moe_a8w4.last_path
     assert not any(k.startswith("a8w4_down_prefill_atomic") for k in path), path
+    _assert_layer_mid_quant()
     ref = reference_layer(
         x, w, shared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
     )
@@ -2858,7 +2924,14 @@ def test_prefill_atomic_inplace_graph(monkeypatch):
     want = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, block_m=64)
     assert _path_atomic(moe_a8w4.last_path), moe_a8w4.last_path
     ref = reference(
-        x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight, topk_ids
+        x,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight,
+        topk_ids,
+        mid_quant=_mid_quant(),
     )
     assert_close(want, ref)
     inplace = x.clone()
@@ -4159,7 +4232,14 @@ def test_graph_replay(options, path):
     graph.replay()
     torch.cuda.synchronize()
     ref = reference(
-        x2, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight2, topk_ids2
+        x2,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight2,
+        topk_ids2,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -4198,7 +4278,14 @@ def test_decode_graph_replay(tokens, path):
     graph.replay()
     torch.cuda.synchronize()
     ref = reference(
-        x2, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight2, topk_ids2
+        x2,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight2,
+        topk_ids2,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -4239,7 +4326,14 @@ def test_decode_dedup_graph_replay():
     graph.replay()
     torch.cuda.synchronize()
     ref = reference(
-        x2, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight2, topk_ids2
+        x2,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight2,
+        topk_ids2,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -4692,13 +4786,21 @@ def test_inplace_output(case):
         x, topk_weight, topk_ids = make_inputs(64, HIDDEN, 33, TOPK, seed=250)
         if case == "prefill":
             options = {"block_m": 64}
-    ref = reference(
-        x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight, topk_ids
-    )
+    original = x.clone()
     result = flydsl_moe_a8w4_ptpc(
         x, prepared, topk_weight, topk_ids, output=x, **options
     )
     assert result is x
+    ref = reference(
+        original,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        topk_weight,
+        topk_ids,
+        mid_quant=_mid_quant(),
+    )
     _assert_kernels()
     if case == "per_route":
         _assert_path(_DECODE_PATHS["nn"])
@@ -4774,9 +4876,19 @@ def test_unaligned_output(case):
             tokens, hidden, experts, topk, seed=510 + tokens, shared=False
         )
         limit = 0.0
-        ref = reference(
-            x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], topk_weight, topk_ids
-        )
+
+        def expect():
+            return reference(
+                x,
+                w["w1"],
+                w["w1_scale"],
+                w["w2"],
+                w["w2_scale"],
+                topk_weight,
+                topk_ids,
+                mid_quant=_mid_quant(),
+            )
+
     else:
         w, shared, prepared, topk, hidden = _fold_weights(shape)
         x, topk_weight, topk_ids = make_layer_inputs(
@@ -4789,6 +4901,10 @@ def test_unaligned_output(case):
         )
         limit = LAYER_SWIGLU_LIMIT
         ref = reference_layer(x, w, shared, topk_weight, topk_ids, swiglu_limit=limit)
+
+        def expect():
+            _assert_layer_mid_quant()
+            return ref
 
     def call(inp, out):
         got = flydsl_moe_a8w4_ptpc(
@@ -4814,7 +4930,7 @@ def test_unaligned_output(case):
         assert got[-1] == "output_copy" and got.count("output_copy") == 1, got
         assert bool(buf[:_ODD_PAD].isnan().all()), (inplace, buf[:_ODD_PAD])
         assert bool(buf[_ODD_PAD + x.numel() :].isnan().all()), inplace
-        assert_close(out, ref)
+        assert_close(out, expect())
         if not _path_atomic(got):
             assert torch.equal(_bits(out), _bits(want)), inplace
 
@@ -4840,7 +4956,14 @@ def test_routing_input_dtypes(monkeypatch):
     out = flydsl_moe_a8w4_ptpc(x, prepared, weights, ids)
     _assert_path(["a8w4_stream_prep"] + _stream_path(32, True))
     ref = reference(
-        x, w["w1"], w["w1_scale"], w["w2"], w["w2_scale"], weights.float(), topk_ids
+        x,
+        w["w1"],
+        w["w1_scale"],
+        w["w2"],
+        w["w2_scale"],
+        weights.float(),
+        topk_ids,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -5006,6 +5129,7 @@ def test_swiglu_gate_upper_only(tokens, options):
         topk_weight,
         topk_ids,
         swiglu_limit=SWIGLU_LIMIT,
+        mid_quant=_mid_quant(),
     )
     assert_close(out, ref)
 
@@ -5120,6 +5244,7 @@ def test_fused_moe_matches_api(shape, tokens, tier):
             topk_weight,
             topk_ids,
             swiglu_limit=limit,
+            mid_quant=_mid_quant(),
         )
         assert_close(got, ref)
     else:
@@ -5881,6 +6006,7 @@ def test_shared_rejects(monkeypatch):
     other = topk_ids.clone()
     other[::2, -1] = E - 1 - other[::2, 0] % 2
     out = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, other)
+    _assert_layer_mid_quant()
     ref = reference_layer(x, w, rows, topk_weight, other)
     assert_close(out, ref)
     assert shared_route_weight(topk_weight, other, E)[::2].eq(0).all()
@@ -6266,6 +6392,7 @@ def test_masked_graph_replay(tokens):
             x, prepared, weights, ids, swiglu_limit=LAYER_SWIGLU_LIMIT
         )
         if _path_atomic(moe_a8w4.last_path):
+            _assert_layer_mid_quant()
             ref = reference_layer(
                 x, w, shared, weights, ids, swiglu_limit=LAYER_SWIGLU_LIMIT
             )
@@ -6467,6 +6594,7 @@ def test_layer_mixed_decode_boundary(case):
         out = flydsl_moe_a8w4_ptpc(
             x, prepared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
         )
+        _assert_layer_mid_quant()
         assert_close(
             out,
             reference_layer(
@@ -6549,6 +6677,7 @@ def test_layer_mixed_decode_masked(shape):
         x, prepared, weights, ids, output=out, swiglu_limit=LAYER_SWIGLU_LIMIT
     )
     _assert_mixed()
+    _assert_layer_mid_quant()
     assert_close(
         out,
         reference_layer(x, w, shared, weights, ids, swiglu_limit=LAYER_SWIGLU_LIMIT),
@@ -6801,6 +6930,7 @@ def test_mixed_decode_shapes(experts, topk, hidden, inter, tokens, mixed):
     out = flydsl_moe_a8w4_ptpc(
         x, prepared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
     )
+    _assert_layer_mid_quant()
     assert_close(
         out,
         reference_layer(
@@ -6959,6 +7089,7 @@ def test_layer_fold_tiers(monkeypatch, case):
         )
 
     def ref(x, topk_weight, topk_ids):
+        _assert_layer_mid_quant()
         return reference_layer(
             x, w, shared, topk_weight, topk_ids, swiglu_limit=LAYER_SWIGLU_LIMIT
         )
@@ -7060,6 +7191,7 @@ def test_layer_fold_gemm_race(monkeypatch):
     torch.cuda.synchronize()
     _assert_folded("dedup")
     want = out.clone()
+    _assert_layer_mid_quant()
     assert_close(
         want,
         reference_layer(
@@ -7115,6 +7247,7 @@ def test_layer_fold_unaligned_output(case):
     path = moe_a8w4.last_path
     sums = any(name in _ROUTE_SUMS for name in path)
     assert ("shared_fold_copy" in path) != sums, path
+    _assert_layer_mid_quant()
     assert_close(
         out,
         reference_layer(
@@ -7148,6 +7281,7 @@ def test_layer_fold_max_m(over):
     path = moe_a8w4.last_path
     _assert_folded("prefill")
     assert any(name.startswith("shared_fold") for name in path), path
+    _assert_layer_mid_quant()
     assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
 
 
@@ -7209,6 +7343,7 @@ def test_layer_fold_gateup_chunks(monkeypatch):
     gate_up = prepared.shared_w1.shape[0]
     assert [m for n, m in gemms if n == gate_up] == [834, 834, 832], gemms
     assert downs == [[2500]], downs
+    _assert_layer_mid_quant()
     assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
 
 
@@ -7231,6 +7366,7 @@ def test_layer_fold_prefill_tile(over):
     out = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, block_m=64)
     _assert_folded("prefill")
     assert any(name.startswith("shared_fold") for name in moe_a8w4.last_path)
+    _assert_layer_mid_quant()
     assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
 
 
@@ -7305,6 +7441,7 @@ def test_layer_fold_fallback(case):
         path = moe_a8w4.last_path
         _assert_folded("stream")
         assert down in path and not any("down_prefill" in n for n in path), path
+        _assert_layer_mid_quant()
         return out
 
     out = call(x, torch.full_like(x, float("nan")))
@@ -7389,6 +7526,7 @@ def test_layer_fold_compile_cache_keys(monkeypatch):
             tokens, 512, 8, 2, seed=905, shared_weight=None
         )
         out = flydsl_moe_a8w4_ptpc(x, prepared, topk_weight, topk_ids, **options)
+        _assert_layer_mid_quant()
         assert_close(out, reference_layer(x, w, shared, topk_weight, topk_ids))
     device = x.device.index
     assert [(args[-2], args[-1]) for args in built] == [
@@ -8269,6 +8407,72 @@ def test_kernel_us_mapping(case):
         assert got[0] == pytest.approx(times), got
 
 
+# -- 2.15 the reference's intermediate quantization -----------------------------------------------------------------
+# Every grading of a routed call takes the reference of the intermediate quantization the call recorded (_mid_quant):
+# per row from the f32 values ("row") or from their BF16 rounding ("bf16", the prefill Gate/Up writing BF16 for the
+# Down to quantize, from M32 on). Here the precision of the modes themselves, on torch alone.
+
+# The benchmark's weights and inputs at these MF_SEED values.
+_MID_QUANT_SEEDS = (0, 1, 2)
+# Bound on the bf16 mode's relative L2 error over the per-row mode's, both against the unquantized intermediate.
+# Rounding to BF16 (8 significant bits) before FP8 E4M3 (4) moves a value by at most 2**-8 of it, a sixteenth of
+# FP8's own bound, which adds about 1/256 of FP8's rounding variance: measured 1.0021-1.0028 on these 6 cases
+# (2.29-2.41% per row), and 1.003 in M32's study (2.354% against 2.348% over 25 seeds x the 8 Qwen prefill cases of
+# M 4096-32768). 1.05 leaves the seeds room and fails a mode that is 5% less precise than per row.
+_MID_QUANT_MAX_RATIO = 1.05
+
+
+@pytest.mark.parametrize("shape", ["tp2", "tp4"])
+def test_reference_mid_quant_precision(shape):
+    """The reference's BF16 intermediate (mid_quant "bf16", whose reference grades the calls that write BF16) is as
+    precise as the per-row one: on the benchmark's Qwen3.8 cases ``shape`` (BENCH_SHAPES: E 513 with the fused shared
+    expert, topk 11, I 320 / 160) at M 4096 (its first prefill case), with the benchmark's weights and inputs at
+    _MID_QUANT_SEEDS, the relative L2 error of reference(mid_quant="bf16") against reference(mid_quant="none") (the
+    intermediate not quantized) is at most _MID_QUANT_MAX_RATIO times that of mid_quant="row", and the two
+    references differ (the mode is applied). Torch only, no kernel.
+
+    The basic tests and the benchmark grade every call against the reference of the mode it recorded, within the
+    tolerance: they show that the kernels follow the mode, not whether the mode itself lost precision (a less
+    precise mode moves the reference along with the kernels).
+    """
+    hidden, experts, topk, inter, _, shared, _ = BENCH_SHAPES[shape]
+    tokens = 4096
+    case = f"{shape}_m{tokens}"
+    for seed in _MID_QUANT_SEEDS:
+        # The seeds of _bench_weights and bench_moe_a8w4 at MF_SEED = seed.
+        w = make_weights(
+            experts, hidden, inter, seed=seed * 1000 + list(BENCH_SHAPES).index(shape)
+        )
+        x, topk_weight, topk_ids = make_inputs(
+            tokens,
+            hidden,
+            experts,
+            topk,
+            seed=seed * 1000 + 100 + BENCH_CASES.index(case) * 4,
+            shared=shared,
+        )
+        refs = {
+            mode: reference(
+                x,
+                w["w1"],
+                w["w1_scale"],
+                w["w2"],
+                w["w2_scale"],
+                topk_weight,
+                topk_ids,
+                mid_quant=mode,
+            )
+            for mode in ("none", "row", "bf16")
+        }
+        assert not torch.equal(refs["bf16"], refs["row"]), seed
+        row, bf16 = (_rel_l2(refs[mode], refs["none"]) for mode in ("row", "bf16"))
+        print(
+            f"{case} seed {seed}: relative L2 against the unquantized intermediate: row {row:.4%}, bf16 "
+            f"{bf16:.4%}, bf16 / row {bf16 / row:.4f}"
+        )
+        assert bf16 <= _MID_QUANT_MAX_RATIO * row, (seed, bf16, row)
+
+
 # =================================================================================================
 # Region 3: benchmark (script entry, not collected by pytest)
 # 180 cases, named <shape>_m<M> with M = 1, 2, 4, ..., 32768 and 48 (the layer cases also M 6, 1280 for mtp_layer_tp4,
@@ -8283,7 +8487,8 @@ def test_kernel_us_mapping(case):
 # Weights and inputs come from the region-0 generators with pyhip's seeds (weights MF_SEED * 1000 + shape index,
 # inputs MF_SEED * 1000 + 100 + 4 * case index), so they are pyhip's benchmark inputs (its input group 0).
 # Every candidate is timed by bench_time_us (run_perftest with BENCH_PERFTEST_KW, see there); the timed A8W4
-# output is graded against the fp32 reference, aiter's must be finite. Per case: MF_METRIC (A8W4) and, for Qwen,
+# output is graded against the fp32 reference of the intermediate quantization the timed calls recorded (_mid_quant),
+# aiter's must be finite (its err recorded against the per-row reference). Per case: MF_METRIC (A8W4) and, for Qwen,
 # MF_REF (aiter) with flops = 6 * M * topk * I_pad * H and each implementation's minimal bytes (the selected
 # experts' weights and scales, the input read and the output write), and an INFO line with the launched kernels.
 # Then 95 whole-layer cases of DeepSeek-V4.1-Flash with its shared expert (bench_moe_a8w4_layer): LAYER_SHAPES (main
@@ -8292,7 +8497,8 @@ def test_kernel_us_mapping(case):
 # and times 1.5, the shared expert E in the last column with weight 1 (ATOM's routing); seeds MF_SEED * 1000 + 500 +
 # shape index (routed weights), + 550 + shape index (shared), inputs + 600 + 4 * layer case index. Four implementations,
 # each timed by bench_graph_us (CUDA graph replays, wall time, so that side streams overlap as in serving):
-#   a8w4 (MF_METRIC): flydsl_moe_a8w4_ptpc on the weight with the shared expert, graded against reference_layer;
+#   a8w4 (MF_METRIC): flydsl_moe_a8w4_ptpc on the weight with the shared expert, graded against reference_layer (per
+#     row only: calls that recorded another intermediate quantization fail, _assert_layer_mid_quant);
 #   aiter_fp8_ptpc (MF_REF, printed first, the name of the Qwen reference): aiter's fused_moe per_Token FP8 on E + 1
 #     experts and topk + 1 columns as ATOM's original arm calls it, the routed weights the exact MXFP4 values
 #     re-quantized per channel to FP8 E4M3FNUZ, the shared expert the last one, I padded to 320 for TP8 (aiter has no
@@ -9000,12 +9206,28 @@ def bench_moe_a8w4(shape, m):
     events = []
     for name, (fn, args, nbytes) in candidates.items():
         us = bench_time_us(fn, args, events if name == "a8w4" else None)
+        want = ref
         if name == "a8w4":
             path = list(moe_a8w4.last_path)
             result = out  # written by the timed calls of the original arguments (the last rotation slot)
+            # ``ref`` quantizes the intermediate per row (aiter's err is recorded against it); timed calls that
+            # recorded another mode (_mid_quant) are graded against the reference of theirs.
+            mode = _mid_quant()
+            if mode != "row":
+                want = reference(
+                    x,
+                    w["w1"],
+                    w["w1_scale"],
+                    w["w2"],
+                    w["w2_scale"],
+                    topk_weight,
+                    topk_ids,
+                    mid_quant=mode,
+                    **limit_kw,
+                )
         else:
             result = fn(*args)
-        graded = check(result, ref, msg=f"{case} {name}: ")
+        graded = check(result, want, msg=f"{case} {name}: ")
         assert "reason" not in graded, f"{case} {name}: {graded['reason']}"
         if name == "a8w4":
             assert graded["ok"], f"{case}: A8W4 output out of tolerance: {graded}"
@@ -9297,7 +9519,9 @@ def bench_moe_a8w4_layer(shape, m):
         if name == "a8w4":
             path = list(moe_a8w4.last_path)
             results[name] = out  # written by the last replay (the first argument set)
+            _assert_layer_mid_quant()
         elif name == "a8w4_split":
+            _assert_layer_mid_quant()  # its routed call's, graded against reference_layer too
             results[name] = results[name][0].float() + results[name][1].float()
         us = times[name]
         ret[f"{name} us"] = us
