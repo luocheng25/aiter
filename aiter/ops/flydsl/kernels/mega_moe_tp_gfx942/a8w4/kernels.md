@@ -34,8 +34,8 @@ A8W4 的 GEMM kernel（prefill、decode 与流式的 Gate/Up、Down）共用 [co
 - 解出的值是 |e2m1| × 2^(5−delta)，delta ≤ 11 时精确；通道因子 s = 2^(cmax−132)（f32）与激活 scale 在 epilogue 一起乘。
 - 这套布局与 dense A8W4 GEMM（gemm-a8w4 分支 `gemm_a8w4_ptpc/layout.py`）的 fd2 布局相同，每个 expert 一份；两边的辅助函数逐字相同。
 
-多卡层（`MegaMoeTPGfx942`）复用这里的 kernel，只经 [`_TPHooks`](moe_op.py)（moe_op.py 的 TP 块）与编译期选项挂接（单卡入口一律不传，编出的
-kernel 与 ISA 不变），挂接处与跨卡求和见 [TP 层 kernels.md](../kernels.md)。只由它打开的选项：decode 的
+多卡层（`MegaMoeTPGfx942`）复用这里的 kernel，只经 [`_TPHooks`](moe_op.py)（moe_op.py 的 TP 块）与编译期选项挂接（钩子取默认值时一律不传，
+编出的 kernel 与 ISA 同单卡），挂接处与跨卡求和见 [TP 层 kernels.md](../kernels.md)。只由它打开的选项：decode 的
 Gate/Up `I_REAL`、混合 Gate/Up `PREQUANT`、Down `K_REAL`、带 shared wave 的槽对 Down（`MIXED`）与 partials / sum 分段，去重 decode 只写计划；
 流式 prep 的 `QUANT=False`、Gate/Up `I_REAL`、Down 的 `TP=` / `PIPE` / `K_REAL` 与写 routes 的形态（`stream_routes`）；prefill Gate/Up 的
 `CHUNKED`（TP2 token 分块，4 wave 与持久化都收）；prefill Down 的 `TP=` / `CHUNKED=`（多卡 Down_tp 的计算体）。
@@ -96,9 +96,10 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
 #   与 quant_row 的字节逐位相同，否则退回逐值除法
 # route_sum（stream_a8w4.py，prefill 的末步）：out[t, :] = Σ_slot routes[loc_ids[t, slot], :]
 #   （f32 按槽顺序相加后转 bf16，不读 loc < 0 或 ≥ 行数的槽；每行按 64 位基址取，可超 4 GiB；同底座 sorted_sum 的序与舍入）
-# 调用顺序（host 见 moe_op.py；给了 tile 参数时一律 prefill）：
+# 调用顺序（host 见 moe_op.py）：
 #   decode（不排序、无 route_sum；H ≤ 4096 或 5120，decode kernel 放得下）：H < 4096 时 Gate/Up 的 WG 数 M·TOPK·I/16 <
-#     DECODE_MAX_WGS = 2560（Qwen TP2 到 M11、TP4 到 M19），H5120 时 M ≤ DECODE_WIDE_MAX_M = 10，其余 H ≥ 4096 时 M ≤ DECODE_MAX_M = 7：
+#     DECODE_MAX_WGS = 2560（Qwen TP2 到 M11、TP4 到 M19），H5120 时 M ≤ DECODE_WIDE_MAX_M = 10，H4096 时 M ≤ DECODE_MAX_M = 7
+#     （其余 H decode Gate/Up 不收，这些 M 照下面流式 / prefill 的条件分，M ≤ 7 行少、一律流式）：
 #     逐路由（H5120 只到 M = 7）：
 #       [row_quant_decode(x)：M·TOPK·I/16 ≥ 2560，只有 H ≥ 4096 到得了] → gateup_decode → [row_quant_decode(mid)：H < 4096 或
 #       H5120 时 M ≥ 4（核内量化版放不下时任何 M）、w2 加一个 expert ≤ 4 GiB、槽对版放得下] → down_decode(_pq) → out
@@ -111,15 +112,14 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
 #     stream_prep(排序 + 量化 x + 清零 out；折叠 shared 时不清零) → gateup_stream（尾部量化，或另跑 row_quant_fp8(mid)；
 #     每 expert 平均行数 ≥ 排序块时权重缓存读）
 #     → down_stream（原子加进 out）→ out
-#   prefill（其余；任意 M 与 H）：stream_prep(排序 + 量化 x + loc_ids、不清零 out)
+#   prefill（其余；任意 M 与 H，I ≤ 1024：更大的 I 分派一律走流式，定 tile 处断言）：stream_prep(排序 + 量化 x + loc_ids、不清零 out)
 #     → gateup_prefill → row_quant_fp8(mid) → down_prefill（再写一遍有效路由的 loc_ids）→ route_sum → out；
 #     H5120 且 M·TOPK ≥ 16384 时两个 GEMM 按 XCD 分块（XCD_CHUNK）；I > 512 且估计 WG > 80 时 down_prefill 的激活分两段（TWO_PASS）；
 #     routes 的字节 M·TOPK·H·2 ≥ DOWN_NT_MIN_BYTES（768 MiB）时 down_prefill 用 nt 写 routes（OUT_AUX 2，见 Down prefill 一节）；
 #     tile (64, 128, 128) 且 2560 ≤ H < 4096、M·TOPK ≥ 65536，或 4096 ≤ H < 5120、I ≥ 512、M·TOPK ≥ 262144，或 H ≥ 5120、E ≥ 256、
 #     M·TOPK ≥ 98304 时 gateup_prefill 换成持久化乒乓 gateup_prefill_pt（launch 名不变；见 Gate/Up prefill 一节）
-#   入口：给了 tile 参数（prefill 档，只有它建 down_prefill）且 BM·I > 64 KiB（BM64 即 I > 1024）时，任何 kernel 启动前报错（不给时
-#     这类形状在 decode 档之外一律走流式）；output 不在 4 B
-#     边界上（从奇数个元素起的视图；BF16x2 原子按 4 B 对加）时整次调用写对齐的临时缓冲，最后一次拷进 output（output_copy）
+#   入口：output 不在 4 B 边界上（从奇数个元素起的视图；BF16x2 原子按 4 B 对加）时整次调用写对齐的临时缓冲，
+#     最后一次拷进 output（output_copy）
 #   带 shared expert（expert E 在路由最后一列，见 moe_op.py 的 _moe_shared）只有两种走法：
 #     混合：M ≤ 10、M·routed topk·I ≤ DECODE_SHARED_MIXED_MAX_WORK（10368）、routed 列在 decode 档且 TOPK ≤ 16（含 shared 列）时
 #       gateup_decode → down_decode 的 SHARED 形态（shared 作末路，不另 launch、不相加；整层 DS TP4 到 M3、TP8 到 M5、MTP TP4 到 M6、
@@ -232,7 +232,7 @@ bench 计时的调用都不登记：计时之后在开关内再调一次 a8w4 �
 
 **Gluon 风格**
 ```python
-# grid = (2·I/BN, 排序块数；M·TOPK ≤ E 时取 M·TOPK)，256 线程；默认 BM=64、BN=128，TILE_K = 128（M > 2048）或 256
+# grid = (2·I/BN, 排序块数；M·TOPK ≤ E 时取 M·TOPK)，256 线程；分派取 BM=64、BN=128、TILE_K = 128（kernel 另收 TILE_K 256）
 #   （BN128·TK128 时固定每 SIMD 4 wave）；XCD_CHUNK > 0 时改用 1-D grid
 # 放置：x 按 token gather，global → VGPR 暂存（A_AHEAD 份）→ LDS 双缓冲 A[2]，4 个 wave 共读；权重 global → 本 wave
 #       的 VGPR 两槽，不经 LDS；累加器一直在 VGPR。预取距离：权重 2 个 tile，x 在 H ≤ 2560 时 2 个 tile
@@ -1847,7 +1847,7 @@ CNT / BEF / CUR 三段 LDS 计数（每段后跟每 lane 一个哑槽）。
 |---|---|---|---|
 | decode（任意 M 都用槽对 Down；np / pp / wide-dd） | row_quant_decode（np / pp；Gate/Up 随之一律预量化）或计划 kernel（wide-dd） | out 本身 | 槽对 Down 的 SHARED 变体读回、相加后舍入一次 |
 | 流式（原子 Down，任意 I_pad） | prep | out 本身（prep 不再清零） | routed 的 bf16x2 原子加在其上（本就不确定） |
-| prefill（任意 M，含带 tile 参数的小 M） | prep | routes 末尾预留的 M 行，loc[:, topk] = 行号 | route_sum 以 topk+1 列求和 |
+| prefill（每 expert 行多，I ≤ 1024） | prep | routes 末尾预留的 M 行，loc[:, topk] = 行号 | route_sum 以 topk+1 列求和 |
 
 - decode 档的槽对 Down 用不了（w2 加一个 expert 超 4 GiB，或形状超出槽对 Down 的 LDS / lane 上限，`_decode_fold`）时，routed 改走
   流式档折叠（`_fold_tier`；流式 kernel 任意 M、任意 I_pad 可用，Down 一律原子，所以 decode 档能跑的输入照样能跑，如 E2 topk2
@@ -2110,25 +2110,11 @@ LDS 20 KiB（2 槽 × 8 KiB 权重 + 4 KiB 因子）；每 CU 1 个 WG（每 SIM
 - 剩余差距：串行档超出 ① 0.49 ms（每值约 18 条 VALU + 2.3 条超越函数）；只有并进 Gate/Up GEMM 的收尾（②，要按行 amax：tile_n 覆盖 2·I_pad
   或两遍 scale）能消掉，把握低。
 
-## ATOM 的 split 链（只作 bench 的 a8w4_split 对照）
-算子里没有 split：shared 只走混合 decode 或折叠（上一节）。bench 的 a8w4_split 对照按 ATOM 的 split 臂计时（测试文件自带实现，
-不计最后相加）：per_token_quant_hip(x) → CK gemm_a8w8_bpreshuffle(gate / up) → silu_and_mul → per_token_quant_hip(mid)
-→ Down 输入补零（fill + copy）→ CK GEMM(Down)；它不是本算子的 kernel，不做 roofline 分解。
-
 ## 链路与空隙
-整层墙钟（CUDA graph 重放）= 主流 kernel 之和 + graph 下的时钟变化 + 侧流的 fork/join 与露出；下表按档拆开并核对（最终代码（M12 / M14 复核）
-bench 中位数；诊断：graph lab（跳过某 kernel、侧流只留一个 / 不发 kernel、侧流改串行）、graph 时间线、ATT 的时钟计数、连发 / 停顿对照）。
+整条链的墙钟（CUDA graph 重放）= 主流 kernel 之和 + graph 下的时钟变化 + 侧流的 fork/join 与露出。下列机制在钩子取默认值的
+整条链上测得（诊断：graph lab（跳过某 kernel、侧流只留一个 / 不发 kernel、侧流改串行）、graph 时间线、ATT 的时钟计数、
+连发 / 停顿对照）；TP 钩子只换末个 kernel 与末次规约，前面的 kernel、侧流与 join 不变，所以照样适用。
 
-| 档（整层例） | 墙钟 = | 核对 | shared 增量（墙钟 − routed-only） |
-|---|---|---|---|
-| 混合 decode（M1–10） | Gate/Up、Down 各自的 graph 时长 + 交互 0–2.1 µs；graph 下比 eager 慢 2–13% / 0–8% | graph lab 5 例对官方墙钟 −2.3…+0.2% | 0.8–7.2 µs（② 1.3–2.3） |
-| 折叠 decode（M4–10） | 主流 eager 和 + 主流在 graph 里的变慢与 fork/join 1.2–9.2 + 侧流露出 6.0–8.8 µs | graph lab 3 例对官方墙钟 −3.1…+0.3% | 3.5–10.0 µs（② 1.3–2.3）；墙钟 − 主流 eager 和 9.4–17.6 µs |
-| 流式（M11–2048） | routed kernel 中位和 + 3 个边界（−2…+16 µs，多数 ≤ 7）+ shared 增量 | graph 时间线 8 例，侧流越界与官方增量一致 | M ≤ 256 4–16 µs；M ≥ 512 22–77 µs |
-| prefill（M ≥ 2048，串行） | 主流 kernel 和：相邻 kernel 的开始 = 上一个的结束，空隙 ≈ 0 | graph 墙钟对 eager kernel 和 −1.0…+1.7%（中位 −0.3%） | 串行的 Gate/Up + mid + Down，route_sum 多读一列 |
-
-- 例（各项之和对官方墙钟）：mtp_layer_tp4 M6（混合）Gate/Up 32.67 + Down 17.18 + 交互 0.71 = 50.56 对 51.47 µs（−1.8%）；ds_layer_tp4 M10（折叠）
-  主流 eager 和 102.23 + graph 变慢与 fork/join 9.19 + 侧流露出 8.75 = 120.17 对 119.81 µs（+0.3%）；ds_layer_tp4 M1536 的 shared 增量 76.6 µs ≈ 侧流
-  越过行量化 66.6 + join 后 Down 再晚 10.8；ds_layer_tp4 M32768 graph 墙钟 12902.4 对 eager kernel 和 12910.9 µs（−0.07%）。
 - graph 下的时钟：decode 的 graph 连续重放没有主机空隙、平均功率更高，PTL 把时钟从 1.84–1.85 压到 1.57–1.65 GHz（−11…−15%），每 wave 周期数不变
   （ATT）——decode kernel 受核心时钟限制，混合 decode 的墙钟因此比 eager 主流和高 −2.9…+13.5%；流式 Down 在链内 1.39–1.57 GHz（单独 1.58–1.65）；
   prefill 连发比每次调用后停 20 ms 慢：Gate/Up 0–11%（M98304 ≈ 0）、Down M ≤ 8192 0–14%、M ≥ 16384 ±2%。
@@ -2145,13 +2131,3 @@ bench 中位数；诊断：graph lab（跳过某 kernel、侧流只留一个 / �
   365 → 432 µs、shared Down 42 → 106 µs（原子收尾与 routed Down 抢 CU 与 L2 原子单元），改路径的 37 例慢 0.4–14%（不原子、只挪 join 的上限原型
   也只到 0.987–1.019）。每条跨流边固定约 5 µs（fork 4.7–5.1、join 5.5–10.4 µs，侧流早已结束时也付），挪 join 不减边数；能省的只有少一条边
   （串行，或把 shared 并进 routed kernel）。
-- shared 增量合计 19.2 ms，占 95 个整层例墙钟和的 14%；增量 / ②：串行（prefill）1.23–1.90（M98304 最低）、侧流 1.13–8.94、混合 0.61–5.42；
-  混合 decode 比关掉它（折叠 + 侧流）少 3.1–17.4 µs。
-- 链路可达上限 ②（合并 / 融合后，对实测）：
-  - decode：② = 整条链最少字节（含 shared）的冷读包络 + 0.8 + 1.8 µs（只留一次 Gate/Up → Down 的全设备依赖，行量化、fork/join 与中间量往返不再
-    付费）；墙钟 / ② = 1.43–2.02（routed）、1.45–2.11（混合）、1.76–2.20（折叠），主流 Σ实测 / Σ① = 1.19–1.82 / 1.29–1.79 / 1.40–1.61；
-  - 流式 routed 链：Σ① / 实测 0.42–0.77（Gate/Up① + Down① 占 Σ① 的 89–98%）；② 再把 mid 量化并进 Gate/Up 收尾只多省 1–2%（核内量化实测更慢，
-    这一项目前不可达）；侧流越界只能靠少一条跨流边省（见上）；
-  - prefill routed 链（205 次发射 175.3 ms）：Σ① 135.8 ms（实测 1.29×）；②a 119.3 ms（Gate/Up 写 FP8 mid、Down 原子累加，行量化与 route_sum
-    消失，1.47×）；②b 127.7 ms（H5120 M ≥ 16384 保留 route_sum，1.37×）；
-  - shared 增量的下限 ② = max(shared 字节 / 4 TB/s, shared 运算 / 450 TF)：混合 1.3–2.3 µs；串行 DS TP4 M32768 1288 对现在 1674 µs。

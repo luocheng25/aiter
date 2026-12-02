@@ -6,8 +6,8 @@
      本文是 TP 层（上一级 README）的子文档：只讲每卡的 op 与 kernel，跨卡求和、性能验收与用例见上一级。 -->
 ## 1. 目标与范围
 本目录是 TP 层 `MegaMoeTPGfx942` 每卡的计算：在本卡 I 切片上算整个 MoE，末步经钩子交给 TP 层做跨卡求和。
-- 来源：与 moe-a8w4-roofline 的单卡 op 同源（kernel 文件名不变，op 改名 [moe_op.py](moe_op.py)）；只有 TP 层调用。
-- 调用：构造 / `set_weights` 时 `prepare_moe_a8w4_ptpc_weight` 转一次权重；每次 forward 调 `_flydsl_moe_a8w4_ptpc_tp`（不给 tile）。
+- 来源：由 moe-a8w4-roofline 的单卡 op 精简而来（kernel 文件名不变；op 改名 [moe_op.py](moe_op.py)，只留 TP 入口）；只有 TP 层调用。
+- 调用：构造 / `set_weights` 时 `prepare_moe_a8w4_ptpc_weight` 转一次权重；每次 forward 调 `_flydsl_moe_a8w4_ptpc_tp`。
 - 输入：bf16 x [M, H]（或 TP 层量化好的 FP8 行 + 行 scale）、路由 [M, topk(+1)]，id −1 为屏蔽、末列为 shared（id E）。
 - 输出：本卡 bf16 部分和，或钩子里跨卡求和后的整层 / home 卡输出（见 [TP README](../README.md) 第 2 节）。
 - 形状：Qwen3.8-Flash-Next TP2 / TP4（H2560、E513、topk 11、I 320 / 160→192）；DeepSeek-V4.1-Flash 主干 / MTP TP4
@@ -35,7 +35,7 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
 ```
 | 输入范围 | 路径 | 为什么 |
 |---|---|---|
-| H<4096 且 GU 网格 < 2560 WG；H5120 到 M10；其余到 M7（不超 TP 上限） | decode（放不下改流式；H>4096 非 5120 改 prefill） | M1 快 2.6–5.8 倍 |
+| H<4096 且 GU 网格 < 2560 WG；H5120 到 M10；其余到 M7（不超 TP 上限） | decode（放不下改流式；GU 不收的 H>4096 按档外规则，即流式） | M1 快 2.6–5.8 倍 |
 | （decode）H<4096 或 5120、M ≥ 4 或 topk > 16（decode_tp 从 M3）、w2 ≤ 4 GiB | 先量化 mid，Down 用槽对版 | 16 B 读两槽 |
 | （decode）H5120、I%128≠0、M8–10 | 只去重 Gate/Up（组 2），Down 用槽对版 | I576 非 128 倍数；M8 比逐路由快 1.5% |
 | decode 档外，每 expert ≤44 行（H≥4096、I<512 为 256；I>960 为 28） | 流式：排序块 16（≤12 行）/ 32（≤28）/ 64 | 读权重为主；上限内比 prefill 快 2–7% |
@@ -43,7 +43,7 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
 | （流式 Down）默认；块 64、I 512–960 用 8 wave | 原子加进清零的 out；9 种 tile | 免 routes 读写与求和；8 wave 快 9–16% |
 | （H5120）流式路由 ≥ 4096；prefill 路由 ≥ 16384 | 流式上限 24 行（I<512 为 48）；按 XCD 分块 | 流式快到约 26 行（I576）；XCD 快 1–4% |
 | （prefill）路由≥65536（H2560–4095）、262144（H4096–5119、I≥512）、98304（H≥5120、E≥256） | GU 持久化 | 0.88–0.98× |
-| 其余 M | prefill BM64·BN128，行多 TK128；64·I_pad > 64 KiB 走流式 | 多行共用权重；TK128 的 LDS 与寄存器减半 |
+| 其余 M | prefill BM64·BN128·TK128；64·I_pad > 64 KiB 走流式 | 多行共用权重；TK128 的 LDS 与寄存器减半 |
 | （prefill）I ≥ 256 且排序块少；I > 512 且 WG > 80 | Down 的 H 切给 2 / 4 个 WG；激活分两段 | 末轮少空闲（M2048 快 10%）；每 CU 2 WG |
 | 带 shared：decode 档、M ≤ 10、M·topk·I ≤ 10368、≤ 16 列 | 混合：shared 作末路 | 不另起 kernel；MTP TP8 M5 为折叠的 0.63 |
 | 带 shared、超混合上限、M ≤ 7、Down 跨卡求和 | 槽对：混合 Gate/Up + 槽对 Down 多一 wave | 不起侧流；DS M5–6 比折叠快 2–4% |
@@ -70,16 +70,16 @@ routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同�
 - 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8）；shared 真实权重误差 ≤ 模型自身量化的 1.5 倍。
 ## 5. 测试覆盖
 只经 TP 层的用例（[TP README](../README.md) 第 5 节）：基本功能与 bench 覆盖各档；op 内部的边界另有其他覆盖用例。
-- 掩码路由、int64 / BF16 / 跨步路由、未对齐 out、表外 hidden 的分档：TP 的其他覆盖用例（AR 各出口、表外 TP2 层）。
-- 不测：单卡入口、tile 参数与逐 kernel 计量（TP 不调用，待删）。
+- 掩码路由、int64 / BF16 / 跨步路由、未对齐 out、表外 hidden 的分档：TP 的其他覆盖用例（AR 各出口、表外 TP2 / TP4 层）。
+- 不测：逐 kernel 计量（TP 不调用，待删）。
 - 只间接覆盖：布局、行量化商、排序与各 tile 的逐位格式，只经端到端的 FP32 判据（位错可能藏在容差内）。
 ## 6. 风险与待定
 - 固定开销：每 kernel 约 2.3–2.5 µs、每 WG 序言 1.5–2.7 µs → decode 差距的约四成；只能少发 kernel 与 WG。
 - FP4 解码 VALU：每 16 值 14 条，已到 4 位存储 + v_perm 的下限 → 流式块 16 GU 差距的六成；只能少解码（复用、分摊）。
-- 表外形状：H > 4096 且非 5120、I_pad > 1024 时 decode 档内的调用走 prefill 并报错（应改流式）→ M2 修正。
-- 遗留：moe_op.py 仍有单卡入口、fused_moe 路由与逐 kernel 计量，TP 不调用 → 待删，删时不动 kernel 与 TP 路径。
+- 表外形状：GU 不收的宽 hidden（> 4096 且非 5120）在 decode 档内也走流式（任意 I_pad），只测过 H4608 / 6144 → 用到时再调性能。
+- 遗留：moe_op.py 仍有逐 kernel 计量（`recording_launches` / `KernelLaunch`），TP 不调用 → 待删，删时不动 kernel 与 TP 路径。
 ## 7. 进一步阅读
-- 代码入口：[moe_op.py](moe_op.py)（`_TPHooks` 的 docstring 是与 TP 层的接口契约；分派规则与常量）；任务划分见 [kernels.md](kernels.md)。
+- 代码入口：[moe_op.py](moe_op.py)（`_flydsl_moe_a8w4_ptpc_tp` 与 `_TPHooks` 的 docstring 是与 TP 层的接口契约；分派规则与常量）；任务划分见 [kernels.md](kernels.md)。
 - kernel：[gemm1_a8w4.py](gemm1_a8w4.py)、[gemm2_a8w4.py](gemm2_a8w4.py)、[decode_a8w4.py](decode_a8w4.py)（含混合）、
   [decode_dedup_a8w4.py](decode_dedup_a8w4.py)（H5120 去重）、[stream_a8w4.py](stream_a8w4.py)、[shared_a8w4.py](shared_a8w4.py)、
   [quant_a8w4.py](quant_a8w4.py)、[common_a8w4.py](common_a8w4.py)（私有布局）、[chunks_a8w4.py](chunks_a8w4.py)（TP2 分块的块列表）。

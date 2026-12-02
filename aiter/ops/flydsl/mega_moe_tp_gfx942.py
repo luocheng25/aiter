@@ -3,8 +3,8 @@
 """Tensor-parallel MoE layer for gfx942 with the interface of ``MegaMoeTP`` (``comm_mode="ar"`` and ``"ag_rs"``).
 
 Experts are replicated over the TP group and ``inter_dim`` is sharded. ``comm_mode="ar"``: every rank gets the same
-input rows and routing; ``forward`` runs this rank's slice with the single-GPU A8W4 op
-(``moe_op.flydsl_moe_a8w4_ptpc``: FP8 per-token activations, MXFP4 routed experts, an optional FP8 shared expert)
+input rows and routing; ``forward`` runs this rank's slice with the A8W4 op
+(``moe_op._flydsl_moe_a8w4_ptpc_tp``: FP8 per-token activations, MXFP4 routed experts, an optional FP8 shared expert)
 and sums the partial outputs over the ranks:
 
 * TP2 / TP4 batches of at most ``DECODE_TP_MAX_M`` rows on the per-route decode kernels (the shared expert's mixed

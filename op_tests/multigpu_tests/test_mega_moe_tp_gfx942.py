@@ -978,21 +978,6 @@ def _a8w4_op():
     return tp.moe_op
 
 
-def _tiles(rule):
-    """The tile options (none given) of the op's dispatch rule ``rule`` (_fold_tier, _routed_tier, _mixed_decode,
-    _mixed_pair_decode), the arguments between its leading ones and its ``decode_max`` / ``hooks``: ``tiles`` (three
-    None) or ``block_m``, ``block_n``, ``tile_k`` (None each); none once the rules take no tile options.
-    """
-    import inspect
-
-    params = inspect.signature(rule).parameters
-    if "block_m" in params:
-        return (None,) * 3
-    if "tiles" in params:
-        return ((None,) * 3,)
-    return ()
-
-
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_op) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
@@ -1016,13 +1001,9 @@ def _want_op(layer, M, dp=False):
         # the op's shared modes (moe_op._moe_shared, _shared_mode): the mixed decode, the mixed Gate/Up with the
         # slot-pair Down (pair), else folded on _fold_tier's tier
         mode = _shared_mode(layer, M)
-        tier = (
-            "decode"
-            if mode == "mixed"
-            else op._fold_tier(M, w, topk, *_tiles(op._fold_tier), dmax)
-        )
+        tier = "decode" if mode == "mixed" else op._fold_tier(M, w, topk, dmax)
     else:
-        tier = op._routed_tier(M, H, I, topk, E, *_tiles(op._routed_tier), dmax)
+        tier = op._routed_tier(M, H, I, topk, E, dmax)
     if tier == "decode":
         if not layer._decode_fuses(M):
             return tier, ()
@@ -2594,10 +2575,10 @@ def _shared_mode(layer, M):
     op = _a8w4_op()
     w, topk = layer._weights, layer.cfg.topk
     dmax = layer._decode_tier_max_m()
-    if op._mixed_decode(M, w, topk, *_tiles(op._mixed_decode), dmax):
+    if op._mixed_decode(M, w, topk, dmax):
         return "mixed"
     hooks = op._TPHooks(decode_down=layer._decode_fuses(M) or None, decode_max_m=dmax)
-    if op._mixed_pair_decode(M, w, topk, *_tiles(op._mixed_pair_decode), hooks):
+    if op._mixed_pair_decode(M, w, topk, hooks):
         return "pair"
     return "fold"
 
@@ -3748,12 +3729,15 @@ def test_ar_routing_and_out(pool, shape):
 # Why: the layer takes any model_dim % 512 == 0 and inter_dim % 32 == 0 (shapes without a TUNE entry take the rules'
 # defaults), but the benchmark and the other tests run hidden sizes 2560 and 5120 only, where the op's limits by shape
 # do not bind: from hidden 4096 on the decode tier ends at DECODE_MAX_M tokens (5120: DECODE_WIDE_MAX_M), the decode
-# Gate/Up takes no hidden size above 4096 but 5120 (a batch within the decode tier's tokens then runs the prefill
-# kernels), and a padded I whose 64-row FP8 tile does not fit in the prefill Down's LDS (above 1024) streams where the
-# rows per expert would take the prefill kernels. Here TP2 layers (OFF_TABLE_SHAPES, joined to SHAPES at run time
-# after EXTRA_SHAPES) of hidden 4096 with padded I 1088 at M 7 (the decode tier's last) and 300 (75 rows per expert,
-# streaming), and of hidden 4608 at M 7 (prefill), against the FP32 reference and the rules (_want, the tier pinned
-# per case), bitwise the same on every rank.
+# Gate/Up takes no hidden size above 4096 but 5120 (a batch within the decode tier's tokens then takes the tier its
+# rows per expert give it past the decode tier: so few rows stream, at any padded I), and a padded I whose 64-row FP8
+# tile does not fit in the prefill Down's LDS (above 1024) streams where the rows per expert would take the prefill
+# kernels. Here layers (OFF_TABLE_SHAPES, joined to SHAPES at run time after EXTRA_SHAPES): TP2 of hidden 4096 with
+# padded I 1088 at M 7 (the decode tier's last) and 300 (75 rows per expert, streaming), TP2 of hidden 4608 at M 7
+# (streaming), and of hidden 6144 with padded I 1536: TP2 at M 1 and 7 (the first and last batch within the decode
+# tier's tokens) and 8 (past them), TP4 with a shared expert at M 1 and 7 (folded, on the routed experts' streaming
+# tier: _fold_tier); against the FP32 reference and the rules (_want, the tier pinned per case), bitwise the same on
+# every rank.
 OFF_TABLE_SHAPES = {
     "h4096_tp2": {
         "world": 2,
@@ -3775,12 +3759,37 @@ OFF_TABLE_SHAPES = {
         "shared": False,
         "limit": None,
     },
+    "h6144_tp2": {
+        "world": 2,
+        "H": 6144,
+        "E": 16,
+        "topk": 4,
+        "I": 1536,
+        "routing": "qwen",
+        "shared": False,
+        "limit": None,
+    },
+    "h6144_shared_tp4": {
+        "world": 4,
+        "H": 6144,
+        "E": 16,
+        "topk": 4,
+        "I": 1536,
+        "routing": "layer",
+        "shared": True,
+        "limit": 10.0,
+    },
 }
 # shape, M, the tier the op's rules give it
 OFF_TABLE_CASES = (
     ("h4096_tp2", 7, "decode"),
     ("h4096_tp2", 300, "stream"),
-    ("h4608_tp2", 7, "prefill"),
+    ("h4608_tp2", 7, "stream"),
+    ("h6144_tp2", 1, "stream"),
+    ("h6144_tp2", 7, "stream"),
+    ("h6144_tp2", 8, "stream"),
+    ("h6144_shared_tp4", 1, "stream"),
+    ("h6144_shared_tp4", 7, "stream"),
 )
 
 
