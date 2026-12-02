@@ -969,6 +969,31 @@ def _assert_no_timeouts(rows):
     )
 
 
+def _a8w4_op():
+    """The A8W4 op module the layer itself calls: the layer module's ``moe_op`` (a8w4/moe_op.py under
+    kernels/mega_moe_tp_gfx942), before that move its ``moe_a8w4`` (aiter/ops/flydsl/moe_a8w4.py). The tests read the
+    op's rules and constants and set its globals (DEBUG_CHECKS, _option_probes' launchers) on this very module object,
+    never on another import of its file."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
+
+    return tp.moe_op if hasattr(tp, "moe_op") else tp.moe_a8w4
+
+
+def _tiles(rule):
+    """The tile options (none given) of the op's dispatch rule ``rule`` (_fold_tier, _routed_tier, _mixed_decode,
+    _mixed_pair_decode), the arguments between its leading ones and its ``decode_max`` / ``hooks``: ``tiles`` (three
+    None) or ``block_m``, ``block_n``, ``tile_k`` (None each); none once the rules take no tile options.
+    """
+    import inspect
+
+    params = inspect.signature(rule).parameters
+    if "block_m" in params:
+        return (None,) * 3
+    if "tiles" in params:
+        return ((None,) * 3,)
+    return ()
+
+
 def _want_op(layer, M, dp=False):
     """What the rules of the op (moe_a8w4) and of the layer give an M-row batch of ``layer`` (dp: the ag_rs mode,
     M = world * M_r) from its first Gate/Up kernel on: (the tier family of that kernel, the fused communication
@@ -979,11 +1004,11 @@ def _want_op(layer, M, dp=False):
     point).
     """
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
-    from aiter.ops.flydsl import moe_a8w4 as op
 
+    op = _a8w4_op()
     w, topk = layer._weights, layer.cfg.topk
     H, I, E = w.hidden, w.inter_padded, w.experts
-    tiles, dmax = (None,) * 3, layer._decode_tier_max_m()
+    dmax = layer._decode_tier_max_m()
     # in the ag_rs mode the home rows (a 16-byte aligned tensor, the layer's)
     rs, home = ("_rs", torch.empty(8, device=layer.device)) if dp else ("", None)
     cm = "ag_rs" if dp else "ar"
@@ -992,9 +1017,13 @@ def _want_op(layer, M, dp=False):
         # the op's shared modes (moe_a8w4._moe_shared, _shared_mode): the mixed decode, the mixed Gate/Up with the
         # slot-pair Down (pair), else folded on _fold_tier's tier
         mode = _shared_mode(layer, M)
-        tier = "decode" if mode == "mixed" else op._fold_tier(M, w, topk, tiles, dmax)
+        tier = (
+            "decode"
+            if mode == "mixed"
+            else op._fold_tier(M, w, topk, *_tiles(op._fold_tier), dmax)
+        )
     else:
-        tier = op._routed_tier(M, H, I, topk, E, *tiles, dmax)
+        tier = op._routed_tier(M, H, I, topk, E, *_tiles(op._routed_tier), dmax)
     if tier == "decode":
         if not layer._decode_fuses(M):
             return tier, ()
@@ -2322,9 +2351,9 @@ def _timeout_bit(kernels):
 
 def _job_peer_wait(state, shape, M):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
-    from aiter.ops.flydsl import moe_a8w4
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import quant_ag_tp, sum_tp
 
+    moe_a8w4 = _a8w4_op()
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -2564,14 +2593,13 @@ SHARED_MODE_STEPS = {
 def _shared_mode(layer, M):
     """The mode the op's rules (moe_a8w4._moe_shared) give an M-row decode batch of a layer with a shared expert:
     "mixed", "pair" or "fold"."""
-    from aiter.ops.flydsl import moe_a8w4 as op
-
-    w, topk, tiles = layer._weights, layer.cfg.topk, (None,) * 3
+    op = _a8w4_op()
+    w, topk = layer._weights, layer.cfg.topk
     dmax = layer._decode_tier_max_m()
-    if op._mixed_decode(M, w, topk, tiles, dmax):
+    if op._mixed_decode(M, w, topk, *_tiles(op._mixed_decode), dmax):
         return "mixed"
     hooks = op._TPHooks(decode_down=layer._decode_fuses(M) or None, decode_max_m=dmax)
-    if op._mixed_pair_decode(M, w, topk, tiles, hooks):
+    if op._mixed_pair_decode(M, w, topk, *_tiles(op._mixed_pair_decode), hooks):
         return "pair"
     return "fold"
 
@@ -2702,8 +2730,8 @@ def test_shared_decode_modes(pool, shape):
 # dp.prefill_tune's PG limit), none off, the same bits off (the padded intermediate's
 # zeros add nothing to the decode Down; DeepSeek-V4.1's streaming Down writes route rows, OPTION_ROUTES; the atomic
 # streaming Down of Qwen TP2 / TP4 adds in a varying order: within the tolerance there, Qwen TP2's SLIM at K 320
-# included), both against the FP32 reference, no error bits; I % 64 == 0 never skips padding; the single-GPU op
-# (OPTION_SINGLE) takes none of them.
+# included), both against the FP32 reference, no error bits; I % 64 == 0 never skips padding; the op's entry with
+# default hooks (OPTION_SINGLE: _TPHooks(), the single-GPU op's path) takes none of them.
 OPTION_TOKENS = {
     # M -> options besides the padding's: the op's streaming Down with sum_tp (bm16, bm32), the summed streaming Down
     # (bm32; this layer's rule reads the activations from LDS at K % 256 == 0 only, so at K 576 SLIM does) and the
@@ -2736,9 +2764,9 @@ def _option_probes(marks):
     import contextlib
 
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
-    from aiter.ops.flydsl import moe_a8w4 as op
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import decode_tp, down_tp
 
+    op = _a8w4_op()
     real = {
         (op, "_stream_down_kernel"): op._stream_down_kernel,
         (down_tp, "compile_down_stream_tp"): down_tp.compile_down_stream_tp,
@@ -2854,8 +2882,7 @@ def _option_edges(layer, dp=False):
 
 
 def _job_tp_options(state, shape):
-    from aiter.ops.flydsl import moe_a8w4 as op
-
+    op = _a8w4_op()
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -2899,13 +2926,14 @@ def _job_tp_options(state, shape):
         x, tw, ids = state.inputs(shape, M, 3)
         marks = set()
         with _option_probes(marks):
-            op.flydsl_moe_a8w4_ptpc(
+            op._flydsl_moe_a8w4_ptpc_tp(
                 x,
                 w,
                 tw.float().contiguous(),
                 ids.int().contiguous(),
                 output=torch.empty_like(x),
                 swiglu_limit=layer._limit,
+                hooks=op._TPHooks(),
             )
         rows.append({"kind": "single", "M": M, "marks": sorted(marks)})
     torch.cuda.synchronize(state.device)
@@ -2995,8 +3023,8 @@ STREAM_TP_OWN_LDS = {
 
 def test_stream_down_tp_params():
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as tp
-    from aiter.ops.flydsl import moe_a8w4 as op
 
+    op = _a8w4_op()
     eight, own = set(), set()
     for shape in STREAM_TP_SHAPES:
         N, K = SHAPES[shape]["H"], _ceil_div(SHAPES[shape]["I"], 64) * 64
@@ -4051,8 +4079,7 @@ def _dp_error_cases(state):
 
 
 def _job_dp_mismatch(state):
-    from aiter.ops.flydsl import moe_a8w4
-
+    moe_a8w4 = _a8w4_op()
     layer = state.get(DP_SHAPE)[0]
     m = 4 + int(state.rank == SHAPES[DP_SHAPE]["world"] - 1)
     x, tw, ids = state.inputs(DP_SHAPE, m, 0, share=False)
@@ -4117,10 +4144,10 @@ DP_RULE_TOKENS = (1, 4, 25, 300, 700)
 
 
 def _job_dp_sum_rule(state):
-    from aiter.ops.flydsl import moe_a8w4
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
     from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
+    moe_a8w4 = _a8w4_op()
     layer, raw, shared = state.get(DP_SHAPE)
     world, dev = SHAPES[DP_SHAPE]["world"], state.device
     group, cpu = state.tp[world]
@@ -4227,8 +4254,7 @@ DP_ENTRY_TOKENS = (1, 5, 1100)
 
 
 def _job_dp_entry_bitwise(state):
-    from aiter.ops.flydsl import moe_a8w4
-
+    moe_a8w4 = _a8w4_op()
     layer = state.get(DP_SHAPE)[0]
     world, dev = SHAPES[DP_SHAPE]["world"], state.device
     cpu = state.tp[world][1]
