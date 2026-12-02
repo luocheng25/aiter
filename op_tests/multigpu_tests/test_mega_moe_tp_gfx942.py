@@ -4296,8 +4296,10 @@ def test_dp_entry_bitwise(pool):
 # calls over GROUPS input groups. The implementations alternate call by call in one process:
 #   mega_moe_tp_gfx942 (MF_METRIC): this implementation;
 #   mega_tp_m7 (MF_REF, tp2 / tp4, the first MF_REF of those cases): M7's MegaMoeTPGfx942 (fused communication),
-#       loaded from $MEGA_TP_M7_SRC (an aiter tree at tag mega-tp-a8w4-M7) by _M7Loader;
-#   a8w4_shared_ar (MF_REF, every case): the tree's flydsl_moe_a8w4_ptpc and an all-reduce with the rule frozen in
+#       loaded from $MEGA_TP_M7_SRC (an aiter tree at tag mega-tp-a8w4-M7) by _TreeLoader;
+#   a8w4_shared_ar (MF_REF, every case): the reference single-GPU op, flydsl_moe_a8w4_ptpc of moe-a8w4-roofline M32
+#       (f495a13d7), loaded from $MEGA_TP_REF_SRC (an aiter tree at that commit) by _TreeLoader (its moe_a8w4 and
+#       gfx9_fp8 A8W4 kernel modules always that tree's, never this tree's), and an all-reduce with the rule frozen in
 #       REF_AR_RCCL_MIN_BYTES (the faster of aiter's custom all-reduce and RCCL; not imported from the
 #       implementation).
 # Every timed output passes the acceptance check against the FP32 reference and is bitwise identical over the ranks.
@@ -4324,24 +4326,40 @@ M7_OWN = (
     "communication_ops_host_utils",
 )
 M7_OWN_PREFIXES = ("kernels.moe_a8w4.", "kernels.mega_moe_tp_gfx942.")
+# a8w4_shared_ar / a8w4_shared_agrs's single-GPU op, from an aiter tree at moe-a8w4-roofline M32 (f495a13d7). Its own
+# modules (aiter.ops.flydsl.<name>), always loaded from that tree's files: the op (REF_OWN) and its gfx9_fp8 A8W4
+# kernel modules (REF_OWN_KERNELS).
+REF_ENV, REF_PACKAGE = "MEGA_TP_REF_SRC", "_mega_tp_ref"
+REF_OWN = ("moe_a8w4",)
+REF_OWN_KERNELS = re.compile(r"kernels\.moe_gemm_2stage\.gfx9_fp8\.\w+_a8w4")
 
 
-class _M7Loader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Imports ``M7_PACKAGE.<name>`` from ``<src>/aiter/ops/flydsl/<name>``: M7_OWN modules, packages and modules
-    whose file differs from the tree's are loaded from M7's file with ``aiter.ops.flydsl.`` in their source pointing
-    to M7_PACKAGE (packages are always M7's: an alias would attach M7's submodules to the tree's package; the root
-    package is left empty); every other module is an alias of the tree's byte-identical module (gfx9_fp8 common /
-    moe_reduce, tensor_shim, communication utils, ...), sharing its state. Imports from outside aiter.ops.flydsl
-    (aiter.dist's CustomAllreduce, aiter.fused_moe's moe_sorting, ...) are the tree's.
+def _m7_own(name):
+    return name in M7_OWN or name.startswith(M7_OWN_PREFIXES)
+
+
+def _ref_own(name):
+    return name in REF_OWN or REF_OWN_KERNELS.fullmatch(name) is not None
+
+
+class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Imports ``<package>.<name>`` from ``<src>/aiter/ops/flydsl/<name>`` of another aiter tree (M7's, the reference
+    op's): the modules ``own(name)`` accepts, packages and modules whose file differs from the tree's (or that the
+    tree lacks) are loaded from ``src``'s file with ``aiter.ops.flydsl.`` in their source pointing to ``package``
+    (packages are always ``src``'s: an alias would attach ``src``'s submodules to the tree's package; the root package
+    is left empty); every other module is an alias of the tree's byte-identical module (gfx9_fp8 common / moe_reduce,
+    tensor_shim, communication utils, ...), sharing its state. Imports from outside aiter.ops.flydsl (aiter.dist's
+    CustomAllreduce, aiter.fused_moe's moe_sorting, ...) are the tree's.
     """
 
-    def __init__(self, src, tree):
+    def __init__(self, package, src, tree, own):
+        self.package, self.own = package, own
         self.src, self.tree, self.aliases, self.specs = Path(src), Path(tree), {}, {}
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != M7_PACKAGE and not fullname.startswith(M7_PACKAGE + "."):
+        if fullname != self.package and not fullname.startswith(self.package + "."):
             return None
-        rel = fullname[len(M7_PACKAGE) + 1 :]
+        rel = fullname[len(self.package) + 1 :]
         base = self.src.joinpath(*rel.split(".")) if rel else self.src
         if (base / "__init__.py").is_file():
             return importlib.util.spec_from_file_location(
@@ -4354,7 +4372,7 @@ class _M7Loader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if not file.is_file():
             return None
         tree = self.tree.joinpath(*rel.split(".")).with_suffix(".py")
-        own = rel in M7_OWN or rel.startswith(M7_OWN_PREFIXES)
+        own = self.own(rel)
         if not own and tree.is_file() and tree.read_bytes() == file.read_bytes():
             self.aliases[fullname] = "aiter.ops.flydsl." + rel
         return importlib.util.spec_from_file_location(fullname, file, loader=self)
@@ -4371,41 +4389,78 @@ class _M7Loader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if name in self.aliases:  # the import system replaced the tree module's spec
             module.__spec__ = self.specs[name]
             return
-        if name == M7_PACKAGE:
+        if name == self.package:
             return
         file = module.__spec__.origin
         src = re.sub(
             r"\baiter\.ops\.flydsl\.",
-            M7_PACKAGE + ".",
+            self.package + ".",
             Path(file).read_text(encoding="utf-8"),
         )
-        exec(compile(src, file, "exec"), module.__dict__)  # noqa: S102 (M7's source)
+        exec(compile(src, file, "exec"), module.__dict__)  # noqa: S102 (src's file)
 
 
-_M7_MODULE = None
+_TREES = {}
+
+
+def _load_tree(env, package, own, name, what):
+    """``<package>.<name>`` (imported once per process) from the aiter tree at ``$env`` (``what``) by a _TreeLoader
+    with ``own``; returns it, the own modules imported with it ({name: file}, each asserted to be that tree's file,
+    not an alias of this tree's module) and a SHA-256 over their names and bytes (the first 16 hex digits).
+    """
+    if package not in _TREES:
+        import hashlib
+
+        src = os.environ.get(env)
+        if not src:
+            raise RuntimeError(f"{env} is not set ({what})")
+        import aiter.ops.flydsl as tree
+
+        flydsl = Path(src) / "aiter" / "ops" / "flydsl"
+        loader = _TreeLoader(package, flydsl, Path(tree.__file__).parent, own)
+        sys.meta_path.insert(0, loader)
+        mod = importlib.import_module(f"{package}.{name}")
+        root, files, digest = flydsl.resolve(), {}, hashlib.sha256()
+        for full in sorted(n for n in sys.modules if n.startswith(package + ".")):
+            module, rel = sys.modules[full], full[len(package) + 1 :]
+            if own(rel):
+                origin = Path(module.__file__).resolve()
+                mine = module.__name__ == full and origin.is_relative_to(root)
+                assert mine, (full, origin)
+                files[rel] = origin
+                digest.update(rel.encode() + b"\0" + origin.read_bytes())
+        _TREES[package] = mod, files, digest.hexdigest()[:16]
+    return _TREES[package]
 
 
 def _load_m7():
-    """M7's ``mega_moe_tp_gfx942`` module (once per process), from ``$MEGA_TP_M7_SRC`` (see _M7Loader)."""
-    global _M7_MODULE
-    if _M7_MODULE is None:
-        src = os.environ.get(M7_ENV)
-        if not src:
-            raise RuntimeError(
-                f"{M7_ENV} is not set (an aiter tree at mega-tp-a8w4-M7)"
-            )
-        import aiter.ops.flydsl as tree
+    """M7's ``mega_moe_tp_gfx942`` module (once per process), from ``$MEGA_TP_M7_SRC`` (see _TreeLoader)."""
+    mod, files, _ = _load_tree(
+        M7_ENV,
+        M7_PACKAGE,
+        _m7_own,
+        "mega_moe_tp_gfx942",
+        "an aiter tree at mega-tp-a8w4-M7",
+    )
+    assert {"mega_moe_tp_gfx942", "moe_a8w4"} <= files.keys(), sorted(files)
+    return mod
 
-        loader = _M7Loader(
-            Path(src) / "aiter" / "ops" / "flydsl", Path(tree.__file__).parent
-        )
-        sys.meta_path.insert(0, loader)
-        mod = importlib.import_module(f"{M7_PACKAGE}.mega_moe_tp_gfx942")
-        for name in (f"{M7_PACKAGE}.mega_moe_tp_gfx942", f"{M7_PACKAGE}.moe_a8w4"):
-            origin = Path(sys.modules[name].__file__).resolve()
-            assert origin.is_relative_to(loader.src.resolve()), (name, origin)
-        _M7_MODULE = mod
-    return _M7_MODULE
+
+def _load_ref():
+    """The reference single-GPU op of a8w4_shared_ar / a8w4_shared_agrs (once per process): moe-a8w4-roofline M32's
+    ``moe_a8w4`` module (flydsl_moe_a8w4_ptpc, prepare_moe_a8w4_ptpc_weight, last_path) from ``$MEGA_TP_REF_SRC``
+    (see _TreeLoader), and a description of its own modules (the op and the gfx9_fp8 A8W4 kernel modules it
+    imported, all that tree's files)."""
+    mod, files, digest = _load_tree(
+        REF_ENV,
+        REF_PACKAGE,
+        _ref_own,
+        "moe_a8w4",
+        "an aiter tree at moe-a8w4-roofline M32, f495a13d7",
+    )
+    kernels = sorted(n.rsplit(".", 1)[1] for n in files if REF_OWN_KERNELS.fullmatch(n))
+    assert "moe_a8w4" in files and kernels, sorted(files)
+    return mod, f"{mod.__file__} own={len(files)} ({','.join(kernels)}) sha256={digest}"
 
 
 class _RefAR:
@@ -4493,7 +4548,7 @@ def _job_bench_setup(state, shape):
     state.release()
     if not state.member(shape):
         return None
-    from aiter.ops.flydsl import moe_a8w4
+    ref_op, ref_info = _load_ref()
 
     began = time.time()
     s = SHAPES[shape]
@@ -4504,7 +4559,7 @@ def _job_bench_setup(state, shape):
         "shape": shape,
         "m7": None,
         "ar": _RefAR(group, cpu, state.device, s["world"]),
-        "ref": moe_a8w4.prepare_moe_a8w4_ptpc_weight(
+        "ref": ref_op.prepare_moe_a8w4_ptpc_weight(
             raw["w1"],
             raw["w1_scale"],
             raw["w2"],
@@ -4531,6 +4586,7 @@ def _job_bench_setup(state, shape):
     return {
         "took": round(time.time() - began, 1),
         "m7": m7_file,
+        "ref": ref_info,
         "cycles_per_us": round(bench["cycles"], 1),
     }
 
@@ -4542,7 +4598,7 @@ def _job_bench(state, case, warmup, iters):
     bench = state.bench
     if bench is None or bench["shape"] != shape:
         raise RuntimeError(f"bench_setup({shape!r}) has not run")
-    from aiter.ops.flydsl import moe_a8w4
+    ref_op = _load_ref()[0]
 
     s, dev = SHAPES[shape], state.device
     layer, raw, shared = state.layers[shape]
@@ -4555,7 +4611,7 @@ def _job_bench(state, case, warmup, iters):
 
     def ref(g):
         x, tw, ids = groups[g]
-        moe_a8w4.flydsl_moe_a8w4_ptpc(
+        ref_op.flydsl_moe_a8w4_ptpc(
             x, ref_w, tw, ids, output=bufs[g], swiglu_limit=s["limit"] or 0.0
         )
         return ar(bufs[g])
@@ -4570,7 +4626,7 @@ def _job_bench(state, case, warmup, iters):
             return ">".join(layer.last_path)
         if impl == M7:
             return ">".join(m7.last_path)
-        return ">".join([*moe_a8w4.last_path, ar.last])
+        return ">".join([*ref_op.last_path, ar.last])
 
     last, paths = {n: [None] * GROUPS for n in impls}, {}
     dist.barrier(group=cpu)
@@ -4740,13 +4796,14 @@ def _report(case, r, failures):
 # reduce-scatter), per call the slowest rank. Inputs: the whole batch (world * M_r real tokens) generated on rank 0 and
 # broadcast, rank r passes its rows [r * M_r, (r + 1) * M_r). The implementations alternate call by call:
 #   mega_moe_tp_gfx942 (MF_METRIC): this implementation, comm_mode ag_rs;
-#   a8w4_shared_agrs (MF_REF, the only one): the tree's flydsl_moe_a8w4_ptpc on the gathered rows between an all-gather
+#   a8w4_shared_agrs (MF_REF, the only one): a8w4_shared_ar's single-GPU op (moe-a8w4-roofline M32's
+#       flydsl_moe_a8w4_ptpc, from $MEGA_TP_REF_SRC) on the gathered rows between an all-gather
 #       and a reduce-scatter with the rules frozen in REF_AG_RCCL_MIN_BYTES / REF_RS_RCCL_MIN_BYTES (the faster of
 #       aiter's custom collectives and RCCL; not imported from the implementation).
 # Every timed output passes the acceptance check against this rank's rows of the FP32 reference (the group's sum over
 # the whole batch); this implementation's second call on each input group gives bitwise the same output (the
-# reference's is printed on the INFO line, not required: the tree's single-GPU op may add atomically in its streaming
-# tier, e.g. moe-a8w4-roofline's streaming Down at 16-1536 rows per rank). flops per rank and call:
+# reference's is printed on the INFO line, not required: the reference's single-GPU op adds atomically in its
+# streaming tier, moe-a8w4-roofline's streaming Down at 16-1536 rows per rank). flops per rank and call:
 # 6 (world M_r) H (topk I + I); bytes per rank and call: the weights of the experts the whole batch selects and the
 # shared expert's in each implementation's own layout, x_local read and y written.
 DP_REF = "a8w4_shared_agrs"
@@ -4807,7 +4864,7 @@ def _job_bench_dp_setup(state):
     state.release()
     if not state.member(DP_SHAPE):
         return None
-    from aiter.ops.flydsl import moe_a8w4
+    ref_op, ref_info = _load_ref()
 
     began = time.time()
     s = SHAPES[DP_SHAPE]
@@ -4818,7 +4875,7 @@ def _job_bench_dp_setup(state):
         "shape": DP_SHAPE,
         "m7": None,
         "ar": _RefAGRS(group, cpu, state.device, s["world"]),
-        "ref": moe_a8w4.prepare_moe_a8w4_ptpc_weight(
+        "ref": ref_op.prepare_moe_a8w4_ptpc_weight(
             raw["w1"],
             raw["w1_scale"],
             raw["w2"],
@@ -4833,6 +4890,7 @@ def _job_bench_dp_setup(state):
     torch.cuda.synchronize(state.device)
     return {
         "took": round(time.time() - began, 1),
+        "ref": ref_info,
         "cycles_per_us": round(bench["cycles"], 1),
     }
 
@@ -4844,7 +4902,7 @@ def _job_bench_dp(state, case, warmup, iters):
     bench = state.bench
     if shape != DP_SHAPE or bench is None or bench["shape"] != shape:
         raise RuntimeError(f"bench_dp_setup has not run for {case!r}")
-    from aiter.ops.flydsl import moe_a8w4
+    ref_op = _load_ref()[0]
 
     s, dev = SHAPES[shape], state.device
     layer, raw, shared = state.layers[shape]
@@ -4863,7 +4921,7 @@ def _job_bench_dp(state, case, warmup, iters):
     def ref(g):
         x, tw, ids = groups[g]
         xs, ids_all, tw_all = comm.all_gather(x, ids, tw)
-        moe_a8w4.flydsl_moe_a8w4_ptpc(
+        ref_op.flydsl_moe_a8w4_ptpc(
             xs,
             ref_w,
             tw_all,
@@ -4879,7 +4937,7 @@ def _job_bench_dp(state, case, warmup, iters):
     def path_of(impl):
         if impl == OURS:
             return ">".join(layer.last_path)
-        return ">".join([comm.last_ag, *moe_a8w4.last_path, comm.last_rs])
+        return ">".join([comm.last_ag, *ref_op.last_path, comm.last_rs])
 
     last, paths = {n: [None] * GROUPS for n in impls}, {}
     dist.barrier(group=cpu)
@@ -5035,7 +5093,8 @@ def _report_dp(case, r, failures):
 def _bench_main(argv=None):
     parser = argparse.ArgumentParser(
         description="MegaMoeTPGfx942 benchmark: SPEC cases, cold-cache protocol, slowest rank; references "
-        f"{M7} (tp2 / tp4, from ${M7_ENV}), {REF} and {DP_REF} ({DP_SHAPE}, comm_mode ag_rs)"
+        f"{M7} (tp2 / tp4, from ${M7_ENV}), {REF} and {DP_REF} ({DP_SHAPE}, comm_mode ag_rs; their single-GPU op "
+        f"from ${REF_ENV})"
     )
     parser.add_argument(
         "--cases",
@@ -5053,11 +5112,16 @@ def _bench_main(argv=None):
         parse_case(c)[0] in M7_SHAPES for c in args.cases
     ):
         parser.error(f"{M7_ENV} must name M7's aiter tree for the {M7} reference")
+    if not os.environ.get(REF_ENV):
+        parser.error(
+            f"{REF_ENV} must name an aiter tree at moe-a8w4-roofline M32 (f495a13d7) for the {REF} / {DP_REF} "
+            "references"
+        )
     began = time.time()
     print(
         f"INFO seed={SEED} warmup={args.warmup} iters={args.iters} groups={GROUPS} flush_bytes={FLUSH_BYTES} "
-        f"m7_src={os.environ.get(M7_ENV, '')} ref_ar_rccl_min_bytes={REF_AR_RCCL_MIN_BYTES} "
-        f"cases={len(args.cases)}",
+        f"m7_src={os.environ.get(M7_ENV, '')} ref_src={os.environ.get(REF_ENV, '')} "
+        f"ref_ar_rccl_min_bytes={REF_AR_RCCL_MIN_BYTES} cases={len(args.cases)}",
         flush=True,
     )
     failures = []
