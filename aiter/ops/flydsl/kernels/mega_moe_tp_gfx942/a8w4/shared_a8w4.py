@@ -12,8 +12,8 @@ values bit for bit), for many rows its persistent 8-wave ping-pong tile ``compil
 (with DeepSeek-V4.1's SwiGLU limit), quantizes each row to FP8 for the Down GEMM (zero-padded to the K of its weight,
 so the GEMM needs no padding copy) and folds the shared expert's routing weight into the row scale: the Down GEMM
 then writes ``weight * shared(x)`` directly. A token whose shared expert is dropped (ATOM's rule: first routed id -1,
-or the last id not E) gets an all-zero row and scale 0, so the Down GEMM writes +0. Optionally it also sets the shared
-expert's column of ``loc_ids`` (the row of the routes buffer that ``a8w4_route_sum`` adds for the prefill tier).
+or the last id not E) gets an all-zero row and scale 0, so the Down GEMM writes +0. It also sets the shared
+expert's column of ``loc_ids`` (the row of the routes buffer that the last reduction adds).
 
 Raw operations: the Down kernels address global memory through the raw buffer descriptors of ``stream_a8w4``
 (``_rsrc`` / ``_load``, a raw store with cache-policy bits here), run MFMA on register operands and turn off packed
@@ -115,7 +115,7 @@ def _row_fp8_words(values, amax, scale):
     return _uniform_if(redo, ieee, fast)
 
 
-def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, LOC=False):
+def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
     """Launcher ``(gate_up, topk_ids, topk_weight, q, scale, loc, rows, base, stream)``.
 
     gate_up BF16 [rows, 2 * I] (gate columns [0, I), up columns [I, 2I); ``I % 8 == 0``) -> q FP8 E4M3FNUZ [rows, KP]
@@ -124,13 +124,13 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, LOC=False):
     arithmetic of ``quant_a8w4`` (``s = amax / 240``, an all-zero row 1, ``q = RNE(h / s)``, -0 stored as +0); the
     stored scale is ``s * w``, w the row's shared-expert weight: ``topk_weight[t, COLS - 1]`` where
     ``topk_ids[t, 0] >= 0`` and ``topk_ids[t, COLS - 1] == E`` (int32 / f32 [rows, COLS], contiguous), else 0 with h
-    taken as 0 (an all-zero q row: the Down GEMM's product is +0 whatever its weight). With ``LOC`` int32 ``loc``
-    [rows, COLS] gets ``base + t`` in column COLS - 1 of row t where the shared expert is live, -1 elsewhere (``loc``
-    and ``base`` are unused without it). Each row is held by ``LANES`` (8 / 16 / 64, e.g. ``mid_row_lanes``)
-    consecutive lanes: lane r of the row loads the 16-byte pieces (8 values) r, r + LANES, ... of gate and up (the
-    lanes of a row read contiguous bytes per load), the row maximum is a DPP max over them, and each piece's 8 FP8
-    bytes are one 8-byte store; 256 threads take 1024 / LANES rows. With 8 / 16 lanes the quotients are the correctly
-    rounded ones through the reciprocal (``_row_fp8_words``), with 64 the per-value IEEE divisions: the same bytes.
+    taken as 0 (an all-zero q row: the Down GEMM's product is +0 whatever its weight). int32 ``loc`` [rows, COLS] gets
+    ``base + t`` in column COLS - 1 of row t where the shared expert is live, -1 elsewhere. Each row is held by
+    ``LANES`` (8 / 16 / 64, e.g. ``mid_row_lanes``) consecutive lanes: lane r of the row loads the 16-byte pieces (8
+    values) r, r + LANES, ... of gate and up (the lanes of a row read contiguous bytes per load), the row maximum is a
+    DPP max over them, and each piece's 8 FP8 bytes are one 8-byte store; 256 threads take 1024 / LANES rows. With 8 /
+    16 lanes the quotients are the correctly rounded ones through the reciprocal (``_row_fp8_words``), with 64 the
+    per-value IEEE divisions: the same bytes.
     """
     assert I % 8 == 0 and KP % 8 == 0 and KP >= I, f"unsupported I={I} KP={KP}"
     assert COLS >= 2
@@ -222,13 +222,11 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, LOC=False):
                     fx.make_layout(1, 1),
                 )
                 scale_out[0] = scale * weight
-                if const_expr(LOC):
-                    loc_out = fx.make_view(
-                        fxh._as_ptr(p_loc, fx.Int32)
-                        + fx.Int64(row * COLS + (COLS - 1)),
-                        fx.make_layout(1, 1),
-                    )
-                    loc_out[0] = live.select(base + row, fx.Int32(-1))
+                loc_out = fx.make_view(
+                    fxh._as_ptr(p_loc, fx.Int32) + fx.Int64(row * COLS + (COLS - 1)),
+                    fx.make_layout(1, 1),
+                )
+                loc_out[0] = live.select(base + row, fx.Int32(-1))
 
     @flyc.jit
     def launch(

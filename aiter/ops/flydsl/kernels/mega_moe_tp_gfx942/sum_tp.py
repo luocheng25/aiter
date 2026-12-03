@@ -3,8 +3,7 @@
 
 """Route sum and cross-rank sum in one kernel for the TP4 batches between the decode path and the fused Down
 (``MegaMoeTPGfx942``: on the op's streaming and prefill tiers, BF16 output below ``FUSED_MIN_BYTES`` or, ar, up to
-``ar.mid_max_m`` rows) whose op ends in a route sum (``a8w4_route_sum``: the non-atomic streaming / prefill Down),
-gfx942.
+``ar.mid_max_m`` rows) whose op ends in a route sum (after the non-atomic streaming / prefill Down), gfx942.
 
 ``compile_sum_tp`` replaces the op's route sum **and** the all-reduce after it (``DEST`` "dp": the reduce-scatter):
 every rank enters with the routes of its slice of the intermediate dimension and leaves with the sum over the ranks.
@@ -15,8 +14,7 @@ no fence, no barrier -- and adds the route sum in front of it, so the route sum 
 Units: unit ``u = t * CB + c`` is the 512 columns ``c * 512 ..`` of token ``t`` (``CB = H / 512``). A wave takes one
 unit, a lane one 16-byte pack (8 BF16 columns); workgroup ``w`` (4 waves) takes units ``4 w .. 4 w + 3``.
 
-Partial: ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0), rounded to BF16 -- the arithmetic
-of ``a8w4_route_sum``.
+Partial: ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0), rounded to BF16.
 
 Destinations (``DEST``, compile time):
 

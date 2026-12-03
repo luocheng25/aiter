@@ -13,8 +13,7 @@ comes from a corrected reciprocal product, ``_fp8_words``), so the op on the gat
 
 Tile: a row quad, rows ``4 q .. 4 q + 3`` of a rank's M_r. Workgroup ``w`` (4 waves) takes the quads ``w, w + nwg,
 ..`` (``nwg = grid(M_r)``, the same on every rank); wave ``i`` takes row ``4 q + i``. A row is read in 1024-column
-chunks (the last one 512 columns when ``H % 1024 == 512``), 16 columns per lane: two 16-byte loads of BF16, one
-16-byte store of FP8.
+chunks, 16 columns per lane: two 16-byte loads of BF16, one 16-byte store of FP8.
 
 Schedule (one workgroup): push loop over its quads: x and routing loads -> wave max of |x| -> quantize -> stores
 into the own outputs (plain stores) and into every peer's inbox (system scope, written through); then ``s_waitcnt
@@ -160,15 +159,14 @@ def _fp8_words(values, scale, recip, odd):
 def compile_quant_ag_tp(*, WORLD, H, WIDTH):
     """Launcher ``(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream)`` (module docstring).
 
-    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), ``WIDTH`` routing columns (at most
+    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 1024 == 0``), ``WIDTH`` routing columns (at most
     ``WIDTH_MAX``); ``M * (H + META) < 2**31``. Grid: ``nwg = grid(m)`` workgroups of 256 threads. Kernel ``NAME``.
     """
     assert WORLD in (2, 4), WORLD
-    assert H % 512 == 0, H
+    assert H % 1024 == 0, H
     assert 1 <= WIDTH <= WIDTH_MAX, WIDTH
     REC = H + META
-    CHUNKS = -(-H // 1024)
-    HALF = H % 1024 != 0  # the last chunk has 512 columns: lanes 0 .. 31
+    CHUNKS = H // 1024
     MW = 1 + 2 * WIDTH  # meta words of a row
 
     def body(
@@ -218,8 +216,7 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
             """(first column, liveness) of this lane's 16 columns in each chunk of a row (``ok``: the row is live)."""
             cols = []
             for c in range(CHUNKS):
-                live = ok & (lane < 32) if HALF and c == CHUNKS - 1 else ok
-                cols.append((c * 1024 + lane * 16, live))
+                cols.append((c * 1024 + lane * 16, ok))
             return cols
 
         def store_meta(g, ok, word):

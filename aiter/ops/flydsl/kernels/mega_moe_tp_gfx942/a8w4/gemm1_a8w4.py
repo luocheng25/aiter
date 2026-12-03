@@ -7,10 +7,8 @@ FP8 activations are gathered by sorted id into double-buffered LDS exactly as in
 ``gemm1.py``; the weight operand is read from the ``common_a8w4`` layout 16 bytes per lane (two
 adjacent rows of a 16-row block per load), decoded to FP8 in registers and fed to MFMA 16x16x32
 FP8. The per-channel factor and the per-token activation scale are applied in the epilogue (then the
-SwiGLU limit, if any), then SiLU(gate) * up is written as float32 by (token, slot): the intermediate is
-quantized from f32 so its FP8 rounding matches the reference. ``MID_BF16`` writes it as BF16 instead (round to
-nearest even, ``torch``'s ``.to(torch.bfloat16)`` bits, NaN as 0x7FC0): half the bytes, 8-byte stores, for a Down
-that quantizes the BF16 rows itself (``gemm2_a8w4`` QUANT_A).
+SwiGLU limit, if any), then SiLU(gate) * up is written as BF16 by (token, slot) (round to nearest even,
+``torch``'s ``.to(torch.bfloat16)`` bits, NaN as 0x7FC0; 8-byte stores).
 
 Tile: BM 64, BN 128, TILE_K 128. A CTA (4 waves) owns one sorted block: its valid rows lead the block, so it
 computes the first TILE_M rows only (the valid rows rounded up to 16), still loading ``A`` in whole copy passes (32
@@ -80,9 +78,8 @@ K step k (two stages, each closed by an s_barrier; ``PT_AHEAD`` = 2):
 Item transitions: T2 / T3 load tiles 0 / 1 of the next item (``it["next"]``; 0-byte views after the stream's last
 item). The head stages of the next item run the previous item's epilogue, row block n: send selects in compute stage
 3n, the ds_bpermute swap in memory stage 3n + 1, pick and dequant in compute stages 3n + 1 .. 3n + 2, SiLU in
-3n + 2 .. 3n + 3 (with ``MID_BF16`` each value's RNE to BF16 and the pair's v_perm in the same unit), the 16-byte
-store (8-byte with ``MID_BF16``) in memory stage 3n + 5 (``PT_EPI_*``). The last item's epilogue follows the item
-loop.
+3n + 2 .. 3n + 3 (each value's RNE to BF16 and the pair's v_perm in the same unit), the 8-byte store in memory
+stage 3n + 5 (``PT_EPI_*``). The last item's epilogue follows the item loop.
 
 Naming: ``group`` / ``gtid`` the 4-wave group and the thread in it; ``q`` / ``xcd`` the group stream and its XCD;
 ``lb`` a local block of the XCD (``_pt_block``: sorted block ``b``), ``n`` an N tile; ``it`` the item's buffers and
@@ -274,13 +271,13 @@ def compile_a8w4_gemm1(
     XCD_CHUNK=0,
     PERSIST=0,
     CHUNKED=False,
-    MID_BF16=False,
 ):
     """Build the A8W4 Gate/Up launcher (tile BM 64 x BN 128, TILE_K 128).
 
     ``N`` = 2 * I (weight rows ``[0, I)`` gate, ``[I, 2I)`` up; ``I % 64 == 0``), ``K`` = hidden (``K % 256 == 0``).
     The sorting block must be BM (64) rows. Launch arguments: x FP8 [M, K], w and w_delta (``common_a8w4`` layout,
-    uint8), out f32 [M, TOPK, I] (``M * TOPK * I * 4 < 2**31``), sorted_ids, sorted_weights (unused),
+    uint8), out BF16 [M, TOPK, I] (``M * TOPK * I * 2 < 2**31``; the f32 values rounded to nearest even, the bits of
+    ``torch``'s ``.to(torch.bfloat16)``, NaN as 0x7FC0), sorted_ids, sorted_weights (unused),
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M], then M, task_num, stream.
     ``SWIGLU_LIMIT`` > 0 clamps the dequantized gate and up before SiLU (``common_a8w4.swiglu_clamp``).
     ``XCD_CHUNK`` > 0: a 1-D grid whose workgroup ``L`` (dispatched to XCD ``L % XCDS``) takes the next
@@ -292,8 +289,6 @@ def compile_a8w4_gemm1(
     ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
     positions are those of its block list (``common_a8w4.chunk_block``; with ``PERSIST`` rule PT11), task_num its
     bound (``chunks_a8w4.chunk_bound``).
-    ``MID_BF16``: out is BF16 [M, TOPK, I] (``M * TOPK * I * 2 < 2**31``), the f32 values rounded to nearest even
-    (the bits of ``torch``'s ``.to(torch.bfloat16)``, NaN as 0x7FC0).
     Not cached here: ``moe_op`` caches the launcher per device.
     """
     BM, BN, TILE_K = 64, 128, 128
@@ -316,9 +311,9 @@ def compile_a8w4_gemm1(
     fp8 = fx.Float8E4M3FNUZ
     NUM_N_BLOCKS = (N + BN - 1) // BN
     CHUNK = XCD_CHUNK * NUM_N_BLOCKS  # workgroups of one XCD chunk
-    # Bytes and type of one intermediate value in out: f32, or BF16 with MID_BF16.
-    MID_BYTES = 2 if MID_BF16 else 4
-    MID_TYPE = fx.BFloat16 if MID_BF16 else fx.Float32
+    # Bytes and type of one intermediate value in out (BF16).
+    MID_BYTES = 2
+    MID_TYPE = fx.BFloat16
 
     @fx.struct
     class GemmBuffers:
@@ -339,8 +334,8 @@ def compile_a8w4_gemm1(
     def _store_silu_f32(
         gate_frag, up_frag, tid, blk_n, contiguous_n, asc_idx, M, p_output
     ):
-        # Lane holds channels _chan_base + v of token lane % 16 for each (m, n) MMA tile; it stores them as f32
-        # (16 bytes) or, with MID_BF16, as BF16 (8 bytes).
+        # Lane holds channels _chan_base + v of token lane % 16 for each (m, n) MMA tile; it stores them as BF16
+        # (8 bytes).
         log2_exp1 = -1.4426950408889634
         I = N // 2
         lane = tid % 64
@@ -374,17 +369,14 @@ def compile_a8w4_gemm1(
                 offset = row_bytes + (channel + m * 64) * MID_BYTES
                 # Padding rows carry token id >= M: redirect them past the buffer end.
                 offset = (token < M).select(offset, oob)
-                if const_expr(MID_BF16):
-                    bits = [_bf16_rne_bits(v) for v in acc]
-                    vec = Vec.from_elements(
-                        [
-                            _bf16_pair(bits[2 * i + 1], bits[2 * i])
-                            for i in range_constexpr(len(acc) // 2)
-                        ],
-                        fx.Uint32,
-                    )
-                else:
-                    vec = Vec.from_elements(acc, fx.Float32)
+                bits = [_bf16_rne_bits(v) for v in acc]
+                vec = Vec.from_elements(
+                    [
+                        _bf16_pair(bits[2 * i + 1], bits[2 * i])
+                        for i in range_constexpr(len(acc) // 2)
+                    ],
+                    fx.Uint32,
+                )
                 a8w4.store_vector(out, vec, offset, fx.Int32(0))
 
     def _unpair(c_even, c_odd, tid):
@@ -1417,26 +1409,20 @@ def compile_a8w4_gemm1(
                         g, u = ep[("g", n, ch)], ep[("u", n, ch)]
                         tmp = rocdl.exp2(T.f32, _raw(g * log2_exp1))
                         ep[("o", n, ch)] = (g * rocdl.rcp(T.f32, 1.0 + tmp)) * u
-                        if const_expr(MID_BF16):
-                            # RNE to BF16; the second value of a pair packs it (silu of a pair runs in one stage).
-                            ep[("b", n, ch)] = _bf16_rne_bits(ep[("o", n, ch)])
-                            if const_expr(ch % 2 == 1):
-                                ep[("w", n, ch // 2)] = _bf16_pair(
-                                    ep[("b", n, ch)], ep[("b", n, ch - 1)]
-                                )
+                        # RNE to BF16; the second value of a pair packs it (silu of a pair runs in one stage).
+                        ep[("b", n, ch)] = _bf16_rne_bits(ep[("o", n, ch)])
+                        if const_expr(ch % 2 == 1):
+                            ep[("w", n, ch // 2)] = _bf16_pair(
+                                ep[("b", n, ch)], ep[("b", n, ch - 1)]
+                            )
 
-                    # 2 of them TRANS (v_exp, v_rcp); with MID_BF16 + 4 (RNE) + 1 a pair (v_perm)
-                    units.append((silu, 6 + (4 + ch % 2 if MID_BF16 else 0)))
+                    # 2 of them TRANS (v_exp, v_rcp), + 4 (RNE) + 1 a pair (v_perm)
+                    units.append((silu, 6 + 4 + ch % 2))
             return units
 
         def epi_store(ep, out_buf, n_tile, n):
-            # The 16-byte (MID_BF16: 8-byte) store of row block n; the N tile's channel offset in the soffset.
-            if const_expr(MID_BF16):
-                vec = Vec.from_elements([ep[("w", n, i)] for i in range(2)], fx.Uint32)
-            else:
-                vec = Vec.from_elements(
-                    [ep[("o", n, ch)] for ch in range(4)], fx.Float32
-                )
+            # The 8-byte store of row block n; the N tile's channel offset in the soffset.
+            vec = Vec.from_elements([ep[("w", n, i)] for i in range(2)], fx.Uint32)
             a8w4.store_vector(
                 out_buf,
                 vec,

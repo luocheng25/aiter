@@ -102,7 +102,7 @@ STREAM_BM32_ROWS = 28
 # PP): the eight-wave tile of blocks of 64 from K 512 on, two pairs per wave, keeps one pair ahead and issues its
 # second pair during its first (both at the start queued 16-18 weight loads per wave behind its activation loads).
 # The occupancy layouts of ``stream_a8w4._LAYOUTS`` set it per tile instead where they say so: one pair ahead (blocks
-# of 64 at K 192 / 256).
+# of 64 at K 192).
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
 # 64-K steps per workgroup barrier of the light-wave streaming Gate/Up's LDS activation ring (2: about 1% faster;
@@ -603,7 +603,7 @@ def _gateup_kernel(
     persist=False,
     chunked=False,
 ):
-    """Prefill Gate/Up launcher (gemm1_a8w4's tile: blocks of 64 rows; the intermediate in BF16, MID_BF16). ``device``
+    """Prefill Gate/Up launcher (gemm1_a8w4's tile: blocks of 64 rows; the intermediate in BF16). ``device``
     (a compiled handle runs on one GPU) only keys the cache; ``persist``: gemm1_a8w4's PERSIST (``_gateup_persist``),
     which takes no XCD_CHUNK; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``).
     """
@@ -616,7 +616,6 @@ def _gateup_kernel(
         XCD_CHUNK=xcd_chunk,
         PERSIST=int(persist),
         **({"CHUNKED": True} if chunked else {}),
-        MID_BF16=True,
     )
 
 
@@ -802,7 +801,7 @@ def _fused_moe_decode_mixed(
 def _row_quant_decode(cols, device):
     """Decode row quantization launcher of the f32 intermediate (``compile_a8w4_row_quant``). ``device`` only keys the
     cache."""
-    return decode_a8w4.compile_a8w4_row_quant(COLS=cols, BF16=False)
+    return decode_a8w4.compile_a8w4_row_quant(COLS=cols)
 
 
 def _quantize_decode(x, rows, cols):
@@ -987,7 +986,7 @@ def _stream_down_params(N, K, block_m, *, slim=False):
     # waves of 4 row blocks (the same LDS and grid) read the rows from LDS at every 64-K step instead (MiMo TP4 /
     # DeepSeek TP4 M1024-32768 0.84-0.91x the Down's time, lab). The atomic tiles that share a block's rows then take
     # the occupancy layout of ``stream_a8w4._LAYOUTS`` where it lists one (a workgroup more per CU, the same bits; its
-    # VGPRs, LDS and times per tile there): blocks of 64 at K 192 / 256 / 320 and of 32 at K 192 / 320 read all or all
+    # VGPRs, LDS and times per tile there): blocks of 64 at K 192 / 320 and of 32 at K 192 read all or all
     # but the last sub-block's rows from LDS with the rows' table there.
     shared = _stream_down_shared(N, K, block_m)
     eight = shared and block_m == 64 and K >= 512
@@ -1665,7 +1664,7 @@ def _shared_mid_kernel(inter, kp, cols, experts, limit, device, lanes):
     """``shared_a8w4.compile_shared_mid`` launcher (``lanes`` per row, see SHARED_MID_WAVE_ROW_MAX_M; it stores the
     shared expert's loc_ids column). ``device`` only keys the cache."""
     return shared_a8w4.compile_shared_mid(
-        I=inter, KP=kp, COLS=cols, E=experts, SWIGLU_LIMIT=limit, LOC=True, LANES=lanes
+        I=inter, KP=kp, COLS=cols, E=experts, SWIGLU_LIMIT=limit, LANES=lanes
     )
 
 
@@ -2160,7 +2159,7 @@ def _moe_routed(
     if shared is not None:
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
-    # The Gate/Up writes the intermediate in BF16 (gemm1_a8w4's MID_BF16), the row kernel quantizes it per row.
+    # The Gate/Up writes the intermediate in BF16 (gemm1_a8w4), the row kernel quantizes it per row.
     mid = torch.empty((M, topk, I), dtype=torch.bfloat16, device=device)
 
     def gateup_for(routes, chunked=False):

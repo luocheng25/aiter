@@ -4,23 +4,21 @@
 """Down decode kernels with the cross-rank sum in their epilogue (``MegaMoeTPGfx942``, M <= 32 rows), gfx942.
 
 ``compile_down_decode_tp`` builds the single-slot (``a8w4_down_decode_tp``: the Down that quantizes its rows, one
-wave per routing column) or slot-pair (``a8w4_down_decode_pq_tp``, with a folded shared expert
-``a8w4_down_decode_pq_shared_tp``, with the mixed decode's shared expert in its last column and wave
-``a8w4_down_decode_pq_mixed_tp``) Down decode kernel of ``a8w4/decode_a8w4.py``,
+wave per routing column) or slot-pair (``a8w4_down_decode_pq_tp``, with the mixed decode's shared expert in its last
+column and wave ``a8w4_down_decode_pq_mixed_tp``) Down decode kernel on the bodies of ``a8w4/decode_a8w4.py``,
 ``compile_down_decode_mixed_tp`` its mixed Down (``a8w4_down_decode_mixed_tp``: the shared FP8 expert in the last
-routing column) -- the same bodies (``down_decode_mixed_partials`` without / with ``SHARED``,
-``down_decode_pq_partials``) and grids -- whose last
-step, instead of writing the BF16 channels of its workgroup, exchanges this rank's f32 partial sums of them with the
-other ranks and writes the sum over the ranks. It replaces the Down kernel **and** the all-reduce after it.
+routing column) -- the bodies ``down_decode_mixed_partials`` without / with ``SHARED`` and ``down_decode_pq_partials``
+-- whose last step, instead of writing the BF16 channels of its workgroup, exchanges this rank's f32 partial sums of
+them with the other ranks and writes the sum over the ranks. It replaces the Down kernel **and** the all-reduce after
+it.
 
 Blocks: the exchange works on blocks of 16 output channels of a token, ``NB = N / 16`` per token, block
 ``blk = token * NB + jj``. A slot-pair workgroup ``(j, token)`` (grid ``(N / 16, M)``) owns block ``jj = j``; a
 single-slot or mixed workgroup (grid ``(N / 32, M)``, 32 channels) owns blocks ``jj = 2 j`` and ``2 j + 1`` (its
-channels 0..15 and 16..31), which its waves 0 and 1 exchange side by side (a one-wave workgroup: one after the other).
+channels 0..15 and 16..31), which its waves 0 and 1 exchange side by side.
 
-Partial: the f32 value the single-GPU kernel rounds to BF16 -- this rank's routes summed in the kernel's order; with a
-folded shared expert (``SHARED``, ``moe_op._SharedFold``) plus this rank's shared expert output that it finds in
-``out``; in the mixed kernel the shared expert is the last route.
+Partial: this rank's f32 sum of a channel -- its routes summed in the kernel's order; in the mixed kernels the shared
+expert is the last route.
 
 Inbox: symmetric (same layout on every rank) uncached int32 ``[2][WORLD][MAX_M * NB][16]``: word ``[b][s][blk][c]``
 holds rank s's partial of channel c of block blk in buffer b. Every word rests at the sentinel 0xFFFFFFFF, an f32 NaN
@@ -62,8 +60,8 @@ Rules:
 1. No deadlock: a workgroup only waits for the peers' workgroups of its own blocks, which send before they wait, and
    workgroups are dispatched in index order on each XCD: the smallest block anybody waits for belongs to a running
    workgroup (it sends) or to one not dispatched although every slot of its XCD holds a smaller block waiting for an
-   even smaller one -- a contradiction. A one-wave workgroup exchanges its blocks in order, as its peers do. Deferred
-   blocks keep it: a finisher sends before it waits, and the leads it waits for have smaller indices and never wait.
+   even smaller one -- a contradiction. Deferred blocks keep it: a finisher sends before it waits, and the leads it
+   waits for have smaller indices and never wait.
 2. Two buffers: a peer writes word ``[b][s][blk][c]`` again two calls using blk later, after it received this rank's
    data of the call in between, sent after this rank's kernel of this call (sentinel resets included) completed.
    With "ar" every rank receives every block; with "dp" a rank receives the blocks of its own tokens, so every rank
@@ -120,10 +118,10 @@ def inbox_words(N, WORLD):
     return 2 * WORLD * MAX_M * N
 
 
-def down_name(DEST, PAIRED=False, SHARED=False, MIXED=False):
-    """``tp_name`` of ``compile_down_decode_tp``'s kernel (its ``PAIRED`` / ``SHARED`` / ``MIXED``, any true value)
-    for ``DEST``: ``a8w4_down_decode[_pq[_shared|_mixed]]_tp[_rs]``."""
-    pq = ("_pq" if PAIRED else "") + ("_shared" if SHARED else "")
+def down_name(DEST, PAIRED=False, MIXED=False):
+    """``tp_name`` of ``compile_down_decode_tp``'s kernel (its ``PAIRED`` / ``MIXED``, any true value)
+    for ``DEST``: ``a8w4_down_decode[_pq[_mixed]]_tp[_rs]``."""
+    pq = "_pq" if PAIRED else ""
     return tp_name("a8w4_down_decode" + pq + ("_mixed" if MIXED else "") + "_tp", DEST)
 
 
@@ -270,33 +268,19 @@ def _exchange(
     _exchange_recv(sent, lane, jj, token, p_out, p_parity, p_err, rank, limit, N, WORLD)
 
 
-def _exchange_pair(partial, tid, j, token, WAVES, *args):
-    """Blocks ``2 j`` and ``2 j + 1`` of a 32-channel workgroup (module docstring, "Blocks"): waves 0 and 1 side by
-    side, a one-wave workgroup one after the other; ``partial(c)`` is this rank's partial of the workgroup's channel
-    ``c`` (0..31)."""
-    if WAVES >= 2:
+def _exchange_pair(partial, tid, j, token, *args):
+    """Blocks ``2 j`` and ``2 j + 1`` of a 32-channel workgroup of two or more waves (module docstring, "Blocks"):
+    waves 0 and 1 side by side; ``partial(c)`` is this rank's partial of the workgroup's channel ``c`` (0..31).
+    """
 
-        def wave():
-            sub = dec._wave_index(tid)
-            lane = tid % 64
-            _exchange(
-                lambda: partial(sub * 16 + lane % 16), lane, 2 * j + sub, token, *args
-            )
+    def wave():
+        sub = dec._wave_index(tid)
+        lane = tid % 64
+        _exchange(
+            lambda: partial(sub * 16 + lane % 16), lane, 2 * j + sub, token, *args
+        )
 
-        _when(tid < 128, wave)
-    else:
-
-        def wave():
-            for sub in range(2):
-                _exchange(
-                    lambda sub=sub: partial(sub * 16 + tid % 16),
-                    tid,
-                    2 * j + sub,
-                    token,
-                    *args,
-                )
-
-        _when(tid < 64, wave)
+    _when(tid < 128, wave)
 
 
 def _exchange_pair_deferred(partial, tid, j, token, M, *args):
@@ -349,19 +333,17 @@ def compile_down_decode_tp(
     WAVES,
     WORLD,
     PAIRED,
-    SHARED=False,
-    ID_COLS=None,
     DEST="ar",
     MIXED=None,
     K_REAL=None,
 ):
     """Launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
-    stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` without ``SHARED``
-    (``WAVES`` = ``TOPK``; ``PAIRED``: ``compile_a8w4_down_decode_pq`` with ``SHARED`` / ``ID_COLS``) with ``N``,
-    ``K``, ``TOPK``, ``WAVES``, then the
+    stream)`` (module docstring): the Down that quantizes its rows (``decode_a8w4.down_decode_mixed_partials`` without
+    ``SHARED``, ``WAVES`` = ``TOPK``; ``mid_scale`` unread) or, ``PAIRED``, the slot-pair Down
+    (``decode_a8w4.down_decode_pq_partials``) with ``N``, ``K``, ``TOPK``, ``WAVES``, then the
     exchange state of ``WORLD`` (2 or 4) ranks for batches of up to ``MAX_M`` rows; ``DEST`` the destination rule
     (kernel ``down_name``).
-    ``MIXED`` = ``(E, KP)`` (``PAIRED``, not ``SHARED``): the slot-pair Down with the mixed decode's shared expert in
+    ``MIXED`` = ``(E, KP)`` (``PAIRED``): the slot-pair Down with the mixed decode's shared expert in
     its last column and wave (``decode_a8w4.down_decode_pq_partials``; ``TOPK`` / ``WAVES`` count them, the routing
     has ``TOPK`` columns), launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, shared_w,
     shared_scale, out, M, tab, parity, err, rank, limit, stream)``. ``K_REAL`` (zero-padded ``K``): the partials' tail
@@ -372,27 +354,24 @@ def compile_down_decode_tp(
     assert (
         N % (16 if PAIRED else 32) == 0 and K % 64 == 0
     ), f"unsupported Down decode shape N={N} K={K}"
-    assert PAIRED or not SHARED
-    assert MIXED is None or (PAIRED and not SHARED)
+    assert MIXED is None or PAIRED
     mixed = MIXED is not None
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
     if PAIRED:
         if mixed:
-            assert ID_COLS in (None, TOPK) and dec.down_decode_pq_mixed_fits(
+            assert dec.down_decode_pq_mixed_fits(
                 K, TOPK, WAVES
             ), f"unsupported mixed slot-pair Down shape K={K} TOPK={TOPK} WAVES={WAVES}"
         else:
             assert K // 16 <= 64 * WAVES
-        ID_COLS = TOPK if ID_COLS is None else ID_COLS
         PREFETCH = dec.down_decode_pq_prefetch(K, TOPK - mixed, WAVES - mixed)
         Storage = dec.down_decode_pq_storage(K, TOPK, WAVES, mixed)
         grid_x = NB
     else:
-        # The Down that quantizes its rows: one wave per routing column (decode_a8w4.compile_a8w4_down_decode_mixed
-        # without SHARED).
+        # The Down that quantizes its rows: one wave per routing column (two or more: _exchange_pair).
         assert WAVES == TOPK and dec.down_decode_mixed_fits(
-            K, TOPK, SHARED=False
+            K, TOPK
         ), f"unsupported Down decode shape K={K} TOPK={TOPK} WAVES={WAVES}"
         PREFETCH = dec.down_decode_mixed_prefetch(K, False)
         Storage = dec.down_decode_mixed_storage(K, TOPK, False)
@@ -412,13 +391,11 @@ def compile_down_decode_tp(
         shared=(),
     ):
         if PAIRED:
-            tid, j, token, part_base, shared_value = dec.down_decode_pq_partials(
+            tid, j, token, part_base = dec.down_decode_pq_partials(
                 N,
                 K,
                 TOPK,
                 WAVES,
-                SHARED,
-                ID_COLS,
                 PREFETCH,
                 Storage,
                 p_mid,
@@ -428,7 +405,6 @@ def compile_down_decode_tp(
                 p_weight,
                 p_w_delta,
                 p_w_scale,
-                p_out,
                 *((MIXED, *shared) if mixed else ()),
                 **({} if K_REAL is None else {"K_REAL": K_REAL}),
             )
@@ -436,9 +412,7 @@ def compile_down_decode_tp(
             if mixed:
                 total = lambda: dec.down_decode_pq_mixed_sum(WAVES, part_base, tid % 16)
             else:
-                total = lambda: dec.down_decode_pq_sum(
-                    WAVES, part_base, tid % 16, shared_value
-                )
+                total = lambda: dec.down_decode_pq_sum(WAVES, part_base, tid % 16)
             _when(
                 tid < 64,
                 lambda: _exchange(
@@ -479,7 +453,6 @@ def compile_down_decode_tp(
                 tid,
                 j,
                 token,
-                WAVES,
                 M,
                 p_out,
                 *state,
@@ -489,7 +462,7 @@ def compile_down_decode_tp(
     # The shared expert's weight pointers: kernel arguments with MIXED only (none otherwise, the arguments unchanged).
     SP = fx.Pointer if mixed else fx.Constexpr
 
-    @flyc.kernel(name=down_name(DEST, PAIRED, SHARED, mixed))
+    @flyc.kernel(name=down_name(DEST, PAIRED, mixed))
     def a8w4_down_decode_tp(
         p_mid: fx.Pointer,
         p_mid_scale: fx.Pointer,
@@ -608,10 +581,10 @@ def compile_down_decode_tp(
 @functools.cache
 def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=False):
     """Launcher ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
-    rank, limit, stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` with
-    ``N``, ``K``, ``KP``, ``TOPK`` (the shared expert's column included), ``E``, then the exchange state as in
-    ``compile_down_decode_tp``; ``DEFER``: the deferred blocks of the module docstring (``DEST`` "ar"). Kernel
-    ``mixed_name``.
+    rank, limit, stream)`` (module docstring): the mixed Down (``decode_a8w4.down_decode_mixed_partials`` with
+    ``SHARED``) with ``N``, ``K``, ``KP``, ``TOPK`` (the shared expert's column included), ``E``, then the exchange
+    state as in ``compile_down_decode_tp``; ``DEFER``: the deferred blocks of the module docstring (``DEST`` "ar").
+    Kernel ``mixed_name``.
     """
     assert WORLD in (2, 4), WORLD
     assert DEST in DESTS, DEST
@@ -621,16 +594,11 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=F
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
-    # The single-GPU mixed Down's waves (the shared column on two where that fits) and prefetch.
+    # The mixed Down's waves (the shared column on two where that fits) and prefetch.
     _, WAVES = dec._down_mixed_waves(K, TOPK, True)
     PREFETCH = dec.down_decode_mixed_prefetch(K, True)
     Storage = dec.down_decode_mixed_storage(K, TOPK, True)
-    if DEFER:
-        exchange = _exchange_pair_deferred
-    else:
-
-        def exchange(partial, tid, j, token, M, *args):
-            _exchange_pair(partial, tid, j, token, WAVES, M, *args)
+    exchange = _exchange_pair_deferred if DEFER else _exchange_pair
 
     @flyc.kernel(name=mixed_name(DEST))
     def a8w4_down_decode_mixed_tp(

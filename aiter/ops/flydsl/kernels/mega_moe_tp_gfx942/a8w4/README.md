@@ -21,7 +21,7 @@
   [shared FP8：块 scale 先折叠成每行 2 的幂 → e4m3fn 转 fnuz（scale ×2）→ I 补零 → shuffle(16,16)，作 expert E]
 _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，可被 graph 捕获；out 未 4 B 对齐时写对齐缓冲再拷回
   decode：Gate/Up decode（WG 管一条路由，核内量化 x）→ mid f32 → [行量化(mid) → 槽对版] 钩子的 Down（WG 管一个 token）→ out
-    混合（带 shared、M·topk·I ≤ 10368）：两个 kernel 的 SHARED 变体，shared 作末路（FP8 直读；Down 末 wave，DS 末 2 wave）
+    混合（带 shared、M·topk·I ≤ 10368）：Gate/Up 与 Down 体的 SHARED 形态，shared 作末路（FP8 直读；Down 末 wave，DS 末 2 wave）
     槽对（带 shared、超混合上限、仍在 decode 档）：混合 Gate/Up → 行量化(mid) → 槽对 Down 多一个 shared wave
   流式：prep（排序成 16 / 32 / 64 行的块 + 一行一 wave 量化 x + 清零 out）→ Gate/Up 流式 → [行量化(mid)] → Down 流式原子加进 out
   prefill：prep（64 行的块；≤64 个排序 WG）→ Gate/Up prefill（gather xq 行；路由多时持久化）→ mid bf16 → 行量化(mid)
@@ -52,8 +52,8 @@ I 补零的权重：decode 与流式档的 kernel 跳过补零的通道块 / K �
 - decode：GU 每 WG 管一条路由的 16 通道（核内量化版 ⌈块数/CU⌉ 为偶数时 2 块）；Down 每 WG 管一 token 的 32 通道、每列一 wave
 - 流式：GU 每 wave 管 G 对 gate/up 块，权重直读 VGPR 提前 P 步，激活经 LDS 环；Down 激活留 VGPR/LDS，权重提前 1–2 对
 - prefill：GU 4 wave 或每 CU 1 WG 持久化乒乓，权重提前 2 tile；Down 的 mq 驻留 VGPR，逐 64 列块解码与下块读穿插 MFMA
-- 钩子换下的 kernel（decode_tp、sum_tp、tp_reduce、Down_tp）见 [TP kernels.md](../kernels.md)；prefill Down 的 `TP=` /
-  `CHUNKED=` 变体即 Down_tp 的计算体，持久化 Gate/Up 也收 `CHUNKED`（规则 PT11）
+- 钩子换下的 kernel（decode_tp、sum_tp、tp_reduce、Down_tp）见 [TP kernels.md](../kernels.md)；decode Down 只留体，kernel 由
+  decode_tp 编；prefill Down 只编 `TP=`（可加 `CHUNKED=`），即 Down_tp 的计算体；持久化 Gate/Up 也收 `CHUNKED`（规则 PT11）
 ## 3. 关键决策
 routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同（只改读取宽度、解码、量化与预取）；跨卡求和只换末步，kernel 体不分叉。
 | 决策 | 备选 | 为什么 | 代价 / 限制 |
@@ -71,7 +71,7 @@ routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同�
 ## 5. 测试覆盖
 用例在 TP 层的测试文件（[TP README](../README.md) 第 5 节）：基本功能（每条路径一行）与 bench 经 TP 层覆盖各档；op 不单独测。
 - 掩码路由与 padding 行、int64 / BF16 列视图路由、未对齐 out（AR 偏 2 B）：TP 基本功能每例的两次调用。
-- Gate/Up 的 MID_BF16：只经 prefill 行的 bf16 参考判据与精度守护（bf16 参考 ≤ 按行量化 × 1.05），舍入细节不逐位核。
+- prefill Gate/Up 的 bf16 mid：只经 prefill 行的 bf16 参考判据与精度守护（bf16 参考 ≤ 按行量化 × 1.05），舍入细节不逐位核。
 - 未覆盖：shared GEMM 按行分块（GU 输入 > 200 MiB、两次 GEMM > 65536 行；bench 最多 32768 行）。
 - 只间接覆盖：布局、行量化商、排序与各 tile 的逐位格式，只经端到端的 FP32 判据（位错可能藏在容差内）。
 ## 6. 风险与待定

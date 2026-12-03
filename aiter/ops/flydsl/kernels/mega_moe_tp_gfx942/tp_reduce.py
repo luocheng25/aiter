@@ -4,7 +4,7 @@
 """Cross-rank reduction fused into the last kernel of ``moe_op._flydsl_moe_a8w4_ptpc_tp`` (``MegaMoeTPGfx942``,
 M > 32), gfx942.
 
-``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (``a8w4_route_sum``, or nothing after the atomic
+``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (or nothing after the atomic
 streaming Down) **and** the all-reduce after it: every rank enters with the partial output of its slice of the
 intermediate dimension and leaves with the sum over the ranks, bitwise equal on every rank. Any M (a masked last
 tile); the output is not symmetric memory, so an owner pushes the sums into every peer's ``landing`` and every rank
@@ -28,7 +28,7 @@ tokens), nothing into ``landing``; it still publishes the AG flags (they tell th
 partials, rule 3), which the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
 
 * partial: SUM mode (``TOPK > 0``): ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0),
-  rounded to BF16 -- the arithmetic of ``a8w4_route_sum``; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the
+  rounded to BF16; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the
   atomic Down's output, possibly ``out`` itself).
 * reduce-scatter (non-owner): the partial goes to the owner's inbox, region ``(rank - owner - 1) % WORLD``, row
   ``(i // WORLD) * TT + t - i * TT``; then ``RS[i][rank] = epoch`` on the owner.

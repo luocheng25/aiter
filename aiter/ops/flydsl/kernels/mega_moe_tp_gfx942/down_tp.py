@@ -1098,7 +1098,6 @@ def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp
         NSPLIT=tp.NSPLIT,
         TWO_PASS=TWO_PASS,
         XCD_CHUNK=XCD_CHUNK,
-        LOC_TOPK=tp.TOPK,
         TP=tp,
         CHUNKED=bool(tp.OS),
     )

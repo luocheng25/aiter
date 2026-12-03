@@ -3,27 +3,27 @@
 
 """A8W4 MoE decode kernels for small token counts (gfx942): no moe_sorting, one workgroup per route / token.
 
-``moe_op`` runs them in its decode tier (``_decode_range``). The kernels read the ``common_a8w4``
-weight layout, decode MXFP4 to FP8 in registers and run MFMA 16x16x32 FP8 with the activation of one token
-broadcast to all 16 rows of the A operand. One Gate/Up kernel and two Down kernels:
+``moe_op`` runs the Gate/Up in its decode tier; ``mega_moe_tp_gfx942/decode_tp.py`` builds the Down kernels on the
+bodies here. The kernels read the ``common_a8w4`` weight layout, decode MXFP4 to FP8 in registers and run MFMA
+16x16x32 FP8 with the activation of one token broadcast to all 16 rows of the A operand. One Gate/Up kernel and the
+bodies of two Down kernels:
 
 * Gate/Up (``compile_a8w4_gateup_decode_mixed``, kernel ``a8w4_gateup_decode``): grid ``(I / (16 * BLOCKS), M *
   SLOTS)``. A workgroup owns ``BLOCKS`` (1, or 2 without ``SHARED``) blocks of 16 channels of one routing column of
   one token, 4 waves per block: for a routed expert wave ``w`` reduces 16 gate (``w`` even) or up rows over one half
   of K. The token row is quantized per row to FP8 inside the workgroup
   (``scale = amax / 240``, round to nearest even, the FP8 bytes of ``quant_a8w4``'s IEEE division: one reciprocal per
-  row and one FMA correction per value, ``_quant_fast``) or read pre-quantized (``PREQUANT``, more tokens); the
+  row and one FMA correction per value, ``_quant_fast``) or read pre-quantized (``PREQUANT``, with ``SHARED``); the
   per-channel factor and the activation scale are applied in the epilogue, which writes ``SiLU(gate) * up`` as float32
   (with a SwiGLU limit, gate and up clamped first: ``common_a8w4.swiglu_clamp``). With ``SHARED`` the last column is
   a shared FP8 expert's (DeepSeek-V4.1, the "mixed" decode below), else every column is routed (SLOTS = TOPK).
-* Down that quantizes its rows (``compile_a8w4_down_decode_mixed``, kernel ``a8w4_down_decode``): grid ``(H / 32, M)``.
-  A workgroup owns 32 output channels (a row-block pair, see below) of one token and sums all its routing columns,
-  one wave each: the wave quantizes its intermediate row to FP8 (same bytes, two corrections) and scales by the channel
-  factor, the row scale and the routing weight. The waves' partial sums are added in LDS and written as BF16, so the
-  output needs no clearing and no separate reduction. With ``SHARED`` the last wave runs the shared FP8 expert (the
-  last two, one 16-row block each, where that makes the waves a multiple of 4).
-* Down on pre-quantized rows (``compile_a8w4_down_decode_pq``, kernel ``a8w4_down_decode_pq``, more tokens and the
-  folded shared expert): the waves take slot pairs (see below).
+* Down that quantizes its rows (``down_decode_mixed_partials``): grid ``(H / 32, M)``. A workgroup owns 32 output
+  channels (a row-block pair, see below) of one token and sums all its routing columns, one wave each: the wave
+  quantizes its intermediate row to FP8 (same bytes, two corrections) and scales by the channel factor, the row scale
+  and the routing weight. The waves' partial sums are added in LDS (``down_decode_mixed_sum``). With ``SHARED`` the
+  last wave runs the shared FP8 expert (the last two, one 16-row block each, where that makes the waves a multiple
+  of 4).
+* Down on pre-quantized rows (``down_decode_pq_partials``, more tokens): the waves take slot pairs (see below).
 
 Block pairs (Gate/Up): one 16-byte load per lane covers two adjacent 64-K blocks, which issues half
 as many memory instructions as 8-byte loads of single blocks (the decode kernels are bound by
@@ -81,8 +81,7 @@ _LUT_BYTES = 8 * (a8w4.MAX_DELTA + 1)
 # of 153 at H 5120: 5 waves per SIMD instead of 3) let more waves hide the loads: measured per launch (eager) at
 # DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), per-route kernel M 1 / 2 / 4 0.88x / 0.88x / 0.93x the time of all 20
 # pairs first; Qwen TP2 (H 2560, 10 pairs) 0.97x / 0.94x / 0.97x. With PREQUANT it gains nothing (Qwen TP2 M 16 / 32
-# within 1%) and keeps all pairs first; decode_dedup_a8w4's deduplicated kernel takes it where
-# moe_op.DECODE_DD_GATEUP_PREFETCH_MIN_TOPK_I says.
+# within 1%) and keeps all pairs first.
 GATEUP_PREFETCH_PAIRS = 6
 
 
@@ -90,14 +89,8 @@ GATEUP_PREFETCH_PAIRS = 6
 # intermediate rows; each further block's loads go out as the MFMA loop consumes one. Measured per launch (eager) at
 # DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6) M 4 / 8 / 16 / 32 0.99x / 0.99x / 0.94x / 0.95x the time of all blocks
 # first, Qwen TP2 (I 320, two rounds of 5 blocks) M 4 / 8 / 16 / 32 0.97x / 0.95x / 0.95x / 0.98x. (The Down that
-# quantizes its rows itself: ``compile_a8w4_down_decode_mixed``'s PREFETCH.)
+# quantizes its rows itself: ``down_decode_mixed_prefetch``.)
 DOWN_PQ_PREFETCH_BLOCKS = 6
-
-
-def gateup_decode_fits(K):
-    """Whether the Gate/Up decode kernel (``compile_a8w4_gateup_decode_mixed``) supports hidden size ``K`` (4 waves; the
-    threads stage the FP8 token row's 16-byte pieces in as many rounds as needed)."""
-    return K % 512 == 0
 
 
 def _down_pq_waves(TOPK):
@@ -109,18 +102,11 @@ def _down_pq_waves(TOPK):
 
 
 def _down_pq_fits(K, TOPK, WAVES):
-    """``down_decode_pq_fits`` with ``WAVES`` waves (the tensor-parallel variants' explicit counts)."""
+    """Whether the slot-pair Down with ``WAVES`` waves supports padded I ``K``: the staged intermediate rows fit in LDS
+    and the 16-byte pieces of one row fit in the waves' lanes."""
     rows = 2 * WAVES * (((TOPK + 1) // 2 + WAVES - 1) // WAVES)
     lds = (rows + 1) * K + WAVES * 32 * 4
     return K % 64 == 0 and K // 16 <= 64 * WAVES and lds + _LUT_BYTES <= a8w4.LDS_BYTES
-
-
-def down_decode_pq_fits(K, TOPK):
-    """Whether the slot-pair Down (``compile_a8w4_down_decode_pq`` with its default waves) supports padded I ``K``: the
-    staged intermediate rows fit in LDS (``SharedStorage`` of the kernel) and the 16-byte pieces of one row fit in the
-    waves' lanes.
-    """
-    return _down_pq_fits(K, TOPK, _down_pq_waves(TOPK))
 
 
 def _lds_ptr(base, byte_off, elem, align):
@@ -171,12 +157,6 @@ def _abs_max(values):
     for v in range_constexpr(1, len(values)):
         amax = fx.maxnumf(amax, abs(values[v]))
     return amax
-
-
-def _plus_shared(value, shared):
-    """``value`` plus the BF16 ``shared`` in f32, or ``value`` for None (no shared expert; trace-time choice outside the
-    AST rewriting of a kernel's dynamic branches)."""
-    return value if shared is None else value + shared.to(fx.Float32)
 
 
 def _tree_sum(values):
@@ -389,8 +369,8 @@ def _tail_mfmas(xop, raw, deltas, hi, lut_base, shift, accs):
 
 
 def down_decode_pq_storage(K, TOPK, WAVES, MIXED=False):
-    """LDS of the slot-pair Down decode kernel (``compile_a8w4_down_decode_pq``): the staged rows and the zero row,
-    the waves' partials, the LUT. ``MIXED`` (``down_decode_pq_partials``; ``TOPK`` / ``WAVES`` with the shared
+    """LDS of the slot-pair Down decode kernel (``down_decode_pq_partials``): the staged rows and the zero row,
+    the waves' partials, the LUT. ``MIXED`` (``TOPK`` / ``WAVES`` with the shared
     expert's column and wave): the routed slots' rows, the zero row, then the shared expert's row.
     """
     PAIRS = (TOPK - MIXED + 1) // 2
@@ -409,7 +389,7 @@ def down_decode_pq_storage(K, TOPK, WAVES, MIXED=False):
 def down_decode_pq_mixed_fits(K, TOPK, WAVES):
     """Whether the slot-pair Down decode kernel with ``MIXED`` (``down_decode_pq_partials``) supports padded I ``K``
     with ``TOPK`` routing columns and ``WAVES`` waves, the shared expert's column and wave included: the routed slots
-    as ``down_decode_pq_fits`` (``WAVES - 1`` waves), the shared expert's row and partials in LDS as well.
+    as ``_down_pq_fits`` (``WAVES - 1`` waves), the shared expert's row and partials in LDS as well.
     """
     if TOPK < 2 or WAVES < 2:
         return False
@@ -425,8 +405,6 @@ def down_decode_pq_partials(
     K,
     TOPK,
     WAVES,
-    SHARED,
-    ID_COLS,
     PREFETCH,
     Storage,
     p_mid,
@@ -436,29 +414,26 @@ def down_decode_pq_partials(
     p_weight,
     p_w_delta,
     p_w_scale,
-    p_out,
     MIXED=None,
     p_shared=None,
     p_shared_scale=None,
     K_REAL=None,
 ):
-    """Body of the slot-pair Down decode kernel up to the waves' partial sums of its 16 channels in LDS (shared with
-    the tensor-parallel variant, ``mega_moe_tp_gfx942/decode_tp.py``; ``Storage`` from ``down_decode_pq_storage``,
+    """Body of the slot-pair Down decode kernel up to the waves' partial sums of its 16 channels in LDS (of the
+    tensor-parallel kernel, ``mega_moe_tp_gfx942/decode_tp.py``; ``Storage`` from ``down_decode_pq_storage``,
     ``PREFETCH`` the blocks loaded up front, ``down_decode_pq_prefetch``).
-    Returns ``(tid, j, token, part_base, shared_value)``: ``down_decode_pq_sum`` reads the partials after a barrier;
-    ``shared_value`` is the BF16 output element of channel ``tid % 16`` on entry with ``SHARED``, else None.
+    Returns ``(tid, j, token, part_base)``: ``down_decode_pq_sum`` reads the partials after a barrier.
 
-    ``K_REAL`` (zero-padded K; the tensor-parallel variant): the routed slots' tail step as
-    ``down_decode_mixed_partials``':
+    ``K_REAL`` (zero-padded K): the routed slots' tail step as ``down_decode_mixed_partials``':
     lane ``16 q + n`` takes K ``16 (n // 8) + 8 (q & 1) .. + 7`` of the last 64-K block (dword ``q & 1`` of K group
     ``n // 8`` of its rows, the delta dwords of lane ``l ^ 16`` on the odd ``q``), one MFMA per accumulator.
 
-    ``MIXED`` = ``(E, KP)`` (not with ``SHARED``; ``Storage`` with ``MIXED``, ``PREFETCH`` of the routed slots): the
+    ``MIXED`` = ``(E, KP)`` (``Storage`` with ``MIXED``, ``PREFETCH`` of the routed slots): the
     mixed decode's shared expert (``compile_a8w4_gateup_decode_mixed``) in the last of the ``TOPK`` columns of ``p_mid``
-    / ``p_mid_scale`` and of the routing (``ID_COLS`` = ``TOPK``) and in the last of the ``WAVES`` waves. The other
+    / ``p_mid_scale`` and of the routing and in the last of the ``WAVES`` waves. The other
     waves run the routed slots as without it; the last one stages the shared expert's FP8 row after the zero row and
     reads its FP8 Down weight in place (``p_shared`` FP8 E4M3FNUZ [N, KP] in the mixed Down's 16-row x 64-K block
-    layout, ``p_shared_scale`` f32 [N] per row; ``compile_a8w4_down_decode_mixed``), live as there (the last id ``E``
+    layout, ``p_shared_scale`` f32 [N] per row; ``down_decode_mixed_partials``), live as there (the last id ``E``
     and the token's first id not -1). It meets the routed waves at their one barrier and stores the f32 value of
     channel ``c`` at partial ``(WAVES - 1) * 32 + c``, which ``down_decode_pq_mixed_sum`` adds. Every wave runs on its
     own up to the barrier after the partials (as the routed waves: no barrier before the MFMAs).
@@ -516,10 +491,10 @@ def down_decode_pq_partials(
         # Raw readfirstlane (no typed wave-uniform broadcast in FlyDSL 0.5.3, see _wave_index): the expert ids
         # stay scalar for the per-expert channel-factor offsets.
         experts = [
-            fx.Int32(rocdl.readfirstlane(T.i32, _raw(ids[token * ID_COLS + slots[q]])))
+            fx.Int32(rocdl.readfirstlane(T.i32, _raw(ids[token * TOPK + slots[q]])))
             for q in range_constexpr(2 * ROUNDS)
         ]
-        weights = [tws[token * ID_COLS + slots[q]] for q in range_constexpr(2 * ROUNDS)]
+        weights = [tws[token * TOPK + slots[q]] for q in range_constexpr(2 * ROUNDS)]
         # Intermediate rows do not depend on the expert ids: issue them first.
         pieces, row_scale = [], []
         for r in range_constexpr(ROUNDS):
@@ -596,14 +571,6 @@ def down_decode_pq_partials(
                 chan_scale.append(
                     [fx.Uint32(ws[h]).bitcast(fx.Float32) for h in range_constexpr(2)]
                 )
-        shared_value = None
-        if const_expr(SHARED):
-            # The shared expert's value of this thread's output channel (threads from 16 on load a duplicate).
-            shared_row = fx.make_view(
-                fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N,
-                fx.make_layout(N, 1),
-            )
-            shared_value = shared_row[j * 16 + tid % 16]
         rocdl.sched_barrier(0)
 
         for r in range_constexpr(ROUNDS):
@@ -681,7 +648,6 @@ def down_decode_pq_partials(
                     fx.Float32,
                     4,
                 )
-        return shared_value
 
     def shared_wave():
         # The last wave with MIXED: the shared expert's column RT (see the docstring).
@@ -713,10 +679,10 @@ def down_decode_pq_partials(
         ]
         factor = _load(s_rsrc, (lane % 16) * 4, j * 64, 1)[0].bitcast(fx.Float32)
         ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
-        expert = ids[token * ID_COLS + RT]
-        first = ids[token * ID_COLS]
+        expert = ids[token * TOPK + RT]
+        first = ids[token * TOPK]
         weight = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weight))[
-            token * ID_COLS + RT
+            token * TOPK + RT
         ]
         row_scale = fx.recast_iter(fx.Float32, fxh._as_ptr(p_mid_scale))[
             token * TOPK + RT
@@ -753,20 +719,18 @@ def down_decode_pq_partials(
                 4,
             )
 
-    shared_value = None
     if const_expr(MIXED is None):
-        shared_value = routed()
+        routed()
     else:
         if wave == WR:
             shared_wave()
         else:
             routed()
-    return tid, j, token, part_base, shared_value
+    return tid, j, token, part_base
 
 
-def down_decode_pq_sum(WAVES, part_base, c, shared=None):
-    """f32 sum over the waves of ``down_decode_pq_partials`` for channel ``c`` (0..15) of the workgroup, plus
-    ``shared`` (the BF16 ``shared_value``; None: nothing)."""
+def down_decode_pq_sum(WAVES, part_base, c):
+    """f32 sum over the waves of ``down_decode_pq_partials`` for channel ``c`` (0..15) of the workgroup."""
     # Channel row c = 2m + h: columns m and m + 8 of the waves' accumulators h.
     col = (c & 1) * 16 + c // 2
     parts = [
@@ -774,7 +738,7 @@ def down_decode_pq_sum(WAVES, part_base, c, shared=None):
         + _lds_load(part_base, (w * 32 + col + 8) * 4, fx.Float32, 1, 4)[0]
         for w in range_constexpr(WAVES)
     ]
-    return _plus_shared(_tree_sum(parts), shared)
+    return _tree_sum(parts)
 
 
 def down_decode_pq_mixed_sum(WAVES, part_base, c):
@@ -784,120 +748,23 @@ def down_decode_pq_mixed_sum(WAVES, part_base, c):
     return down_decode_pq_sum(WAVES - 1, part_base, c) + shared
 
 
-def compile_a8w4_down_decode_pq(*, N, K, TOPK, SHARED=False, ID_COLS=None):
-    """Launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, stream)``.
+def compile_a8w4_row_quant(*, COLS):
+    """Launcher ``(x, q, scale, rows, stream)``: per-row FP8 quantization of the decode tier's f32 intermediate.
 
-    The Down decode kernel for pre-quantized rows (mid FP8 [M, TOPK, K], mid_scale f32 [M, TOPK]; topk_ids int32 /
-    topk_weight f32 [M, TOPK], -1 masked; w_scale f32 [E, N]; out BF16 [M, N]) with 16-byte loads of slot pairs (see
-    "Slot pairs" in the module docstring): grid ``(N / 16, M)``, a workgroup sums 16 output channels of one token over
-    all its routes. ``_down_pq_waves`` waves per workgroup, pairs in rounds. Every expert's w2 bytes
-    plus one expert's must fit in 2**32 (32-bit offsets, the range check ending below expert -1's). With ``SHARED``
-    ``out`` holds BF16 values on entry (a fused shared expert's output, ``moe_op._SharedFold``) and each output
-    element is the f32 sum of the routes plus that value, rounded to BF16 once (each workgroup reads its 16 elements
-    with its first loads). topk_ids / topk_weight have ``ID_COLS`` (default TOPK) columns per token, those past TOPK
-    unread (``common_a8w4.id_index``).
-    """
-    assert N % 16 == 0 and K % 64 == 0, f"unsupported Down decode shape N={N} K={K}"
-    ID_COLS = TOPK if ID_COLS is None else ID_COLS
-    assert ID_COLS >= TOPK
-    NB = N // 16
-    WAVES = _down_pq_waves(TOPK)
-    assert K // 16 <= 64 * WAVES
-    PREFETCH = down_decode_pq_prefetch(K, TOPK, WAVES)
-    SharedStorage = down_decode_pq_storage(K, TOPK, WAVES)
-
-    @flyc.kernel
-    def a8w4_down_decode_pq(
-        p_mid: fx.Pointer,
-        p_mid_scale: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_topk_weight: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-    ):
-        tid, j, token, part_base, shared_value = down_decode_pq_partials(
-            N,
-            K,
-            TOPK,
-            WAVES,
-            SHARED,
-            ID_COLS,
-            PREFETCH,
-            SharedStorage,
-            p_mid,
-            p_mid_scale,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_out,
-        )
-        gpu.barrier()
-        if tid < 16:
-            y = down_decode_pq_sum(WAVES, part_base, tid, shared_value)
-            out = fx.make_view(
-                fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N,
-                fx.make_layout(N, 1),
-            )
-            out[j * 16 + tid] = fxh._f32_to_bf16(y)
-
-    @flyc.jit
-    def launch(
-        p_mid: fx.Pointer,
-        p_mid_scale: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_topk_weight: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        a8w4_down_decode_pq(
-            p_mid,
-            p_mid_scale,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_out,
-            M,
-        ).launch(grid=(NB, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
-
-    return launch
-
-
-def compile_a8w4_row_quant(*, COLS, BF16):
-    """Launcher ``(x, q, scale, rows, stream)``: per-row FP8 quantization for the decode kernels.
-
-    x BF16 (``BF16``) or f32 [rows, COLS] -> q FP8 E4M3FNUZ [rows, COLS] and scale f32 [rows], with
+    x f32 [rows, COLS] -> q FP8 E4M3FNUZ [rows, COLS] and scale f32 [rows], with
     the bytes of ``quant_a8w4`` (``scale = amax / 240``, IEEE division, round to nearest even,
-    ``-0`` stored as ``+0``; all-zero rows get scale 1): one reciprocal per row and FMA corrections per value
-    (``_quant_fast``: one for BF16, two for f32), rows outside ``_fast_div_ok`` divide. One wave per row; lane ``l``
-    owns the 16-byte input pieces ``l + 64 m``, so each wave issues a few 16-byte loads and 8- / 4-byte stores
-    instead of one access per element. A BF16 row of more than 256 pieces (an activation row of hidden > 2048) takes
-    a workgroup of 4 waves instead (thread ``t`` owns pieces ``t + 256 m``, the waves' abs-maxima meet in LDS): its
-    values are a serial chain of VALU work on one wave otherwise (H 5120: 80 per lane).
+    ``-0`` stored as ``+0``; all-zero rows get scale 1): one reciprocal per row and two FMA corrections per value
+    (``_quant_fast``), rows outside ``_fast_div_ok`` divide. One wave per row; lane ``l``
+    owns the 16-byte input pieces ``l + 64 m``, so each wave issues a few 16-byte loads and 4-byte stores
+    instead of one access per element.
     """
-    VEC = 8 if BF16 else 4  # elements per 16-byte input piece
+    VEC = 4  # elements per 16-byte input piece
     assert COLS % VEC == 0, f"unsupported row quantization COLS={COLS}"
     PIECES = COLS // VEC
     ROWS = 4  # waves (rows) per workgroup
-    SPLIT = BF16 and PIECES > 256  # one row per workgroup, over its 4 waves
-    STRIDE = 64 * ROWS if SPLIT else 64  # pieces between a thread's loads
+    STRIDE = 64  # pieces between a thread's loads
     LOADS = (PIECES + STRIDE - 1) // STRIDE
-    STEPS = 1 if BF16 else 2  # FMA corrections of _quant_fast (exact at the FP8 level)
-
-    @fx.struct
-    class SharedStorage:
-        red: fx.Array[fx.Float32, ROWS, 16]
+    STEPS = 2  # FMA corrections of _quant_fast (exact at the FP8 level)
 
     @flyc.kernel
     def a8w4_row_quant(
@@ -906,18 +773,9 @@ def compile_a8w4_row_quant(*, COLS, BF16):
         tid = gpu.thread_idx.x
         lane = tid % 64
         first, writer = lane, lane == 0
-        if const_expr(SPLIT):
-            row = fx.Int32(gpu.block_idx.x)
-            first, writer = tid, tid == 0
-            red_base = fx.recast_iter(
-                fx.Uint8, fx.SharedAllocator().allocate(SharedStorage).peek().red.ptr
-            )
-        else:
-            row = gpu.block_idx.x * ROWS + _wave_index(tid)
+        row = gpu.block_idx.x * ROWS + _wave_index(tid)
         if row < rows:
-            src = _global_ptr(p_in, fx.Uint32, 16) + fx.Int64(row) * (
-                COLS * (2 if BF16 else 4) // 4
-            )
+            src = _global_ptr(p_in, fx.Uint32, 16) + fx.Int64(row) * COLS
             pieces, values = [], []
             for m in range_constexpr(LOADS):
                 piece = first + STRIDE * m
@@ -932,27 +790,9 @@ def compile_a8w4_row_quant(*, COLS, BF16):
                 vals = []
                 for w in range_constexpr(4):
                     word = fx.Uint32(words[w])
-                    if const_expr(BF16):
-                        vals.append((word << 16).bitcast(fx.Float32))
-                        vals.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
-                    else:
-                        vals.append(word.bitcast(fx.Float32))
+                    vals.append(word.bitcast(fx.Float32))
                 values.append(vals)
             amax = _wave_max(_abs_max([v for vals in values for v in vals]))
-            if const_expr(SPLIT):
-                if lane == 0:
-                    _lds_store(
-                        red_base,
-                        _wave_index(tid) * 4,
-                        Vec.from_elements([amax], fx.Float32),
-                        fx.Float32,
-                        4,
-                    )
-                gpu.barrier()
-                red = _lds_load(red_base, 0, fx.Float32, 4, 16)
-                amax = fx.maxnumf(
-                    fx.maxnumf(red[0], red[1]), fx.maxnumf(red[2], red[3])
-                )
             scale = _row_scale(amax)
             dst = _global_ptr(p_q, fx.Uint32, VEC) + fx.Int64(row) * (COLS // 4)
             if _fast_div_ok(amax):
@@ -989,7 +829,7 @@ def compile_a8w4_row_quant(*, COLS, BF16):
     ):
         CompilationContext.get_current()
         a8w4_row_quant(p_in, p_q, p_scale, rows).launch(
-            grid=(rows if SPLIT else (rows + ROWS - 1) // ROWS, 1, 1),
+            grid=((rows + ROWS - 1) // ROWS, 1, 1),
             block=(64 * ROWS, 1, 1),
             stream=stream,
         )
@@ -998,7 +838,7 @@ def compile_a8w4_row_quant(*, COLS, BF16):
 
 
 # -- Gate/Up and the Down that quantizes its rows; with SHARED a shared FP8 expert (DeepSeek-V4.1) as one more column --
-# compile_a8w4_gateup_decode_mixed / compile_a8w4_down_decode_mixed with SHARED (the mixed decode) run a shared FP8
+# compile_a8w4_gateup_decode_mixed / down_decode_mixed_partials with SHARED (the mixed decode) run a shared FP8
 # expert with per-row scales as one more routing column of the two decode launches. Its weights are FP8 E4M3FNUZ in
 # 16-row x 64-K blocks of 1024 bytes ([N / 16][K / 64][4][16 rows][16 B], twice a routed block's bytes, K in order: the
 # layout aiter.ops.shuffle.shuffle_weight(layout=(16, 16)) gives an FP8 [N, K] with K % 64 == 0), so lane 16 g + n of a
@@ -1182,13 +1022,13 @@ def _wave_fence():
     )
 
 
-def down_decode_mixed_fits(K, TOPK, SHARED=True):
-    """Whether ``compile_a8w4_down_decode_mixed`` supports padded I ``K`` with ``TOPK`` routing columns (one wave
-    each, at most 16; at least 2 with ``SHARED``): every wave's intermediate row, partial sums and LUT copy fit in LDS.
+def down_decode_mixed_fits(K, TOPK):
+    """Whether the Down that quantizes its rows (``down_decode_mixed_partials``) supports padded I ``K`` with ``TOPK``
+    routing columns (one wave each, 2 to 16): every wave's intermediate row, partial sums and LUT copy fit in LDS.
     """
     return (
         K % 64 == 0
-        and (2 if SHARED else 1) <= TOPK <= 16
+        and 2 <= TOPK <= 16
         and TOPK * (K + 32 * 4 + _LUT_BYTES) <= a8w4.LDS_BYTES
     )
 
@@ -1208,7 +1048,6 @@ def compile_a8w4_gateup_decode_mixed(
     SWIGLU_LIMIT=0.0,
     SHARED=True,
     PREQUANT=False,
-    ID_COLS=None,
     BLOCKS=1,
     I_REAL=None,
 ):
@@ -1218,10 +1057,9 @@ def compile_a8w4_gateup_decode_mixed(
     out f32 [M, TOPK, I]. ``SWIGLU_LIMIT`` > 0 clamps gate and up before SiLU (``common_a8w4.swiglu_clamp``).
 
     Without ``SHARED`` (the per-route Gate/Up) every column is a routed expert's and the launcher is ``(x, x_scale,
-    topk_ids, w, w_delta, w_scale, out, M, stream)``, grid rows ``M * TOPK`` (row = route = token * TOPK + slot). x BF16 [M, K] is quantized per row inside every workgroup (``x_scale`` unused), or with ``PREQUANT`` x is
-    FP8 [M, K] with x_scale f32 [M] (the row kernel's) and every block pair's loads go out first. topk_ids int32
-    [M, TOPK] (-1: a masked route, its out row 0, no weight read), or [M, ID_COLS] with ``ID_COLS`` > TOPK, the columns
-    past TOPK unread (a folded shared expert's, see ``common_a8w4.id_index``).
+    topk_ids, w, w_delta, w_scale, out, M, stream)``, grid rows ``M * TOPK`` (row = route = token * TOPK + slot). x BF16
+    [M, K] is quantized per row inside every workgroup (``x_scale`` unused). topk_ids int32 [M, TOPK] (-1: a masked
+    route, its out row 0, no weight read).
 
     With ``SHARED`` (the mixed Gate/Up) the launcher is ``(x, topk_ids, w, w_delta, w_scale, shared_w, shared_scale,
     out, M, stream)`` (x BF16, quantized in the kernel): a shared FP8 expert in the last of the ``TOPK`` routing columns
@@ -1244,22 +1082,21 @@ def compile_a8w4_gateup_decode_mixed(
     the outputs are the same bits, each channel's sums unchanged).
 
     The tensor-parallel options (``moe_op._TPHooks``): ``PREQUANT`` with ``SHARED`` (the mixed Gate/Up on rows its
-    caller quantized, FP8 [M, K] with x_scale f32 [M]): the launcher is ``(x, x_scale, topk_ids, w, w_delta, w_scale,
-    shared_w, shared_scale, out, M, stream)``. ``I_REAL`` (< I, a multiple of ``16 * BLOCKS``, without ``SHARED``):
+    caller quantized, FP8 [M, K] with x_scale f32 [M]; every block pair's loads go out first): the launcher is ``(x,
+    x_scale, topk_ids, w, w_delta, w_scale, shared_w, shared_scale, out, M, stream)``. ``I_REAL`` (< I, a multiple of
+    ``16 * BLOCKS``, without ``SHARED``):
     the real I of zero-padded weights; the grid covers only the channel blocks of real channels and the last one's
     workgroup stores the padded channels of its out row as 0.
     """
     from .stream_a8w4 import _address, _load, _rsrc
 
     I = N // 2
-    ID_COLS = TOPK if ID_COLS is None else ID_COLS
     assert (
         I % 16 == 0 and K % 512 == 0 and TOPK >= (2 if SHARED else 1)
     ), f"unsupported {'mixed ' if SHARED else ''}Gate/Up decode shape N={N} K={K} TOPK={TOPK}"
-    assert ID_COLS >= TOPK and BLOCKS in (1, 2) and (I // 16) % BLOCKS == 0
-    assert not SHARED or BLOCKS == 1
-    # The mixed kernel reads ids of TOPK columns.
-    assert not SHARED or (E is not None and ID_COLS == TOPK)
+    assert BLOCKS in (1, 2) and (I // 16) % BLOCKS == 0
+    assert not SHARED or (BLOCKS == 1 and E is not None)
+    assert SHARED or not PREQUANT
     E = 0 if E is None else E  # traced in the folded-away shared branches only
     R = TOPK - 1 if SHARED else TOPK  # routed columns
     SLOTS = TOPK + 1 if SHARED else TOPK  # grid rows per token
@@ -1297,7 +1134,7 @@ def compile_a8w4_gateup_decode_mixed(
         lut: fx.Array[fx.Uint8, _LUT_BYTES, 16]
 
     # The pointers a variant reads lie at the start of the kernel arguments (one scalar load fetches them): the shared
-    # FP8 expert's weight and scales (SHARED) or x_scale (without SHARED) take the slots p_aux0 / p_aux1; the mixed
+    # FP8 expert's weight and scales (SHARED; unread without it) take the slots p_aux0 / p_aux1; the mixed
     # kernel's x_scale with PREQUANT (a kernel argument of that variant only) follows M.
     X_SCALE = fx.Pointer if SHARED and PREQUANT else fx.Constexpr
 
@@ -1318,7 +1155,6 @@ def compile_a8w4_gateup_decode_mixed(
             p_shared, p_shared_scale = p_aux0, p_aux1
             p_x_scale = p_aux2 if PREQUANT else p_aux0  # unread without PREQUANT
         else:
-            p_x_scale = p_aux0
             p_shared, p_shared_scale = (
                 p_weight,
                 p_w_scale,
@@ -1398,7 +1234,7 @@ def compile_a8w4_gateup_decode_mixed(
             f_addr = _address(p_shared_scale) + fx.Int64(j * 16 + half * 8) * 4
             alive = ok.select(fx.Int32(1), fx.Int32(0))
         else:
-            expert = ids[token * ID_COLS + s]
+            expert = ids[token * TOPK + s]
             ok = expert >= 0
             expert64 = fx.Int64(fx.Uint32(expert))
             w_addr = _address(p_weight) + expert64 * W_BYTES
@@ -1708,20 +1544,21 @@ def compile_a8w4_gateup_decode_mixed(
 
 
 def _down_mixed_waves(K, TOPK, SHARED):
-    """``(SPLIT, WAVES)`` of ``compile_a8w4_down_decode_mixed``: with ``SHARED``, where a wave more fits (at most 16
-    waves, LDS) and makes the waves a multiple of 4, the shared column on two waves (see there).
+    """``(SPLIT, WAVES)`` of the Down that quantizes its rows (``down_decode_mixed_partials``): with ``SHARED``, where a
+    wave more fits (at most 16 waves, LDS) and makes the waves a multiple of 4 (as many on each SIMD), the shared column
+    takes two waves, one per 16-row block (each staging the shared intermediate row itself): its FP8 weight bytes, twice
+    a routed column's, no longer hold the workgroup's sum back alone. Each 16-row block's sums are the same bits either
+    way.
     """
     # The shared column's two 16-row blocks on waves R and R + 1 where a wave more fits and the waves become a
     # multiple of 4 (DeepSeek-V4.1's 6 routed experts; 5 waves of 3 routed ones measured 1.04-1.07x the time).
-    SPLIT = (
-        SHARED and (TOPK + 1) % 4 == 0 and down_decode_mixed_fits(K, TOPK + 1, SHARED)
-    )
+    SPLIT = SHARED and (TOPK + 1) % 4 == 0 and down_decode_mixed_fits(K, TOPK + 1)
     return SPLIT, TOPK + 1 if SPLIT else TOPK
 
 
 def down_decode_mixed_prefetch(K, SHARED):
-    """64-K blocks each wave of ``compile_a8w4_down_decode_mixed`` loads before staging its row: all with ``SHARED``,
-    else 3."""
+    """64-K blocks each wave of the Down that quantizes its rows (``down_decode_mixed_partials``) loads before staging
+    its row: all with ``SHARED``, else 3."""
     KB = K // 64
     # The mixed Down issues all blocks first: measured in one process under CUDA graph replay at the DeepSeek-V4.1
     # layers M 1-4 (9 blocks), 3 first took 1.00-1.03x the time. The per-route Down issues 3 first: measured per launch
@@ -1731,7 +1568,8 @@ def down_decode_mixed_prefetch(K, SHARED):
 
 
 def down_decode_mixed_storage(K, TOPK, SHARED=True):
-    """LDS of ``compile_a8w4_down_decode_mixed``: a row and a LUT copy per wave, 32 partials per column."""
+    """LDS of the Down that quantizes its rows (``down_decode_mixed_partials``): a row and a LUT copy per wave, 32
+    partials per column."""
     _, WAVES = _down_mixed_waves(K, TOPK, SHARED)
 
     @fx.struct
@@ -1763,12 +1601,30 @@ def down_decode_mixed_partials(
     p_shared_scale,
     K_REAL=None,
 ):
-    """Body of ``compile_a8w4_down_decode_mixed`` up to the partial sums of its 32 channels per column in LDS (shared
-    with the tensor-parallel variants, ``mega_moe_tp_gfx942/decode_tp.py``; ``Storage`` from
-    ``down_decode_mixed_storage``, ``PREFETCH`` from ``down_decode_mixed_prefetch``, ``E`` an int). Returns ``(tid, j,
-    token, part_base)``: ``down_decode_mixed_sum`` reads the partials after a barrier.
+    """Body of the Down decode kernel that quantizes its intermediate rows itself (of the tensor-parallel kernels,
+    ``mega_moe_tp_gfx942/decode_tp.py``) up to the partial sums of its 32 channels per column in LDS: one wave per
+    routing column (``TOPK`` waves, at most 16; see ``_down_mixed_waves``), grid ``(N / 32, M)``, 32 output channels
+    of one token per workgroup (two 16-row blocks read with 16-byte loads, see "Row-block pairs" in the module
+    docstring). ``N`` = hidden (``N % 32 == 0``), ``K`` = padded I (``K % 64 == 0``); mid f32 [M, TOPK, K]; topk_ids
+    int32 / topk_weight f32 [M, TOPK]; w_scale f32 [E, N]. ``Storage`` from ``down_decode_mixed_storage``,
+    ``PREFETCH`` from ``down_decode_mixed_prefetch``, ``E`` an int. Returns ``(tid, j, token, part_base)``:
+    ``down_decode_mixed_sum`` reads the partials after a barrier.
 
-    ``K_REAL`` (zero-padded K, ``K - 64 < K_REAL``; the tensor-parallel variant): when the last 64-K block's second
+    A routed column's wave quantizes its intermediate row to FP8 (``_quant_fast``, two corrections: the bytes of the
+    correctly rounded division), decodes its expert's MXFP4 codes through its LUT copy and scales by the channel
+    factor, the row scale and the routing weight (-1 masked: no weight read, nothing added). Every wave runs its column
+    on its own (its own LUT copy and LDS row, a wavefront fence between staging and its MFMAs), so all of them issue
+    their ``PREFETCH`` first weight loads before staging their rows (each further one as the MFMA loop consumes one)
+    and the workgroup meets only before the sum of their partials.
+
+    With ``SHARED`` (the mixed Down) the last column is a shared FP8 expert (``compile_a8w4_gateup_decode_mixed``'s
+    rule: it adds only when the last id is ``E`` and the token's first id is not -1), whose wave reads its FP8 Down
+    weight directly: ``p_shared`` FP8 E4M3FNUZ [N, KP] (K zero-padded to ``KP``, a multiple of 64) in the 16-row x
+    64-K block layout of the Gate/Up (lane ``16 g + n`` holds K group ``g`` of row ``n``, one 16-byte load per block
+    and 16-row block, both blocks of the workgroup), scaled by ``p_shared_scale`` f32 [N] per row. Without it the
+    shared pointers are unread.
+
+    ``K_REAL`` (zero-padded K, ``K - 64 < K_REAL``): when the last 64-K block's second
     32-K half is all padding (``_decode_tail``), a routed column's wave reads and multiplies only its first half there
     (the tail step): lane ``16 g + n`` takes K ``16 (g & 1) + 8 (g >> 1) .. + 7`` of it (dword ``g >> 1`` of K group
     ``g & 1`` of its rows, with the delta dwords of the first half), one MFMA per accumulator in place of two.
@@ -1985,152 +1841,3 @@ def down_decode_mixed_sum(TOPK, part_base, c):
         for w in range_constexpr(TOPK)
     ]
     return _tree_sum(parts)
-
-
-def compile_a8w4_down_decode_mixed(*, N, K, KP=None, TOPK, E=None, SHARED=True):
-    """The Down decode kernel that quantizes its intermediate rows itself: one wave per routing column (``TOPK``
-    waves, at most 16), grid ``(N / 32, M)``, 32 output channels of one token per workgroup (two 16-row blocks read with
-    16-byte loads, see "Row-block pairs" in the module docstring). ``N`` = hidden (``N % 32 == 0``), ``K`` = padded I
-    (``K % 64 == 0``); mid f32 [M, TOPK, K]; topk_ids int32 / topk_weight f32 [M, TOPK]; w_scale f32 [E, N]; out BF16
-    [M, N].
-
-    Without ``SHARED`` (the per-route Down of few tokens) every column is a routed expert's and the launcher is ``(mid,
-    mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, stream)`` (``mid_scale`` unused). With ``SHARED``
-    (the mixed Down) the launcher is ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M,
-    stream)`` and the last column is a shared FP8 expert (``compile_a8w4_gateup_decode_mixed``'s rule: it adds only when
-    the last id is ``E`` and the token's first id is not -1), whose wave reads its FP8 Down weight directly: shared_w
-    FP8 E4M3FNUZ [N, KP] (K zero-padded to ``KP``, a multiple of 64) in the 16-row x 64-K block layout of the Gate/Up
-    (lane ``16 g + n`` holds K group ``g`` of row ``n``, one 16-byte load per block and 16-row block, both blocks of the
-    workgroup), scaled by shared_scale f32 [N] per row.
-
-    A routed column's wave quantizes its intermediate row to FP8 (``_quant_fast``, two corrections: the bytes of the
-    correctly rounded division), decodes its expert's MXFP4 codes through its LUT copy and scales by the channel
-    factor, the row scale and the routing weight (-1 masked: no weight read, nothing added). Every wave runs its column
-    on its own (its own LUT copy and LDS row, a wavefront fence between staging and its MFMAs), so all of them issue
-    their weight loads first and the workgroup meets only before the sum of their partials (``_tree_sum`` over the
-    columns), which is written as BF16, so the output needs no clearing and no separate reduction. Each wave issues
-    the loads of ``down_decode_mixed_prefetch`` 64-K blocks (all with ``SHARED``, else 3) before staging its row, each
-    further one as the MFMA loop consumes one.
-
-    With ``SHARED``, where a wave more fits (at most 16 waves, LDS) and makes the waves a multiple of 4 (as many on
-    each SIMD), the shared column takes two waves, one per 16-row block (each staging the shared intermediate row
-    itself): its FP8 weight bytes, twice a routed column's, no longer hold the workgroup's sum back alone. Each 16-row
-    block's sums are the same bits either way.
-    """
-    KP = K if KP is None else KP
-    assert (
-        N % 32 == 0
-        and KP % 64 == 0
-        and KP >= K
-        and down_decode_mixed_fits(K, TOPK, SHARED)
-        and (E is not None or not SHARED)
-    ), f"unsupported {'mixed ' if SHARED else ''}Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
-    E = 0 if E is None else E  # traced in the folded-away shared branch only
-    NB2 = N // 32
-    PREFETCH = down_decode_mixed_prefetch(K, SHARED)
-    _, WAVES = _down_mixed_waves(K, TOPK, SHARED)
-    SharedStorage = down_decode_mixed_storage(K, TOPK, SHARED)
-
-    # The pointers the waves read first lie at the start of the kernel arguments (one scalar load fetches them); the
-    # output, written last, follows.
-    @flyc.kernel
-    def a8w4_down_decode(
-        p_mid: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_topk_weight: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_shared: fx.Pointer,
-        p_shared_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-    ):
-        tid, j, token, part_base = down_decode_mixed_partials(
-            N,
-            K,
-            KP,
-            TOPK,
-            E,
-            SHARED,
-            PREFETCH,
-            SharedStorage,
-            p_mid,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_shared,
-            p_shared_scale,
-        )
-        gpu.barrier()
-        if tid < 32:
-            y = down_decode_mixed_sum(TOPK, part_base, tid)
-            out = fx.make_view(
-                fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N,
-                fx.make_layout(N, 1),
-            )
-            out[j * 32 + tid] = fxh._f32_to_bf16(y)
-
-    if SHARED:
-
-        @flyc.jit
-        def launch(
-            p_mid: fx.Pointer,
-            p_ids: fx.Pointer,
-            p_topk_weight: fx.Pointer,
-            p_weight: fx.Pointer,
-            p_w_delta: fx.Pointer,
-            p_w_scale: fx.Pointer,
-            p_shared: fx.Pointer,
-            p_shared_scale: fx.Pointer,
-            p_out: fx.Pointer,
-            M: fx.Int32,
-            stream: fx.Stream,
-        ):
-            CompilationContext.get_current()
-            a8w4_down_decode(
-                p_mid,
-                p_ids,
-                p_topk_weight,
-                p_weight,
-                p_w_delta,
-                p_w_scale,
-                p_shared,
-                p_shared_scale,
-                p_out,
-                M,
-            ).launch(grid=(NB2, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
-
-    else:
-
-        @flyc.jit
-        def launch(
-            p_mid: fx.Pointer,
-            p_mid_scale: fx.Pointer,
-            p_ids: fx.Pointer,
-            p_topk_weight: fx.Pointer,
-            p_weight: fx.Pointer,
-            p_w_delta: fx.Pointer,
-            p_w_scale: fx.Pointer,
-            p_out: fx.Pointer,
-            M: fx.Int32,
-            stream: fx.Stream,
-        ):
-            CompilationContext.get_current()
-            # mid_scale: unread (the routed rows are quantized in the kernel); the shared pointers: unread.
-            a8w4_down_decode(
-                p_mid,
-                p_ids,
-                p_topk_weight,
-                p_weight,
-                p_w_delta,
-                p_w_scale,
-                p_weight,
-                p_w_scale,
-                p_out,
-                M,
-            ).launch(grid=(NB2, M, 1), block=(64 * TOPK, 1, 1), stream=stream)
-
-    return launch

@@ -15,18 +15,18 @@ hidden dimension in 64-column blocks n; wave w reads columns 16w .. 16w+15 of ea
 layout into one of two register slots (per lane KB = K/64 weight dwordx2 W(n, kb), KQ delta dwords D(n, q), one
 dwordx4 of channel factors S(n)), decodes them to FP8 (``frag_w``, the A operand) and runs MFMA 16x16x32 FP8 into its
 C fragment acc(n) (bm/16 tiles of 4 f32 per lane; two fragments, ``fragC[n % 2]``). Epilogue of a block: x channel
-factor, x row scale (activation scale x routing weight, one VGPR per 16-row tile), RNE to BF16, through C[n % 2] to
-the block's rows by sorted position (``sorted_sum`` adds a token's routes). Each workgroup also stores the sorted
-row of every valid route of its block into ``loc`` [M, LOC_TOPK] (the sort's own inverse output costs more). When
-row BM/2 of the block is padding the body runs on bm = BM/2 rows (a second specialization of the same schedule).
+factor, x row scale (activation scale x routing weight, one VGPR per 16-row tile), rounding to BF16, through C[n % 2]
+to the block's rows by sorted position (``TP``'s reduce workgroups add a token's routes). Each workgroup also stores
+the sorted row of every valid route of its block into ``loc`` [M, LOC_TOPK] (the sort's own inverse output costs
+more). When row BM/2 of the block is padding the body runs on bm = BM/2 rows (a second specialization of the same
+schedule).
 Packed FP32 VALU ops are disabled (``-packed-fp32-ops``, as in ``gemm2_8x1``): a v_pk_* op never issues beside an
 MFMA (thread trace at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
 one VGPR per tile instead of a C fragment.
 
-Schedule: grid (NSPLIT, sorted blocks): NSPLIT > 1 splits the hidden dimension over NSPLIT workgroups per sorted
-block (each gathers the block's activations again), so few sorted blocks still fill the machine. XCD_CHUNK > 0: a
-1-D grid ordered as in ``a8w4_gemm1`` (chunks of XCD_CHUNK consecutive sorted blocks, all their parts, dealt to the
-XCDs in turn, so that blocks of one expert share its weights in L2).
+Schedule: NSPLIT > 1 splits the hidden dimension over NSPLIT workgroups per sorted block (each gathers the block's
+activations again), so few sorted blocks still fill the machine. XCD_CHUNK > 0: the sorted blocks in chunks of
+XCD_CHUNK consecutive ones dealt to the XCDs in turn, so that blocks of one expert share its weights in L2.
 
 K step: the compute stage of block n (weights in slot s = n % 2, s_setprio 3) is KB steps, each fenced by
 sched_barrier, plus a head and a tail; sched_group_barrier issues each MFMA of a step, then one of the step's loads
@@ -40,10 +40,10 @@ share of the step's VALU::
     tail   -                        acc(n) x S(n)                            -                      -
 
 then (s_setprio 0) without late epilogue the epilogue of acc(n) -> C[s]; s_barrier; store stage: C -> routes of
-block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``OUT_AUX``). Prologue: gather
-A, all loads of block 0. Late epilogue (K >= 512, 10-12% faster there than right after the block): acc(n-1) lives one
-block longer (+15-21 VGPRs); at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured 1-1.5% slower and
-at K = 192 the same, so smaller K keep the epilogue right after the block.
+block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``TP.ROUTE_AUX``).
+Prologue: gather A, all loads of block 0. Late epilogue (K >= 512, 10-12% faster there than right after the block):
+acc(n-1) lives one block longer (+15-21 VGPRs); at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured
+1-1.5% slower and at K = 192 the same, so smaller K keep the epilogue right after the block.
 
 Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / kb = 64-K step / block, s = slot;
 ``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes); LOAD_ORDER / LOAD_AT,
@@ -56,8 +56,7 @@ the cross-rank sum of the finished blocks in workgroups of the same launch inser
 ``PRO`` / ``PG`` move loads ahead in the prologue and ``LAS`` (K < 512) puts block n-1's store stage after block n's
 compute stage (the same results; ``DownTP`` docstring); with ``CW`` the column blocks have widths of their own (the
 block loop's bound is then a run-time value); the route rows are rounded to nearest, ties away (``RTA``), and with
-``XS`` leave their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk. Without ``TP`` the
-kernel is exactly the one above (the TP arguments are compile-time ``None``).
+``XS`` leave their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk.
 
 Pipeline rules, to keep when editing the kernel body:
 
@@ -108,38 +107,30 @@ def compile_a8w4_gemm2(
     NSPLIT=1,
     TWO_PASS=True,
     XCD_CHUNK=0,
-    LOC_TOPK=None,
-    OUT_AUX=0,
-    TP=None,
+    TP,
     CHUNKED=False,
 ):
-    """Build the A8W4 Down launcher.
+    """Build the A8W4 Down launcher of the streamed Down_tp ``TP`` (module docstring; ``down_tp.compile_down_tp``).
 
     ``N`` = hidden (``N % 256 == 0``), ``K`` = I (``K % 64 == 0``; pad I in the weights);
     ``BLOCK_TILE_SIZE_M`` a multiple of 64, ``BLOCK_TILE_SIZE_M * K`` at most 64 KiB.
     Launch arguments: x FP8 [M, TOPK, K], w and w_delta (``common_a8w4`` layout, uint8),
-    out BF16 [task_num * BLOCK_TILE_SIZE_M, N] by sorted row, sorted_ids, sorted_weights,
-    sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TOPK]
-    (receives the sorted row of each valid route; entries of routes the sort dropped keep their
-    value), then M, task_num, stream. ``TWO_PASS=False`` keeps the one-pass activation staging for any K.
-    ``XCD_CHUNK`` > 0: a 1-D grid ordered as in ``a8w4_gemm1`` (chunks of ``XCD_CHUNK`` consecutive sorted blocks,
-    all their hidden-dimension parts, dealt to the XCDs in turn, so blocks of one expert share its weights in L2).
-    ``LOC_TOPK`` (default ``TOPK``): the columns of ``loc``, [M, LOC_TOPK] (a fused shared expert's column after the
-    routed ones, which this kernel leaves alone).
-    ``OUT_AUX``: the cache policy bits of the BF16 output stores (0: the default policy; 2: non-temporal).
-    ``TP``: the streamed Down (module docstring, ``TP.TOPK == LOC_TOPK``, ``OUT_AUX`` 0: the stores take
-    ``TP.ROUTE_AUX``); the launcher then takes ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit,
-    task_num, stream after ``loc`` (``down_tp.compile_down_tp``).
-    ``CHUNKED`` (with ``TP``): ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the
+    the routes BF16 [task_num * BLOCK_TILE_SIZE_M, N] by sorted row, sorted_ids, sorted_weights,
+    sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, LOC_TOPK]
+    (``LOC_TOPK`` = ``TP.TOPK``: a fused shared expert's column after the routed ones, which this kernel leaves
+    alone; receives the sorted row of each valid route; entries of routes the sort dropped keep their value), then
+    ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit, task_num, stream; the route and ``loc``
+    stores take ``TP.ROUTE_AUX``. ``TWO_PASS=False`` keeps the one-pass activation staging for any K.
+    ``XCD_CHUNK`` > 0: the sorted blocks in chunks of ``XCD_CHUNK`` consecutive ones dealt to the XCDs in turn, so
+    blocks of one expert share its weights in L2.
+    ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the
     sorted-block positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
     (``chunks_a8w4.chunk_bound``); the TP roles take the chunk's tokens (``TPArgs.t_lo`` / ``t_hi`` / ``chunk``).
-    Not cached here: ``moe_op`` (``down_tp.compile_down_tp`` with ``TP``) caches the launcher.
+    Not cached here: ``down_tp.compile_down_tp`` caches the launcher.
     """
     BM = BLOCK_TILE_SIZE_M
-    LOC_TOPK = TOPK if LOC_TOPK is None else LOC_TOPK
+    LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
-    assert TP is None or (TP.TOPK == LOC_TOPK and OUT_AUX == 0), (TP, LOC_TOPK, OUT_AUX)
-    assert not CHUNKED or TP is not None, "CHUNKED is a TP hook"
     assert (N // 64) % (
         2 * NSPLIT
     ) == 0, f"Down N={N} must split into {NSPLIT} parts of an even number of 64 rows"
@@ -167,22 +158,17 @@ def compile_a8w4_gemm2(
     D_BYTES = a8w4.delta_bytes(N, K)
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
-    CHUNK = XCD_CHUNK * NSPLIT  # workgroups of one XCD chunk
-    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; RTA: the route rows rounded
-    # to nearest, ties away (the streamed Down's); XS: without the row scales (the reduce workgroups apply them).
-    EARLY = TP is not None and TP.PRO
-    PG = TP is not None and TP.PG
+    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; the route rows are rounded
+    # to nearest, ties away (RTA); XS: without the row scales (the reduce workgroups apply them).
+    EARLY = TP.PRO
+    PG = TP.PG
     assert not (EARLY and PG), TP
-    RTA = TP is not None
-    XS = TP is not None and TP.XS
+    XS = TP.XS
     # DownTP.LAS (K < 512, the epilogue right after the block): block n-1's store stage after block n's compute
     # stage, so that the loads of block n+1 there go out before the route stores (written through) and the decode of
     # block n+1 does not wait for them (vmcnt counts loads and stores in issue order).
-    LAS = TP is not None and TP.LAS
-    STORE_AUX = OUT_AUX if TP is None else TP.ROUTE_AUX
-    # The TP arguments: kernel arguments with TP, else compile-time None (not in the kernel's signature).
-    TPPtr = fx.Pointer if TP is not None else fx.Constexpr[int]
-    TPInt = fx.Int32 if TP is not None else fx.Constexpr[int]
+    LAS = TP.LAS
+    STORE_AUX = TP.ROUTE_AUX
     # Loads of a block in issue order (each delta dword ahead of the weights it decodes, the channel factors last),
     # and the ones that step k of the previous block's compute stage issues.
     LOAD_ORDER = []
@@ -209,14 +195,10 @@ def compile_a8w4_gemm2(
         bm: min(KB - 1, 1 + max([k for k in range(KB) if at[k]], default=-1))
         for bm, at in EPI_AT.items()
     }
-    # VALU ops of one 64-K decode and of one epilogue tile (4 x row scale, 4 x 2 RNE, 2 v_perm): the shares of the
-    # sched_group_barrier pattern (TP: RTA 4 x 1 for the rounding, XS no row scale).
+    # VALU ops of one 64-K decode and of one epilogue tile (4 x row scale, 4 x 1 RTA rounding, 2 v_perm): the shares of
+    # the sched_group_barrier pattern (XS: no row scale).
     DECODE_VALU = 20
-    EPILOGUE_TILE_VALU = (0 if XS else 4) + (4 if RTA else 8) + 2
-
-    def _part(part):
-        """This workgroup's part of the hidden dimension (grid x without XCD_CHUNK and TP)."""
-        return part if XCD_CHUNK > 0 or TP is not None else fx.Int32(fx.gpu.block_idx.x)
+    EPILOGUE_TILE_VALU = (0 if XS else 4) + 4 + 2
 
     def _chunk_tokens(p_desc):
         """TP roles of a ``CHUNKED`` launch: the chunk's tokens ``[desc[1], desc[2])`` and its index ``desc[3]``."""
@@ -226,20 +208,6 @@ def compile_a8w4_gemm2(
             "t_hi": fx.Int32(desc[2]),
             "chunk": fx.Int32(desc[3]),
         }
-
-    def _rne_bits(value):
-        bits = value.bitcast(fx.Uint32)
-        return bits + ((bits >> 16) & fx.Uint32(1)) + fx.Uint32(0x7FFF)
-
-    def _pack_bf16_rne(values):
-        # Finite f32 -> BF16 round-to-nearest-even; one v_perm keeps the high halves of a pair.
-        words = [
-            a8w4._perm(
-                _rne_bits(values[2 * i + 1]), _rne_bits(values[2 * i]), 0x07060302
-            )
-            for i in range_constexpr(values.numel // 2)
-        ]
-        return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
     def _pack_bf16_rta(values):
         # Finite f32 -> BF16 round to nearest, ties away from zero (RTA): one add per value.
@@ -253,11 +221,7 @@ def compile_a8w4_gemm2(
         ]
         return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
-    @(
-        flyc.kernel
-        if TP is None
-        else flyc.kernel(name=TP.down_name("prefill", BLOCK_TILE_SIZE_M))
-    )
+    @flyc.kernel(name=TP.down_name("prefill", BLOCK_TILE_SIZE_M))
     def a8w4_down_prefill(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,
@@ -271,37 +235,27 @@ def compile_a8w4_gemm2(
         p_a_scale: fx.Pointer,
         p_loc: fx.Pointer,
         M: fx.Int32,
-        p_out: TPPtr = None,
-        p_ctr: TPPtr = None,
-        p_tab: TPPtr = None,
-        p_epoch: TPPtr = None,
-        p_err: TPPtr = None,
-        rank: TPInt = None,
-        tpq: TPInt = None,
-        limit: TPInt = None,
-        task_pad: TPInt = None,
+        p_out: fx.Pointer,
+        p_ctr: fx.Pointer,
+        p_tab: fx.Pointer,
+        p_epoch: fx.Pointer,
+        p_err: fx.Pointer,
+        rank: fx.Int32,
+        tpq: fx.Int32,
+        limit: fx.Int32,
+        task_pad: fx.Int32,
     ):
         # The cache holds IR of one trace, and a launcher can be traced again.
         flyobj.clear_all()
         tid = fx.gpu.thread_idx.x
-        if const_expr(TP is not None):
-            role, idx, part = TP.roles(fx.Int32(fx.gpu.block_idx.x), task_pad)
-            if const_expr(XCD_CHUNK > 0):
-                step = idx // a8w4.XCDS
-                e_idx = (
-                    (step // XCD_CHUNK) * a8w4.XCDS + idx % a8w4.XCDS
-                ) * XCD_CHUNK + step % XCD_CHUNK
-            else:
-                e_idx = idx
-        elif const_expr(XCD_CHUNK > 0):
-            wg = fx.Int32(fx.gpu.block_idx.x)
-            step = wg // a8w4.XCDS
-            work = ((step // CHUNK) * a8w4.XCDS + wg % a8w4.XCDS) * CHUNK + step % CHUNK
-            part = work % NSPLIT
-            e_idx = work // NSPLIT
+        role, idx, part = TP.roles(fx.Int32(fx.gpu.block_idx.x), task_pad)
+        if const_expr(XCD_CHUNK > 0):
+            step = idx // a8w4.XCDS
+            e_idx = (
+                (step // XCD_CHUNK) * a8w4.XCDS + idx % a8w4.XCDS
+            ) * XCD_CHUNK + step % XCD_CHUNK
         else:
-            e_idx = fx.gpu.block_idx.y
-            part = e_idx  # unused: _part reads grid x
+            e_idx = idx
         if const_expr(CHUNKED):
             # The reduce / owner workgroups read position 0 (their idx may pass the chunk's bound).
             pos = (role == 0).select(e_idx, fx.Int32(0))
@@ -309,9 +263,8 @@ def compile_a8w4_gemm2(
         else:
             max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
             active = e_idx * BM < max_valid_id
-        if const_expr(TP is not None):
-            # Role 0: compute (down_tp.ROLE_COMPUTE).
-            active = (role == 0) & active
+        # Role 0: compute (down_tp.ROLE_COMPUTE).
+        active = (role == 0) & active
 
         if active:
             arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
@@ -423,7 +376,7 @@ def compile_a8w4_gemm2(
             elif const_expr(not EARLY):
                 gather_A(ldsA0, 0)
 
-            if const_expr(TP is not None and TP.CW):
+            if const_expr(TP.CW):
                 # Column blocks of TP.CW widths (512 columns: 8 blocks of 64 rows); the block loop runs to a
                 # run-time bound.
                 nBN = TP._width_of(part) * (512 // BLOCK_N)
@@ -431,7 +384,7 @@ def compile_a8w4_gemm2(
             else:
                 nBN = N // BLOCK_N // NSPLIT
                 # First 64-row block of this workgroup's part of the hidden dimension.
-                n0 = _part(part) * nBN if NSPLIT > 1 else 0
+                n0 = part * nBN if NSPLIT > 1 else 0
             # The second mode (tokens, the MMA's N) broadcasts the per-channel scale with stride 0 and spans
             # one whole N tile (16): FlyDSL >= 0.5.1 rejects a fragment view whose extent is not a multiple
             # of the tile.
@@ -633,11 +586,11 @@ def compile_a8w4_gemm2(
                 thrv_ldsCt = ops.get_partition_D(tcopy, ldsCt)
 
                 def epilogue_tile(acc, t):
-                    """Row scale and RNE BF16 of 16-row tile t of a C fragment (channel factor applied) into
-                    fragC_bf16 (EPILOGUE_TILE_VALU ops; TP: RTA rounds ties away, XS keeps the row scale out).
+                    """Row scale and BF16 of 16-row tile t of a C fragment (channel factor applied) into
+                    fragC_bf16 (EPILOGUE_TILE_VALU ops; RTA rounds ties away, XS keeps the row scale out).
                     """
                     vals = acc[None, 0, t].load()
-                    pack = _pack_bf16_rta if RTA else _pack_bf16_rne
+                    pack = _pack_bf16_rta
                     if const_expr(XS):
                         fragC_bf16[None, 0, t].store(pack(vals))
                     else:
@@ -796,92 +749,43 @@ def compile_a8w4_gemm2(
             past = fx.Int32(0x7FFF0000)
             first = fx.Int32(tid) < BM
             if const_expr(NSPLIT > 1):
-                first = (_part(part) == 0).select(fx.Int32(tid), fx.Int32(BM)) < BM
+                first = (part == 0).select(fx.Int32(tid), fx.Int32(BM)) < BM
             _store(
                 _buffer_rsrc(p_loc, fx.Int64(M) * (LOC_TOPK * 4)),
                 fx.Int32(e_idx) * BM + row,
                 first.select((token < M).select(route, past), past),
-                0 if TP is None else TP.ROUTE_AUX,
+                TP.ROUTE_AUX,
             )
 
-        if const_expr(TP is not None):
-            TP.finish(
-                role,
-                idx,
-                part,
-                TP.args(
-                    p_loc=p_loc,
-                    p_routes=p_output,
-                    p_out=p_out,
-                    p_ctr=p_ctr,
-                    p_tab=p_tab,
-                    p_epoch=p_epoch,
-                    p_err=p_err,
-                    M=M,
-                    rank=rank,
-                    tpq=tpq,
-                    limit=limit,
-                    task_pad=task_pad,
-                    **(_chunk_tokens(p_num_valid_ids) if CHUNKED else {}),
-                    **(
-                        {
-                            "p_a_scale": p_a_scale,
-                            "p_weights": p_sorted_weights,
-                            "topk": TOPK,
-                        }
-                        if XS
-                        else {}
-                    ),
+        TP.finish(
+            role,
+            idx,
+            part,
+            TP.args(
+                p_loc=p_loc,
+                p_routes=p_output,
+                p_out=p_out,
+                p_ctr=p_ctr,
+                p_tab=p_tab,
+                p_epoch=p_epoch,
+                p_err=p_err,
+                M=M,
+                rank=rank,
+                tpq=tpq,
+                limit=limit,
+                task_pad=task_pad,
+                **(_chunk_tokens(p_num_valid_ids) if CHUNKED else {}),
+                **(
+                    {
+                        "p_a_scale": p_a_scale,
+                        "p_weights": p_sorted_weights,
+                        "topk": TOPK,
+                    }
+                    if XS
+                    else {}
                 ),
-            )
-
-    @flyc.jit
-    def launch(
-        p_input: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_output: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_expert_ids: fx.Pointer,
-        p_num_valid_ids: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_a_scale: fx.Pointer,
-        p_loc: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        if M * TOPK <= E:
-            task_num = M * TOPK
-        # FlyDSL 0.5.3 has no typed per-kernel target-feature option: the raw #llvm.target_features attribute
-        # (plus the launcher's compile hint below) turns packed FP32 VALU ops off for this kernel only.
-        features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
-        if const_expr(XCD_CHUNK > 0):
-            per = a8w4.XCDS * XCD_CHUNK
-            grid = ((task_num + (per - 1)) // per * (a8w4.XCDS * CHUNK), 1, 1)
-        else:
-            grid = (NSPLIT, task_num, 1)
-        a8w4_down_prefill(
-            p_input,
-            p_weight,
-            p_w_delta,
-            p_output,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_expert_ids,
-            p_num_valid_ids,
-            p_w_scale,
-            p_a_scale,
-            p_loc,
-            M,
-            value_attrs={"llvm.target_features": features},
-        ).launch(grid=grid, block=(256, 1, 1), stream=stream)
-
-    launch.compile_hints["target_features"] = "-packed-fp32-ops"
-    if TP is None:
-        return launch
+            ),
+        )
 
     @flyc.jit
     def launch_tp(
@@ -909,6 +813,8 @@ def compile_a8w4_gemm2(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
+        # FlyDSL 0.5.3 has no typed per-kernel target-feature option: the raw #llvm.target_features attribute
+        # (plus the launcher's compile hint below) turns packed FP32 VALU ops off for this kernel only.
         features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
         # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
         per = a8w4.XCDS * max(XCD_CHUNK, 1)

@@ -438,8 +438,8 @@ GATHER_FROM = 2048
 # (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
 # within 0.3 %).
 #
-# The prefill tier's Gate/Up writes its intermediate in BF16 (moe_op._moe_routed, a8w4/gemm1_a8w4.py MID_BF16:
-# round to nearest even) for the prefill Down_tp (ar.prefill, and ag_rs on it), and the row quantization reads the
+# The prefill tier's Gate/Up writes its intermediate in BF16 (moe_op._moe_routed, a8w4/gemm1_a8w4.py: round to
+# nearest even) for the prefill Down_tp (ar.prefill, and ag_rs on it), and the row quantization reads the
 # BF16 rows (half the bytes written and read again; per-row FP8 of
 # the BF16 values: as accurate against the unquantized intermediate as per-row FP8 of the f32 one, the test file's
 # precision guard). rocprofv3 per-kernel traces under the bench protocol against
