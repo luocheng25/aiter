@@ -1350,9 +1350,10 @@ def test_basic(pool, shape, M):
 # Why: the benchmark and the basic tests take the SPEC shapes only; the MTP layer (128 routed experts, topk 3 + the
 # shared expert) reaches shared-expert paths at other M than ds_layer_tp4: the mixed routed + shared decode still at
 # 4 rows, and at 1280 rows the block-64 streaming Gate/Up after the shared expert's GEMMs with the prefill Down and
-# the sum streamed out of it (ds_layer_tp4 streams with blocks 16 / 32 and their streaming Down only); each call with
-# the intermediate quantization the table and rules give it (_assert_mid_quant).
-MTP_TOKENS = (4, 1280)
+# the sum streamed out of it (ds_layer_tp4 streams with blocks 16 / 32 and their streaming Down only); at 2048 rows
+# the prefill tier, whose Gate/Up writes the BF16 intermediate of the (4, 5120) entry it shares with ds_layer_tp4
+# (LayerTune.mid_bf16); each call with the intermediate quantization the table and rules give it (_assert_mid_quant).
+MTP_TOKENS = (4, 1280, 2048)
 
 
 def test_mtp_layer(pool):
@@ -4201,18 +4202,25 @@ def test_reference_mid_quant_precision(pool, shape):
 # rounded away from zero, say) never reaches, give no NaN, and run each batch with the table's mid_bf16 only: never the
 # same batch's f32 intermediate, nor both Gate/Up launchers in one process (their cache keys). Here per Gate/Up variant
 # of Qwen3.8 -- 4 waves (TP2 M 4096), persistent (TP4 M 8192), token chunks (TP2 M 8192: the first chunk's persistent,
-# the second's 4 waves) -- one batch with +inf in the first and the last token's row (their activation scale inf, every
-# intermediate value of theirs NaN) runs with mid_bf16, without it (the f32 intermediate) and with it again (the
-# switch set for each run, _set_tune, whatever the table holds): the BF16 intermediate is the f32 one's
-# .to(torch.bfloat16) bit for bit, NaN as 0x7FC0 (torch's conversion on the GPU keeps a NaN's sign), with NaN and ties
-# of both parities among the tokens of every chunk; the op records "bf16" / "row" and each output passes the FP32
-# reference of its record (the inf tokens left out); the Gate/Up launchers with mid_bf16 and without are distinct
-# (separate cache keys), and the third run takes the first one's and repeats its bits.
+# the second's 4 waves) -- and of DeepSeek-V4.1 TP4 (SwiGLU limit 10, the shared expert folded) -- 4 waves (M 2048),
+# persistent (M 16384) -- one batch with +inf in the first and the last token's row (their activation scale inf: every
+# intermediate value of theirs NaN, or through a SwiGLU limit's NaN-ignoring min / max a clamped one) runs with
+# mid_bf16, without it (the f32 intermediate) and with it again (the switch set for each run, _set_tune, whatever the
+# table holds): the BF16 intermediate is the f32 one's .to(torch.bfloat16) bit for bit, NaN as 0x7FC0 (torch's
+# conversion on the GPU keeps a NaN's sign), with ties of both parities among the tokens of every chunk, and NaN
+# without a SwiGLU limit; with one, the middle token at 16 times its row (the same FP8 codes, its activation scale 16x:
+# about a quarter of its gate values and half of its up values past the limit) has values at limit * SiLU(limit) (gate
+# and up both clamped) and none past it. The op records "bf16" / "row" and each output passes the FP32 reference of
+# its record (the inf tokens and the 16x one left out: its output dwarfs the others', the tolerance being relative to
+# max|ref|); the Gate/Up launchers with mid_bf16 and without are distinct (separate cache keys), and the third run
+# takes the first one's and repeats its bits.
 MID_BF16_CASES = {
     # case: (shape, M, the Gate/Up launches' (PERSIST, CHUNKED) in launch order)
     "tp2_m4096": ("tp2", 4096, ((False, False),)),
     "tp4_m8192": ("tp4", 8192, ((True, False),)),
     "tp2_m8192": ("tp2", 8192, ((True, True), (False, True))),
+    "ds_layer_tp4_m2048": ("ds_layer_tp4", 2048, ((False, False),)),
+    "ds_layer_tp4_m16384": ("ds_layer_tp4", 16384, ((True, False),)),
 }
 
 
@@ -4252,19 +4260,26 @@ def _mid_bf16_run(layer, inputs, key, on):
 
 
 def _job_mid_bf16(state, case):
+    import math
+
     shape, M, _ = MID_BF16_CASES[case]
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
     group = state.tp[SHAPES[shape]["world"]][0]
     key = (SHAPES[shape]["world"], SHAPES[shape]["H"])
+    limit = SHAPES[shape]["limit"]
     clean = state.inputs(shape, M, 3)
-    edge = [0, M - 1]
+    edge, big = [0, M - 1], M // 2
     x = clean[0].clone()
     x[edge, 0] = float("inf")
-    inputs = (x, *clean[1:])
     keep = torch.ones(M, dtype=torch.bool, device=state.device)
     keep[edge] = False
+    if limit:
+        # the 16x token (exact in BF16): its gate / up values 16x, a quarter / half of them past the limit
+        x[big] *= 16
+        keep[big] = False
+    inputs = (x, *clean[1:])
     want = _want(layer, M)
     runs = {}
     for variant in ("bf16", "f32", "again"):
@@ -4283,6 +4298,16 @@ def _job_mid_bf16(state, case):
     ref_bits = torch.where(nan, torch.full_like(ref_bits, 0x7FC0), ref_bits)
     differ = on.view(torch.int16) != ref_bits
     where = differ.nonzero()[:4].tolist()
+    # with a SwiGLU limit, the 16x token's values at limit * SiLU(limit) and past it (relative margins 1e-6: the
+    # kernel's SiLU and torch's may differ by an ulp)
+    capped = None
+    if limit:
+        bound = limit * limit / (1 + math.exp(-limit))
+        v = f32[big].abs()
+        capped = (
+            int((v >= bound * (1 - 1e-6)).sum()),
+            int((v > bound * (1 + 1e-6)).sum()),
+        )
     rows = [
         {
             "kind": "mid",
@@ -4315,6 +4340,7 @@ def _job_mid_bf16(state, case):
                 }
                 for a, b in spans
             ],
+            "capped": capped,
         }
     ]
     # the reference of each record, computed once (collective: every rank's runs record the same)
@@ -4362,6 +4388,7 @@ def test_prefill_mid_bf16(pool, case):
         }
         # a launcher per cache key: the f32 ones not the BF16 ones, which the third run takes again
         assert not ids["bf16"] & ids["f32"] and ids["again"] == ids["bf16"], ids
+    limit = SHAPES[shape]["limit"]
     for m in (r for r in rows if r["kind"] == "mid"):
         if m["rank"] == 0:
             print(
@@ -4370,15 +4397,27 @@ def test_prefill_mid_bf16(pool, case):
                     f"{c['tokens']} {c['nan']} {c['even_ties']} / {c['odd_ties']}"
                     for c in m["chunks"]
                 )
+                + (
+                    f"; the 16x token's values at / past limit * SiLU(limit): {m['capped']}"
+                    if m["capped"]
+                    else ""
+                )
             )
         assert m["dtypes"] == ["torch.bfloat16", "torch.float32", "torch.bfloat16"], m
         assert m["same"], f"BF16 mid != the f32 mid's .to(bf16), NaN 0x7FC0: {m}"
         assert m["again"], f"mid_bf16 again gave other bits: {m}"
-        # NaN and ties of both parities among every chunk's tokens (one chunk per Gate/Up launch)
+        # ties of both parities among every chunk's tokens (one chunk per Gate/Up launch), and NaN without a SwiGLU
+        # limit (with one the inf tokens' values come out clamped)
         assert len(m["chunks"]) == len(gateups), m
         assert all(
-            c["nan"] and c["even_ties"] and c["odd_ties"] for c in m["chunks"]
+            (c["nan"] or limit) and c["even_ties"] and c["odd_ties"]
+            for c in m["chunks"]
         ), m
+        # with a SwiGLU limit, the 16x token: values at limit * SiLU(limit) (gate and up both clamped), none past it
+        assert (m["capped"] is not None) == bool(limit), m
+        if limit:
+            at, past = m["capped"]
+            assert at and not past, f"the SwiGLU limit not in effect: {m}"
 
 
 # --- 2.28 Qwen3.8 TP4's prefill Down_tp column blocks past M 8192 (ar.prefill_tune NSPLIT / CW) -------------------

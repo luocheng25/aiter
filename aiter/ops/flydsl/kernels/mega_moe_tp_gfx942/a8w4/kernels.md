@@ -38,7 +38,7 @@ A8W4 的 GEMM kernel（prefill、decode 与流式的 Gate/Up、Down）共用 [co
 编出的 kernel 与 ISA 同单卡），挂接处与跨卡求和见 [TP 层 kernels.md](../kernels.md)。只由它打开的选项：decode 的
 Gate/Up `I_REAL`、混合 Gate/Up `PREQUANT`、Down `K_REAL`、带 shared wave 的槽对 Down（`MIXED`）与 partials / sum 分段，去重 decode 只写计划；
 流式 prep 的 `QUANT=False`、Gate/Up `I_REAL`、Down 的 `TP=` / `PIPE` / `K_REAL` 与写 routes 的形态（`stream_routes`）；prefill Gate/Up 的
-`CHUNKED`（TP2 token 分块，4 wave 与持久化都收）与 `MID_BF16`（Qwen prefill 的 bf16 mid，4 wave、持久化、`CHUNKED` 都收）；
+`CHUNKED`（TP2 token 分块，4 wave 与持久化都收）与 `MID_BF16`（TP prefill 的 bf16 mid：Qwen 与 ds，4 wave、持久化、`CHUNKED` 都收）；
 prefill Down 的 `TP=` / `CHUNKED=`（多卡 Down_tp 的计算体）。
 
 ## 先读：Gluon 风格的分阶段写法
@@ -117,7 +117,8 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
 #     → down_stream（原子加进 out）→ out
 #   prefill（其余；任意 M 与 H，I ≤ 1024：更大的 I 分派一律走流式，定 tile 处断言）：stream_prep(排序 + 量化 x + loc_ids、不清零 out)
 #     → gateup_prefill → row_quant_fp8(mid) → down_prefill（再写一遍有效路由的 loc_ids）→ route_sum → out；
-#     TP 钩子给 prefill_mid（Qwen TP2 / TP4）时 gateup_prefill 编 MID_BF16 写 bf16 mid，row_quant_fp8 读 bf16（op 记 "bf16"）；
+#     TP 钩子给 prefill_mid（TP 层 TUNE 的形状：Qwen TP2 / TP4、ds TP4）时 gateup_prefill 编 MID_BF16 写 bf16 mid，
+#     row_quant_fp8 读 bf16（op 记 "bf16"）；
 #     H5120 且 M·TOPK ≥ 16384 时两个 GEMM 按 XCD 分块（XCD_CHUNK）；I > 512 且估计 WG > 80 时 down_prefill 的激活分两段（TWO_PASS）；
 #     routes 的字节 M·TOPK·H·2 ≥ DOWN_NT_MIN_BYTES（768 MiB）时 down_prefill 用 nt 写 routes（OUT_AUX 2，见 Down prefill 一节）；
 #     tile (64, 128, 128) 且 2560 ≤ H < 4096、M·TOPK ≥ 65536，或 4096 ≤ H < 5120、I ≥ 512、M·TOPK ≥ 262144，或 H ≥ 5120、E ≥ 256、
@@ -352,7 +353,7 @@ def a8w4_gateup_prefill_pt(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_ex
 隔两个 barrier、delta 随偶数 tile、计算段 MFMA 次序与 VALU 摊放、收尾只在计算段、barrier 计数与组错位、元数据每段 ≤ 2 条、
 权重 lane 同 4 wave、下一项描述符钉在 T0）。
 
-**资源**：VGPR 191–199（MID_BF16 不分块 201、分块 197）、无溢出（每 SIMD 2 wave）；LDS 32 KiB（两组各一对 8 KiB 的 A ping / pong）；每 CU 1 个 WG。
+**资源**：VGPR 191–199（MID_BF16：Qwen 不分块 201、分块 197，ds 195）、无溢出（每 SIMD 2 wave）；LDS 32 KiB（两组各一对 8 KiB 的 A ping / pong）；每 CU 1 个 WG。
 - 实测（同进程隔离，只计 Gate/Up，持久化 ÷ 4 wave，输出逐位同）：tp2 M8192 / 16384 / 32768 0.926 / 0.890 / 0.888，tp4 0.940 / 0.913 / 0.909，
   ds_tp4 M16384 / 32768 0.947 / 0.943，主干 TP8 层 0.949 / 0.940，mimo_tp4 M32768–98304 0.977–0.982（整次 0.983–0.987）；
   bench 4 次中位 14 例 0.879–0.981×（整次调用 0.932–0.986×），DS TP4 层 M98304 365 → 415 TF（92% 线）。ATT（SE0 CU1）SIMD MFMA 忙
@@ -515,7 +516,7 @@ Down 多一个编译变体（独立缓存项），launch 名不变。
 
 ## 行量化 prefill（[quant_a8w4.py](quant_a8w4.py#L76)）
 把 f32 中间 [M·topk, I]（prefill 与流式不在 Gate/Up 收尾量化的 mid）按行量化成 fp8 与每行 scale，结果与参考（IEEE 除法）逐位一致。
-bf16 输入版量化 Gate/Up 编 MID_BF16 时的 bf16 mid（TP 的 Qwen prefill）与 TP2 token 分块的 x（它用 aiter 的 moe_sorting 排序，不经
+bf16 输入版量化 Gate/Up 编 MID_BF16 时的 bf16 mid（TP 的 prefill：Qwen 与 ds）与 TP2 token 分块的 x（它用 aiter 的 moe_sorting 排序，不经
 stream_prep）；其余路径的 x 由 stream_prep 量化。
 
 **Gluon 风格**

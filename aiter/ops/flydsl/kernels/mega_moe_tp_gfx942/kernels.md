@@ -129,8 +129,9 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   层的按形状取值都在 TUNE[(WORLD, H)]（一个 LayerTune：decode_max_m、stream_pipe / stream_slim、mid_bf16，ar 段 prefill /
 #   prefill_tune / stream / chunks / mid_max_m，dp 段 prefill_fields / prefill_tune；没有条目即 LayerTune()），每次用到时现查。
 #   同一 _TPHooks 每次调用还给 op 自己的 kernel 选项（各选项的效果见 a8w4/kernels.md 对应 kernel 节）：
-#   prefill_mid（mid_bf16 只 (2, 2560)、(4, 2560) 开，随 prefill Down_tp 给，分块也是）：prefill Gate/Up 编 MID_BF16，把 mid
-#   按 RNE 写成 bf16（NaN 写 0x7FC0），a8w4_row_quant_fp8 改读 bf16 行；op 的 last_mid_quant 记 "bf16"（其余调用 "row"）。
+#   prefill_mid（TUNE 的三个形状都开 mid_bf16，表外形状不开；随 prefill Down_tp 给，分块也是）：prefill Gate/Up 编 MID_BF16，
+#   把 routed 的 mid 按 RNE 写成 bf16（NaN 写 0x7FC0），a8w4_row_quant_fp8 改读 bf16 行（折叠 shared 的 mid 仍是 f32 按行量化）；
+#   op 的 last_mid_quant 记 "bf16"（其余调用 "row"）。
 #   stream_routes（padded I ≥ STREAM_ROUTES_MIN_I = 512，即 DeepSeek-V4.1）：流式档的 Down 不用原子加，按排序行写 route 行
 #   （compile_a8w4_down_stream 的 ATOMIC=False，只由钩子编译），prep 不清零 out，折叠 shared 的 M 行接在 routes 末尾，
 #   由 sum_tp / tp_reduce / down_tp（或单卡的 a8w4_route_sum）求和：每次调用逐位相同；Qwen（I 320 / 192）用单卡的原子 Down。

@@ -463,8 +463,11 @@ GATHER_FROM = 2048
 # FP8 of the f32 one, the test file's precision guard). rocprofv3 per-kernel traces under the bench protocol against
 # the f32 intermediate, Qwen3.8 M 4096-32768: the row quantization 0.70-0.78x its time (TP2 21 -> 16 .. 200 -> 140 us,
 # TP4 17 -> 13 .. 116 -> 87 us), the Gate/Up 0.973-0.989x at TP2 and 0.993-1.003x at TP4, the call 0.983-0.991x /
-# 0.995-0.997x. Quantizing the BF16 rows in the prefill Down_tp's prologue instead (moe-a8w4-roofline M32's QUANT_A)
-# took 1.004x the call of this at best (geomean, 0.992-1.016x per batch): each of the NSPLIT column blocks'
+# 0.995-0.997x. DeepSeek-V4.1 TP4 M 2048-32768 and DP4 (ag_rs) M_r 512-8192, the routed experts' intermediate (the
+# folded shared expert's chain unchanged), two ABAB runs: the row quantization 0.66-0.80x its time (12 -> 10 .. 170 ->
+# 113 us), the Gate/Up 0.990-1.009x, the Down_tp 0.983-1.007x, the call 0.991-1.000x (geomean 0.996x over the 10
+# batches, both runs). Quantizing the BF16 rows in the prefill Down_tp's prologue instead (moe-a8w4-roofline M32's
+# QUANT_A) took 1.004x the call of this at best (geomean, 0.992-1.016x per batch): each of the NSPLIT column blocks'
 # workgroups (about 16 us long at TP4 M 8192) quantizes the rows again (prologue 5.4 -> 7.1 us); with only column
 # block 0 quantizing (the FP8 rows published in place, the others waiting for its flag) 1.012x, the flag's round trip
 # costing the others as much.
@@ -503,6 +506,7 @@ TUNE = {
         decode_max_m=6,
         stream_pipe=True,
         stream_slim=True,
+        mid_bf16=True,
         ar=ArTune(
             prefill=DownSpec(5, 32, 16, 4, {"GX": 8, "GY": 4, "RTA": 1}),
             prefill_tune={"PG": 1, "CW": (3, 3, 2, 1, 1)},
