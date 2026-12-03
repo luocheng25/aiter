@@ -68,17 +68,17 @@ routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同�
 ## 4. 性能与精度
 本卡 op 不单独验收：性能与精度随 TP 层的 66 例 bench 与 FP32 参考（[TP README](../README.md) 第 4 节）。
 - 逐 kernel 的 roofline、可达上限与差距分解在 [kernels.md](kernels.md) 各节末（单卡口径）：解码 VALU 与每 kernel 固定开销占大头。
-- 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8；bf16 mid 先舍入）；shared 真实权重误差 ≤ 模型自身量化的 1.5 倍。
+- 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8；bf16 mid 先舍入）；shared 只用随机权重（ds 按行 scale、MTP 块 scale）。
 ## 5. 测试覆盖
-用例在 TP 层的测试文件（[TP README](../README.md) 第 5 节）：基本功能与 bench 经 TP 层覆盖各档；op 内部的边界另有其他覆盖用例。
-- 掩码路由、int64 / BF16 / 跨步路由、未对齐 out、表外 hidden 的分档：TP 的其他覆盖用例（AR 各出口、表外 TP2 / TP4 层）。
-- shared GEMM 按行分块（GU 输入 > 200 MiB、两次 GEMM > 65536 行；bench 到不了）：纯 CPU 用例以假发射核对各块的行与 tile / kernel。
-- Gate/Up 的 MID_BF16：TP 的其他覆盖用例与 f32 Gate/Up 的 `.to(bf16)` 逐位比（4 wave / 持久化 / 分块，含 NaN、RNE 并列值与 SwiGLU 限幅值）。
+用例在 TP 层的测试文件（[TP README](../README.md) 第 5 节）：基本功能（每条路径一行）与 bench 经 TP 层覆盖各档；op 不单独测。
+- 掩码路由与 padding 行、int64 / BF16 列视图路由、未对齐 out（AR 偏 2 B）：TP 基本功能每例的两次调用。
+- Gate/Up 的 MID_BF16：只经 prefill 行的 bf16 参考判据与精度守护（bf16 参考 ≤ 按行量化 × 1.05），舍入细节不逐位核。
+- 未覆盖：shared GEMM 按行分块（GU 输入 > 200 MiB、两次 GEMM > 65536 行；bench 最多 32768 行）、表外 hidden 的分档。
 - 只间接覆盖：布局、行量化商、排序与各 tile 的逐位格式，只经端到端的 FP32 判据（位错可能藏在容差内）。
 ## 6. 风险与待定
 - 固定开销：每 kernel 约 2.3–2.5 µs、每 WG 序言 1.5–2.7 µs → decode 差距的约四成；只能少发 kernel 与 WG。
 - FP4 解码 VALU：每 16 值 14 条，已到 4 位存储 + v_perm 的下限 → 流式块 16 GU 差距的六成；只能少解码（复用、分摊）。
-- 表外形状：GU 不收的宽 hidden（> 4096 且非 5120）在 decode 档内也走流式（任意 I_pad），只测过 H4608 / 6144 → 用到时再调性能。
+- 表外形状：GU 不收的宽 hidden（> 4096 且非 5120）在 decode 档内也走流式（任意 I_pad），用例不再测 → 用到时再测、再调性能。
 ## 7. 进一步阅读
 - 代码入口：[moe_op.py](moe_op.py)（`_flydsl_moe_a8w4_ptpc_tp` 与 `_TPHooks` 的 docstring 是与 TP 层的接口契约；分派规则与常量）；任务划分见 [kernels.md](kernels.md)。
 - kernel：[gemm1_a8w4.py](gemm1_a8w4.py)、[gemm2_a8w4.py](gemm2_a8w4.py)、[decode_a8w4.py](decode_a8w4.py)（含混合）、

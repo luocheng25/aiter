@@ -879,7 +879,7 @@ NSPLIT 4、CW (4, 3, 2, 1)，批 M = 4·M_r ≤ 8192（M_r ≤ 2048）时 PG、�
 [`_stream_down_params`](a8w4/moe_op.py)（行表不进 LDS），SHARE / PREFETCH（bm64 为 4，否则 2）/ W_AUX（H ≥ 5120 时 nt）照用，
 再显式覆盖两处：不用单卡的八波 tile（单卡在 bm64、K ≥ 512 时换 R4·W8）；LDS_ACTS 用本层规则（bm32 且 K % 256 = 0，或
 stream_slim、SHARE 且 bm32）。单卡规则另在八波 tile、bm64 且 K ≤ 256、bm32 且 K 不在 (256, 512) 内时从 LDS 读激活：
-与单卡不同是有意保留的（Qwen TP4 的 K192、ds 不开 SLIM 时的 K576 在本层留在 VGPR；用例 test_stream_down_tp_params 钉住）。
+与单卡不同是有意保留的（Qwen TP4 的 K192、ds 不开 SLIM 时的 K576 在本层留在 VGPR）。
 另加 PIPE（stream_pipe）、K_REAL（UNPAD_I 且 I 补零），不配 CW（[`_stream_down`](../../mega_moe_tp_gfx942.py)）；
 prefill C 的 TWO_PASS 同单卡 [`_prefill_two_pass`](a8w4/moe_op.py)（排序块估计 · S > 80，S 取本层的列块数）。
 
