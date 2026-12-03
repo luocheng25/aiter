@@ -31,7 +31,8 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
     → 写 out（槽对 / 原子 Down 加在其上）或 routes 末尾 M 行；prefill 档外在侧流；首列 −1 或末列非 E 时丢 shared
 钩子 _TPHooks（TP 层给，None 的项用本卡 kernel）：换 decode 的 Down、流式 / prefill 的 Down 与末次规约（跨卡求和）；
   流式 Down 改写 route 行（逐位可复现）；TP2 大 M 的 prefill 按 token 分块（moe_sorting 排序，块的 Gate/Up 收 CHUNKED）；
-  另给 decode 上限与只改调度的选项：预量化行（x_scale）、去补零、流式 Down 的 PIPE / SLIM；prefill 的 bf16 mid（prefill_mid）
+  另给 decode 上限与只改调度的选项：预量化行（x_scale）、流式 Down 的 PIPE / SLIM；prefill 的 bf16 mid（prefill_mid）
+I 补零的权重：decode 与流式档的 kernel 跳过补零的通道块 / K 半段（_unpad_inter，按权重自动，结果不变）；prefill 照算
 ```
 | 输入范围 | 路径 | 为什么 |
 |---|---|---|
@@ -40,7 +41,7 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
 | （decode）H5120、I%128≠0、M8–10 | 只去重 Gate/Up（组 2），Down 用槽对版 | I576 非 128 倍数；M8 比逐路由快 1.5% |
 | decode 档外，每 expert ≤44 行（H≥4096、I<512 为 256；I>960 为 28） | 流式：排序块 16（≤12 行）/ 32（≤28）/ 64 | 读权重为主；上限内比 prefill 快 2–7% |
 | （流式）BM ≥ 32、H < 4096 且累加器 ≤ 96 VGPR（H2560 BM64 到 56 行） | Gate/Up 一个 WG 管全部 I、尾部量化 | 省一次行量化；H4096 时轻 wave 更快 |
-| （流式 Down）默认；块 64、I 512–960 用 8 wave | 原子加进清零的 out；9 种 tile | 免 routes 读写与求和；8 wave 快 9–16% |
+| （流式 Down）默认；块 64、I 512–960 用 8 wave | 原子加进清零的 out；5 种 tile | 免 routes 读写与求和；8 wave 快 9–16% |
 | （H5120）流式路由 ≥ 4096；prefill 路由 ≥ 16384 | 流式上限 24 行（I<512 为 48）；按 XCD 分块 | 流式快到约 26 行（I576）；XCD 快 1–4% |
 | （prefill）路由≥65536（H2560–4095）、262144（H4096–5119、I≥512）、98304（H≥5120、E≥256） | GU 持久化 | 0.88–0.98× |
 | （prefill）钩子给 prefill_mid（TP 的 Qwen TP2 / TP4、ds TP4） | GU 收尾 RNE 写 bf16 mid，行量化读 bf16 | mid 读写减半：行量化快 20–34% |

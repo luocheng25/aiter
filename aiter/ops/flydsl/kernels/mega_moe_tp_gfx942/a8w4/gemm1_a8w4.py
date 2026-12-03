@@ -12,10 +12,9 @@ quantized from f32 so its FP8 rounding matches the reference. ``MID_BF16`` write
 nearest even, ``torch``'s ``.to(torch.bfloat16)`` bits, NaN as 0x7FC0): half the bytes, 8-byte stores, for a Down
 that quantizes the BF16 rows itself (``gemm2_a8w4`` QUANT_A).
 
-Tile: a CTA (4 waves) owns one sorted block: its valid rows lead the block, so it computes the
-first TILE_M rows only (BM 64: the valid rows rounded up to 16; other multiples of 64: BM/2 when
-row BM/2 is padding, else BM), still loading ``A`` in whole copy passes (32 rows at TILE_K 128).
-It owns BN/2 gate + BN/2 up channels; wave w owns 16-row gate and up blocks w + 4m. MFMA M =
+Tile: BM 64, BN 128, TILE_K 128. A CTA (4 waves) owns one sorted block: its valid rows lead the block, so it
+computes the first TILE_M rows only (the valid rows rounded up to 16), still loading ``A`` in whole copy passes (32
+rows at TILE_K 128). It owns BN/2 gate + BN/2 up channels; wave w owns 16-row gate and up blocks w + 4m. MFMA M =
 channels (operand ``W``, decoded weights), N = rows (operand ``A``, activations from LDS),
 accumulators ``c_even`` / ``c_odd`` in VGPRs.
 
@@ -51,10 +50,10 @@ Pipeline rules:
    even tiles load it, and issuing ``W(2j+1)`` (a stage after ``W(2j)``, before slot 0 is
    refilled) copies it from slot 0.
 
-PERSIST (``PERSIST=1``; BM 64 / BN 128 / TILE_K 128, K % 512 == 0, K >= 2560): the persistent 8-wave ping-pong
+PERSIST (``PERSIST=1``; K % 512 == 0, K >= 2560): the persistent 8-wave ping-pong
 Gate/Up (M26; the non-persistent ping-pong of M21 lost its gains to the prologues and tails of one CTA per CU). One
-512-thread workgroup per CU (``PT_WGS``: the CUs rounded down to a multiple of the XCDs; ``CUS`` overrides the
-device's count) of two 4-wave groups, each running its own stream of items, group 1 one stage behind: one group's
+512-thread workgroup per CU (``PT_WGS``: the device's CUs rounded down to a multiple of the XCDs) of two 4-wave
+groups, each running its own stream of items, group 1 one stage behind: one group's
 MFMA stage runs under the other group's memory stage. Bit-identical to the 4-wave kernel (the same channels per
 wave, MFMA order and epilogue operations). 2 waves per SIMD (about 190 VGPRs, no spill), LDS 32 KiB (per group an A
 ping and pong).
@@ -270,31 +269,26 @@ def compile_a8w4_gemm1(
     N,
     K,
     TOPK,
-    BLOCK_TILE_SIZE_M=64,
-    BLOCK_TILE_SIZE_N=128,
-    TILE_K=256,
-    E=None,
+    E,
     SWIGLU_LIMIT=0.0,
     XCD_CHUNK=0,
     PERSIST=0,
-    CUS=None,
     CHUNKED=False,
     MID_BF16=False,
 ):
-    """Build the A8W4 Gate/Up launcher.
+    """Build the A8W4 Gate/Up launcher (tile BM 64 x BN 128, TILE_K 128).
 
-    ``N`` = 2 * I (weight rows ``[0, I)`` gate, ``[I, 2I)`` up; ``I % (BLOCK_TILE_SIZE_N/2) == 0``),
-    ``K`` = hidden (``K % (2 * TILE_K) == 0``). ``BLOCK_TILE_SIZE_M`` must equal the sorting block.
-    Launch arguments: x FP8 [M, K], w and w_delta (``common_a8w4`` layout, uint8), out f32
-    [M, TOPK, I] (``M * TOPK * I * 4 < 2**31``), sorted_ids, sorted_weights (unused),
+    ``N`` = 2 * I (weight rows ``[0, I)`` gate, ``[I, 2I)`` up; ``I % 64 == 0``), ``K`` = hidden (``K % 256 == 0``).
+    The sorting block must be BM (64) rows. Launch arguments: x FP8 [M, K], w and w_delta (``common_a8w4`` layout,
+    uint8), out f32 [M, TOPK, I] (``M * TOPK * I * 4 < 2**31``), sorted_ids, sorted_weights (unused),
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M], then M, task_num, stream.
     ``SWIGLU_LIMIT`` > 0 clamps the dequantized gate and up before SiLU (``common_a8w4.swiglu_clamp``).
     ``XCD_CHUNK`` > 0: a 1-D grid whose workgroup ``L`` (dispatched to XCD ``L % XCDS``) takes the next
     (sorted block, N tile) of chunks of ``XCD_CHUNK`` consecutive blocks dealt to the XCDs in turn, so the N tiles
     of a block (same activation rows) and neighbouring blocks of an expert (same weights) share an L2.
-    ``PERSIST`` = 1: the persistent 8-wave ping-pong (module docstring; BM 64, BN 128, TILE_K 128, K % 512 == 0,
-    K >= 2560), one workgroup per CU (``CUS`` CUs, by default the current device's) dealing chunks of ``PT_CHUNK``
-    sorted blocks to the XCDs; ``XCD_CHUNK`` does not apply to it.
+    ``PERSIST`` = 1: the persistent 8-wave ping-pong (module docstring; K % 512 == 0, K >= 2560), one workgroup per
+    CU of the current device dealing chunks of ``PT_CHUNK`` sorted blocks to the XCDs; ``XCD_CHUNK`` does not apply
+    to it.
     ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
     positions are those of its block list (``common_a8w4.chunk_block``; with ``PERSIST`` rule PT11), task_num its
     bound (``chunks_a8w4.chunk_bound``).
@@ -302,18 +296,11 @@ def compile_a8w4_gemm1(
     (the bits of ``torch``'s ``.to(torch.bfloat16)``, NaN as 0x7FC0).
     Not cached here: ``moe_op`` caches the launcher per device.
     """
-    BM, BN = BLOCK_TILE_SIZE_M, BLOCK_TILE_SIZE_N
-    assert BN in (128, 256), "BLOCK_TILE_SIZE_N must be 128 or 256"
+    BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
-    assert TILE_K in (128, 256), f"TILE_K must be 128 or 256, got {TILE_K}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
-    assert (
-        32 <= BM <= 256 and BM % 32 == 0
-    ), f"BLOCK_TILE_SIZE_M={BM} must be 32..256, step 32"
     a_lds_size = BM * TILE_K
-    assert 2 * a_lds_size <= 64 * 1024, f"A ping-pong needs {2 * a_lds_size} B of LDS"
     if PERSIST:
-        assert (BM, BN, TILE_K) == (64, 128, 128), "PERSIST: BM64 BN128 TK128 only"
         assert (
             K % (4 * TILE_K) == 0 and K >= 20 * TILE_K
         ), "PERSIST needs K % 512 == 0, K >= 2560"
@@ -323,7 +310,7 @@ def compile_a8w4_gemm1(
     KQ = a8w4.delta_dwords(K)
     KB_PER_TILE = TILE_K // 64
     A_AHEAD = 2 if K <= 2560 else 1  # rule 2
-    WAVES_PER_EU = 4 if BN == 128 and TILE_K == 128 else None  # occupancy
+    WAVES_PER_EU = 4  # occupancy (module docstring)
     W_BYTES = a8w4.weight_bytes(N, K)
     D_BYTES = a8w4.delta_bytes(N, K)
     fp8 = fx.Float8E4M3FNUZ
@@ -866,7 +853,7 @@ def compile_a8w4_gemm1(
     PT_A_SLOTS, PT_W_SLOTS, PT_UNROLL = 2, 4, 4
     # Leading K tiles of an item whose stages carry the previous item's epilogue and the metadata (rule PT6).
     PT_HEAD = 16
-    PT_CUS = (CUS or fxh.get_cu_num()) if PERSIST else a8w4.XCDS
+    PT_CUS = fxh.get_cu_num() if PERSIST else a8w4.XCDS
     PT_WGS = (
         PT_CUS - PT_CUS % a8w4.XCDS
     )  # persistent workgroups: one per CU, a multiple of the XCDs
@@ -2081,24 +2068,16 @@ def compile_a8w4_gemm1(
                 return (fx.Int32(rocdl.readfirstlane(T.i32, ids[row])) & 0xFFFFFF) >= M
 
             # Valid rows lead a sorted block: compute only the rows up to the first padding row.
-            if const_expr(BM == 64):
-                if padding(32):
-                    if padding(16):
-                        run(16)
-                    else:
-                        run(32)
+            if padding(32):
+                if padding(16):
+                    run(16)
                 else:
-                    if padding(48):
-                        run(48)
-                    else:
-                        run(64)
-            elif const_expr(BM % 64 == 0):
-                if padding(BM // 2):
-                    run(BM // 2)
-                else:
-                    run(BM)
+                    run(32)
             else:
-                run(BM)
+                if padding(48):
+                    run(48)
+                else:
+                    run(64)
 
     @flyc.jit
     def launch(
@@ -2118,7 +2097,7 @@ def compile_a8w4_gemm1(
     ):
         CompilationContext.get_current()
         num_n_blocks = fxh.div_up(N, BN)
-        if const_expr(E is not None) and M * TOPK <= E:
+        if M * TOPK <= E:
             task_num = M * TOPK
         if const_expr(XCD_CHUNK > 0):
             per = a8w4.XCDS * XCD_CHUNK
@@ -2137,11 +2116,7 @@ def compile_a8w4_gemm1(
             p_w_scale,
             p_a_scale,
             M,
-            **(
-                {"value_attrs": {"rocdl.waves_per_eu": WAVES_PER_EU}}
-                if WAVES_PER_EU
-                else {}
-            ),
+            value_attrs={"rocdl.waves_per_eu": WAVES_PER_EU},
         ).launch(grid=grid, block=(256, 1, 1), stream=stream)
 
     return launch

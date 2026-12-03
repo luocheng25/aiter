@@ -6,10 +6,9 @@ of that key (``acquire`` / ``release``: reference counts, one registry ``_WORKSP
 queue (``Workspace.sdma_table``). ``tile_tokens``: tp_reduce's tokens per tile, for the workspace's sizes and the
 layer's tp_reduce launches alike.
 
-The sizes that depend on the layer module's settings (which tests replace) come from the layer module, as ``acquire``'s
-``sizes`` (they take effect when it creates the workspace): ``mid_m`` (sum_tp's rows, its ``_mid_rows``:
-``FUSED_MIN_BYTES`` and TUNE's ``ar.mid_max_m``), ``decode_rows`` (decode_tp's rows, ``DECODE_TP_MAX_M``) and
-``trace_wgs`` (DownTP.TRACE's workgroups, ``TRACE_WGS``). This module does not import the layer module.
+The size that depends on the layer module's settings comes from the layer module, as ``acquire``'s ``mid_m`` (sum_tp's
+rows, its ``_mid_rows``: ``FUSED_MIN_BYTES`` and TUNE's ``ar.mid_max_m``; it takes effect when ``acquire`` creates the
+workspace). This module does not import the layer module.
 """
 
 import warnings
@@ -44,7 +43,7 @@ class Workspace:
     first ``sdma_table`` are collective over the communicator's gloo group.
     """
 
-    def __init__(self, comm, rank, world, H, m_max, *, mid_m, decode_rows, trace_wgs):
+    def __init__(self, comm, rank, world, H, m_max, *, mid_m):
         from ...communication_ops_host_utils import IpcSymmetricHeap
 
         self.H, self.m_max = H, m_max
@@ -87,10 +86,10 @@ class Workspace:
                 (self.slots * (world + 1),), torch.int32
             )
             self.flags2 = self.heap.create_tensor(
-                (down_tp.flag_words(self.slots2, world, True),), torch.int32
+                (down_tp.flag_words(self.slots2, world),), torch.int32
             )
             self.dinbox = self.heap.create_tensor(
-                (decode_tp.inbox_words(H, world, decode_rows),), torch.int32
+                (decode_tp.inbox_words(H, world),), torch.int32
             )
             self.minbox = self.heap.create_tensor(
                 (sum_tp.inbox_words(self.munits, world),), torch.int32
@@ -116,16 +115,12 @@ class Workspace:
         )
         self.tab2 = self._tab2.view(torch.int32)
         self.epoch2 = torch.zeros(self.slots2, dtype=torch.int32, device=comm.device)
-        self.ctr = torch.zeros(
-            down_tp.ctr_words(True) + 4 * trace_wgs,
-            dtype=torch.int32,
-            device=comm.device,
-        )
+        self.ctr = torch.zeros(down_tp.CTR_WORDS, dtype=torch.int32, device=comm.device)
         self.rank, self.world = rank, world
         self.sdma, self.tab3, self._sdma_tried = None, None, False
         self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
         self.parity = torch.zeros(
-            decode_rows * (H // 16), dtype=torch.int32, device=comm.device
+            decode_tp.MAX_M * (H // 16), dtype=torch.int32, device=comm.device
         )
         self.mtab = torch.stack(
             [self.heap.p2p_table(t) for t in (self.minbox, self.mland)]

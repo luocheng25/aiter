@@ -72,13 +72,10 @@ import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
-# The noqa ones: common_tp's, kept as attributes of this module.
 from .common_tp import (
     _DROP,
-    _LIMIT_SHIFT,  # noqa: F401
     DESTS,
     ERR_SUM,
-    LIMIT_TICKS,  # noqa: F401
     SYS,
     _address,
     _ballot_any,

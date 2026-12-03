@@ -73,10 +73,7 @@ from . import common_a8w4 as a8w4
 
 FP8_MAX = 240.0
 _LOG2E = 1.4426950408889634
-_MAX_DELTA = (
-    11  # largest delta stored by prepare_moe_a8w4_ptpc_weight (common_a8w4.MAX_DELTA)
-)
-_LUT_BYTES = 8 * (_MAX_DELTA + 1)
+_LUT_BYTES = 8 * (a8w4.MAX_DELTA + 1)
 
 
 # Block pairs per wave whose loads the Gate/Up decode kernel issues before it quantizes the token row itself (without
@@ -230,7 +227,7 @@ def _fp8_words(values, scale):
 @flyc.jit
 def _lut_table_init(base, tid):
     """LDS table of the ``fp8_lut`` pairs: the entry of delta ``d`` sits at byte ``8 * d`` (the stored delta byte)."""
-    if tid <= _MAX_DELTA:
+    if tid <= a8w4.MAX_DELTA:
         d = fx.Uint32(tid * 8) * fx.Uint32(0x01010101)
         lo = (fx.Uint32(0x6C686080) - d) & fx.Uint32(0xFFFFFF00)
         hi = fx.Uint32(0x7C787470) - d
@@ -350,13 +347,11 @@ def _stream_decode(raw, lut):
     return _decode(raw, lut)
 
 
-def down_decode_pq_prefetch(K, TOPK, WAVES, PREFETCH=None):
-    """64-K blocks the slot-pair Down decode kernel loads up front: ``PREFETCH`` (default DOWN_PQ_PREFETCH_BLOCKS), at
-    most the blocks of all its rounds."""
+def down_decode_pq_prefetch(K, TOPK, WAVES):
+    """64-K blocks the slot-pair Down decode kernel loads up front: DOWN_PQ_PREFETCH_BLOCKS, at most the blocks of all
+    its rounds."""
     ROUNDS = ((TOPK + 1) // 2 + WAVES - 1) // WAVES
-    return min(
-        ROUNDS * (K // 64), DOWN_PQ_PREFETCH_BLOCKS if PREFETCH is None else PREFETCH
-    )
+    return min(ROUNDS * (K // 64), DOWN_PQ_PREFETCH_BLOCKS)
 
 
 def _decode_tail(K, K_REAL):
@@ -789,15 +784,13 @@ def down_decode_pq_mixed_sum(WAVES, part_base, c):
     return down_decode_pq_sum(WAVES - 1, part_base, c) + shared
 
 
-def compile_a8w4_down_decode_pq(
-    *, N, K, TOPK, WAVES=None, SHARED=False, ID_COLS=None, PREFETCH=None
-):
+def compile_a8w4_down_decode_pq(*, N, K, TOPK, SHARED=False, ID_COLS=None):
     """Launcher ``(mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, stream)``.
 
     The Down decode kernel for pre-quantized rows (mid FP8 [M, TOPK, K], mid_scale f32 [M, TOPK]; topk_ids int32 /
     topk_weight f32 [M, TOPK], -1 masked; w_scale f32 [E, N]; out BF16 [M, N]) with 16-byte loads of slot pairs (see
     "Slot pairs" in the module docstring): grid ``(N / 16, M)``, a workgroup sums 16 output channels of one token over
-    all its routes. ``WAVES`` waves per workgroup (default ``_down_pq_waves``), pairs in rounds. Every expert's w2 bytes
+    all its routes. ``_down_pq_waves`` waves per workgroup, pairs in rounds. Every expert's w2 bytes
     plus one expert's must fit in 2**32 (32-bit offsets, the range check ending below expert -1's). With ``SHARED``
     ``out`` holds BF16 values on entry (a fused shared expert's output, ``moe_op._SharedFold``) and each output
     element is the f32 sum of the routes plus that value, rounded to BF16 once (each workgroup reads its 16 elements
@@ -808,9 +801,9 @@ def compile_a8w4_down_decode_pq(
     ID_COLS = TOPK if ID_COLS is None else ID_COLS
     assert ID_COLS >= TOPK
     NB = N // 16
-    WAVES = _down_pq_waves(TOPK) if WAVES is None else WAVES
+    WAVES = _down_pq_waves(TOPK)
     assert K // 16 <= 64 * WAVES
-    PREFETCH = down_decode_pq_prefetch(K, TOPK, WAVES, PREFETCH)
+    PREFETCH = down_decode_pq_prefetch(K, TOPK, WAVES)
     SharedStorage = down_decode_pq_storage(K, TOPK, WAVES)
 
     @flyc.kernel
@@ -1726,18 +1719,15 @@ def _down_mixed_waves(K, TOPK, SHARED):
     return SPLIT, TOPK + 1 if SPLIT else TOPK
 
 
-def down_decode_mixed_prefetch(K, SHARED, PREFETCH=None):
-    """64-K blocks each wave of ``compile_a8w4_down_decode_mixed`` loads before staging its row (default: all with
-    ``SHARED``, else 3)."""
+def down_decode_mixed_prefetch(K, SHARED):
+    """64-K blocks each wave of ``compile_a8w4_down_decode_mixed`` loads before staging its row: all with ``SHARED``,
+    else 3."""
     KB = K // 64
-    if PREFETCH is None:
-        # The mixed Down issues all blocks first: measured in one process under CUDA graph replay at the
-        # DeepSeek-V4.1 layers M 1-4 (9 blocks), 3 first took 1.00-1.03x the time. The per-route Down issues 3 first:
-        # measured per launch (eager) at DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), M 1 / 2 / 3 0.92x / 0.86x / 0.83x
-        # the time of all 9 first (under graph replay 1.01x / 0.97x / 1.00x; Qwen TP2 / TP4, MiMo TP8 / TP4 M 1-3
-        # 0.99-1.02x).
-        PREFETCH = KB if SHARED else 3
-    return min(KB, PREFETCH)
+    # The mixed Down issues all blocks first: measured in one process under CUDA graph replay at the DeepSeek-V4.1
+    # layers M 1-4 (9 blocks), 3 first took 1.00-1.03x the time. The per-route Down issues 3 first: measured per launch
+    # (eager) at DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), M 1 / 2 / 3 0.92x / 0.86x / 0.83x the time of all 9 first
+    # (under graph replay 1.01x / 0.97x / 1.00x; Qwen TP2 / TP4, MiMo TP8 / TP4 M 1-3 0.99-1.02x).
+    return min(KB, KB if SHARED else 3)
 
 
 def down_decode_mixed_storage(K, TOPK, SHARED=True):
@@ -1997,9 +1987,7 @@ def down_decode_mixed_sum(TOPK, part_base, c):
     return _tree_sum(parts)
 
 
-def compile_a8w4_down_decode_mixed(
-    *, N, K, KP=None, TOPK, E=None, SHARED=True, PREFETCH=None
-):
+def compile_a8w4_down_decode_mixed(*, N, K, KP=None, TOPK, E=None, SHARED=True):
     """The Down decode kernel that quantizes its intermediate rows itself: one wave per routing column (``TOPK``
     waves, at most 16), grid ``(N / 32, M)``, 32 output channels of one token per workgroup (two 16-row blocks read with
     16-byte loads, see "Row-block pairs" in the module docstring). ``N`` = hidden (``N % 32 == 0``), ``K`` = padded I
@@ -2020,8 +2008,8 @@ def compile_a8w4_down_decode_mixed(
     factor, the row scale and the routing weight (-1 masked: no weight read, nothing added). Every wave runs its column
     on its own (its own LUT copy and LDS row, a wavefront fence between staging and its MFMAs), so all of them issue
     their weight loads first and the workgroup meets only before the sum of their partials (``_tree_sum`` over the
-    columns), which is written as BF16, so the output needs no clearing and no separate reduction. ``PREFETCH``: the
-    64-K blocks whose loads each wave issues before staging its row (default: all with ``SHARED``, else 3), each
+    columns), which is written as BF16, so the output needs no clearing and no separate reduction. Each wave issues
+    the loads of ``down_decode_mixed_prefetch`` 64-K blocks (all with ``SHARED``, else 3) before staging its row, each
     further one as the MFMA loop consumes one.
 
     With ``SHARED``, where a wave more fits (at most 16 waves, LDS) and makes the waves a multiple of 4 (as many on
@@ -2039,7 +2027,7 @@ def compile_a8w4_down_decode_mixed(
     ), f"unsupported {'mixed ' if SHARED else ''}Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     E = 0 if E is None else E  # traced in the folded-away shared branch only
     NB2 = N // 32
-    PREFETCH = down_decode_mixed_prefetch(K, SHARED, PREFETCH)
+    PREFETCH = down_decode_mixed_prefetch(K, SHARED)
     _, WAVES = _down_mixed_waves(K, TOPK, SHARED)
     SharedStorage = down_decode_mixed_storage(K, TOPK, SHARED)
 

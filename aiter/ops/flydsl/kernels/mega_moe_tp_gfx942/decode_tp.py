@@ -93,13 +93,9 @@ from ..communication_ops_utils import (
 )
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from .a8w4 import decode_a8w4 as dec
-
-# The noqa ones: common_tp's, kept as attributes of this module.
 from .common_tp import (
-    _LIMIT_SHIFT,  # noqa: F401
     DESTS,
     ERR_DECODE,
-    LIMIT_TICKS,  # noqa: F401
     _ballot_any,
     _home,
     _keep,
@@ -115,9 +111,11 @@ from .common_tp import (
 # Bit of ``err`` set by a wait of these kernels that gave up (common_tp's ERR_* bits).
 ERR_TIMEOUT = ERR_DECODE
 SENTINEL = -1  # 0xFFFFFFFF
+# Rows of the largest batch the exchange state (inbox, parity) holds: the layer's DECODE_TP_MAX_M.
+MAX_M = 32
 
 
-def inbox_words(N, WORLD, MAX_M):
+def inbox_words(N, WORLD):
     """int32 words of the symmetric inbox of ``compile_down_decode_tp`` / ``compile_down_decode_mixed_tp``."""
     return 2 * WORLD * MAX_M * N
 
@@ -350,7 +348,6 @@ def compile_down_decode_tp(
     TOPK,
     WAVES,
     WORLD,
-    MAX_M,
     PAIRED,
     SHARED=False,
     ID_COLS=None,
@@ -609,9 +606,7 @@ def compile_down_decode_tp(
 
 
 @functools.cache
-def compile_down_decode_mixed_tp(
-    *, N, K, KP, TOPK, E, WORLD, MAX_M, DEST="ar", DEFER=False
-):
+def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=False):
     """Launcher ``(mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream)`` (module docstring): the arguments of ``decode_a8w4.compile_a8w4_down_decode_mixed`` with
     ``N``, ``K``, ``KP``, ``TOPK`` (the shared expert's column included), ``E``, then the exchange state as in

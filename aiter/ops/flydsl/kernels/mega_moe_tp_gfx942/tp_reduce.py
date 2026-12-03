@@ -22,10 +22,10 @@ Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked
 Owners (``OWNER``): ``OWN_TILE`` (the all-reduce layer) as above; ``OWN_HOME`` (data parallelism): the batch is
 ``M = WORLD * M_r`` tokens, rank r's being ``[r * M_r, (r + 1) * M_r)``, tiled per rank (``tpr = ceil(M_r / TT)``
 tiles each: tile ``r + WORLD * i`` holds the tokens ``r * M_r + i * TT ..`` masked at ``(r + 1) * M_r``, inbox row
-``i * TT + t``, ``rps = tpr * TT``) and owned by its tokens' rank, the owners interleaved as above. ``AG`` = 0
-(``OWN_HOME`` only): the owner stores the sums into its own ``out`` only (BF16 [M_r, H], its tokens), nothing into
-``landing``; it still publishes the AG flags (they tell the peers that it has read their partials, rule 3), which
-the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
+``i * TT + t``, ``rps = tpr * TT``) and owned by its tokens' rank, the owners interleaved as above. With
+``OWN_HOME`` (``AG`` = 0: no all-gather) the owner stores the sums into its own ``out`` only (BF16 [M_r, H], its
+tokens), nothing into ``landing``; it still publishes the AG flags (they tell the peers that it has read their
+partials, rule 3), which the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
 
 * partial: SUM mode (``TOPK > 0``): ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0),
   rounded to BF16 -- the arithmetic of ``a8w4_route_sum``; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the
@@ -77,13 +77,10 @@ import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
-# The constants are common_tp's, also attributes of this module (the layer reads tp_reduce.LIMIT_TICKS / OWN_HOME):
-# the noqa ones are only re-exported.
+# The constants are common_tp's; LIMIT_TICKS is only re-exported (the layer reads tp_reduce.LIMIT_TICKS).
 from .common_tp import (
     _DROP,
     _EPOCH_BITS,
-    _LIMIT_SHIFT,  # noqa: F401
-    DESTS,  # noqa: F401
     ERR_REDUCE,
     LIMIT_TICKS,  # noqa: F401
     OWN_HOME,
@@ -118,15 +115,15 @@ def reduce_name(TOPK, DEST):
 
 
 @functools.cache
-def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
+def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
     """Launcher ``(loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream)`` (module docstring).
 
     ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), ``TT`` tokens per tile (1, 2 or 4).
     ``TOPK > 0``: ``src`` = routes BF16 by sorted row, ``loc`` int32 [M, TOPK] (negative: no route);
     ``TOPK == 0``: ``src`` = the partial BF16 [M, H] (may be ``out``), ``loc`` unused (any int32 tensor).
     ``tab``: int64 [3, WORLD] as int32; ``epoch`` int32 [slots] with ``tiles <= slots`` (``ceil(M / TT)``;
-    ``OWN_HOME``: ``WORLD * ceil(M / WORLD / TT)``); ``err`` int32 [1]. ``OWNER`` / ``AG``: the owner map and
-    whether the owners send the sums to every rank (module docstring, Owners; ``AG`` = 0: ``out`` BF16 [M / WORLD,
+    ``OWN_HOME``: ``WORLD * ceil(M / WORLD / TT)``); ``err`` int32 [1]. ``OWNER``: the owner map; the owners send
+    the sums to every rank (``AG``) with ``OWN_TILE`` (module docstring, Owners; ``OWN_HOME``: ``out`` BF16 [M / WORLD,
     H], not ``src``). ``limit``: wait bound in units of ``LIMIT_TICKS`` timer ticks. Grid: ``nwg`` workgroups of
     256 threads. Kernel name: ``reduce_name``.
     """
@@ -135,7 +132,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE, AG=1):
     assert TT in (1, 2, 4), TT
     assert 0 <= TOPK <= 64, TOPK
     assert OWNER in (OWN_TILE, OWN_HOME), OWNER
-    assert AG in (0, 1) and (AG or OWNER == OWN_HOME), (AG, OWNER)
+    AG = OWNER == OWN_TILE
     ROW = 2 * H  # bytes of a BF16 row
     CH = H // 512  # 512-column chunks of a row
     ITEMS = TT * CH  # (token, chunk) items of a tile

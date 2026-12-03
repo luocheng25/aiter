@@ -12,7 +12,7 @@ device must have run a kernel first). The doorbell address works from the GPU as
 the device: ring, page, doorbell, 0 in row 0) is what kernels read; ``recreate`` rewrites it in place (CUDA graphs
 stay valid). No library beyond the HIP / HSA runtime torch already loaded.
 
-Device (FlyDSL helpers, one wave per queue, wave-uniform arguments): ``Ring(desc, q, lane)`` loads queue ``q``;
+Device (FlyDSL helpers, one wave per queue, wave-uniform arguments): ``Ring(desc, lane)`` loads the queue;
 ``place`` gives the ring offset of a submission (NOP padding up to the ring end when it would wrap, ``Ring.pad``);
 the wave stores the packets (``poll``, ``copy2d``, ``fence``, NOPs) with ``Ring.store``; ``Ring.commit`` publishes
 the write pointer and rings the doorbell. A copy gated by ``poll`` on a flag runs when another workgroup or rank
@@ -85,17 +85,17 @@ def _hi(a):
     return _i32(a >> 32) if isinstance(a, int) else fx.Int32(fx.Int64(a) >> 32)
 
 
-def poll(addr, value, mask=0xFFFFFFFF, func=3, interval=4):
-    """POLL_REGMEM on memory: wait until ``(*addr & mask) func value`` (3: ==, 5: >=), polling every ``interval``
-    (16-clock units), no retry limit. 6 dwords."""
-    header = 8 | (func << 28) | (1 << 31)
+def poll(addr, value, mask=0xFFFFFFFF):
+    """POLL_REGMEM on memory: wait until ``*addr & mask == value`` (function 3), polling every 4 16-clock units, no
+    retry limit. 6 dwords."""
+    header = 8 | (3 << 28) | (1 << 31)
     return [
         _i32(header),
         _lo(addr),
         _hi(addr),
         value,
         _i32(mask),
-        interval | (0xFFF << 16),
+        4 | (0xFFF << 16),
     ]
 
 
@@ -132,13 +132,6 @@ def fence(addr, value):
     return [5, _lo(addr), _hi(addr), value]
 
 
-def stamp(addr):
-    """TIMESTAMP (GET_GLOBAL_TIMESTAMP): stores the 64-bit global timestamp (the ``s_memrealtime`` clock) at ``addr``
-    (64-byte aligned) once the previous packets are processed (timing analysis). 3 dwords.
-    """
-    return [13 | (2 << 8), _lo(addr), _hi(addr)]
-
-
 def select(cond, words, other):
     """Per-dword ``cond ? words : other`` (lists of equal length)."""
     assert len(words) == len(other)
@@ -173,16 +166,16 @@ def _w64(v):
 
 
 class Ring:
-    """Queue ``q`` (wave-uniform) of the descriptor table at ``desc`` (int64 address of ``SdmaQueues.desc``: its
-    queue is ``q`` = 0) seen by one wave; ``lane`` is the wave's lane id."""
+    """The queue of the descriptor table at ``desc`` (int64 address of ``SdmaQueues.desc``: its row 0) seen by one
+    wave; ``lane`` is the wave's lane id."""
 
-    def __init__(self, desc, q, lane):
+    def __init__(self, desc, lane):
         table = _rsrc(desc, DESC_ROWS * DESC_BYTES)
-        self.ring_address = _ld64(table, q * DESC_BYTES)
-        self.page_address = _ld64(table, q * DESC_BYTES + 8)
+        self.ring_address = _ld64(table, 0)
+        self.page_address = _ld64(table, 8)
         self.ring = _rsrc(self.ring_address, RING_BYTES)
         self.page = _rsrc(self.page_address, PAGE_BYTES)
-        self.bell = _rsrc(_ld64(table, q * DESC_BYTES + 16), 8)
+        self.bell = _rsrc(_ld64(table, 16), 8)
         self.done_address = self.page_address + DONE
         self.lane = lane
 

@@ -55,9 +55,9 @@ the cross-rank sum of the finished blocks in workgroups of the same launch inser
 (``DownTP.segments``, ``down_tp`` docstring); route and ``loc`` stores take its cache policy (``ROUTE_AUX``); its
 ``PRO`` / ``PG`` move loads ahead in the prologue and ``LAS`` (K < 512) puts block n-1's store stage after block n's
 compute stage (the same results; ``DownTP`` docstring); with ``CW`` the column blocks have widths of their own (the
-block loop's bound is then a run-time value); ``RTA`` / ``XS`` round the route rows to nearest, ties away / leave
-their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk. Without ``TP`` the kernel is
-exactly the one above (the TP arguments are compile-time ``None``).
+block loop's bound is then a run-time value); the route rows are rounded to nearest, ties away (``RTA``), and with
+``XS`` leave their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk. Without ``TP`` the
+kernel is exactly the one above (the TP arguments are compile-time ``None``).
 
 Pipeline rules, to keep when editing the kernel body:
 
@@ -104,7 +104,7 @@ def compile_a8w4_gemm2(
     K,
     TOPK,
     BLOCK_TILE_SIZE_M=64,
-    E=None,
+    E,
     NSPLIT=1,
     TWO_PASS=True,
     XCD_CHUNK=0,
@@ -116,7 +116,7 @@ def compile_a8w4_gemm2(
     """Build the A8W4 Down launcher.
 
     ``N`` = hidden (``N % 256 == 0``), ``K`` = I (``K % 64 == 0``; pad I in the weights);
-    ``BLOCK_TILE_SIZE_M * K`` must be a multiple of 4096 and at most 64 KiB.
+    ``BLOCK_TILE_SIZE_M`` a multiple of 64, ``BLOCK_TILE_SIZE_M * K`` at most 64 KiB.
     Launch arguments: x FP8 [M, TOPK, K], w and w_delta (``common_a8w4`` layout, uint8),
     out BF16 [task_num * BLOCK_TILE_SIZE_M, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TOPK]
@@ -145,7 +145,7 @@ def compile_a8w4_gemm2(
     ) == 0, f"Down N={N} must split into {NSPLIT} parts of an even number of 64 rows"
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % 256 == 0, f"Down N={N} must be a multiple of 256"
-    assert 16 <= BM <= 256 and BM % 16 == 0
+    assert 64 <= BM <= 256 and BM % 64 == 0
     assert BM * K <= 64 * 1024, f"Down A tile needs {BM * K} B of LDS"
     assert (
         BM * K % (256 * 16) == 0
@@ -168,12 +168,12 @@ def compile_a8w4_gemm2(
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
     CHUNK = XCD_CHUNK * NSPLIT  # workgroups of one XCD chunk
-    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; RTA / XS: the route rows
-    # rounded to nearest, ties away / without the row scales (the reduce workgroups apply them).
+    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; RTA: the route rows rounded
+    # to nearest, ties away (the streamed Down's); XS: without the row scales (the reduce workgroups apply them).
     EARLY = TP is not None and TP.PRO
     PG = TP is not None and TP.PG
     assert not (EARLY and PG), TP
-    RTA = TP is not None and TP.RTA
+    RTA = TP is not None
     XS = TP is not None and TP.XS
     # DownTP.LAS (K < 512, the epilogue right after the block): block n-1's store stage after block n's compute
     # stage, so that the loads of block n+1 there go out before the route stores (written through) and the decode of
@@ -242,7 +242,7 @@ def compile_a8w4_gemm2(
         return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
     def _pack_bf16_rta(values):
-        # Finite f32 -> BF16 round to nearest, ties away from zero (DownTP.RTA): one add per value.
+        # Finite f32 -> BF16 round to nearest, ties away from zero (RTA): one add per value.
         words = [
             a8w4._perm(
                 values[2 * i + 1].bitcast(fx.Uint32) + fx.Uint32(0x8000),
@@ -285,8 +285,6 @@ def compile_a8w4_gemm2(
         flyobj.clear_all()
         tid = fx.gpu.thread_idx.x
         if const_expr(TP is not None):
-            if const_expr(TP.TRACE):
-                TP.trace(p_ctr, task_pad, 0)
             role, idx, part = TP.roles(fx.Int32(fx.gpu.block_idx.x), task_pad)
             if const_expr(XCD_CHUNK > 0):
                 step = idx // a8w4.XCDS
@@ -416,7 +414,7 @@ def compile_a8w4_gemm2(
 
             if const_expr(PG):
                 # The sorted id of row BM/2 (the half-block branch below) and both gather passes load at once.
-                half_sid = arg_p_sorted_ids[BM // 2] if BM % 64 == 0 else None
+                half_sid = arg_p_sorted_ids[BM // 2]
                 staged_A = [gather_issue(ldsA0, 0)] + [
                     gather_issue(lds_A(A_COLS[p]), A_K0[p])
                     for p in range(1, len(A_COLS))
@@ -757,8 +755,6 @@ def compile_a8w4_gemm2(
                         fx.gpu.barrier()
 
                 # ======== Prologue: all loads of block 0, its compute stage ========
-                if const_expr(TP is not None and TP.TRACE == 2):
-                    TP.trace(p_ctr, task_pad, 16)
                 if const_expr(not (EARLY or PG)):
                     load_g2r(0, 0, LOAD_ORDER)  # VMEM of block 0
                 # PRO: block 1's loads went out with block 0's (before the gather).
@@ -777,24 +773,19 @@ def compile_a8w4_gemm2(
                     epilogue(1)
                     fx.gpu.barrier()
                 store_s2g(nBN - 1, 1)
-                if const_expr(TP is not None and TP.TRACE == 2):
-                    TP.trace(p_ctr, task_pad, 20)
 
-            if const_expr(BM % 64 == 0):
-                # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice. Raw
-                # readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the
-                # shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
-                half_id = fx.Int32(
-                    rocdl.readfirstlane(
-                        T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
-                    )
+            # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice. Raw
+            # readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the
+            # shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
+            half_id = fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
                 )
-                if (half_id & 0xFFFFFF) >= M:
-                    body(BM // 2, fxh.FlyObjCache())
-                else:
-                    body(BM, fxh.FlyObjCache())
+            )
+            if (half_id & 0xFFFFFF) >= M:
+                body(BM // 2, fxh.FlyObjCache())
             else:
-                body(BM, flyobj)
+                body(BM, fxh.FlyObjCache())
 
             # Sorted row of each valid route (padding rows store nothing). Stored after the main loop:
             # at the start the store made the whole kernel ~30% slower (Qwen TP2).
@@ -862,7 +853,7 @@ def compile_a8w4_gemm2(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        if const_expr(E is not None) and M * TOPK <= E:
+        if M * TOPK <= E:
             task_num = M * TOPK
         # FlyDSL 0.5.3 has no typed per-kernel target-feature option: the raw #llvm.target_features attribute
         # (plus the launcher's compile hint below) turns packed FP32 VALU ops off for this kernel only.

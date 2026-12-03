@@ -30,7 +30,7 @@ Owners (``DownTP.OWNER``): ``OWN_TILE`` (the all-reduce layer) as below; ``OWN_H
 per rank (``tpr = ceil(M_r / TT)`` tiles each, no tile spans two ranks: tile ``r + WORLD * i`` holds the tokens
 ``r * M_r + i * TT ..`` masked at ``(r + 1) * M_r``) and owned by its tokens' rank. The owners interleave as with
 ``OWN_TILE`` (owner ``tile % WORLD``, index among its tiles ``tile // WORLD``): the tiles in flight together use every
-link and every rank's owner workgroups. ``DownTP.AG`` = 0 (``OWN_HOME`` only): the owners store the sums into their
+link and every rank's owner workgroups. With ``OWN_HOME`` (``DownTP.AG`` false) the owners store the sums into their
 own ``out`` only (BF16 [M_r, H], its tokens), nothing into ``landing``; the AG flags remain (they tell the peers that
 the owner has read their partials, rule 9) and the second kernel copies nothing.
 
@@ -78,14 +78,13 @@ Steps of the X / Y loops (one step: what is summed, then the loads issued before
 Naming: ``tab`` int64 [3, WORLD] as int32: per rank the address of ``landing`` (BF16 [M_max, H]), ``inbox`` (BF16
 ``[WORLD * rps, H]``, ``rps = ceil(tiles / WORLD) * TT``; ``OWN_HOME``: ``tpr * TT``) and ``flags`` (int32 ``[slots
 * (WORLD + 1)]``, ``slots = NSPLIT_MAX * tpq`` whatever ``NSPLIT`` a call uses: ``RS[v][s]`` at ``v * WORLD + s``,
-``AG[v]`` at ``slots * WORLD + v``); ``epoch`` int32 [slots] and ``ctr`` int32 [``NSPLIT_MAX``] (block s's counter
-at word s; this rank's, plain device memory, zero between calls; ``TRACE``'s timestamps after it, analysis only);
-``err`` int32 [1]. C / X / Y: compute / reduce / owner workgroups (``ROLE_*``). Token chunks of the one-shot sum
-(``OS``, rules 11-12): ``tab`` [4, 2] (row 3 [0]: the address of this rank's ``sdma.SdmaQueues.desc``), ``flags``
-``MAX_CHUNKS * CHUNK_WORDS`` more words (``flag_words``; chunk c's at ``slots * 3 + c * CHUNK_WORDS``: ``CEP[o]`` /
-``PSN[o]`` at ``CEP`` / ``PSN + o``, per column block q ``TRG[q]`` / ``ARR[q]`` / ``SNT[q]`` / ``XCN[q]`` at ``TRG``
-/ ``ARR`` / ``SNT`` / ``XCN + q``; ``RDY[o]`` at ``RDY + o`` of chunk 0's), ``ctr`` ``ctr_words(True)`` words
-(chunk c's counters at ``c * NSPLIT_MAX``; ``TRACE``'s and ``STAMP``'s timestamps after them, analysis only).
+``AG[v]`` at ``slots * WORLD + v``); ``epoch`` int32 [slots] and ``ctr`` int32 [``CTR_WORDS``] (block s's counter
+at word s; this rank's, plain device memory, zero between calls); ``err`` int32 [1]. C / X / Y: compute / reduce /
+owner workgroups (``ROLE_*``). Token chunks of the one-shot sum (``OS``, rules 11-12): ``tab`` [4, 2] (row 3 [0]: the
+address of this rank's ``sdma.SdmaQueues.desc``), ``flags`` ``MAX_CHUNKS * CHUNK_WORDS`` more words (``flag_words``;
+chunk c's at ``slots * 3 + c * CHUNK_WORDS``: ``CEP[o]`` / ``PSN[o]`` at ``CEP`` / ``PSN + o``, per column block q
+``TRG[q]`` / ``ARR[q]`` / ``SNT[q]`` / ``XCN[q]`` at ``TRG`` / ``ARR`` / ``SNT`` / ``XCN + q``; ``RDY[o]`` at ``RDY +
+o`` of chunk 0's), chunk c's block counters at ``ctr`` word ``c * NSPLIT_MAX``.
 
 Rules (in addition to tp_reduce's):
 
@@ -143,9 +142,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
-from flydsl.expr.typing import Vector as Vec
 
-from ..communication_ops_utils import atomic_add_global_at, memrealtime
+from ..communication_ops_utils import atomic_add_global_at
 from . import sdma
 from .a8w4.gemm2_a8w4 import compile_a8w4_gemm2
 from .a8w4.stream_a8w4 import compile_a8w4_down_stream
@@ -188,41 +186,25 @@ SYS_NT = SYS | 2
 # Column blocks the flag / epoch layout has room for (fixed, so calls with another NSPLIT find the same slots).
 NSPLIT_MAX = 16
 # Tile sizes (tokens) DownTP takes; the workspace sizes the slots and inbox rows for all of them.
-TILE_TOKENS = (4, 8, 16, 32, 64)
+TILE_TOKENS = (4, 8)
 # Token chunks of the one-shot sum (``DownTP.OS``, rules 11-12): chunks of a call, and the words of chunk c's region
 # at ``flags`` word ``slots * (WORLD + 1) + c * CHUNK_WORDS``: CEP[o] / PSN[o] at CEP / PSN + o (o < 4), RDY[o] at
 # RDY + o, and per column block q < NSPLIT_MAX TRG[q] / ARR[q] / SNT[q] / XCN[q] at TRG / ARR / SNT / XCN + q.
 MAX_CHUNKS = 4
 CHUNK_WORDS, CEP, PSN, RDY, TRG, ARR, SNT, XCN = 128, 4, 12, 16, 32, 48, 64, 80
+# Words of ``ctr``: the block counters of every token chunk (chunk c's at word ``c * NSPLIT_MAX``).
+CTR_WORDS = NSPLIT_MAX * MAX_CHUNKS
 
 
-def _os_submit_bytes(nsplit, stamps=0):
+def _os_submit_bytes(nsplit):
     """Bytes of one-shot SDMA submission of a chunk (``DownTP.OS``): the RDY POLL, per column block POLL, COPY2D
-    and two FENCEs, the completion FENCE (``stamps``: ``DownTP.STAMP``, analysis only, a TIMESTAMP after the RDY POLL
-    and after every POLL and COPY2D), NOPs up to a multiple of 64 bytes."""
-    return (
-        -(-(4 * (6 + 34 * nsplit + 4 + (3 * (1 + 2 * nsplit) if stamps else 0))) // 64)
-        * 64
-    )
+    and two FENCEs, the completion FENCE, NOPs up to a multiple of 64 bytes."""
+    return -(-(4 * (6 + 34 * nsplit + 4)) // 64) * 64
 
 
-# Analysis only (timing of rule 12, tools of the task directory): DownTP.STAMP from ctr word ctr_words(True): per chunk
-# a row of STAMP_SLOTS 64-byte slots (0: _plan_os, 1: SDMA past the RDY POLL, 2 + 2q / 3 + 2q: SDMA past the POLL of
-# TRG[q] / its COPY2D, 12 + q: TRG[q] stored, 17 + q / 22 + q: reduce workgroup 0 of block q past / before its wait),
-# then per final kernel workgroup (< STAMP_WGS) 32 bytes: its start, past its last wait, its end.
-STAMP_SLOTS = 32
-STAMP_WGS = 1024
-STAMP_BYTES = MAX_CHUNKS * STAMP_SLOTS * 64 + STAMP_WGS * 32
-
-
-def flag_words(slots, world, chunks):
-    """Words of ``flags`` (module docstring, Naming) for ``slots`` slots, ``chunks``: room for the token chunks."""
-    return slots * (world + 1) + (MAX_CHUNKS * CHUNK_WORDS if chunks else 0)
-
-
-def ctr_words(chunks):
-    """Words of ``ctr`` before the ``TRACE`` timestamps (analysis only)."""
-    return NSPLIT_MAX * (MAX_CHUNKS if chunks else 1)
+def flag_words(slots, world):
+    """Words of ``flags`` (module docstring, Naming) for ``slots`` slots, with room for the token chunks."""
+    return slots * (world + 1) + MAX_CHUNKS * CHUNK_WORDS
 
 
 def _wait(p_err, limit, poll):
@@ -232,32 +214,6 @@ def _wait(p_err, limit, poll):
     wave = _uniform(tid >> 6)
     err_rsrc = _rsrc(_address(p_err), 4)
     return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT)
-
-
-def _hwreg(field):
-    """``s_getreg_b32`` of ``hwreg(field)`` (``DownTP.TRACE`` 2, analysis only: where the workgroup runs)."""
-    from flydsl._mlir.dialects import llvm as _llvm
-    from flydsl.expr.typing import T
-
-    # Raw inline asm: FlyDSL 0.5.3 has no typed hardware-register read (no s_getreg in fx.rocdl).
-    return fx.Int32(
-        _llvm.InlineAsmOp(
-            T.i32, [], f"s_getreg_b32 $0, hwreg({field})", "=s", has_side_effects=True
-        ).result
-    )
-
-
-def _stamp_at(p_ctr, offset, live):
-    """``DownTP.STAMP`` (analysis only): stores ``s_memrealtime`` at byte ``offset`` of the stamp area where
-    ``live``."""
-    pair = Vec.from_elements([memrealtime()], fx.Int64).bitcast(fx.Uint32)
-    base = 4 * ctr_words(True)
-    _store(
-        _rsrc(_address(p_ctr), base + STAMP_BYTES),
-        [pair[0], pair[1]],
-        live.select(base + offset, fx.Int32(_DROP)),
-        SYS,
-    )
 
 
 @dataclass(frozen=True)
@@ -271,17 +227,9 @@ class DownTP:
     cache policy of the compute workgroups' route stores (and the prefill Down's ``loc`` stores). ``COPY``: the Down
     has summed the routes of every token itself (the atomic streaming Down, into ``routes`` BF16 [M, H]): a reduce
     workgroup reads the token's row of ``routes`` in place of its ``TOPK`` route rows (``loc`` unused). ``TOPK`` is
-    the columns of ``loc``: a folded shared expert's column included (module docstring). ``OWNER`` / ``AG``: the owner
-    map (``OWN_TILE`` / ``OWN_HOME``) and whether the owners push the sums to every rank (module docstring, Owners).
-    Kernel names: ``down_name`` / ``gather_name`` (``dest``).
-
-    Analysis only (timing; the analysis tools of the task directory set them, the layer never does): ``DRY`` (wrong
-    output) 1 = the Down alone (reduce / owner workgroups and the gather do nothing), 2 = the Down and this rank's
-    reduction over the routes into ``out``, nothing sent, 3 = as 1 without the compute workgroups' counting (no
-    ``s_waitcnt vmcnt(0)`` before they end), 4 = the Down and the reduce workgroups' reduce-scatter (owner workgroups
-    and the gather do nothing). ``TRACE``: every workgroup stores its start and end ``s_memrealtime`` (int64 pair) at
-    ``ctr`` word ``ctr_words(OS)`` + 4 * wg; 2: 32-byte records (8 * wg), with the prefill Down's prologue / block-loop
-    ends and the workgroup's CU (``trace``). ``STAMP`` (with ``OS``): the one-shot sum's timestamps (``STAMP_SLOTS``).
+    the columns of ``loc``: a folded shared expert's column included (module docstring). ``OWNER``: the owner map
+    (``OWN_TILE`` / ``OWN_HOME``); ``AG``: whether the owners push the sums to every rank (``OWN_TILE``; module
+    docstring, Owners). Kernel names: ``down_name`` / ``gather_name`` (``dest``).
 
     ``OS`` (two ranks, ``OWN_TILE`` without owner workgroups; the ``CHUNKED`` prefill Down of one token chunk,
     ``TPArgs.t_lo`` / ``t_hi`` / ``chunk``, rule 11): the one-shot sum, the reduce workgroups take the chunk's tiles
@@ -307,8 +255,9 @@ class DownTP:
     workgroups and the gather take one branch per width.
 
     Arithmetic of the prefill Down's route rows (not with ``COPY``; other bits than the Down kernel without ``TP``,
-    still deterministic and the same on every rank): ``RTA`` rounds the compute workgroups' route rows to BF16 to
-    nearest, ties away from zero (``(bits + 0x8000) >> 16``, finite values; one add per value instead of RNE's two).
+    still deterministic and the same on every rank): the compute workgroups round the route rows to BF16 to nearest,
+    ties away from zero (``(bits + 0x8000) >> 16``, finite values; one add per value instead of RNE's two;
+    ``gemm2_a8w4``'s RTA).
     ``XS``: the compute workgroups store the route rows without the row scale (activation scale times routing
     weight; the channel factor only), and the reduce workgroups multiply each route row by it while they sum
     (``acc = fma(scale, row, acc)`` in slot order, rounded once): the scale of slot k < ``TPArgs.topk`` of token t is
@@ -338,13 +287,7 @@ class DownTP:
     PG: int = 0
     CW: tuple = ()
     OWNER: int = OWN_TILE
-    AG: int = 1
-    RTA: int = 0
     XS: int = 0
-    # Analysis only (timing instrumentation, class docstring).
-    DRY: int = 0
-    TRACE: int = 0
-    STAMP: int = 0
     # Eighths of task_pad before a block's reduce / owner workgroups (module docstring, Schedule): fixed.
     AX: ClassVar[int] = 2
     AY: ClassVar[int] = 6
@@ -373,8 +316,6 @@ class DownTP:
             self.NY,
             self.NYT,
         )
-        # Rule 8: the owner workgroups of a block start after its reduce workgroups.
-        assert 0 <= self.AX <= self.AY <= 8, (self.AX, self.AY)
         assert 1 <= self.GX <= 8 and 1 <= self.GY <= 8, (self.GX, self.GY)
         # _reduce loads a tile's slots of loc with one load per wave; _owner polls a group's flags in one.
         for w in set(self._widths()):
@@ -382,12 +323,7 @@ class DownTP:
             assert upw * self._rows() <= 64, (self.TT, self.TOPK, self.COPY, w)
             assert self.UX >= 0 and upw % (self.UX or upw) == 0, (self.UX, w)
         assert self.GY * self.WORLD <= 64, (self.GY, self.WORLD)
-        # Without the all-gather every rank keeps its own tokens' rows: the home-rank owners only.
         assert self.OWNER in (OWN_TILE, OWN_HOME), self.OWNER
-        assert self.AG in (0, 1) and (self.AG or self.OWNER == OWN_HOME), (
-            self.AG,
-            self.OWNER,
-        )
         # OS: two ranks (one SDMA queue), no owner workgroups (rule 12).
         assert not self.OS or (
             self.WORLD == 2
@@ -395,16 +331,16 @@ class DownTP:
             and self.NYT == 0
             and not self.COPY
             and self.OWNER == OWN_TILE
-            and self.AG
-        ), (self.OS, self.WORLD, self.NY, self.NYT, self.COPY, self.OWNER, self.AG)
-        assert not self.STAMP or (self.OS and not self.TRACE), (
-            self.STAMP,
-            self.OS,
-            self.TRACE,
-        )
+        ), (self.OS, self.WORLD, self.NY, self.NYT, self.COPY, self.OWNER)
         # XS: the reduce workgroups scale the route rows (COPY has no route rows).
-        assert self.RTA in (0, 1) and self.XS in (0, 1), (self.RTA, self.XS)
+        assert self.XS in (0, 1), self.XS
         assert not (self.XS and self.COPY), (self.XS, self.COPY)
+
+    @property
+    def AG(self):
+        """Whether the owners push the sums to every rank (the all-gather): with ``OWN_TILE``; the home-rank owners
+        (``OWN_HOME``) keep their own tokens' rows only."""
+        return self.OWNER == OWN_TILE
 
     @property
     def dest(self):
@@ -518,51 +454,22 @@ class DownTP:
             start = start + count
         return role, idx, blk
 
-    def trace(self, p_ctr, task_pad, at):
-        """``TRACE`` (analysis only): thread 0 stores ``s_memrealtime`` at byte ``at`` of its workgroup's record: 16
-        bytes, its start at 0 and its end at 8 (int64). ``TRACE`` 2: 32-byte records, also the low word at 16 / 20
-        past the prefill Down's prologue / block loop, and ``HW_ID`` / ``XCC_ID`` at 24 / 28 (stored with the start).
-        """
-        pair = Vec.from_elements([memrealtime()], fx.Int64).bitcast(fx.Uint32)
-        wg = fx.Int32(gpu.block_id("x"))
-        base = 4 * ctr_words(self.OS)
-        size = 16 if self.TRACE == 1 else 32
-        rsrc = _rsrc(_address(p_ctr), base + size * self.grid(task_pad))
-        first = fx.Int32(gpu.thread_id("x")) == 0
-        _store(
-            rsrc,
-            [pair[0], pair[1]] if at < 16 else [pair[0]],
-            first.select(base + wg * size + at, fx.Int32(_DROP)),
-            SYS,
-        )
-        if self.TRACE == 2 and at == 0:
-            _store(
-                rsrc,
-                [_hwreg("HW_REG_HW_ID"), _hwreg("HW_REG_XCC_ID, 0, 4")],
-                first.select(base + wg * size + 24, fx.Int32(_DROP)),
-                SYS,
-            )
-
     @staticmethod
     def args(**kw):
         return TPArgs(**kw)
 
     def finish(self, role, idx, blk, a):
         """Everything of a workgroup after its Down block (``a``: the kernel's TP arguments, ``TPArgs``)."""
-        if self.DRY != 3:
-            _when(role == ROLE_COMPUTE, lambda: self._signal(a, blk))
-        if self.DRY not in (1, 3):
-            _when(
-                role == ROLE_REDUCE,
-                lambda: self._by_width(blk, lambda w: self._reduce(a, blk, idx, w)),
-            )
-        if not self.DRY and not self.OS:
+        _when(role == ROLE_COMPUTE, lambda: self._signal(a, blk))
+        _when(
+            role == ROLE_REDUCE,
+            lambda: self._by_width(blk, lambda w: self._reduce(a, blk, idx, w)),
+        )
+        if not self.OS:
             _when(
                 role == ROLE_OWNER,
                 lambda: self._by_width(blk, lambda w: self._owner(a, blk, idx, w)),
             )
-        if self.TRACE:
-            self.trace(a.p_ctr, a.task_pad, 8)
 
     # -- roles ------------------------------------------------------------------------------------------------------
     def _signal(self, a, part):
@@ -614,7 +521,7 @@ class DownTP:
         if self.OS:
             # The chunk's tiles (its bounds are multiples of WORLD * TT but the call's end).
             g.update(
-                flag_bytes=flag_words(slots, W, True) * 4,
+                flag_bytes=flag_words(slots, W) * 4,
                 tile_lo=a.t_lo // TT,
                 tile_hi=(a.t_hi + (TT - 1)) // TT,
                 region=slots * (W + 1) + a.chunk * CHUNK_WORDS,
@@ -625,7 +532,7 @@ class DownTP:
         return g
 
     # -- owner map (module docstring, Owners) ---------------------------------------------------------------------
-    def _owner_of(self, tile, g):
+    def _owner_of(self, tile):
         """The rank that owns ``tile`` (both maps interleave the owners)."""
         return tile % self.WORLD
 
@@ -635,7 +542,7 @@ class DownTP:
             return (g["tiles"] - rank + (self.WORLD - 1)) // self.WORLD
         return g["tpr"]
 
-    def _owned_tile(self, rank, i, g):
+    def _owned_tile(self, rank, i):
         """The ``i``-th tile ``rank`` owns."""
         return rank + self.WORLD * i
 
@@ -701,7 +608,7 @@ class DownTP:
             # bound but _DROP's.
             sw_rsrc = _rsrc(_address(a.p_weights), _DROP)
         if self.OS:
-            ctr_rsrc = _rsrc(_address(a.p_ctr), ctr_words(True) * 4)
+            ctr_rsrc = _rsrc(_address(a.p_ctr), CTR_WORDS * 4)
             cbase = a.chunk * NSPLIT_MAX
         else:
             ctr_rsrc = _rsrc(_address(a.p_ctr), self.NSPLIT * 4)
@@ -719,7 +626,7 @@ class DownTP:
         def tile_of(i):
             return lo + j + cnt * i if self.OS else j + cnt * i
 
-        if self.OS and not self.DRY:
+        if self.OS:
             _when((q == 0) & (j == 0), lambda: self._plan_os(a, g))
 
         def pending():
@@ -734,15 +641,7 @@ class DownTP:
             )
             return _ballot_any((lane < 2) & (seen < a.task_pad))
 
-        if self.STAMP:
-            _stamp_at(
-                a.p_ctr, (g["chunk"] * STAMP_SLOTS + 22 + q) * 64, (j == 0) & (tid == 0)
-            )
         _wait(a.p_err, a.limit, pending)
-        if self.STAMP:
-            _stamp_at(
-                a.p_ctr, (g["chunk"] * STAMP_SLOTS + 17 + q) * 64, (j == 0) & (tid == 0)
-            )
         # Lane l < UPW * TOPK holds slot l % TOPK of the token of unit l // TOPK (one load per tile).
         lu = lane // TOPK
         lk = lane - lu * TOPK
@@ -829,7 +728,7 @@ class DownTP:
             )
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
-            owner = self._owner_of(tile, g)
+            owner = self._owner_of(tile)
             _flag_peers(
                 flags,
                 [epoch],
@@ -849,7 +748,7 @@ class DownTP:
                 # One-shot: this rank's partials into its own out, written through (its SDMA queue reads them).
                 dest, base = out_rsrc, 0
             else:
-                owner = _uniform(self._owner_of(tile, g))
+                owner = _uniform(self._owner_of(tile))
                 t0, _, i_own = self._span(tile, g, M)
                 region = (rank + (W - 1) - owner) & (W - 1)
                 base = region * rps + i_own * TT - t0
@@ -892,20 +791,13 @@ class DownTP:
                     loc_far = loc_load(i + 2)
                 for v in range(UX):
                     token, col2, ok = unit(i, s * UX + v)
-                    if self.DRY == 2:
-                        _store(
-                            out_rsrc,
-                            partials[v],
-                            ok.select(token * ROW + col2, fx.Int32(_DROP)),
-                        )
-                    else:
-                        _store(
-                            dest,
-                            partials[v],
-                            ok.select((base + token) * ROW + col2, fx.Int32(_DROP)),
-                            SYS,
-                        )
-            if self.DRY != 2 and not self.OS:
+                    _store(
+                        dest,
+                        partials[v],
+                        ok.select((base + token) * ROW + col2, fx.Int32(_DROP)),
+                        SYS,
+                    )
+            if not self.OS:
                 _when((i % G == G - 1) | (i == n - 1), lambda: release(i))
             return words + [loc_next, loc_far] + sc_next
 
@@ -916,7 +808,7 @@ class DownTP:
         # Nothing in flight into the loop: its waits count only the previous iteration's memory operations.
         rocdl.s_waitcnt(vmcnt=0)
         _loop_carry(0, n, 1, start, body)
-        if self.OS and self.DRY != 2:
+        if self.OS:
             self._xdone(a, g, q, cnt)
 
     def _owner(self, a, q, j, w=None):
@@ -944,7 +836,7 @@ class DownTP:
         n = (owned - G * j + (G * cnt - 1)) // (G * cnt)
 
         def loads(i):
-            t0, end, _ = self._span(self._owned_tile(rank, i, g), g, M)
+            t0, end, _ = self._span(self._owned_tile(rank, i), g, M)
             parts = []
             for token, col2, ok in self._units(t0, q, end, w):
                 for s in range(W):
@@ -967,7 +859,7 @@ class DownTP:
             # Lane l < GY * WORLD polls RS[v][l % WORLD] of owned tile first + l // WORLD.
             il = first + lane // W
             ok_l = (lane < G * W) & (il < owned)
-            v_l = q * a.tpq + self._owned_tile(rank, il, g)
+            v_l = q * a.tpq + self._owned_tile(rank, il)
             want = (
                 fx.Int32(_load(ep_rsrc, ok_l.select(v_l * 4, fx.Int32(_DROP)), 0, 1)[0])
                 + 1
@@ -985,7 +877,7 @@ class DownTP:
             parts = loads(first)
             for k in range(G):
                 i = first + k
-                t0, end, _ = self._span(self._owned_tile(rank, i, g), g, M)
+                t0, end, _ = self._span(self._owned_tile(rank, i), g, M)
                 units = self._units(t0, q, end, w)
                 totals = [_sum_bf16(parts[u * W : (u + 1) * W]) for u in range(UPW)]
                 if k + 1 < G:
@@ -1008,7 +900,7 @@ class DownTP:
                             SYS,
                         )
             ok = (tid < G) & (first + tid < owned)
-            v = q * a.tpq + self._owned_tile(rank, first + tid, g)
+            v = q * a.tpq + self._owned_tile(rank, first + tid)
             epoch = (
                 fx.Int32(_load(ep_rsrc, ok.select(v * 4, fx.Int32(_DROP)), 0, 1)[0]) + 1
             )
@@ -1035,7 +927,7 @@ class DownTP:
         W, S = self.WORLD, self.NSPLIT
         ROW = g["ROW"]
         BLOCK = 2 * (self.H // S)
-        NBYTES = _os_submit_bytes(S, self.STAMP)
+        NBYTES = _os_submit_bytes(S)
         assert (
             MAX_CHUNKS * NBYTES <= sdma.RING_BYTES // 2
         ), NBYTES  # a call's submissions (sdma.py rule 1)
@@ -1052,19 +944,9 @@ class DownTP:
         peer_flags = _rsrc(peer_address, g["flag_bytes"])
         land = _entry(g["tab"], W, 0, o)
         out_address = fx.Int64(_address(a.p_out))
-        stamp_address = fx.Int64(_address(a.p_ctr)) + 4 * ctr_words(True)
-
-        def stamp(slot):
-            if not self.STAMP:
-                return []
-            return sdma.stamp(
-                stamp_address + fx.Int64((chunk * STAMP_SLOTS + slot) * 64)
-            )
 
         def queue():
-            if self.STAMP:
-                _stamp_at(a.p_ctr, chunk * (STAMP_SLOTS * 64), lane == 0)
-            ring = sdma.Ring(_entry(g["tab"], W, 3, 0), 0, lane)
+            ring = sdma.Ring(_entry(g["tab"], W, 3, 0), lane)
             wptr = ring.wptr()
             done = ring.done()
             # The call's first submission needs the previous call's complete (its final kernel waited for them);
@@ -1095,7 +977,6 @@ class DownTP:
             words = sdma.select(
                 first, sdma.poll(ready, e & _EPOCH_BITS, _EPOCH_BITS), sdma.nops(6)
             )
-            words += stamp(1)
             rows = g["t_hi"] - g["t_lo"]
             start = fx.Int64(g["t_lo"]) * ROW
             for q in range(S):
@@ -1103,9 +984,7 @@ class DownTP:
                 words += sdma.poll(
                     own_address + fx.Int64((region + TRG + q) * 4), mine, _EPOCH_BITS
                 )
-                words += stamp(2 + 2 * q)
                 words += sdma.copy2d(out_address + at_q, land + at_q, ROW, BLOCK, rows)
-                words += stamp(3 + 2 * q)
                 words += sdma.fence(
                     peer_address + fx.Int64((region + ARR + q) * 4), mine
                 )
@@ -1172,10 +1051,6 @@ class DownTP:
                 rocdl.s_waitcnt(vmcnt=0)
                 _store(own_flags, [fx.Int32(0)], (region + XCN + q) * 4, SYS)
                 _store(own_flags, [e | poison], (region + TRG + q) * 4, SYS)
-                if self.STAMP:
-                    _stamp_at(
-                        a.p_ctr, (g["chunk"] * STAMP_SLOTS + 12 + q) * 64, tid == 0
-                    )
 
             _when(old == total - 1, fire)
 
@@ -1209,14 +1084,11 @@ class TPArgs:
 
 
 @functools.cache
-def compile_down_tp(
-    *, N, K, TOPK, LOC_TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp
-):
+def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp):
     """The streamed prefill Down launcher (``gemm2_a8w4.compile_a8w4_gemm2`` with ``TP=tp``, ``CHUNKED`` with ``tp.OS``;
-    ``LOC_TOPK``: ``loc``'s columns, ``tp.TOPK``; kernel ``tp.down_name("prefill", BLOCK_TILE_SIZE_M)``): the
-    arguments of the prefill Down up to ``loc``, then ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq,
-    limit, task_num, stream."""
-    assert tp.TOPK == LOC_TOPK, (tp.TOPK, LOC_TOPK)
+    ``loc``'s columns: ``tp.TOPK``; kernel ``tp.down_name("prefill", BLOCK_TILE_SIZE_M)``): the arguments of the
+    prefill Down up to ``loc``, then ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit, task_num,
+    stream."""
     return compile_a8w4_gemm2(
         N=N,
         K=K,
@@ -1226,7 +1098,7 @@ def compile_down_tp(
         NSPLIT=tp.NSPLIT,
         TWO_PASS=TWO_PASS,
         XCD_CHUNK=XCD_CHUNK,
-        LOC_TOPK=LOC_TOPK,
+        LOC_TOPK=tp.TOPK,
         TP=tp,
         CHUNKED=bool(tp.OS),
     )
@@ -1240,8 +1112,6 @@ def compile_down_stream_tp(
     TOPK,
     BLOCK_M,
     E,
-    ATOMIC,
-    R,
     SHARE,
     PREFETCH,
     LDS_ACTS,
@@ -1250,25 +1120,25 @@ def compile_down_stream_tp(
     PIPE=False,
     K_REAL=None,
 ):
-    """The streamed streaming-tier Down launcher (``compile_a8w4_down_stream`` with four waves and ``TP=tp``;
-    ``TOPK``: the routed experts per token, ``tp.TOPK``: ``loc``'s columns, a folded shared expert's included; kernel
-    ``tp.down_name("stream", BLOCK_M)``): the arguments of the streaming Down up to ``task_num``, then ``loc``,
-    ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, rank, tpq, limit, stream. With ``ATOMIC`` (``tp.COPY``) the Down
-    adds the routes into its ``out`` argument (the result ``out``: zeroed or holding the shared expert's rows).
-    ``PIPE``, ``K_REAL``: as the streaming Down's.
+    """The streamed streaming-tier Down launcher (``compile_a8w4_down_stream`` with four waves of 8 row blocks and
+    ``TP=tp``; ``TOPK``: the routed experts per token, ``tp.TOPK``: ``loc``'s columns, a folded shared expert's
+    included; kernel ``tp.down_name("stream", BLOCK_M)``): the arguments of the streaming Down up to ``task_num``,
+    then ``loc``, ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, rank, tpq, limit, stream. With ``tp.COPY`` (the
+    atomic Down) the Down adds the routes into its ``out`` argument (the result ``out``: zeroed or holding the shared
+    expert's rows). ``PIPE``, ``K_REAL``: as the streaming Down's.
     """
-    assert not (tp.CW or tp.RTA or tp.XS), tp
+    assert not (tp.CW or tp.XS), tp
     return compile_a8w4_down_stream(
         N=N,
         K=K,
         TOPK=TOPK,
         BLOCK_M=BLOCK_M,
-        R=R,
+        R=8,
         W=4,
         PREFETCH=PREFETCH,
         SHARE=SHARE,
         E=E,
-        ATOMIC=ATOMIC,
+        ATOMIC=bool(tp.COPY),
         LDS_ACTS=LDS_ACTS,
         W_AUX=W_AUX,
         PIPE=PIPE,
@@ -1292,7 +1162,7 @@ def _sdma_finish_os(W, g, rank, p_err, limit, nags, S):
     drop = fx.Int32(_DROP)
 
     def queue():
-        ring = sdma.Ring(_entry(g["tab"], W, 3, 0), 0, lane)
+        ring = sdma.Ring(_entry(g["tab"], W, 3, 0), lane)
         wptr = fx.Int32(ring.wptr())
 
         def busy():
@@ -1381,7 +1251,7 @@ def _os_gather(spec, G):
         out_rsrc = _rsrc(_address(p_out), g["out_bytes"])
         drop = fx.Int32(_DROP)
         # The Downs have ended: every chunk's block counters restart from zero for the next call.
-        words = ctr_words(True)
+        words = CTR_WORDS
         _store(
             _rsrc(_address(p_ctr), words * 4),
             [fx.Int32(0)],
@@ -1392,10 +1262,6 @@ def _os_gather(spec, G):
         total = NSPLIT * tiles
         base = g["slots"] * (WORLD + 1)
         o = 1 - rank
-        record = MAX_CHUNKS * STAMP_SLOTS * 64 + first * 32
-        recorded = (tid == 0) & (first < STAMP_WGS)
-        if spec.STAMP:
-            _stamp_at(p_ctr, record, recorded)
 
         def group(i):
             # Lane l < G (and 32 + l): ARR (SNT) of item f0 + l's chunk and column block; items f = q * tiles + tile.
@@ -1430,8 +1296,6 @@ def _os_gather(spec, G):
                 )
 
             _wait(p_err, limit, pending)
-            if spec.STAMP:
-                _stamp_at(p_ctr, record + 8, recorded)
             check = live & arr & (tid < 64)
             psn = fx.Int32(
                 _load(
@@ -1459,14 +1323,11 @@ def _os_gather(spec, G):
                 pair = [[fx.Uint32(w) for w in mine], [fx.Uint32(w) for w in peer]]
                 _store(out_rsrc, _sum_bf16(pair), offset)
 
-        if not spec.DRY:
-            _loop(first, (total + (G - 1)) // G, nwg, group)
-            _when(
-                first == 0,
-                lambda: _sdma_finish_os(WORLD, g, rank, p_err, limit, nags, NSPLIT),
-            )
-        if spec.STAMP:
-            _stamp_at(p_ctr, record + 16, recorded)
+        _loop(first, (total + (G - 1)) // G, nwg, group)
+        _when(
+            first == 0,
+            lambda: _sdma_finish_os(WORLD, g, rank, p_err, limit, nags, NSPLIT),
+        )
 
     @flyc.kernel(name=spec.gather_name(), known_block_size=[256, 1, 1])
     def kernel(
@@ -1542,15 +1403,12 @@ def _os_gather(spec, G):
 
 
 @functools.cache
-def compile_tp_gather(
-    *, WORLD, H, TT, NSPLIT, DRY=0, G=1, OWNER=OWN_TILE, AG=1, OS=0, STAMP=0, CW=()
-):
+def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, OS=0, CW=()):
     """Launcher ``(out, tab, epoch, ctr, err, M, rank, tpq, limit, nwg, stream)`` of the second kernel (module
     docstring; its name ``DownTP.gather_name``); grid: ``nwg`` (``ceil(NSPLIT * tiles / G)``) workgroups of 256
     threads, ``G`` consecutive items each (one poll of their ``AG`` flags, lane g of wave 0 the item's g; then the
-    loads of all of their rows before the stores). ``DRY`` (analysis only): ``DownTP.DRY`` (only ``ctr`` is
-    zeroed). ``OWNER`` / ``AG``: ``DownTP``'s; ``AG`` = 0: the
-    items of the other ranks are waited for (their owners have read this rank's partials, rule 9) and their epochs
+    loads of all of their rows before the stores). ``OWNER``: ``DownTP``'s; with ``OWN_HOME`` (``DownTP.AG`` false)
+    the items of the other ranks are waited for (their owners have read this rank's partials, rule 9) and their epochs
     advanced, nothing copied. ``CW``: ``DownTP``'s (not with ``OS``); the ``G`` items of a workgroup are then
     of one column block (``ceil(tiles / G)`` groups per block), its width one branch.
 
@@ -1559,13 +1417,11 @@ def compile_tp_gather(
     not have) and ``nags`` (its chunks). Every item (all ranks') sums this rank's partial in ``out`` and the peer's
     in ``landing`` into ``out`` once both SDMA pushes of its chunk and column block are complete (one bounded poll of
     their ARR and SNT flags for the ``G`` items); workgroup 0 at its end waits for this rank's queue (bounded) and
-    advances the chunks' ``CEP[rank]``. ``STAMP`` (with ``OS``, analysis only): ``DownTP.STAMP``'s per-workgroup
-    stamps.
+    advances the chunks' ``CEP[rank]``.
     """
     assert 1 <= G <= (32 if OS else 64), G
-    assert not STAMP or OS, (STAMP, OS)
     if OS:
-        assert OWNER == OWN_TILE and AG and not CW, (OWNER, AG, CW)
+        assert OWNER == OWN_TILE and not CW, (OWNER, CW)
         spec = DownTP(
             WORLD=WORLD,
             H=H,
@@ -1575,9 +1431,7 @@ def compile_tp_gather(
             NX=4,
             NY=0,
             NYT=0,
-            DRY=DRY,
             OS=1,
-            STAMP=STAMP,
         )
         return _os_gather(spec, G)
     spec = DownTP(
@@ -1588,11 +1442,10 @@ def compile_tp_gather(
         NSPLIT=NSPLIT,
         NX=4,
         NY=4,
-        DRY=DRY,
         OWNER=OWNER,
-        AG=AG,
         CW=CW,
     )
+    AG = spec.AG
 
     def body(p_out, p_tab, p_epoch, p_ctr, p_err, M, rank, tpq, limit, nwg):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -1661,7 +1514,7 @@ def compile_tp_gather(
                     spec._by_width(q, rows_of)
                 _store(ep_rsrc, [epoch], (tid == 0).select(v * 4, drop))
 
-            _when(_uniform(spec._owner_of(tile, g)) != rank, copy)
+            _when(_uniform(spec._owner_of(tile)) != rank, copy)
 
         # CW: groups of one column block each, gpb per block.
         gpb = (tiles + (G - 1)) // G if CW else None
@@ -1682,7 +1535,7 @@ def compile_tp_gather(
             live = (
                 (lane < G)
                 & (tile < tiles if CW else f < total)
-                & (spec._owner_of(tile, g) != rank)
+                & (spec._owner_of(tile) != rank)
             )
             v = q * tpq + tile
             epoch = fx.Int32(_load(ep_rsrc, live.select(v * 4, drop), 0, 1)[0]) + 1
@@ -1708,7 +1561,7 @@ def compile_tp_gather(
                         qg = fg // tiles
                         tg = fg - qg * tiles
                         mine = fg < total
-                    mine = mine & (spec._owner_of(tg, g) != rank)
+                    mine = mine & (spec._owner_of(tg) != rank)
                     t0, end, _ = spec._span(tg, g, M)
                     for token, col2, ok in spec._units(t0, qg, end, w):
                         offset = (ok & mine).select(token * ROW + col2, drop)
@@ -1720,11 +1573,10 @@ def compile_tp_gather(
                 spec._by_width(q, rows_of)
             _store(ep_rsrc, [epoch], (live & (tid < 64)).select(v * 4, drop))
 
-        if not DRY:
-            if G == 1:
-                _loop(first, total, nwg, item)
-            else:
-                _loop(first, NSPLIT * gpb if CW else (total + (G - 1)) // G, nwg, group)
+        if G == 1:
+            _loop(first, total, nwg, item)
+        else:
+            _loop(first, NSPLIT * gpb if CW else (total + (G - 1)) // G, nwg, group)
 
     @flyc.kernel(name=spec.gather_name(), known_block_size=[256, 1, 1])
     def kernel(

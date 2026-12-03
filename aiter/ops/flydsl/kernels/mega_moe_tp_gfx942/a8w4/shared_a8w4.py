@@ -115,7 +115,7 @@ def _row_fp8_words(values, amax, scale):
     return _uniform_if(redo, ieee, fast)
 
 
-def compile_shared_mid(*, I, KP, COLS, E, SWIGLU_LIMIT=0.0, LOC=False, LANES=0):
+def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, LOC=False):
     """Launcher ``(gate_up, topk_ids, topk_weight, q, scale, loc, rows, base, stream)``.
 
     gate_up BF16 [rows, 2 * I] (gate columns [0, I), up columns [I, 2I); ``I % 8 == 0``) -> q FP8 E4M3FNUZ [rows, KP]
@@ -126,7 +126,7 @@ def compile_shared_mid(*, I, KP, COLS, E, SWIGLU_LIMIT=0.0, LOC=False, LANES=0):
     ``topk_ids[t, 0] >= 0`` and ``topk_ids[t, COLS - 1] == E`` (int32 / f32 [rows, COLS], contiguous), else 0 with h
     taken as 0 (an all-zero q row: the Down GEMM's product is +0 whatever its weight). With ``LOC`` int32 ``loc``
     [rows, COLS] gets ``base + t`` in column COLS - 1 of row t where the shared expert is live, -1 elsewhere (``loc``
-    and ``base`` are unused without it). Each row is held by ``LANES`` (8 / 16 / 64; 0: ``mid_row_lanes``)
+    and ``base`` are unused without it). Each row is held by ``LANES`` (8 / 16 / 64, e.g. ``mid_row_lanes``)
     consecutive lanes: lane r of the row loads the 16-byte pieces (8 values) r, r + LANES, ... of gate and up (the
     lanes of a row read contiguous bytes per load), the row maximum is a DPP max over them, and each piece's 8 FP8
     bytes are one 8-byte store; 256 threads take 1024 / LANES rows. With 8 / 16 lanes the quotients are the correctly
@@ -135,7 +135,7 @@ def compile_shared_mid(*, I, KP, COLS, E, SWIGLU_LIMIT=0.0, LOC=False, LANES=0):
     assert I % 8 == 0 and KP % 8 == 0 and KP >= I, f"unsupported I={I} KP={KP}"
     assert COLS >= 2
     PIECES = I // 8
-    G = LANES or mid_row_lanes(I)
+    G = LANES
     assert G in (8, 16, 64), f"unsupported LANES={LANES}"
     PER_LANE = (PIECES + G - 1) // G
     PAD = (KP - I) // 8  # zero pieces of 8 bytes past the row's I columns
@@ -609,7 +609,7 @@ def _interleave(mfma, valu):
             rocdl.sched_group_barrier(0x002, n, 0)
 
 
-def shared_down_pp_plan(K, NG=1024):
+def shared_down_pp_plan(K):
     """Static plan of one tile of ``compile_shared_down_pp`` (pure Python; also the CPU model of its indices): KB, NH,
     NS (stages per tile), ``blocks[i]`` = the 64-K blocks (h, kb) of stage i, ``epi[i]`` / ``wrap[i]`` = the (h, p, s)
     of this tile / of the previous tile (its last column tile) whose epilogue compute phase i runs (pipeline rule 6),
@@ -617,7 +617,7 @@ def shared_down_pp_plan(K, NG=1024):
     (not carried, the prologue skips them; rule 5), or None where the schedule does not hold for K (``_pp_plan_ok``).
     """
     KB = K // 64
-    NH = NG // 64
+    NH = 1024 // 64  # compile_shared_down_pp's NG columns per tile in 64-column tiles
     NS = NH * KB // 2
     blocks = [[divmod(2 * i + g, KB) for g in range(2)] for i in range(NS)]
     # Epilogue sub-blocks per stage (rule 6): one at K > 384 where the four fit before the column tile's accumulator
@@ -681,10 +681,10 @@ def shared_down_pp_supported(N, K):
     )
 
 
-def compile_shared_down_pp(*, N, K, KP, OUT_AUX=0, CUS=None):
+def compile_shared_down_pp(*, N, K, KP, OUT_AUX=0):
     """Launcher ``(a, a_scale, w, w_scale, out, M, stream)``: the Down GEMM of ``compile_shared_down`` (same operands,
-    same output bits) on eight waves in two ping-pong groups, persistent, the weights shared by 256 rows through LDS.
-    ``CUS``: the CUs to fill (default: the device's).
+    same output bits) on eight waves in two ping-pong groups, persistent, the weights shared by 256 rows through LDS
+    (``CUS``: the device's CUs).
 
     Tile: 256 rows of a (row block) x NG = 1024 output columns (column group), walked as NH = 16 column tiles h of 64
     columns (two pairs p of 32 = four 16-row weight blocks). Wave w owns rows 32 w .. 32 w + 31 (two 16-row
@@ -747,12 +747,12 @@ def compile_shared_down_pp(*, N, K, KP, OUT_AUX=0, CUS=None):
     BM = 256
     THREADS = 512
     NCG = N // NG  # column groups
-    CUS = CUS or fxh.get_cu_num()
+    CUS = fxh.get_cu_num()
     CUSF = max(NCG, CUS - CUS % NCG)  # most persistent workgroups
     # VALU instructions of one epilogue sub-block: 2 multiplies per value, 5 per pair of values (rounding, packing).
     VALU_EPI = 8 * 2 + 4 * 5
     assert shared_down_pp_supported(N, K), f"unsupported N={N} K={K}"
-    KB, NH, NS, blocks, epi, wrap, act_plan = shared_down_pp_plan(K, NG)
+    KB, NH, NS, blocks, epi, wrap, act_plan = shared_down_pp_plan(K)
     assert NS > AHEAD + 1
     # Epilogue words of the tile's last compute phase: stored in the next tile's first memory phase (carried).
     tail = list(epi.get(NS - 1, []))

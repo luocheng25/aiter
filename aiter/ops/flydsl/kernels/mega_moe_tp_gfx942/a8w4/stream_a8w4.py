@@ -39,11 +39,9 @@ at every 64-K step), stages its ``R * 16`` channel factors in LDS and
 streams ``R`` 16-row blocks of the hidden dimension, writing BF16 rows by sorted position (padding
 rows are not written), or, with ``ATOMIC`` (what ``moe_op`` dispatches), adding each route into its token's output
 row with BF16x2 atomics. The atomic Down that shares a block's rows takes, for the tiles of ``_LAYOUTS``, a layout
-that fits one more workgroup per CU, always with the rows' table in LDS: the eight-wave tile of blocks of 64 at
-K 512 / 576 (two workgroups instead of one) holds the rows of three sub-blocks in LDS and runs a block with four live
-ones as one of its first three, then (after a barrier) one of the fourth, its rows reloaded into the first slot; the
-four-wave tiles at K 320 / 256 (blocks of 64) and K 320 / 512 (blocks of 32) read all but the last sub-block's rows
-from LDS at every step and hold the last one's in VGPRs; at K 192 the table alone does it.
+that fits one more workgroup per CU, always with the rows' table in LDS: the four-wave tiles at K 320 / 256 (blocks
+of 64) and K 320 (blocks of 32) read all but the last sub-block's rows from LDS at every step and hold the last one's
+in VGPRs; at K 192 the table alone does it.
 ``compile_stream_prep`` (sorting, input quantization and the zeroed output in one launch)
 is the sorting front end of the streaming and the prefill tiers; ``compile_route_sum``
 (sum of a token's routes) replaces the base's ``sorted_sum`` behind the prefill Down.
@@ -57,11 +55,10 @@ delta loads of 64-K step k, B(k) = the rows' activations, u = the Down's block p
               step; LR B(k); decode W(k) (S = 4 with one gate   P steps)
               / up pair: W(k+1)); 4S MFMA per pair; write the
               next group at a group's last step
-    Down      issue W(u+PP, k) (a layout's ``roll``: the step    PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
-              ``roll`` ahead); LR B(k) (LDS_ACTS; "vgprs": the   wave of two pairs issues the second during the
-              last sub-block from VGPRs); decode W(u, k); 4S     first, not with it at the start), or ``roll``
-              MFMA; after the pair its epilogue (BF16            steps; a "runs" block's second run (S = 1)
-              rounding, atomics)                                 starts its own pairs
+    Down      issue W(u+PP, k); LR B(k) (LDS_ACTS; "vgprs":     PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
+              the last sub-block from VGPRs); decode W(u, k);    wave of two pairs issues the second during the
+              4S MFMA; after the pair its epilogue (BF16         first, not with it at the start)
+              rounding, atomics)
 
 Pipeline rules: (1) every Gate/Up step and every Down pair is one scheduling region (``sched_barrier``), which keeps
 the loads, the ring's writes and the barriers in their step; (2) with four sub-blocks (and one gate / up pair per wave)
@@ -69,11 +66,8 @@ the Gate/Up decodes step k + 1 during step k's MFMAs, three VALU after each MFMA
 per step cover the two rows' 36 decode VALU there, while fewer sub-blocks are VALU-bound and decode in their own step
 (decoding ahead holds 8 more VGPRs); (3) the Down is built without packed FP32 VALU (``-packed-fp32-ops``, as
 gemm2_8x1): its epilogue's products are the same IEEE multiplies as v_mul_f32, which issue beside another wave's MFMA
-where v_pk_mul_f32 does not; (4) a Down block run in two (``_LAYOUTS`` "runs") overwrites the first slot's rows, the
-rows' table and the factors only after a barrier that follows every wave's last epilogue of the first run (LDS reads
-drained), and its second run takes its lane-dependent values through ``_opaque`` (else LLVM keeps the first run's
-equal addresses live across that run's pairs); (5) a layout's launcher asks for its waves per SIMD (``waves_per_eu``),
-which caps the VGPRs (128 at K 576 with two runs, without spilling).
+where v_pk_mul_f32 does not; (4) a layout's launcher asks for its waves per SIMD (``waves_per_eu``), which caps the
+VGPRs.
 
 Raw operations: these kernels address global memory through raw buffer descriptors built from 64-bit addresses
 (``_rsrc`` / ``_load`` / ``_store``: per-lane byte offsets, ``_DROP`` past every buffer instead of a branch), run
@@ -267,22 +261,6 @@ def _no_packed_fp32():
             '#llvm.target_features<["-packed-fp32-ops"]>'
         )
     }
-
-
-def _opaque(value):
-    """``value`` (an i32) through an empty tied inline asm (as gemm2_8x1's ``_pin_vgpr``): no instruction, but LLVM
-    cannot see it equals ``value``, so values computed from it are not merged with those computed from ``value``.
-    """
-    # Raw llvm.inline_asm: FlyDSL 0.5.3 has no typed optimization barrier.
-    return fx.Int32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [fx.Int32(value).ir_value()],
-            "",
-            "=v,0",
-            has_side_effects=True,
-        )
-    )
 
 
 def _lds(address):
@@ -541,7 +519,7 @@ def compile_a8w4_gateup_stream(
     PREFETCH=(6, 4),
     QUANT=False,
     SHARE=True,
-    E=None,
+    E,
     SYNC=1,
     W_AUX=0,
     SWIGLU_LIMIT=0.0,
@@ -555,7 +533,7 @@ def compile_a8w4_gateup_stream(
     (``K % 64 == 0``), ``BLOCK_M`` the sorting block (16, 32 or 64). ``I_REAL`` (< I): the checkpoint's I, the gate and
     up rows from it on zero padding (``prepare_moe_a8w4_ptpc_weight``): the waves cover only the 16-row blocks holding
     real channels (``ceil(I_REAL / 16)`` in place of ``I / 16`` in the rules here) and the owners of the last real
-    blocks store zeros into the padded channels of ``out`` (``moe_op._TPHooks.unpad``). Launch arguments: x FP8 [M, K],
+    blocks store zeros into the padded channels of ``out`` (``moe_op._unpad_inter``). Launch arguments: x FP8 [M, K],
     w and w_delta (``common_a8w4`` layout, uint8), out, sorted_ids, sorted_expert_ids, num_valid_ids,
     w_scale f32 [E, N], x_scale f32 [M], out_scale, then M, task_num, stream. Without ``QUANT`` out is
     f32 [M, TOPK, I] and out_scale unused; with ``QUANT`` one workgroup covers all I of its block
@@ -1062,7 +1040,7 @@ def compile_a8w4_gateup_stream(
     ):
         CompilationContext.get_current()
         rows = task_num * BLOCK_M
-        if const_expr(E is not None) and M * TOPK <= E:
+        if M * TOPK <= E:
             task_num = M * TOPK
         a8w4_gateup_stream(
             p_x,
@@ -1530,17 +1508,14 @@ def _down_rows_table(W, SHARE, ATOMIC, ROWS_LDS):
 
 
 class _Layout(NamedTuple):
-    """An occupancy layout of the atomic Down (``_down_layout``): ``mode`` "runs" / "vgprs" (only the rows of all but
-    the last sub-block in LDS; a block with all of them live runs as one without the last, then one of the last /
-    holds the last one's rows in VGPRs) or "table" (all rows in LDS), always with the rows' table in LDS;
-    ``waves`` the waves per SIMD asked of the compiler (``waves_per_eu``, 0: none), ``one_pair`` one pair of weight
-    blocks ahead instead of PREFETCH / 2 and ``roll`` (when not 0) the weights that many 64-K steps ahead across the
-    pairs instead of whole pairs."""
+    """An occupancy layout of the atomic Down (``_down_layout``): ``mode`` "vgprs" (only the rows of all but the last
+    sub-block in LDS; a block with all of them live holds the last one's rows in VGPRs) or "table" (all rows in LDS),
+    always with the rows' table in LDS; ``waves`` the waves per SIMD asked of the compiler (``waves_per_eu``, 0:
+    none), ``one_pair`` one pair of weight blocks ahead instead of PREFETCH / 2."""
 
     mode: str
     waves: int
     one_pair: bool
-    roll: int = 0
 
 
 # Tiles of the atomic Down that shares a block's rows, (BLOCK_M, W, K, rows: "lds" with LDS_ACTS, "table" with
@@ -1548,10 +1523,6 @@ class _Layout(NamedTuple):
 # within the waves per SIMD it asks for); VGPRs, LDS bytes and workgroups per CU before -> after, then the Down's
 # time (same-process lab, cold weights, every route's bits unchanged):
 _LAYOUTS = {
-    # 168 -> 122, 35968 -> 28032, 1 -> 2: MiMo TP4 M1024 0.78x
-    (64, 8, 512, "lds"): _Layout("runs", 4, False),
-    # 170 -> 128, 40064 -> 31104, 1 -> 2: the MTP TP4 layer's M1280 / 1365 0.77x
-    (64, 8, 576, "lds"): _Layout("runs", 4, False),
     # 239 -> 156, 23680 -> 18816, 2 -> 3: Qwen TP2 M2048 0.90x, the DeepSeek / MTP TP8 layers' M2048 0.89x
     (64, 4, 320, "vgprs"): _Layout("vgprs", 0, False),
     # 134 -> 128, 20096 -> 15744, 3 -> 4: MiMo TP8 M1024 / 2048 / 4096 / 8192 0.93 / 0.97 / 0.98 / 0.99x
@@ -1560,20 +1531,13 @@ _LAYOUTS = {
     (64, 4, 192, "lds"): _Layout("table", 0, True),
     # 125 -> 96, 12928 -> 7808, 4 -> 5: Qwen TP2 M1024 0.95x, the DeepSeek TP8 layer's M1024 / 1536 0.93 / 0.97x
     (32, 4, 320, "vgprs"): _Layout("vgprs", 5, False),
-    # 130 -> 116 (the second sub-block's rows in VGPRs spill with a pair of weights ahead), 21120 -> 11904, 3 -> 4:
-    # DeepSeek TP4 M1024 0.93x, the DeepSeek TP4 layer's M1024 / 1536 0.94 / 0.95x, the MTP TP4 layer's M1024 / 1152
-    # 1.00 / 0.97x (the weights four steps ahead alone, three workgroups: 1.02-1.08x)
-    (32, 4, 576, "lds"): _Layout("vgprs", 4, False, 4),
-    # 124 -> 128, 19072 -> 10880, 3 -> 4: MiMo TP4 M512 0.93x
-    (32, 4, 512, "lds"): _Layout("vgprs", 4, False),
     # 90 -> 70, 8832 -> 9088, 5 -> 7: Qwen TP4 M1024 0.96x
     (32, 4, 192, "lds"): _Layout("table", 0, False),
 }
 
 
 def _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS, ROWS_LDS):
-    """The ``_LAYOUTS`` entry of a tile, or None (the plain layout). Eight waves cannot hold a sub-block's rows within
-    their 128 VGPRs ("runs"); blocks of 32 / 64 at other K are not measured."""
+    """The ``_LAYOUTS`` entry of a tile, or None (the plain layout; blocks of 32 / 64 at other K are not measured)."""
     if not (SHARE and W > 1 and ATOMIC):
         return None
     rows = ("table" if ROWS_LDS else "lds") if LDS_ACTS else "vgprs"
@@ -1593,7 +1557,7 @@ def down_stream_lds(
     """LDS bytes of ``compile_a8w4_down_stream``: the FP8 LUT table (``_LUT_LDS``) and the channel factors of every
     wave (1 KiB, or with ``SHARE`` and ``W > 1`` its ``R * 64`` bytes), then with ``SHARE`` and ``W > 1`` the block's
     activation rows (stride ``K + 16``: a loader lane past the rows, or past the wave's factors, writes into the 16
-    unread bytes at the end of a row; all but the last sub-block's rows with a ``_down_layout`` "runs" / "vgprs"), and
+    unread bytes at the end of a row; all but the last sub-block's rows with a ``_down_layout`` "vgprs"), and
     with ``ATOMIC`` and ``ROWS_LDS`` (or a ``_down_layout``) the rows' offsets and factors (``8 * BLOCK_M``).
     """
     layout = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS, ROWS_LDS)
@@ -1614,7 +1578,7 @@ def compile_a8w4_down_stream(
     W=1,
     PREFETCH=4,
     SHARE=True,
-    E=None,
+    E,
     ATOMIC=False,
     LDS_ACTS=False,
     W_AUX=0,
@@ -1642,14 +1606,13 @@ def compile_a8w4_down_stream(
     token's row with agent-scope BF16x2 atomics: the MFMA takes the rows as A, so lane ``16b + j`` holds
     channels ``2j`` and ``2j + 1`` of the pair (chains 0 and 1) of rows ``4b .. 4b+3``, and one atomic instruction
     covers 64 contiguous bytes of four rows (unpredicated where the sub-block has no padding row). The atomic shared
-    tiles of ``_LAYOUTS`` take a layout with one more workgroup per CU (``ROWS_LDS`` implied, see there): eight waves
-    with ``LDS_ACTS`` run a block of four live sub-blocks as one of three and one of the fourth; four waves read all
-    but the last sub-block's rows from LDS at every step (as ``LDS_ACTS``) and hold the last one's in VGPRs, or only add
-    the rows' table. Every route's MFMAs and epilogue are unchanged, and so are the bits.
+    tiles of ``_LAYOUTS`` take a layout with one more workgroup per CU (``ROWS_LDS`` implied, see there): four waves
+    read all but the last sub-block's rows from LDS at every step (as ``LDS_ACTS``) and hold the last one's in VGPRs,
+    or only add the rows' table. Every route's MFMAs and epilogue are unchanged, and so are the bits.
 
     The tensor-parallel options (``moe_op._TPHooks``; without them the kernel above):
 
-    ``PIPE``: with a single block pair of weights in flight (and no rolled weights) and K > 256 the delta dwords of
+    ``PIPE``: with a single block pair of weights in flight and K > 256 the delta dwords of
     pair u are loaded during pair u - 2, not u - 1: there the swap that resolves them waits for a load issued in the
     same pair (and, the vector memory counter being in order, for every load before it).
 
@@ -1701,15 +1664,13 @@ def compile_a8w4_down_stream(
     KP = K + 16  # LDS row stride: 16-byte reads of 16 rows hit distinct banks
     SUBS = BLOCK_M // 16
     # The tile's occupancy layout (``_LAYOUTS``: one more workgroup per CU, the Down's time 0.77-0.99x, lab), with the
-    # rows' table in LDS and, where it says so, one pair ahead or the weights rolled.
+    # rows' table in LDS and, where it says so, one pair ahead.
     LAYOUT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS, ROWS_LDS)
     SPLIT = LAYOUT.mode if LAYOUT and LAYOUT.mode != "table" else None
     if LAYOUT and LAYOUT.one_pair:
         PP = 1
-    # Weights ROLL 64-K steps ahead across the pairs (0: PP pairs ahead).
-    ROLL = LAYOUT.roll if LAYOUT else 0
-    # Pairs of delta dwords in flight: PP, with PIPE one more (a single pair of weights in flight, not rolled).
-    PIPE = PIPE and PP == 1 and PAIRS >= 2 and KQ > 1 and not ROLL
+    # Pairs of delta dwords in flight: PP, with PIPE one more (a single pair of weights in flight).
+    PIPE = PIPE and PP == 1 and PAIRS >= 2 and KQ > 1
     DA = PP + 1 if PIPE else PP
     # Sub-blocks whose rows LDS holds: with SPLIT all but the last.
     ACT_SUBS = SUBS - 1 if SPLIT else SUBS
@@ -1907,14 +1868,10 @@ def compile_a8w4_down_stream(
             0,
             4,
         )
-        # The first PP pairs in flight, pair u + PP issued during pair u, one 64-K block per 64-K block; with ROLL the
-        # first ROLL 64-K steps of the wave's pairs, step g + ROLL issued at step g. DA pairs of delta dwords (with
-        # PIPE loaded first, one pair more), pair u + DA issued during pair u.
+        # The first PP pairs in flight, pair u + PP issued during pair u, one 64-K block per 64-K block. DA pairs of
+        # delta dwords (with PIPE loaded first, one pair more), pair u + DA issued during pair u.
         delta_loads = {u: load_d(u) for u in range(DA)} if PIPE else {}
-        weights = (
-            {} if ROLL else {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
-        )
-        rolled = {g: load_w(g // KB, g % KB) for g in range(min(ROLL, PAIRS * KB))}
+        weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
         if not PIPE:
             delta_loads = {u: load_d(u) for u in range(PP)}
         factor_slot = region + lane * 16
@@ -2014,12 +1971,12 @@ def compile_a8w4_down_stream(
             ahead = u + PP < PAIRS
             if u + DA < PAIRS:
                 delta_loads[u + DA] = load_d(u + DA)
-            if ahead and not ROLL:
+            if ahead:
                 weights[u + PP] = []
             if u + 1 < PAIRS and not LATE_SWAP:
                 # One pair ahead: the swap's latency stays hidden.
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))
-            w = None if ROLL else weights.pop(u)
+            w = weights.pop(u)
             d = deltas.pop(u)
             # Chains [p][c]: row p of the lanes' pairs, MMA c of every 64-K block (summed at the end); with ATOMIC
             # chains [p][0] only.
@@ -2028,16 +1985,9 @@ def compile_a8w4_down_stream(
                 for _ in range(2)
             ]
             for kb in range(KB):
-                if ROLL:
-                    # Step g of the wave's PAIRS * KB issues step g + ROLL.
-                    g = u * KB + kb
-                    if g + ROLL < PAIRS * KB:
-                        rolled[g + ROLL] = load_w((g + ROLL) // KB, (g + ROLL) % KB)
-                    wk = rolled.pop(g)
-                else:
-                    if ahead:
-                        weights[u + PP].append(load_w(u + PP, kb))
-                    wk = w[kb]
+                if ahead:
+                    weights[u + PP].append(load_w(u + PP, kb))
+                wk = w[kb]
                 b = (
                     [read_act(s, kb) for s in range(min(S, ACT_SUBS))]
                     + [x[kb] for x in extra]
@@ -2151,25 +2101,8 @@ def compile_a8w4_down_stream(
             rocdl.sched_barrier(0)
 
     def run(subs, lut_lds, scale_lds, act_lds, block, lane, *rest):
-        """The block's ``subs`` live sub-blocks; with SPLIT "runs" all of them as all but the last, then (once every
-        wave is done with the LDS rows, table and factors) the last as a block of one.
-        """
-        if not (SPLIT == "runs" and subs == SUBS):
-            body(subs, lut_lds, scale_lds, act_lds, _first(block, subs), lane, *rest)
-            return
-        body(
-            SUBS - 1, lut_lds, scale_lds, act_lds, _first(block, SUBS - 1), lane, *rest
-        )
-        _lds_barrier()
-        # The last sub-block's lane-dependent values through an opaque copy: LLVM would otherwise keep the first run's
-        # addresses for it (the same values) live across that run's pairs, over 128 VGPRs at K 576.
-        last = _Block(
-            [_opaque(x) for x in block.position[SUBS - 1 :]],
-            [_opaque(x) for x in block.token[SUBS - 1 :]],
-            [_opaque(x) for x in block.slot[SUBS - 1 :]],
-            block.expert,
-        )
-        body(1, lut_lds, scale_lds, act_lds, last, _opaque(lane), *rest)
+        """The block's ``subs`` live sub-blocks."""
+        body(subs, lut_lds, scale_lds, act_lds, _first(block, subs), lane, *rest)
 
     @flyc.kernel(known_block_size=[64 * W, 1, 1])
     def a8w4_down_stream(
@@ -2238,7 +2171,7 @@ def compile_a8w4_down_stream(
     ):
         CompilationContext.get_current()
         rows = task_num * BLOCK_M
-        if const_expr(E is not None) and M * TOPK <= E:
+        if M * TOPK <= E:
             task_num = M * TOPK
         a8w4_down_stream(
             p_x,
@@ -2260,8 +2193,8 @@ def compile_a8w4_down_stream(
 
     launch.compile_hints["target_features"] = "-packed-fp32-ops"
     if LAYOUT and LAYOUT.waves:
-        # The waves per SIMD of the layout's workgroups (the scheduler otherwise lets the second run of a block of four
-        # take more than 128 VGPRs at K 576, the last sub-block's rows more than 128 / 102 at K 256 / blocks of 32).
+        # The waves per SIMD of the layout's workgroups (the scheduler otherwise lets the last sub-block's rows take
+        # more than 128 / 102 VGPRs at K 256 / blocks of 32).
         launch.compile_hints["waves_per_eu"] = LAYOUT.waves
     if TP is None:
         return launch
@@ -2294,8 +2227,6 @@ def compile_a8w4_down_stream(
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
-        if const_expr(TP.TRACE):
-            TP.trace(p_ctr, task_pad, 0)
         role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
         blk = idx // GPB
         group = part * GPB + (idx - blk * GPB)
@@ -2376,7 +2307,7 @@ def compile_a8w4_down_stream(
     ):
         CompilationContext.get_current()
         rows = task_num * BLOCK_M
-        if const_expr(E is not None) and M * TOPK <= E:
+        if M * TOPK <= E:
             task_num = M * TOPK
         # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
         task_pad = (task_num * GPB + (a8w4.XCDS - 1)) // a8w4.XCDS * a8w4.XCDS
