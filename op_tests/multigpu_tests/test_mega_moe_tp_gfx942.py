@@ -4,8 +4,8 @@
 
 Region 1, basic tests (``pytest <file> -m basic``): every path of the layer, one row each (PATHS). Region 2, other tests
 (``-m "not basic"``): the MTP layer's other rows of PATHS, then what no shape covers. Region 3, the benchmark (``python
-<file>``): the 66 SPEC cases against a8w4_ptpc. Every rank of a group gets the same inputs and its own weight slice; the
-reference is independent FP32 torch summed over the group. Multi-GPU work runs on a pool of 4 processes (rank r: GPU r).
+<file>``): 97 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the same inputs and its own
+weight slice; the reference is independent FP32 torch summed over the group; 4 pool processes run it (rank r: GPU r).
 """
 
 import argparse
@@ -846,23 +846,28 @@ def test_dp_entry_and_sum_order(pool):
 
 
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================
-# Baseline (mf's baseline column): this benchmark frozen with the layer of mega-tp-a8w4-glue M4 (663a4777b9), called as
+# Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M5 (613ef6e9cc) plus this benchmark, frozen by the
+# commit that adds this benchmark; the layer is called as
 # MegaMoeTPGfx942.forward. Reference (MF_REF impl a8w4_ptpc, every case): moe-a8w4-roofline M32's (f495a13d7)
 # single-GPU flydsl_moe_a8w4_ptpc from $MEGA_TP_REF_SRC (an aiter tree at that commit, TreeLoader) with frozen
 # collectives (RefComm): ar the op, then an all-reduce; ag_rs an all-gather, the op on every rank's rows, then a
 # reduce-scatter. Cases: {tp2, tp4, ds_layer_tp4} x M in {1, 2, 4, ..., 32768, 48} (ar), ds_dp4 x M_r in {1, 2, 4, ...,
-# 8192, 12} (ag_rs). Cold-cache protocol: before every timed call a 512 MiB flush, an idle gap longer than any
-# implementation's host issue time and a 128-byte custom all-reduce aligning the ranks; one call = forward with its
-# cross-rank sum; per call the slowest rank; median of ITERS calls over GROUPS input groups; the implementations
-# alternate call by call. Every timed output of every rank must pass the acceptance against the FP32 reference ("row"),
-# ar bitwise the same on every rank, ag_rs a second call bitwise the first (the reference's streaming Down adds
-# atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1 with a shared expert) * I; bytes:
-# the weights of the experts the batch selects and of the shared expert (the op's layout), x read and y written.
+# 8192, 12} (ag_rs) -- the 66 SPEC cases --, then ds_layer_tp4 M 1280 (its streamed Down_tp tier, M 1025-1536, between
+# the powers of 2), mtp_layer_tp4 x M in {1, 2, 4, ..., 32768} and mtp_dp4 x M_r in {1, 2, 4, ..., 8192}: 97 cases, run
+# in this order (a setup per run of one shape's cases). Cold-cache protocol: before every timed call a 512 MiB flush, an
+# idle gap longer than any implementation's host issue time and a 128-byte custom all-reduce aligning the ranks; one
+# call = forward with its cross-rank sum; per call the slowest rank; median of ITERS calls over GROUPS input groups; the
+# implementations alternate call by call. Every timed output of every rank must pass the acceptance against the FP32
+# reference ("row"), ar bitwise the same on every rank, ag_rs a second call bitwise the first (the reference's streaming
+# Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1 with a shared expert) * I;
+# bytes: the weights of the experts the batch selects and of the shared expert (the op's layout), x read and y written.
 OURS, REF = "mega_moe_tp_gfx942", "a8w4_ptpc"
 BENCH_SHAPES = ("tp2", "tp4", "ds_layer_tp4", "ds_dp4")
 TOKENS = {s: sorted({1 << i for i in range(16)} | {48}) for s in BENCH_SHAPES[:3]}
 TOKENS["ds_dp4"] = sorted({1 << i for i in range(14)} | {12})
 CASES = [f"{s}_m{m}" for s in BENCH_SHAPES for m in TOKENS[s]]
+CASES += ["ds_layer_tp4_m1280", *(f"mtp_layer_tp4_m{1 << i}" for i in range(16))]
+CASES += [f"mtp_dp4_m{1 << i}" for i in range(14)]
 WARMUP, ITERS, GROUPS = 3, 30, 4
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
 # a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
@@ -1182,16 +1187,17 @@ def bench_main(argv=None):
     try:
         if p.start() != "gfx942":
             raise SystemExit(f"MegaMoeTPGfx942 runs on gfx942 only (found {p.gfx})")
-        for shape in BENCH_SHAPES:
-            names = [c for c in args.cases if parse_case(c)[0] == shape]
-            if names:
+        shape = None
+        # in CASES order, a setup per run of one shape's cases
+        for case in sorted(args.cases, key=CASES.index):
+            if parse_case(case)[0] != shape:
+                shape = parse_case(case)[0]
                 setup = p.run("bench_setup", shape=shape)[0]
                 print(f"INFO setup shape={shape} {setup}", flush=True)
-            for case in names:
-                t0 = time.time()
-                r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
-                report(case, r, failures)
-                print(f"INFO case={case} took={time.time() - t0:.0f}s", flush=True)
+            t0 = time.time()
+            r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
+            report(case, r, failures)
+            print(f"INFO case={case} took={time.time() - t0:.0f}s", flush=True)
         p.close()
     finally:
         p.kill()

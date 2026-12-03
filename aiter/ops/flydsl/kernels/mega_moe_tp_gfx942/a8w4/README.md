@@ -66,7 +66,7 @@ routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同�
 | shared 作 expert E：混合 / 槽对（decode）或折叠（其余） | split 后相加；按 M 划界 | 省量化与相加；混合 wave 随 topk·I 增 | 占路由末列 |
 | 跨卡求和经编译期钩子（`_TPHooks`）换末步 | TP 另写一套 kernel | 钩子关时 kernel 与 ISA 不变，一套代码 | 共用函数带 TP 参数 |
 ## 4. 性能与精度
-本卡 op 不单独验收：性能与精度随 TP 层的 66 例 bench 与 FP32 参考（[TP README](../README.md) 第 4 节）。
+本卡 op 不单独验收：性能与精度随 TP 层的 97 例 bench 与 FP32 参考（[TP README](../README.md) 第 4 节）。
 - 逐 kernel 的 roofline、可达上限与差距分解在 [kernels.md](kernels.md) 各节末（单卡口径）：解码 VALU 与每 kernel 固定开销占大头。
 - 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8；bf16 mid 先舍入）；shared 只用随机权重（ds 按行 scale、MTP 块 scale）。
 ## 5. 测试覆盖
