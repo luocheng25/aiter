@@ -126,9 +126,11 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 # canonical(v)：恰为哨兵的值改成另一个 NaN（字 0x7FFFFFFF、半字 0x7FFF）：发出去的数据不会被当成「未到」
 # —— 各路径的条件与 kernel 调用顺序 ——
 # host：forward（AR）/ _forward_ag_rs（DP）都经 _hooks(M, …) 建 moe_op._TPHooks 替换 op 的最后一步；op 的分档见 a8w4 先读。
-#   层的按形状取值都在 TUNE[(WORLD, H)]（一个 LayerTune：decode_max_m、stream_pipe / stream_slim，ar 段 prefill /
+#   层的按形状取值都在 TUNE[(WORLD, H)]（一个 LayerTune：decode_max_m、stream_pipe / stream_slim、mid_bf16，ar 段 prefill /
 #   prefill_tune / stream / chunks / mid_max_m，dp 段 prefill_fields / prefill_tune；没有条目即 LayerTune()），每次用到时现查。
 #   同一 _TPHooks 每次调用还给 op 自己的 kernel 选项（各选项的效果见 a8w4/kernels.md 对应 kernel 节）：
+#   prefill_mid（mid_bf16 只 (2, 2560)、(4, 2560) 开，随 prefill Down_tp 给，分块也是）：prefill Gate/Up 编 MID_BF16，把 mid
+#   按 RNE 写成 bf16（NaN 写 0x7FC0），a8w4_row_quant_fp8 改读 bf16 行；op 的 last_mid_quant 记 "bf16"（其余调用 "row"）。
 #   stream_routes（padded I ≥ STREAM_ROUTES_MIN_I = 512，即 DeepSeek-V4.1）：流式档的 Down 不用原子加，按排序行写 route 行
 #   （compile_a8w4_down_stream 的 ATOMIC=False，只由钩子编译），prep 不清零 out，折叠 shared 的 M 行接在 routes 末尾，
 #   由 sum_tp / tp_reduce / down_tp（或单卡的 a8w4_route_sum）求和：每次调用逐位相同；Qwen（I 320 / 192）用单卡的原子 Down。
@@ -855,13 +857,16 @@ XCD_CHUNK 置换见 [`a8w4_down_prefill`](a8w4/gemm2_a8w4.py)）；流式取 tas
 | (WORLD, H) | Down | NX / NY | NXT / NYT | 其他字段 |
 |---|---|---|---|---|
 | (2, 2560) | prefill | 32 / 16 | 256 / 128 | UX 1；RTA、XS；LAS、WPE 3 |
-| (4, 2560) | prefill | 64 / 32 | 256 / 128 | UX 1；RTA、XS；PRO、LAS、WPE 4 |
+| (4, 2560) | prefill | 64 / 32 | 256 / 128 | UX 1；RTA、XS；PRO、LAS、WPE 4；M > 8192：S 4、CW (2, 1, 1, 1) |
 | (4, 5120) | prefill | 32 / 16 | 256 / 128 | TT 4、GX / GY 8 / 4；RTA；PG、CW |
 | (2, 2560) | 流式 | 16 / 8 | 128 / 64 | UX 1 |
 | (4, 2560)，M > 384 | 流式 | 16 / 8 | 128 / 64 | UX 1 |
 | (4, 5120) | 流式 | 16 / 8 | 128 / 64 | — |
 
-(4, 2560) prefill 在 M > 8192 时另加 `ROUTE_AUX = SYS_NT`；流式档 `COPY` = 是否原子 Down（Qwen 原子；ds 为 stream_routes，写 route 行）。
+(4, 2560) prefill 在 M > 8192 时另加 `ROUTE_AUX = SYS_NT`，并改 4 个列块 CW (2, 1, 1, 1)（列宽 1024 / 512 / 512 / 512，结果逐位
+同 5 × 512）：每个排序块的激活 gather 4 遍而非 5 遍，M32768 的 Down_tp 快约 2%；M ≤ 8192 不取（整次慢 0.5–0.8%）；(2, 2560)
+不取：分块（OS）不配 CW，不分块时 2/1/1/1、1/2/1/1 整次慢 2.5–3.4%。
+流式档 `COPY` = 是否原子 Down（Qwen 原子；ds 为 stream_routes，写 route 行）。
 (4, 5120) prefill 的 CW (3, 3, 2, 1, 1) 即列宽 1536 / 1536 / 1024 / 512 / 512：末列块的 RS / AG 排在计算之后、藏不住，窄的末块缩短这段尾巴
 （[DownTP docstring](down_tp.py)）。(4, 5120) 的融合在 ar 下从 M > `ar.mid_max_m` = 1024 起，流式行实际从 1025 起。
 (2, 2560) 的 ar prefill 批 M ≥ 8192 且各卡有 SDMA 队列时按 `ar.chunks`（[`ChunkSpec`](../../mega_moe_tp_gfx942.py)）分块：上表的
@@ -1047,13 +1052,16 @@ launch_tp task_pad 取整（见上）；grid = TP.grid(task_pad)；WPE：waves_p
 | 层 | K | 调度字段 | 算术 | VGPR |
 |---|---|---|---|---|
 | Qwen TP2 (2, 2560) | 320 | LAS、WPE 3 | RTA、XS | 136 |
-| Qwen TP4 (4, 2560) | 192 | PRO、LAS、WPE 4 | RTA、XS | 114 |
+| Qwen TP4 (4, 2560) | 192 | PRO、LAS、WPE 4；M > 8192 另 NSPLIT 4、CW (2, 1, 1, 1) | RTA、XS | 114 / 105（4 列块） |
 | ds AR (4, 5120) | 576 | PG、CW (3, 3, 2, 1, 1) | RTA | 227 |
 | ds DP (4, 5120) | 576 | NSPLIT 4、CW (4, 3, 2, 1)、PG | RTA、XS | 229（PG）/ 226 |
 
-(4, 2560) 的 M > 8192 另加 `ROUTE_AUX = SYS_NT`；ds DP 的 PG 只在批 M = 4·M_r ≤ 8192 时开。
+(4, 2560) 的 M > 8192 另加 `ROUTE_AUX = SYS_NT` 与上表的 4 列块；ds DP 的 PG 只在批 M = 4·M_r ≤ 8192 时开。
 K ≥ 512（ds）本就收尾延后，LAS 无效，表里不开；PG 不配 PRO（[断言](a8w4/gemm2_a8w4.py)（`compile_a8w4_gemm2`））。
 字段语义见 [DownTP docstring](down_tp.py)；RTA / XS 改 route 行的结果位（[说明](down_tp.py)），其余字段逐位不变。
+未采用：在 C 的序言里量化 bf16 mid（单卡 moe-a8w4-roofline M32 的 QUANT_A，省掉 a8w4_row_quant_fp8）：与现做法逐位相同，但每个列块的
+C 都要重算一遍（TP4 M8192 一个 C 约 16 µs，序言 5.4 → 7.1 µs），Down_tp 慢 2–15%、整次慢 0.4–1.5%；只让列块 0 量化、其余等
+它的标志也慢 4–12%（等标志多一次往返）。单卡 Down 是 NSPLIT 1，量化摊在约 40 个块上，所以那里划算。
 
 **资源**：LDS 同单卡体：max(64·I B 激活, 2 × 64 × 64 × 2 B 输出)，TWO_PASS 时激活只占较大的一段（I576：20 KiB）。
 ds（I576、TWO_PASS）每 CU 2 个 C WG；上表各层都无 spill。

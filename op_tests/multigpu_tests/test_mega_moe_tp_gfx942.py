@@ -966,9 +966,9 @@ def _assert_cases(rows, shape):
 
 # The layer module's tuning, read and changed by the tests through _get_tune / _set_tune only, by the field names of
 # its per-shape LayerTune (mod.TUNE[(world size, hidden size)]): "decode_max_m", "stream_pipe", "stream_slim",
-# "ar_<field>" / "dp_<field>" for its ar / dp parts (ArTune / DpTune); module-wide "shared_gemm" (SHARED_GEMM, by the
-# GEMM's (N, K)) and "unpad" (UNPAD_I). The layer reads TUNE anew at every use, so replacing it takes effect at the
-# next call.
+# "mid_bf16", "ar_<field>" / "dp_<field>" for its ar / dp parts (ArTune / DpTune); module-wide "shared_gemm"
+# (SHARED_GEMM, by the GEMM's (N, K)) and "unpad" (UNPAD_I). The layer reads TUNE anew at every use, so replacing it
+# takes effect at the next call.
 TUNE_MODULE = {"shared_gemm": "SHARED_GEMM", "unpad": "UNPAD_I"}
 
 
@@ -976,7 +976,8 @@ def _tune_fields(t):
     """The per-shape fields of the LayerTune ``t`` by _get_tune's names."""
     import dataclasses
 
-    got = {f: getattr(t, f) for f in ("decode_max_m", "stream_pipe", "stream_slim")}
+    top = ("decode_max_m", "stream_pipe", "stream_slim", "mid_bf16")
+    got = {f: getattr(t, f) for f in top}
     for part in ("ar", "dp"):
         sub = getattr(t, part)
         got.update(
@@ -1251,7 +1252,8 @@ def pool():
 # out of the Down (down_tp), the prefill tier with down_tp (TP2 from ar.chunks' 8192 rows on in token chunks with
 # the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
 # family and the fused communication kernels the rules give that M (_want; each case's comment names today's),
-# whether the shared expert ran and exactly one communication segment.
+# whether the shared expert ran and exactly one communication segment; and the intermediate quantization the call
+# recorded (BASIC_MID_BF16).
 # =====================================================================================================================
 # the mixed Gate/Up (the shared expert in the last column) launches under the per-route Gate/Up's name: one decode
 # Gate/Up kernel family (decode_a8w4.compile_a8w4_gateup_decode_mixed with / without SHARED)
@@ -1299,6 +1301,11 @@ BASIC = [
     ("ds_layer_tp4", 2048),  # the shared expert's GEMMs ahead of the routed ones
     ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks), SDMA, a8w4_down_tp_pair_sum
 ]
+# The cases whose call records the intermediate quantization "bf16" (_mid_quant, which picks the reference): Qwen3.8's
+# prefill tier, whose Gate/Up writes the intermediate in BF16 (LayerTune.mid_bf16); every other case records "row"
+# (DeepSeek-V4.1's prefill tier included). The grading follows the record, so it alone would pass a call that dropped
+# the BF16 intermediate, or one that took it on DeepSeek-V4.1.
+BASIC_MID_BF16 = (("tp2", 4096), ("tp4", 4096), ("tp2", 8192))
 
 
 @pytest.mark.basic
@@ -1307,6 +1314,11 @@ def test_basic(pool, shape, M):
     rows = _member_rows(pool.run("check", shape=shape, tokens=[M]), shape)
     _assert_verified(rows)
     _assert_paths(rows, SHAPES[shape]["shared"])
+    want = "bf16" if (shape, M) in BASIC_MID_BF16 else "row"
+    bad = [r for r in rows if r["mid_quant"] != want]
+    assert not bad, f"intermediate quantization not {want!r}:\n" + "\n".join(
+        map(str, bad)
+    )
 
 
 # =====================================================================================================================
@@ -4157,6 +4169,276 @@ def test_reference_mid_quant_precision(pool, shape):
         assert r["copied"], f"_reference_rank_mid 'row' is not reference_rank: {r}"
         assert r["differs"], f"the 'bf16' reference is the 'row' one: {r}"
         assert r["l2_bf16"] <= max_ratio * r["l2_row"], f"'bf16' less precise: {r}"
+
+
+# --- 2.27 the prefill Gate/Up's BF16 intermediate (LayerTune.mid_bf16; gemm1_a8w4 MID_BF16) ------------------------
+# Why: on Qwen3.8 TP2 / TP4's prefill tier the Gate/Up writes SiLU(gate) * up in BF16 (MID_BF16: rounded to nearest
+# even by integer arithmetic, NaN as 0x7FC0) and the row quantization reads it. The basic tests and the benchmark
+# grade the layer's output within a tolerance that an intermediate one BF16 ulp off (a tie rounded away from zero,
+# say) never reaches, give no NaN, and run each batch with the table's mid_bf16 only: never the same batch's f32
+# intermediate, nor both Gate/Up launchers in one process (their cache keys). Here per Gate/Up variant -- 4 waves
+# (TP2 M 4096), persistent (TP4 M 8192), token chunks (TP2 M 8192: the first chunk's persistent, the second's 4
+# waves) -- one batch with +inf in the first and the last token's row (their activation scale inf, every intermediate
+# value of theirs NaN) runs with mid_bf16, without it (the f32 intermediate) and with it again: the BF16 intermediate
+# is the f32 one's .to(torch.bfloat16) bit for bit, NaN as 0x7FC0 (torch's conversion on the GPU keeps a NaN's sign),
+# with NaN and ties of both parities among the tokens of every chunk; the op records "bf16" / "row" and each output
+# passes the FP32 reference of its record (the inf tokens left out); the Gate/Up launchers with mid_bf16 and without
+# are distinct (separate cache keys), and the third run takes the first one's and repeats its bits.
+MID_BF16_CASES = {
+    # case: (shape, M, the Gate/Up launches' (PERSIST, CHUNKED) in launch order)
+    "tp2_m4096": ("tp2", 4096, ((False, False),)),
+    "tp4_m8192": ("tp4", 8192, ((True, False),)),
+    "tp2_m8192": ("tp2", 8192, ((True, True), (False, True))),
+}
+
+
+def _mid_bf16_run(layer, inputs, key, on):
+    """One forward of ``layer`` on ``inputs`` with mid_bf16 ``on`` for the shape ``key`` (_set_tune): its output,
+    the intermediate quantization it recorded (_mid_quant), its path, its Gate/Up launchers ((PERSIST, CHUNKED,
+    mid_bf16, the launcher's id) per launch, as moe_op._gateup_kernel got and gave them) and the intermediate they
+    wrote (the prefill Gate/Up launches' ``mid``)."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    op = _a8w4_op()
+    real_gateup, real_launch = op._gateup_kernel, op._launch
+    launchers, mids = [], []
+
+    def gateup(*args, **kw):
+        kernel = real_gateup(*args, **kw)
+        flags = [kw.get(f, False) for f in ("persist", "chunked", "mid_bf16")]
+        launchers.append((*flags, id(kernel)))
+        return kernel
+
+    def launch(name, kernel, *args):
+        if name == PF:
+            mids.append(args[3])  # xq, w1, w1_delta, mid, ...
+        return real_launch(name, kernel, *args)
+
+    layer._seen.clear()  # a first call's wait bound: the run may compile
+    op._gateup_kernel, op._launch = gateup, launch
+    try:
+        with _set_tune(mod, key, mid_bf16=on):
+            y = layer.forward(*inputs).clone()
+    finally:
+        op._gateup_kernel, op._launch = real_gateup, real_launch
+    mq = _mid_quant()
+    torch.cuda.synchronize(layer.device)
+    assert mids and all(m is mids[0] for m in mids), "not one intermediate per call"
+    return y, mq, ">".join(layer.last_path), launchers, mids[0]
+
+
+def _job_mid_bf16(state, case):
+    shape, M, _ = MID_BF16_CASES[case]
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    group = state.tp[SHAPES[shape]["world"]][0]
+    key = (SHAPES[shape]["world"], SHAPES[shape]["H"])
+    clean = state.inputs(shape, M, 3)
+    edge = [0, M - 1]
+    x = clean[0].clone()
+    x[edge, 0] = float("inf")
+    inputs = (x, *clean[1:])
+    keep = torch.ones(M, dtype=torch.bool, device=state.device)
+    keep[edge] = False
+    want = _want(layer, M)
+    runs = {}
+    for variant in ("bf16", "f32", "again"):
+        runs[variant] = _mid_bf16_run(layer, inputs, key, variant != "f32")
+    on, f32, again = (runs[v][4] for v in ("bf16", "f32", "again"))
+    word = f32.view(torch.int32)
+    nan = torch.isnan(f32)
+    tie = ((word & 0xFFFF) == 0x8000) & ~nan
+    odd = ((word >> 16) & 1) == 1
+    # the token ranges of the chunks (one without chunks)
+    starts = [*layer._chunks(M)[0]] or [0]
+    spans = list(zip(starts, [*starts[1:], M]))
+    # NaN as MID_BF16's 0x7FC0: torch's conversion on the GPU keeps a NaN's sign (0xFFC0 from the f32 Gate/Up's
+    # 0xFFC00000)
+    ref_bits = f32.to(torch.bfloat16).view(torch.int16)
+    ref_bits = torch.where(nan, torch.full_like(ref_bits, 0x7FC0), ref_bits)
+    differ = on.view(torch.int16) != ref_bits
+    where = differ.nonzero()[:4].tolist()
+    rows = [
+        {
+            "kind": "mid",
+            "dtypes": [str(t.dtype) for t in (on, f32, again)],
+            "same": not bool(differ.any()),
+            # the values that differ: how many, of them NaN / ties in f32, the first ones (f32, BF16, expected)
+            "differ": (
+                int(differ.sum()),
+                int((differ & nan).sum()),
+                int((differ & tie).sum()),
+            ),
+            "examples": [
+                (
+                    f"{int(word[tuple(i)]) & 0xFFFFFFFF:08x}",
+                    f"{int(on.view(torch.int16)[tuple(i)]) & 0xFFFF:04x}",
+                    f"{int(ref_bits[tuple(i)]) & 0xFFFF:04x}",
+                )
+                for i in where
+            ],
+            "again": torch.equal(on.view(torch.int16), again.view(torch.int16))
+            and torch.equal(
+                runs["bf16"][0].view(torch.int16), runs["again"][0].view(torch.int16)
+            ),
+            "chunks": [
+                {
+                    "tokens": (a, b),
+                    "nan": int(nan[a:b].sum()),
+                    "even_ties": int((tie & ~odd)[a:b].sum()),
+                    "odd_ties": int((tie & odd)[a:b].sum()),
+                }
+                for a, b in spans
+            ],
+        }
+    ]
+    # the reference of each record, computed once (collective: every rank's runs record the same)
+    refs = {}
+    for variant, (y, mq, path, launchers, _) in runs.items():
+        if mq not in refs:
+            refs[mq] = _group_reference_mq(state, shape, raw, shared, clean, mq)
+        rows.append(
+            dict(
+                kind="run",
+                variant=variant,
+                M=M,
+                path=path,
+                want=want,
+                got=_got(path),
+                mid_quant=mq,
+                launchers=launchers,
+                identical=_identical(y[keep], group),
+                inputs_identical=all(_identical(t, group) for t in inputs),
+                **check(y[keep], refs[mq][keep]),
+            )
+        )
+    bits = layer.poll_errors()
+    return [dict(r, bits=bits) for r in rows]
+
+
+@pytest.mark.parametrize("case", list(MID_BF16_CASES))
+def test_prefill_mid_bf16(pool, case):
+    shape, _, gateups = MID_BF16_CASES[case]
+    rows = _member_rows(pool.run("mid_bf16", timeout=1800, case=case), shape)
+    runs = [r for r in rows if r["kind"] == "run"]
+    _assert_no_timeouts(rows)
+    _assert_verified(runs)
+    _assert_paths(runs, SHAPES[shape]["shared"])
+    for r in runs:
+        on = r["variant"] != "f32"
+        # the record follows the switch; the case's Gate/Up variants, every launch with the switch's MID_BF16
+        assert r["mid_quant"] == ("bf16" if on else "row"), r
+        assert [g[:3] for g in r["launchers"]] == [(*g, on) for g in gateups], r
+    for rank in range(SHAPES[shape]["world"]):
+        ids = {
+            r["variant"]: {g[3] for g in r["launchers"]}
+            for r in runs
+            if r["rank"] == rank
+        }
+        # a launcher per cache key: the f32 ones not the BF16 ones, which the third run takes again
+        assert not ids["bf16"] & ids["f32"] and ids["again"] == ids["bf16"], ids
+    for m in (r for r in rows if r["kind"] == "mid"):
+        if m["rank"] == 0:
+            print(
+                f"{case}: per chunk (tokens, NaN values, even / odd ties): "
+                + ", ".join(
+                    f"{c['tokens']} {c['nan']} {c['even_ties']} / {c['odd_ties']}"
+                    for c in m["chunks"]
+                )
+            )
+        assert m["dtypes"] == ["torch.bfloat16", "torch.float32", "torch.bfloat16"], m
+        assert m["same"], f"BF16 mid != the f32 mid's .to(bf16), NaN 0x7FC0: {m}"
+        assert m["again"], f"mid_bf16 again gave other bits: {m}"
+        # NaN and ties of both parities among every chunk's tokens (one chunk per Gate/Up launch)
+        assert len(m["chunks"]) == len(gateups), m
+        assert all(
+            c["nan"] and c["even_ties"] and c["odd_ties"] for c in m["chunks"]
+        ), m
+
+
+# --- 2.28 Qwen3.8 TP4's prefill Down_tp column blocks past M 8192 (ar.prefill_tune NSPLIT / CW) -------------------
+# Why: from M 8193 on, TP4's prefill Down_tp takes four column blocks of 2 / 1 / 1 / 1 * 512 columns instead of five
+# of 512 (_DOWN_TUNE_TP4_WIDE): it changes no kernel name and must not change the bits (every column's sums are the
+# same); the basic tests (M 4096) and the benchmark (within the tolerance) would pass with the entry ignored, taken at
+# another batch or changing the bits; 2.16 strips CW / PG at other batches (its TP4 ones decode or stream), 2.19
+# LAS / PRO at M 4096. Here TP4 at the table's last batch without the entry (8192) and its first with it (8193), each
+# twice on the same inputs: with the table, and with NSPLIT / CW stripped from ar.prefill_tune (five blocks of 512,
+# the rest of the entry kept): every Down_tp compiled with COLUMN_BLOCKS' (NSPLIT, CW), five blocks stripped, the
+# same path, the same intermediate quantization and the same bits, against the FP32 reference, no error bits.
+COLUMN_BLOCKS = {8192: (5, ()), 8193: (4, (2, 1, 1, 1))}
+
+
+def _job_column_blocks(state):
+    import contextlib
+
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import down_tp
+
+    shape = "tp4"
+    if not state.member(shape):
+        return None
+    layer, raw, shared = state.get(shape)
+    key = (SHAPES[shape]["world"], SHAPES[shape]["H"])
+    real, specs, rows = down_tp.compile_down_tp, [], []
+
+    def probe(**kw):
+        specs.append((kw["tp"].NSPLIT, tuple(kw["tp"].CW)))
+        return real(**kw)
+
+    for M in COLUMN_BLOCKS:
+        inputs = state.inputs(shape, M, 3)
+        runs = {}
+        for variant in ("table", "five"):
+            ctx = (
+                _set_tune(
+                    mod,
+                    key,
+                    ar_prefill_tune=lambda v: _strip_fields(v, ("NSPLIT", "CW")),
+                )
+                if variant == "five"
+                else contextlib.nullcontext()
+            )
+            specs.clear()
+            layer._seen.clear()  # a first call's wait bound: either run may compile
+            down_tp.compile_down_tp = probe
+            try:
+                with ctx:
+                    y = layer.forward(*inputs).clone()
+            finally:
+                down_tp.compile_down_tp = real
+            mq = _mid_quant()
+            runs[variant] = (y, sorted(set(specs)), ">".join(layer.last_path), mq)
+        (y, blocks, path, mq), (y5, blocks5, path5, mq5) = runs["table"], runs["five"]
+        rows.append(
+            dict(
+                M=M,
+                path=path,
+                want=_want(layer, M),
+                got=_got(path),
+                blocks=blocks,
+                blocks_off=blocks5,
+                path_off=path5,
+                mid_quant_off=mq5,
+                same=torch.equal(y, y5),
+                bits=layer.poll_errors(),
+                **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
+            )
+        )
+    return rows
+
+
+def test_tp4_column_blocks(pool):
+    rows = _member_rows(pool.run("column_blocks", timeout=1800), "tp4")
+    _assert_verified(rows)
+    _assert_paths(rows, SHAPES["tp4"]["shared"])
+    assert sorted({r["M"] for r in rows}) == sorted(COLUMN_BLOCKS), rows
+    for r in rows:
+        assert re.search(r"a8w4_down_prefill_bm\d+_tp", r["path"]), r
+        assert r["blocks"] == [COLUMN_BLOCKS[r["M"]]], r
+        assert r["blocks_off"] == [(5, ())] and r["path_off"] == r["path"], r
+        assert r["mid_quant_off"] == r["mid_quant"], r
+        assert r["same"] and r["bits"] == 0, r
 
 
 # =====================================================================================================================

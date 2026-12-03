@@ -25,13 +25,13 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
     槽对（带 shared、超混合上限、M ≤ 7、Down 跨卡求和时）：混合 Gate/Up → 行量化(mid) → 槽对 Down 多一个 shared wave
   H5120 去重（M8–10）：计划 + 行量化(x) → Gate/Up 去重（组首 WG 算同 expert 的 2 条路由）→ 行量化(mid) → 槽对 Down → out
   流式：prep（排序成 16 / 32 / 64 行的块 + 一行一 wave 量化 x + 清零 out）→ Gate/Up 流式 → [行量化(mid)] → Down 流式原子加进 out
-  prefill：prep（64 行的块；≤64 个排序 WG）→ Gate/Up prefill（gather xq 行；路由多时持久化）→ mid f32 → 行量化(mid)
+  prefill：prep（64 行的块；≤64 个排序 WG）→ Gate/Up prefill（gather xq 行；路由多时持久化）→ mid f32（钩子要时 bf16）→ 行量化(mid)
     → Down prefill（× 通道因子 × ms × 路由权重，写 loc_ids）→ routes bf16（≥ 768 MiB 时 nt 写）→ route_sum → out
   折叠（带 shared 的其余调用）：shared GU GEMM(xq) → shared_mid（SiLU(L)·up、行量化、× 权重）→ shared Down
     → 写 out（槽对 / 原子 Down 加在其上）或 routes 末尾 M 行；prefill 档外在侧流；首列 −1 或末列非 E 时丢 shared
 钩子 _TPHooks（TP 层给，None 的项用本卡 kernel）：换 decode 的 Down、流式 / prefill 的 Down 与末次规约（跨卡求和）；
   流式 Down 改写 route 行（逐位可复现）；TP2 大 M 的 prefill 按 token 分块（moe_sorting 排序，块的 Gate/Up 收 CHUNKED）；
-  另给 decode 上限与只改调度的选项：预量化行（x_scale）、去补零、流式 Down 的 PIPE / SLIM
+  另给 decode 上限与只改调度的选项：预量化行（x_scale）、去补零、流式 Down 的 PIPE / SLIM；prefill 的 bf16 mid（prefill_mid）
 ```
 | 输入范围 | 路径 | 为什么 |
 |---|---|---|
@@ -43,6 +43,7 @@ _flydsl_moe_a8w4_ptpc_tp(x, weight, 路由, output, hooks)：无 host 同步，�
 | （流式 Down）默认；块 64、I 512–960 用 8 wave | 原子加进清零的 out；9 种 tile | 免 routes 读写与求和；8 wave 快 9–16% |
 | （H5120）流式路由 ≥ 4096；prefill 路由 ≥ 16384 | 流式上限 24 行（I<512 为 48）；按 XCD 分块 | 流式快到约 26 行（I576）；XCD 快 1–4% |
 | （prefill）路由≥65536（H2560–4095）、262144（H4096–5119、I≥512）、98304（H≥5120、E≥256） | GU 持久化 | 0.88–0.98× |
+| （prefill）钩子给 prefill_mid（TP 的 Qwen TP2 / TP4） | GU 收尾 RNE 写 bf16 mid，行量化读 bf16 | mid 读写减半：行量化快 22–30% |
 | 其余 M | prefill BM64·BN128·TK128；64·I_pad > 64 KiB 走流式 | 多行共用权重；TK128 的 LDS 与寄存器减半 |
 | （prefill）I ≥ 256 且排序块少；I > 512 且 WG > 80 | Down 的 H 切给 2 / 4 个 WG；激活分两段 | 末轮少空闲（M2048 快 10%）；每 CU 2 WG |
 | 带 shared：decode 档、M ≤ 10、M·topk·I ≤ 10368、≤ 16 列 | 混合：shared 作末路 | 不另起 kernel；MTP TP8 M5 为折叠的 0.63 |
@@ -67,11 +68,12 @@ routed 输出除原子加（容差内）外与移植源 pyhip M17 逐位相同�
 ## 4. 性能与精度
 本卡 op 不单独验收：性能与精度随 TP 层的 66 例 bench 与 FP32 参考（[TP README](../README.md) 第 4 节）。
 - 逐 kernel 的 roofline、可达上限与差距分解在 [kernels.md](kernels.md) 各节末（单卡口径）：解码 VALU 与每 kernel 固定开销占大头。
-- 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8）；shared 真实权重误差 ≤ 模型自身量化的 1.5 倍。
+- 精度参考：独立 FP32（MXFP4 / FP8 精确反量化，x、mid 逐 token FP8；bf16 mid 先舍入）；shared 真实权重误差 ≤ 模型自身量化的 1.5 倍。
 ## 5. 测试覆盖
 用例在 TP 层的测试文件（[TP README](../README.md) 第 5 节）：基本功能与 bench 经 TP 层覆盖各档；op 内部的边界另有其他覆盖用例。
 - 掩码路由、int64 / BF16 / 跨步路由、未对齐 out、表外 hidden 的分档：TP 的其他覆盖用例（AR 各出口、表外 TP2 / TP4 层）。
 - shared GEMM 按行分块（GU 输入 > 200 MiB、两次 GEMM > 65536 行；bench 到不了）：纯 CPU 用例以假发射核对各块的行与 tile / kernel。
+- Gate/Up 的 MID_BF16：TP 的其他覆盖用例与 f32 Gate/Up 的 `.to(bf16)` 逐位比（4 wave / 持久化 / 分块，含 NaN 与 RNE 并列值）。
 - 只间接覆盖：布局、行量化商、排序与各 tile 的逐位格式，只经端到端的 FP32 判据（位错可能藏在容差内）。
 ## 6. 风险与待定
 - 固定开销：每 kernel 约 2.3–2.5 µs、每 WG 序言 1.5–2.7 µs → decode 差距的约四成；只能少发 kernel 与 WG。

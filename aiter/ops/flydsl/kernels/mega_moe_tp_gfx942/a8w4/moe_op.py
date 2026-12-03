@@ -324,6 +324,11 @@ DEBUG_CHECKS = os.environ.get("AITER_MOE_A8W4_DEBUG", "0") == "1"
 # side stream between the markers ``shared_fork`` and ``shared_join``), or ``shared_mixed`` after the two kernels
 # of the mixed decode (``a8w4_gateup_decode``, ``a8w4_down_decode``), which runs the shared expert inside them.
 last_path = []
+# How the most recent call quantized the routed experts' intermediate for its Down (host-side record, every call sets
+# it, as ``last_path``): "bf16" where the prefill tier's Gate/Up wrote it in BF16 (``_TPHooks.prefill_mid``: per-row
+# FP8 of the BF16 values, by ``a8w4_row_quant_fp8`` or inside the prefill Down), "row" for per-row FP8 of the f32
+# intermediate (every other path). The test reference models the intermediate's quantization by it.
+last_mid_quant = "row"
 
 
 def _routing_input(t, dtype):
@@ -729,10 +734,12 @@ def _gateup_kernel(
     *,
     persist=False,
     chunked=False,
+    mid_bf16=False,
 ):
     """Prefill Gate/Up launcher. ``device`` (a compiled handle runs on one GPU) and ``constants``
     (``_trace_constants()``) only key the cache; ``persist``: gemm1_a8w4's PERSIST (``_gateup_persist``), which
-    takes no XCD_CHUNK; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``)."""
+    takes no XCD_CHUNK; ``chunked``: the token chunks' Gate/Up (``_prefill_chunks``); ``mid_bf16``: gemm1_a8w4's
+    MID_BF16 (the intermediate in BF16, ``_TPHooks.prefill_mid``)."""
     return compile_a8w4_gemm1(
         N=N,
         K=K,
@@ -745,6 +752,7 @@ def _gateup_kernel(
         XCD_CHUNK=xcd_chunk,
         PERSIST=int(persist),
         **({"CHUNKED": True} if chunked else {}),
+        **({"MID_BF16": True} if mid_bf16 else {}),
     )
 
 
@@ -1977,7 +1985,8 @@ def _check_inputs(hidden_states, weight, topk_weight, topk_ids, output, x_scale=
 #   ``stream_slim``, ``x_scale`` (``_stream_prep``; ``_stream_prep_kernel``' ``quant``), ``unpad``
 #   (``_stream_gateup_kernel``' ``inter``, ``_stream_down_kernel``' ``k_real``; ``_stream_gateup_constants``);
 # - prefill tier (``_moe_routed``): ``x_scale``, ``prefill_down`` with ``prefill_chunks`` (``_gateup_kernel``'
-#   ``chunked``, ``_quantize``' ``out``), ``reduce``.
+#   ``chunked``, ``_quantize``' ``out``) and ``prefill_mid`` (``_gateup_kernel``' ``mid_bf16``, ``last_mid_quant``),
+#   ``reduce``.
 # The layer also calls shared helpers by name (``_launch``, ``_stream_down_params``, ``_prefill_two_pass``, ...).
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -2037,6 +2046,11 @@ class _TPHooks:
       on, then ``prefill_down(..., routing, ..., grid, ..., c=c)`` with ``desc[c]`` in place of the valid count in
       ``routing`` and ``grid`` the chunk's block bound (``chunks_a8w4.chunk_bound``): the routes of the tokens below a
       chunk's end are complete after its call. None: one ``prefill_down`` call.
+    * ``prefill_mid`` (with ``prefill_down``): the intermediate of the prefill tier. None: the Gate/Up writes f32 and
+      ``a8w4_row_quant_fp8`` quantizes it per row; "bf16": the Gate/Up writes it in BF16 (``gemm1_a8w4``'s MID_BF16,
+      round to nearest even: half the bytes written and read again) and the row quantization reads that
+      (``compile_row_quant_fp8(I, "bf16")``; with ``prefill_chunks`` from the chunk's first token on, as the f32 one),
+      ``last_mid_quant`` "bf16".
     * ``stream_down(mid, mid_scale, routing, loc_ids, routes, output, weight, block_m, task_num, *, topk)``
       replaces the streaming Down and the last reduction: as ``prefill_down`` with ``task_num`` blocks of
       ``block_m`` rows, ``loc_ids`` stored by the prep; ``routes`` None for the atomic Down (the prep zeroed
@@ -2081,6 +2095,7 @@ class _TPHooks:
     reduce: object = None
     prefill_down: object = None
     prefill_chunks: object = None
+    prefill_mid: object = None
     stream_down: object = None
     stream_routes: bool = False
     decode_down: object = None
@@ -2121,13 +2136,13 @@ def _flydsl_moe_a8w4_ptpc_tp(
     gets 0. Ids are distinct within a token apart from -1 (every tier runs each slot of a repeated id as a route of its
     own and adds them all); other ids are invalid. Only ``DEBUG_CHECKS`` (``AITER_MOE_A8W4_DEBUG=1``, a host
     synchronization) reads the ids to check both rules (``ValueError``). int64 ids, other floating weights and
-    non-contiguous routing tensors are converted first. The input and the f32 intermediate SiLU(gate) * up are
-    quantized per row to FP8 E4M3FNUZ with ``scale = amax / 240`` and ``q = RNE(x / scale)``. SiLU only, no expert
-    mask / bias; ``M * topk * I_padded * 4`` and ``M * H * 2`` below ``2**31`` (``ValueError`` before any kernel
-    runs). ``output`` may be a caller's contiguous BF16 [M, H] tensor, ``hidden_states`` itself included (one off a
-    4-byte boundary gets the result through one more copy, ``output_copy`` in ``last_path``). Issues no host
-    synchronization; compile a shape outside a CUDA graph capture before capturing it. Raises ``RuntimeError`` off
-    gfx942.
+    non-contiguous routing tensors are converted first. The input and the intermediate SiLU(gate) * up (f32, or BF16
+    with ``_TPHooks.prefill_mid``: ``last_mid_quant``) are quantized per row to FP8 E4M3FNUZ with ``scale = amax / 240``
+    and ``q = RNE(x / scale)``. SiLU only, no expert mask / bias; ``M * topk * I_padded * 4`` and ``M * H * 2`` below
+    ``2**31`` (``ValueError`` before any kernel runs). ``output`` may be a caller's contiguous BF16 [M, H] tensor,
+    ``hidden_states`` itself included (one off a 4-byte boundary gets the result through one more copy,
+    ``output_copy`` in ``last_path``). Issues no host synchronization; compile a shape outside a CUDA graph capture
+    before capturing it. Raises ``RuntimeError`` off gfx942.
 
     Few tokens run the decode kernels (no sorting) when they support the shape (H <= 4096 or in
     ``DECODE_WIDE_HIDDEN``, the intermediate rows fit in LDS): below hidden 4096 while M * topk * I_padded / 16 stays
@@ -2168,12 +2183,14 @@ def _flydsl_moe_a8w4_ptpc_tp(
 
     ``hooks``: ``_TPHooks`` or None; ``_TPHooks()`` (every hook at its default) runs the kernels of ``hooks=None``.
     """
+    global last_mid_quant
     _require_supported_gfx()
     _check_inputs(hidden_states, weight, topk_weight, topk_ids, output, _x_scale(hooks))
     limit = _swiglu_limit(swiglu_limit)
     if output is None:
         output = torch.empty_like(hidden_states)
     last_path.clear()
+    last_mid_quant = "row"
     if hidden_states.shape[0] == 0:
         return output
     if DEBUG_CHECKS:
@@ -2297,12 +2314,14 @@ def _prefill_chunks(
     *,
     block_m,
     xcd_chunk,
+    quant="f32",
 ):
     """The prefill tier after the sort in token chunks (``chunks``: ``_TPHooks.prefill_chunks``): the chunks'
     sorted-block lists (``a8w4_chunk_blocks``, ``chunks_a8w4.py``), then per chunk the ``CHUNKED`` Gate/Up
     of its blocks (``gateup_for(routes)``: persistent where the chunk's routes reach ``_gateup_persist``'s limit), the
     quantization of the routes from the chunk's first token on (the later ones again with the later chunks: a sorted
-    block of the chunk may hold routes of later tokens) and ``prefill_down``; the kernels of a chunk launch the bound
+    block of the chunk may hold routes of later tokens; ``quant``: the dtype of ``mid``, "f32" or "bf16",
+    ``_TPHooks.prefill_mid``) and ``prefill_down``; the kernels of a chunk launch the bound
     of its blocks (``chunks_a8w4.chunk_bound``). A folded shared expert (``shared``) forks after the first Gate/Up
     and joins before the first Down, which may read any token's shared row.
     """
@@ -2342,7 +2361,7 @@ def _prefill_chunks(
         if shared is not None and c == 0:
             shared.fork()
         r0 = first * topk
-        _quantize(mid_rows[r0:], rows - r0, inter, "f32", out=(mq[r0:], ms[r0:]))
+        _quantize(mid_rows[r0:], rows - r0, inter, quant, out=(mq[r0:], ms[r0:]))
         if shared is not None and c == 0:
             shared.join()
         down(
@@ -2934,6 +2953,7 @@ def _moe_routed(
     keep its column, the last: the routed experts take the others, and each tier starts the shared expert's chain on
     its FP8 input and joins it before its last reduction. ``hooks`` (``_TPHooks``): the decode, streaming and prefill
     tiers hand their Down and last reduction to a tensor-parallel caller."""
+    global last_mid_quant
     M, H = hidden_states.shape
     cols = topk_ids.shape[1]
     topk = cols - (shared is not None)
@@ -3022,7 +3042,17 @@ def _moe_routed(
     if shared is not None:
         shared.start(xq, xs, routes[rows:], loc_ids, rows)
 
-    mid = torch.empty((M, topk, I), dtype=torch.float32, device=device)
+    # The Gate/Up writes the intermediate in BF16 where the tensor-parallel caller's prefill Down asks for it
+    # (_TPHooks.prefill_mid), else in f32; per-row FP8 of either.
+    quant = "f32"
+    if hooks is not None and hooks.prefill_down is not None and hooks.prefill_mid:
+        quant = "bf16"
+        last_mid_quant = "bf16"
+    mid = torch.empty(
+        (M, topk, I),
+        dtype=torch.bfloat16 if quant == "bf16" else torch.float32,
+        device=device,
+    )
     tile = (block_m, block_n, tile_k)
 
     def gateup_for(routes, chunked=False):
@@ -3043,6 +3073,7 @@ def _moe_routed(
             _trace_constants(),
             **({"persist": True} if persist else {}),
             **({"chunked": True} if chunked else {}),
+            **({"mid_bf16": True} if quant == "bf16" else {}),
         )
 
     gateup_name = f"a8w4_gateup_prefill_bm{block_m}_bn{block_n}_tk{tile_k}"
@@ -3064,6 +3095,7 @@ def _moe_routed(
             shared,
             block_m=block_m,
             xcd_chunk=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
+            quant=quant,
         )
     _launch(
         gateup_name,
@@ -3080,7 +3112,7 @@ def _moe_routed(
     )
     if shared is not None:
         shared.fork()
-    mq, ms = _quantize(mid, M * topk, I, "f32")
+    mq, ms = _quantize(mid, M * topk, I, quant)
     if hooks is not None and hooks.prefill_down is not None:
         # The fused Down reads the shared expert's rows within its launch.
         if shared is not None:

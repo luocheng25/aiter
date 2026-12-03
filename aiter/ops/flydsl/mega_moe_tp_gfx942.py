@@ -342,12 +342,14 @@ class DpTune:
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
     """The tuning of one shape: the op's decode tier limit (``decode_max_m``; None: ``moe_op._decode_max_m``), the
-    streaming Down's ``stream_pipe`` / ``stream_slim`` (``moe_op._TPHooks``) and the modes' parts.
+    streaming Down's ``stream_pipe`` / ``stream_slim`` (``moe_op._TPHooks``), the prefill tier's BF16 intermediate
+    (``mid_bf16``, ``moe_op._TPHooks.prefill_mid``) and the modes' parts.
     """
 
     decode_max_m: int | None = None
     stream_pipe: bool = False
     stream_slim: bool = False
+    mid_bf16: bool = False
     ar: ArTune = dataclasses.field(default_factory=ArTune)
     dp: DpTune = dataclasses.field(default_factory=DpTune)
 
@@ -389,7 +391,14 @@ class LayerTune:
 # 2 / 1) 1.00-1.04x, down_tp.SYS_NT 1.00x.
 # down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192, TP2 and DeepSeek-V4.1 TP4 (the reduce
 # workgroups' reads of the rows then miss more; measured on the former body).
+# Qwen3.8 TP4 past M 8192: four column blocks of 2 / 1 / 1 / 1 * 512 columns (DownTP.CW; the same bits), each sorted
+# block's activations gathered four times instead of five (rocprofv3 per-kernel traces, bench protocol, ABAB pairs, the
+# BF16 intermediate of mid_bf16): M 32768 the Down_tp 0.982 / 0.981x, the call 0.987 / 0.987x; M 16384 the call
+# 0.998 / 0.994 / 0.996 / 0.996x (1 / 2 / 1 / 1 0.997x); not taken at M 4096 / 8192 (the call 1.005 / 1.008x, one
+# run). Qwen3.8 TP2 without token chunks loses with them (2 / 1 / 1 / 1 or 1 / 2 / 1 / 1: 1.025-1.034x at M
+# 8192-32768), so its token chunks (ar.chunks, which take no CW) keep five blocks.
 _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
+_DOWN_TUNE_TP4_WIDE = {"NSPLIT": 4, "CW": (2, 1, 1, 1)}
 #
 # ar.stream: the same for the fused batches on the stream path of comm_mode "ar" (the streaming Down's own column
 # blocks, DownTP.COPY set by the caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 /
@@ -446,10 +455,24 @@ GATHER_FROM = 2048
 # (M 16384 / 32768): none. The one-shot Down has no owner workgroups
 # (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
 # within 0.3 %).
+#
+# mid_bf16: the prefill tier's Gate/Up writes its intermediate in BF16 (moe_op._TPHooks.prefill_mid "bf16",
+# a8w4/gemm1_a8w4.py MID_BF16: round to nearest even) for the batches whose prefill Down streams (ar.prefill, and
+# ag_rs on it), and the row quantization reads the BF16 rows (half the bytes written and read again; the op records
+# last_mid_quant "bf16", the per-row FP8 of the BF16 values: as accurate against the unquantized intermediate as per-row
+# FP8 of the f32 one, the test file's precision guard). rocprofv3 per-kernel traces under the bench protocol against
+# the f32 intermediate, Qwen3.8 M 4096-32768: the row quantization 0.70-0.78x its time (TP2 21 -> 16 .. 200 -> 140 us,
+# TP4 17 -> 13 .. 116 -> 87 us), the Gate/Up 0.973-0.989x at TP2 and 0.993-1.003x at TP4, the call 0.983-0.991x /
+# 0.995-0.997x. Quantizing the BF16 rows in the prefill Down_tp's prologue instead (moe-a8w4-roofline M32's QUANT_A)
+# took 1.004x the call of this at best (geomean, 0.992-1.016x per batch): each of the NSPLIT column blocks'
+# workgroups (about 16 us long at TP4 M 8192) quantizes the rows again (prologue 5.4 -> 7.1 us); with only column
+# block 0 quantizing (the FP8 rows published in place, the others waiting for its flag) 1.012x, the flag's round trip
+# costing the others as much.
 TUNE = {
     (2, 2560): LayerTune(
         decode_max_m=6,
         stream_slim=True,
+        mid_bf16=True,
         ar=ArTune(
             prefill=DownSpec(5, 32, 16, 8, {"UX": 1, "RTA": 1, "XS": 1}),
             prefill_tune={"LAS": 1, "WPE": 3},
@@ -459,11 +482,19 @@ TUNE = {
     ),
     (4, 2560): LayerTune(
         decode_max_m=10,
+        mid_bf16=True,
         ar=ArTune(
             prefill=DownSpec(5, 64, 32, 8, {"UX": 1, "RTA": 1, "XS": 1}),
             prefill_tune=(
                 (8192, _DOWN_TUNE_TP4),
-                (None, {**_DOWN_TUNE_TP4, "ROUTE_AUX": down_tp.SYS_NT}),
+                (
+                    None,
+                    {
+                        **_DOWN_TUNE_TP4,
+                        "ROUTE_AUX": down_tp.SYS_NT,
+                        **_DOWN_TUNE_TP4_WIDE,
+                    },
+                ),
             ),
             stream=((384, None), (None, _STREAM_TIER_TP)),
         ),
@@ -1110,6 +1141,7 @@ class MegaMoeTPGfx942:
             reduce=reduce,
             prefill_down=down,
             prefill_chunks=chunks,
+            prefill_mid="bf16" if down is not None and self._tune().mid_bf16 else None,
             stream_down=self._stream_down(M, fused, home_out) if fuses else None,
             decode_down=(
                 (
