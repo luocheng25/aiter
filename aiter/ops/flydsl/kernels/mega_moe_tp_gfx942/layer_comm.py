@@ -3,10 +3,10 @@
 """Host side of ``MegaMoeTPGfx942`` (``aiter.ops.flydsl.mega_moe_tp_gfx942``): its communicator (``Comm``: a gloo
 group and aiter's ``CustomAllreduce``), one per (``group``, ``cpu_group``, device) and shared by the layers of that key
 (``acquire`` / ``release``: reference counts, one registry ``_COMMS``). It runs the collectives that no kernel fuses:
-the ar mode's all-reduce of the BF16 partials (``Comm.all_reduce``), the ag_rs mode's all-gather of the rows and their
-routing (``Comm.all_gather``) and its reduce-scatter that sums in rank order (``Comm.reduce_scatter_ordered``), each
-on aiter's custom collective where it takes the tensors, else on RCCL (the all-reduce from ``AR_RCCL_MIN_BYTES``, the
-all-gather of x from ``AG_RCCL_MIN_BYTES`` bytes on).
+the ar mode's all-reduce of the BF16 partials (``Comm.all_reduce``) and the ag_rs mode's all-gather of the rows and
+their routing where the layer has no buffers for the fused one (``Comm.all_gather``), each on aiter's custom
+collective where it takes the tensors, else on RCCL (the all-reduce from ``AR_RCCL_MIN_BYTES``, the all-gather of x
+from ``AG_RCCL_MIN_BYTES`` bytes on).
 
 ``Comm`` reads the two thresholds from this module on every call. The layer module re-exports them (the same dicts,
 for the tests' imports): to patch a threshold, patch it here (``layer_comm.AR_RCCL_MIN_BYTES = ...``); rebinding the
@@ -48,8 +48,8 @@ def _align_ipc_pool_seq(cpu_group):
 class Comm:
     """A TP group's communicator (``acquire``): ``group`` (RCCL), the gloo group ``cpu_group`` of its ranks (passed,
     or created and owned: collective over the default group) and aiter's ``CustomAllreduce`` ``ca`` (None where aiter
-    disables it). ``refs``: the layers that hold it; ``last`` / ``last_ag`` / ``last_rs``: the collective the latest
-    ``all_reduce`` / ``all_gather`` / ``reduce_scatter_ordered`` took."""
+    disables it). ``refs``: the layers that hold it; ``last`` / ``last_ag``: the collective the latest ``all_reduce`` /
+    ``all_gather`` took."""
 
     def __init__(self, group, cpu_group, device):
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
@@ -71,8 +71,7 @@ class Comm:
         _align_ipc_pool_seq(cpu_group)
         ca = CustomAllreduce(group=cpu_group, device=device)
         self.ca = None if ca.disabled else ca
-        self.last = None
-        self.last_ag = self.last_rs = None
+        self.last = self.last_ag = None
 
     def uses_custom(self, y):
         """Whether ``all_reduce(y)`` takes the custom all-reduce (see AR_RCCL_MIN_BYTES), else RCCL."""
@@ -125,27 +124,6 @@ class Comm:
             )
         self.last_ag = "rccl_all_gather"
         return (xs, *got)
-
-    def reduce_scatter_ordered(self, part, out):
-        """out [m, H] = the sum over the ranks of their rows [rank * m, (rank + 1) * m) of part [world * m, H] (BF16,
-        contiguous) -> out, each element summed in f32 in rank order and rounded once at every size (the ag_rs
-        layer's batches whose sum no kernel fuses): the custom reduce-scatter wherever its ``should_custom_rs``
-        accepts ``part``, else an RCCL all-to-all of the ranks' rows and the sum on this rank. ``last_rs`` names the
-        collective ("custom_reduce_scatter" / "rccl_all_to_all").
-        """
-        if self.ca is not None and self.ca.should_custom_rs(part, 0):
-            self.ca.custom_reduce_scatter(part, out, 0)
-            self.last_rs = "custom_reduce_scatter"
-            return out
-        m = out.shape[0]
-        rows = torch.empty_like(part)
-        dist.all_to_all_single(rows, part, group=self.group)
-        acc = rows[:m].float()
-        for s in range(1, self.world):
-            acc += rows[s * m : (s + 1) * m].float()
-        out.copy_(acc)
-        self.last_rs = "rccl_all_to_all"
-        return out
 
     def close(self):
         """Collective: no peer may still read this rank's buffers when they are freed."""

@@ -567,8 +567,9 @@ def test_basic(pool, shape, M, path, mid):
 # ==== Region 2: other tests (-m "not basic"): the MTP layer's other rows of PATHS (above) and what no shape covers ====
 # --- 2.1 rejected configurations and arguments ------------------------------------------------------------------
 # Why: shapes and the benchmark pass valid arguments only. Rank 0 alone builds and calls layers with one wrong argument
-# each (config, weights, set_weights adding / dropping the shared expert, forward in both modes): each raises with its
-# text before any collective (else its peers would hang); then the layers' forwards are still right.
+# each (config, a layer outside SUPPORTED: Qwen3.8 TP2 / TP4 in ag_rs, DeepSeek-V4.1 TP2, other experts; weights,
+# set_weights adding / dropping the shared expert, forward in both modes): each raises with its text before any
+# collective (else its peers would hang); then the layers' forwards are still right.
 def _job_errors(state):
     from aiter import ActivationType
 
@@ -589,11 +590,17 @@ def _job_errors(state):
         cfg = {k: v for k, v in kw.items() if k not in w}
         return new_layer(state, "tp4", {**w, **{k: kw[k] for k in w if k in kw}}, **cfg)
 
-    def sh(**kw):  # the DeepSeek-V4.1 layer with these shared expert arguments
-        return new_layer(state, "ds_layer_tp4", {**wd, **shared_kwargs(shared), **kw})
+    def sh(**kw):  # the DeepSeek-V4.1 layer with these shared weights / config fields
+        weights = {**wd, **shared_kwargs(shared)}
+        cfg = {k: kw.pop(k) for k in list(kw) if k not in weights}
+        return new_layer(state, "ds_layer_tp4", {**weights, **kw}, **cfg)
 
     cases = [  # exception type, text of its message, call
         (V, "comm_mode", lambda: tp(comm_mode="a2a")),
+        (V, "unsupported layer", lambda: tp(experts=512)),
+        (V, "unsupported layer", lambda: tp(comm_mode="ag_rs")),
+        (V, "unsupported layer", lambda: new_layer(state, "tp2", w, comm_mode="ag_rs")),
+        (V, "6, 576, True) -> ar / ag_rs", lambda: sh(world_size=2, inter_dim=1152)),
         (V, "activation", lambda: tp(activation=ActivationType.Gelu)),
         (V, "gfx950", lambda: tp(act_dtype="fp8")),
         (V, "swiglu_limit", lambda: tp(swiglu_limit=-1.0)),

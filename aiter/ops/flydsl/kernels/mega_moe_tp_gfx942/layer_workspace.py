@@ -7,7 +7,7 @@ queue (``Workspace.sdma_table``). ``tile_tokens``: tp_reduce's tokens per tile, 
 layer's tp_reduce launches alike.
 
 The size that depends on the layer module's settings comes from the layer module, as ``acquire``'s ``mid_m`` (sum_tp's
-rows, its ``_mid_rows``: ``FUSED_MIN_BYTES`` and TUNE's ``ar.mid_max_m``; it takes effect when ``acquire`` creates the
+rows, its ``_mid_rows``: TUNE's ``ar.mid_max_m``; it takes effect when ``acquire`` creates the
 workspace). This module does not import the layer module.
 """
 
