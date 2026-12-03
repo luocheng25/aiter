@@ -4,7 +4,7 @@
 
 Region 1, basic tests (``pytest <file> -m basic``): every path of the layer, one row each (PATHS). Region 2, other tests
 (``-m "not basic"``): the MTP layer's other rows of PATHS, then what no shape covers. Region 3, the benchmark (``python
-<file>``): 97 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the same inputs and its own
+<file>``): 100 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the same inputs and its own
 weight slice; the reference is independent FP32 torch summed over the group; 4 pool processes run it (rank r: GPU r).
 """
 
@@ -846,15 +846,17 @@ def test_dp_entry_and_sum_order(pool):
 
 
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================
-# Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M5 (613ef6e9cc) plus this benchmark, frozen by the
+# Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M6 (14e8de3085) plus this benchmark, frozen by the
 # commit that adds this benchmark; the layer is called as
 # MegaMoeTPGfx942.forward. Reference (MF_REF impl a8w4_ptpc, every case): moe-a8w4-roofline M32's (f495a13d7)
 # single-GPU flydsl_moe_a8w4_ptpc from $MEGA_TP_REF_SRC (an aiter tree at that commit, TreeLoader) with frozen
 # collectives (RefComm): ar the op, then an all-reduce; ag_rs an all-gather, the op on every rank's rows, then a
 # reduce-scatter. Cases: {tp2, tp4, ds_layer_tp4} x M in {1, 2, 4, ..., 32768, 48} (ar), ds_dp4 x M_r in {1, 2, 4, ...,
 # 8192, 12} (ag_rs) -- the 66 SPEC cases --, then ds_layer_tp4 M 1280 (its streamed Down_tp tier, M 1025-1536, between
-# the powers of 2), mtp_layer_tp4 x M in {1, 2, 4, ..., 32768} and mtp_dp4 x M_r in {1, 2, 4, ..., 8192}: 97 cases, run
-# in this order (a setup per run of one shape's cases). Cold-cache protocol: before every timed call a 512 MiB flush, an
+# the powers of 2), mtp_layer_tp4 x M in {1, 2, 4, ..., 32768} and mtp_dp4 x M_r in {1, 2, 4, ..., 8192}, then the MTP
+# tiers between the powers of 2: mtp_layer_tp4 M 1152 (streamed blocks of 32 with Down_tp, M 1025-1194) and 1280 (blocks
+# of 64 with Down_tp, M 1195-1365), mtp_dp4 M_r 320 (eight-wave streamed blocks of 64, M_r 299-341): 100 cases, run in
+# this order (a setup per run of one shape's cases). Cold-cache protocol: before every timed call a 512 MiB flush, an
 # idle gap longer than any implementation's host issue time and a 128-byte custom all-reduce aligning the ranks; one
 # call = forward with its cross-rank sum; per call the slowest rank; median of ITERS calls over GROUPS input groups; the
 # implementations alternate call by call. Every timed output of every rank must pass the acceptance against the FP32
@@ -868,6 +870,7 @@ TOKENS["ds_dp4"] = sorted({1 << i for i in range(14)} | {12})
 CASES = [f"{s}_m{m}" for s in BENCH_SHAPES for m in TOKENS[s]]
 CASES += ["ds_layer_tp4_m1280", *(f"mtp_layer_tp4_m{1 << i}" for i in range(16))]
 CASES += [f"mtp_dp4_m{1 << i}" for i in range(14)]
+CASES += ["mtp_layer_tp4_m1152", "mtp_layer_tp4_m1280", "mtp_dp4_m320"]
 WARMUP, ITERS, GROUPS = 3, 30, 4
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
 # a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
