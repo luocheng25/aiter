@@ -1,6 +1,6 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（12-03 00:34）· 目标：从 mega-tp-a8w4-roofline-M7（d77ffa0ea6）出发，推送到同一分支：① TP 用到的 A8W4 kernel 与 op 逻辑搬进 TP 目录，删除单卡专用入口/路径/用例/文档，moe_gemm_2stage 与 fused_moe / flydsl 导出恢复上游原样（维护型，逐例不回退，TP kernel ISA 不变）；② 移植 roofline M32（f495a13d7）的 bf16 中间结果到 Down_tp，Qwen prefill 8 例 ≥1.015×，探索 DS prefill；66 例逐例不回退；M30 原子收尾不做（1.002× 相对冻结基线）· 已完成 6 个里程碑（含本提交 M3） · 最佳累计 1.002× · 下一步：写报告
+> 由 mf 生成（12-03 02:09）· 目标：从 mega-tp-a8w4-roofline-M7（d77ffa0ea6）出发，推送到同一分支：① TP 用到的 A8W4 kernel 与 op 逻辑搬进 TP 目录，删除单卡专用入口/路径/用例/文档，moe_gemm_2stage 与 fused_moe / flydsl 导出恢复上游原样（维护型，逐例不回退，TP kernel ISA 不变）；② 移植 roofline M32（f495a13d7）的 bf16 中间结果到 Down_tp，Qwen prefill 8 例 ≥1.015×，探索 DS prefill；66 例逐例不回退；M30 原子收尾不做（1.002× 相对冻结基线）· 已完成 7 个里程碑（含本提交 M4a） · 最佳累计 1.002× · 下一步：M4 DS prefill 的 GU 也写 bf16 中间结果（LayerTune.mid_bf16 对 (4, 5120) 打开）
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -175,7 +175,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 <!-- /mf:perf -->
 ## 5. 测试覆盖
 三类用例都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（114 例全过）；按 FP32 参考判据校验，`_want` 由分派规则推期望 kernel；本卡 op 经 TP 层测（shared GEMM 分块除外）。\
-**基本功能测试**（`commands.correctness` = `pytest <文件> -m basic`，21 例约 2 min；每例另核 op 记的 mid 量化：Qwen prefill bf16、其余 row）
+**基本功能测试**（`commands.correctness` = `pytest <文件> -m basic`，21 例约 2 min；每例另核 op 记的 mid 量化 = 由分档与 `mid_bf16` 推出的）
 | 覆盖什么 | 用例 | 结果 |
 |---|---|---|
 | decode_tp：Qwen 单槽 / 槽对（tp4 去补零）、TP2 上限 6；ds 混合、DEFER、槽对加 shared | tp2_m1、tp4_m8、tp2_m6；ds_layer_tp4_m1 / m2 / m4 | 过 |
@@ -195,7 +195,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 **其他覆盖测试**（`commands.verify_extra` = `pytest <文件> -m "not basic"`，93 例约 6 min）
 | 覆盖什么 | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
-| 分档交界两侧（M − 1 / M，含分块 8191 / 8192） | 只取 2 的幂，交界不在两侧 | test_dispatch_boundaries（4，含 ds_dp4） | 过 |
+| 分档交界两侧（M − 1 / M，含分块 8191 / 8192；mid 量化随档切换） | 只取 2 的幂，交界不在两侧 | test_dispatch_boundaries（4，含 ds_dp4） | 过 |
 | 分块（含持久化 Gate/Up；M 9999 不整除）与不分块、`reset` 后逐位相同 | bench 只取 8192 倍数、不比对 | test_tp2_token_chunks（3） | 过 |
 | 等 peer（AR 各出口、DP 入口）：晚到仍对；缺席超时置位、报错，`reset` 恢复 | 各卡同时启动 | test_peer_waits_and_timeouts（8，含 ds_dp4 2） | 过 |
 | DP 逐位：入口行 = op 的量化（含奇异行、FP8 平局行）；求和规则（参照 op / inbox 实收值） | 只用高斯行、按容差判 | test_dp_entry_bitwise、test_dp_sum_rule | 过 |
@@ -241,7 +241,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M2 ✅ 已推送 · 维护 · 删单卡专用代码：公共入口、tile 选项、fused_moe 路由与 WEIG… · 1.000× 对 M1 · [提交](https://github.com/luocheng25/aiter/commit/31ffa9a520af5a05c640a71de34782f3f733dc8d)
 - M2b ✅ 已推送 · 维护 · 删单卡计量（recording_launches / KernelLaunch… · 1.000× 对 M2 · [提交](https://github.com/luocheng25/aiter/commit/f1847b7eabf9b23b146d4699904bcb53349426d3)
 - M3a ✅ 已推送 · 维护 · TP 用例精度参考按派发语义（mid bf16 / 按行量化）判分 · [提交](https://github.com/luocheng25/aiter/commit/3fac1f4b1f9d987b3a72d5246d6c31a25aa9c096)
-- M3 ✅ 本提交 · 维护 · Qwen prefill：GU 写 bf16 中间结果（移植 roofline… · 1.002× 对 M3a（预期 1.002×）
+- M3 ✅ 已推送 · 维护 · Qwen prefill：GU 写 bf16 中间结果（移植 roofline… · 1.002× 对 M3a（预期 1.002×） · [提交](https://github.com/luocheng25/aiter/commit/295479c7bffedec66eba35ed128cfbbcde55a0c5)
+- M4a ✅ 本提交 · 维护 · 用例：中间量化期望由 TUNE 的 mid_bf16 与分档推出（为 DS 打…
+- M4 ⏳ 承诺 · 维护 · DS prefill 的 GU 也写 bf16 中间结果（LayerTune.…
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M4 DS prefill 的 GU 也写 bf16 中间结果（LayerTune.mid_bf16 对 (4, 5120) 打开）
 <!-- /mf:roadmap -->

@@ -1166,10 +1166,26 @@ def _want(layer, M, dp=False):
     return tier, kernels
 
 
+def _want_mid_quant(layer, want):
+    """The intermediate quantization the layer's table and rules give a batch whose _want (or _want_op) is ``want``:
+    "bf16" on the prefill tier with its prefill Down_tp (the tier family "prefill" and an a8w4_down_prefill_*_tp kernel:
+    the layer passes moe_op._TPHooks.prefill_mid with prefill_down only) where the shape's LayerTune.mid_bf16 holds
+    (_get_tune), else "row". From the table and the rules, never from the op's record (_mid_quant): a call that dropped
+    the BF16 intermediate where the table asks for it, took it where it does not, or whose record was read off another
+    module than the layer's op fails _assert_mid_quant."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    tier, kernels = want
+    down = any(re.fullmatch(r"a8w4_down_prefill_bm\d+_tp(_rs)?", k) for k in kernels)
+    on = _get_tune(mod, (layer.cfg.world_size, layer.cfg.model_dim))["mid_bf16"]
+    return "bf16" if tier == "prefill" and down and on else "row"
+
+
 def _job_check(state, shape, tokens):
     """forward + verify of input group 0 for each M in tokens; the path and what the rules give it (_want); the
     layer's watchdog bits after the call (``err``); the intermediate quantization the call recorded (_mid_quant), whose
-    reference grades it."""
+    reference grades it, and the one the layer's table and rules give it (_want_mid_quant).
+    """
     if not state.member(shape):
         return None
     layer, raw, shared = state.get(shape)
@@ -1179,16 +1195,15 @@ def _job_check(state, shape, tokens):
         y = layer.forward(*inputs)
         path = ">".join(layer.last_path)
         mq = _mid_quant()
-        rows.append(
-            dict(
-                M=M,
-                path=path,
-                err=layer.poll_errors(),
-                want=_want(layer, M),
-                got=_got(path),
-                **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
-            )
+        row = dict(
+            M=M,
+            path=path,
+            err=layer.poll_errors(),
+            want=_want(layer, M),
+            got=_got(path),
+            **_verify(state, shape, raw, shared, inputs, y, mid_quant=mq),
         )
+        rows.append(dict(row, want_mid_quant=_want_mid_quant(layer, row["want"])))
     return rows
 
 
@@ -1229,6 +1244,17 @@ def _assert_paths(rows, shared):
     )
 
 
+def _assert_mid_quant(rows):
+    """Every row's call (_job_check, _job_dp_check) recorded the intermediate quantization the layer's table and rules
+    give its batch (_want_mid_quant): the grading follows the record, so it alone would pass a call off the table.
+    """
+    bad = [r for r in rows if r["mid_quant"] != r["want_mid_quant"]]
+    assert not bad, "intermediate quantization off the table:\n" + "\n".join(
+        f"rank {r['rank']} M={r['M']}: want {r['want_mid_quant']!r}, recorded {r['mid_quant']!r}, path {r['path']}"
+        for r in bad
+    )
+
+
 @pytest.fixture(scope="session")
 def pool():
     if torch.cuda.device_count() < POOL_WORLD:
@@ -1253,7 +1279,8 @@ def pool():
 # the one-shot SDMA sum). Each checks the output against the FP32 reference and the path (_assert_paths): the tier
 # family and the fused communication kernels the rules give that M (_want; each case's comment names today's),
 # whether the shared expert ran and exactly one communication segment; and the intermediate quantization the call
-# recorded (BASIC_MID_BF16).
+# recorded (_assert_mid_quant: the one the layer's table and rules give it, _want_mid_quant -- the prefill tier's BF16
+# intermediate where the shape's LayerTune.mid_bf16 holds, the f32 one quantized per row elsewhere).
 # =====================================================================================================================
 # the mixed Gate/Up (the shared expert in the last column) launches under the per-route Gate/Up's name: one decode
 # Gate/Up kernel family (decode_a8w4.compile_a8w4_gateup_decode_mixed with / without SHARED)
@@ -1301,11 +1328,6 @@ BASIC = [
     ("ds_layer_tp4", 2048),  # the shared expert's GEMMs ahead of the routed ones
     ("tp2", 8192),  # 2 token chunks (a8w4_chunk_blocks), SDMA, a8w4_down_tp_pair_sum
 ]
-# The cases whose call records the intermediate quantization "bf16" (_mid_quant, which picks the reference): Qwen3.8's
-# prefill tier, whose Gate/Up writes the intermediate in BF16 (LayerTune.mid_bf16); every other case records "row"
-# (DeepSeek-V4.1's prefill tier included). The grading follows the record, so it alone would pass a call that dropped
-# the BF16 intermediate, or one that took it on DeepSeek-V4.1.
-BASIC_MID_BF16 = (("tp2", 4096), ("tp4", 4096), ("tp2", 8192))
 
 
 @pytest.mark.basic
@@ -1314,11 +1336,7 @@ def test_basic(pool, shape, M):
     rows = _member_rows(pool.run("check", shape=shape, tokens=[M]), shape)
     _assert_verified(rows)
     _assert_paths(rows, SHAPES[shape]["shared"])
-    want = "bf16" if (shape, M) in BASIC_MID_BF16 else "row"
-    bad = [r for r in rows if r["mid_quant"] != want]
-    assert not bad, f"intermediate quantization not {want!r}:\n" + "\n".join(
-        map(str, bad)
-    )
+    _assert_mid_quant(rows)
 
 
 # =====================================================================================================================
@@ -1332,7 +1350,8 @@ def test_basic(pool, shape, M):
 # Why: the benchmark and the basic tests take the SPEC shapes only; the MTP layer (128 routed experts, topk 3 + the
 # shared expert) reaches shared-expert paths at other M than ds_layer_tp4: the mixed routed + shared decode still at
 # 4 rows, and at 1280 rows the block-64 streaming Gate/Up after the shared expert's GEMMs with the prefill Down and
-# the sum streamed out of it (ds_layer_tp4 streams with blocks 16 / 32 and their streaming Down only).
+# the sum streamed out of it (ds_layer_tp4 streams with blocks 16 / 32 and their streaming Down only); each call with
+# the intermediate quantization the table and rules give it (_assert_mid_quant).
 MTP_TOKENS = (4, 1280)
 
 
@@ -1341,6 +1360,7 @@ def test_mtp_layer(pool):
     rows = _member_rows(pool.run("check", shape=shape, tokens=list(MTP_TOKENS)), shape)
     _assert_verified(rows)
     _assert_paths(rows, True)
+    _assert_mid_quant(rows)
 
 
 # --- 2.2 the all-reduce rule ------------------------------------------------------------------------------------
@@ -2382,7 +2402,9 @@ def test_real_shared_experts_tp4(pool, layer):
 # tp_reduce and the sum streamed out of the Down (FUSED_MIN_M, FUSED_MIN_BYTES, ar.prefill, ar.stream; ag_rs with
 # the home-rank owners), TP2's token chunks (ar.chunks), the ag_rs mode's fused entry (_entry_fuses) and the
 # op's tier boundaries where the fused kernels change (the streaming block size aside: the op's dispatch within the
-# tier). The boundaries come from the modules' constants and TUNE, so changing a limit moves the cases with it.
+# tier); each call with the intermediate quantization the table and rules give it (_assert_mid_quant: the BF16
+# intermediate from the prefill tier's first M on where the shape's LayerTune.mid_bf16 holds). The boundaries come from
+# the modules' constants and TUNE, so changing a limit moves the cases with it.
 BOUNDARY_MAX_M = {"tp2": 8192, "tp4": 4096, "ds_layer_tp4": 2048, "ds_dp4": 512}
 
 
@@ -2419,6 +2441,7 @@ def test_dispatch_boundaries(pool, shape):
     rows = _member_rows(pool.run("boundaries", shape=shape), shape)
     assert len({r["M"] for r in rows}) >= 4, rows
     _assert_cases(rows, shape)
+    _assert_mid_quant(rows)
 
 
 # --- 2.13 waits on peers: a late rank, a rank that skips a call, reset(), prepare()'s retry (and D.12: ag_rs) -------
@@ -4172,18 +4195,19 @@ def test_reference_mid_quant_precision(pool, shape):
 
 
 # --- 2.27 the prefill Gate/Up's BF16 intermediate (LayerTune.mid_bf16; gemm1_a8w4 MID_BF16) ------------------------
-# Why: on Qwen3.8 TP2 / TP4's prefill tier the Gate/Up writes SiLU(gate) * up in BF16 (MID_BF16: rounded to nearest
-# even by integer arithmetic, NaN as 0x7FC0) and the row quantization reads it. The basic tests and the benchmark
-# grade the layer's output within a tolerance that an intermediate one BF16 ulp off (a tie rounded away from zero,
-# say) never reaches, give no NaN, and run each batch with the table's mid_bf16 only: never the same batch's f32
-# intermediate, nor both Gate/Up launchers in one process (their cache keys). Here per Gate/Up variant -- 4 waves
-# (TP2 M 4096), persistent (TP4 M 8192), token chunks (TP2 M 8192: the first chunk's persistent, the second's 4
-# waves) -- one batch with +inf in the first and the last token's row (their activation scale inf, every intermediate
-# value of theirs NaN) runs with mid_bf16, without it (the f32 intermediate) and with it again: the BF16 intermediate
-# is the f32 one's .to(torch.bfloat16) bit for bit, NaN as 0x7FC0 (torch's conversion on the GPU keeps a NaN's sign),
-# with NaN and ties of both parities among the tokens of every chunk; the op records "bf16" / "row" and each output
-# passes the FP32 reference of its record (the inf tokens left out); the Gate/Up launchers with mid_bf16 and without
-# are distinct (separate cache keys), and the third run takes the first one's and repeats its bits.
+# Why: on the prefill tier of a shape whose LayerTune.mid_bf16 holds, the Gate/Up writes SiLU(gate) * up in BF16
+# (MID_BF16: rounded to nearest even by integer arithmetic, NaN as 0x7FC0) and the row quantization reads it. The basic
+# tests and the benchmark grade the layer's output within a tolerance that an intermediate one BF16 ulp off (a tie
+# rounded away from zero, say) never reaches, give no NaN, and run each batch with the table's mid_bf16 only: never the
+# same batch's f32 intermediate, nor both Gate/Up launchers in one process (their cache keys). Here per Gate/Up variant
+# of Qwen3.8 -- 4 waves (TP2 M 4096), persistent (TP4 M 8192), token chunks (TP2 M 8192: the first chunk's persistent,
+# the second's 4 waves) -- one batch with +inf in the first and the last token's row (their activation scale inf, every
+# intermediate value of theirs NaN) runs with mid_bf16, without it (the f32 intermediate) and with it again (the
+# switch set for each run, _set_tune, whatever the table holds): the BF16 intermediate is the f32 one's
+# .to(torch.bfloat16) bit for bit, NaN as 0x7FC0 (torch's conversion on the GPU keeps a NaN's sign), with NaN and ties
+# of both parities among the tokens of every chunk; the op records "bf16" / "row" and each output passes the FP32
+# reference of its record (the inf tokens left out); the Gate/Up launchers with mid_bf16 and without are distinct
+# (separate cache keys), and the third run takes the first one's and repeats its bits.
 MID_BF16_CASES = {
     # case: (shape, M, the Gate/Up launches' (PERSIST, CHUNKED) in launch order)
     "tp2_m4096": ("tp2", 4096, ((False, False),)),
@@ -4556,7 +4580,8 @@ def _assert_dp_verified(rows):
 
 
 # --- D.1 basic tests (-m basic): one M_r per path, each called twice: 1 (decode: the sum in the Down decode kernel),
-# 4 (streaming: sum_tp), 32 (streaming: tp_reduce) and 2048 (prefill on 8192 rows: the sum streamed out of the Down).
+# 4 (streaming: sum_tp), 32 (streaming: tp_reduce) and 2048 (prefill on 8192 rows: the sum streamed out of the Down);
+# each call with the intermediate quantization the table and rules give it (_assert_mid_quant, as in region 1).
 DP_BASIC = (1, 4, 32, 2048)
 
 
@@ -4569,18 +4594,17 @@ def _job_dp_check(state, tokens):
         path = ">".join(layer.last_path)
         mq = _mid_quant()
         again = layer.forward(*_dp_mine(state, full))
-        rows.append(
-            dict(
-                M=m,
-                path=path,
-                # the watchdog bits of both calls (an again that gave up is no repeatability failure)
-                err=layer.poll_errors(),
-                want=_want(layer, world * m, dp=True),
-                got=_got(path),
-                repeatable=torch.equal(y, again),
-                **_dp_verify(state, raw, shared, full, y, mid_quant=mq),
-            )
+        row = dict(
+            M=m,
+            path=path,
+            # the watchdog bits of both calls (an again that gave up is no repeatability failure)
+            err=layer.poll_errors(),
+            want=_want(layer, world * m, dp=True),
+            got=_got(path),
+            repeatable=torch.equal(y, again),
+            **_dp_verify(state, raw, shared, full, y, mid_quant=mq),
         )
+        rows.append(dict(row, want_mid_quant=_want_mid_quant(layer, row["want"])))
     return rows
 
 
@@ -4604,6 +4628,7 @@ def test_dp_basic(pool, m):
     rows = _rank_rows(pool.run("dp_check", tokens=[m]))
     _assert_dp_verified(rows)
     _assert_dp_paths(rows)
+    _assert_mid_quant(rows)
 
 
 # --- D.2 the all-gather / reduce-scatter rule ---------------------------------------------------------------------
