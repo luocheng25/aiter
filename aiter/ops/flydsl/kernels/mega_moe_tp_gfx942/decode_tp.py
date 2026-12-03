@@ -48,9 +48,9 @@ the lead) does step 1 for its blocks with this rank's own slot ``[b][rank][blk]`
 destinations (no peer writes it with "ar") and ends: it never waits. The workgroup of token t + 1 (the finisher) does
 step 1 for its own blocks, then steps 2-3 for token t's blocks -- waiting for every slot, the own one included, which
 is also where the own partial comes from -- and then for its own. The last token of an odd M exchanges alone. Why: at
-DeepSeek-V4.1 TP4 the mixed Down's workgroups (7 waves, 104 VGPRs) fit two per CU, M = 2 rows take two rounds of
-them, and a workgroup waiting for the peers holds its slot; with half of them never waiting the second round starts
-earlier (paired: ds_layer_tp4 M = 2 1.7-1.9 % faster; ``MegaMoeTPGfx942`` uses it from DECODE_TP_DEFER_MIN_M rows).
+DeepSeek-V4.1 TP4 the mixed Down's workgroups (7 waves) fit two per CU, M = 2 rows take two rounds of them, and a
+workgroup waiting for the peers holds its slot; with half of them never waiting the second round starts earlier
+(ds_layer_tp4 M = 2 1.7-1.9 % faster; ``MegaMoeTPGfx942`` uses it from DECODE_TP_DEFER_MIN_M rows).
 
 Naming: ``tab`` int64 [WORLD] the ranks' inbox addresses (as int32); ``parity`` int32 [MAX_M * NB] (zeroed once,
 this rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``LIMIT_TICKS`` timer ticks.
@@ -70,10 +70,8 @@ Rules:
    A deferred block's own slot is written by the lead and reset by the finisher of the same call; the finisher flips
    the block's parity after it received the lead's word, whose address the lead took from the parity: both read the
    same buffer.
-3. Bounded waits: a wait gives up after ``limit * LIMIT_TICKS`` ticks of the 100 MHz timer (after its first poll if
-   ``err`` is already set), ORs ``ERR_TIMEOUT`` into ``err`` and goes on: wrong output, never a hang. A timeout can
-   leave the inbox dirty (a late peer's word): later calls are wrong until the inboxes are refilled with 0xFF and the
-   parities zeroed (``MegaMoeTPGfx942.reset``).
+3. Bounded waits as ``tp_reduce`` rule 5. A timeout can leave the inbox dirty (a late peer's word): later calls are
+   wrong until ``MegaMoeTPGfx942.reset`` refills the inboxes with 0xFF and zeroes the parities.
 4. Bitwise equal outputs: every rank that writes a block adds the same f32 partials in the same order and rounds
    once (a deferred block's own partial read back from the own slot is the word the peers received).
 """

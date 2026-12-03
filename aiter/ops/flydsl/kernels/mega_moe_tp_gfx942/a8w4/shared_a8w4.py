@@ -313,37 +313,23 @@ def compile_shared_down(*, N, K, KP, PAIRS=4, OUT_AUX=0, WAVES=4, LDS_ACTS=False
     2. Block g's weights are issued LOOK blocks ahead, in block g - LOOK (the first LOOK in the prologue), so each load
        has LOOK blocks of MFMAs to land: a whole pair (LOOK = KB) at K <= 384 (two workgroups of 4 waves per CU), 4
        blocks at K > 384 (one workgroup of 4 waves), 3 with LDS_ACTS (one of 8). A wave then has its 2 LOOK weight
-       loads and its last epilogue stores in flight, about 48 per CU (ATT of one CU, cold operands, mean / p90 per CU,
-       a whole pair ahead -> LOOK): K 576 M32768 80 / 94 -> 37 / 47, M8192 71 / 94 -> 34 / 47, 8 waves M4096 106 /
-       169 -> 43 / 62. Alone, the same bits: K 576 4 waves M8192-32768 0.98-0.99x the time, 8 waves M1024-6144
-       0.95-0.97x; 2 blocks with 8 waves (p90 48) 2.5% slower than 3. K 320 is bound by VMEM issue, not by loads in
-       flight (ATT M32768, 2 blocks ahead: 101 -> 47 per CU, issue stall per load 78 -> 111 cycles): 2-4 blocks
-       1.00-1.01x. VMEM loads and stores share one counter on gfx942, so pair u - 1's stores come after the loads
-       ahead of them and a wait for weights never waits for the stores just issued.
+       loads and its last epilogue stores in flight, about 48 per CU (a whole pair ahead: 80-106 at K 576, 0.95-0.99x
+       the time with LOOK; K 320 is bound by VMEM issue instead, 2-4 blocks within 1%). VMEM loads and stores share
+       one counter on gfx942, so pair u - 1's stores come after the loads ahead of them and a wait for weights never
+       waits for the stores just issued.
     3. A sched_barrier closes every 64-K block: its weight loads, MFMAs and epilogue sub-block stay in that block (left
-       free, the scheduler sank 16 of the 18 next-pair loads of K 576 below the epilogue's stores, and the next pair's
-       first waits for weights also waited for those stores; alone, eager, cold operands, PTL on, us: K 576 M8192 145
-       -> 141, M32768 527 -> 504; K 320 M4096 43.0 -> 41.3, M16384 156 -> 149).
+       free, the scheduler sinks the next pair's loads below the epilogue's stores, whose first waits then wait for
+       those stores too: K 576 M32768 527 -> 504 us).
     4. No packed FP32 (the kernel's target feature -packed-fp32-ops): the epilogue's multiplies stay v_mul_f32, which
-       co-issue with the MFMAs; the compiler otherwise packs most of them into v_pk_mul_f32, which do not (8 waves,
-       K 576: 194 of the 256 multiplies in 97 of them). Alone, the same bits, 0-5% faster at every tile, us: K 576 8
-       waves M2048 34.9 -> 33.8, 4 waves 10 pairs M8192 142.0 -> 139.8; K 320 4 pairs M8192 80.0 -> 76.1; in the TP8
-       layers (K 320, bench INFO, eager) M1024 / 2048 / 4096 0.95-0.96x.
+       co-issue with the MFMAs; the compiler otherwise packs most of them into v_pk_mul_f32, which do not (0-5% slower).
     5. At K > 384 every 64-K block that carries an epilogue sub-block orders that sub-block's EPI_VALU VALU
        instructions between the block's 16 MFMAs with sched_group_barrier (3 after each of the first EPI_VALU - 2 x 16
        MFMAs, 2 after each of the others), so that they issue under the MFMAs instead of in a cluster between two of
-       them, where the matrix pipe idles (left to the scheduler, K 576 with 20 pairs had 145 of its 2879 MFMA gaps
-       holding 4-28 VALU; now 5). ATT, K 576 M32768: VALU issued under an MFMA (within 16 cycles of one on its SIMD)
-       28% -> 89%, MFMA busy 71.5% -> 78.2%, MFMA gaps at an s_nop 5.0% -> 0.3% of the time. On top of rule 2, the
-       same bits: 0.93-0.95x the time at K 576 with 4 waves (1 MFMA : 3 VALU, the 37 behind the first 13 MFMAs: 1.5%
-       slower), 0.99x with 8; at K <= 384 two waves per SIMD fill each other's clusters and the order made no
-       difference (0.99-1.01x), so the scheduler keeps its own there.
+       them, where the matrix pipe idles (ATT, K 576 M32768: VALU issued under an MFMA 28% -> 89%; 0.93-0.95x the time
+       with 4 waves). At K <= 384 two waves per SIMD fill each other's clusters, so the scheduler keeps its own order.
     6. With LDS_ACTS block g + 1's rows are read from LDS in block g (16 VGPRs more), so that no block's MFMAs wait for
-       its own LDS reads: alone 0.95-0.97x the time (8 waves, M1024-6144).
-    Rules 2, 5 and 6 together, alone (eager, cold operands, PTL on), us: K 576 4 waves M8192 / 16384 / 32768 140.2 /
-    263.0 / 495.4 -> 129.1 / 244.1 / 466.0 (374 / 396 / 415 TFLOPS), 8 waves M1024 / 2048 / 4096 / 6144 18.5 / 33.9 /
-    65.8 / 97.8 -> 16.9 / 30.7 / 60.6 / 88.7; in the main / MTP TP4 layers (frozen benchmark, same-GPU ABBA) the
-    kernel (eager) M2048-32768 0.92-0.96x, the whole layer (CUDA graph) M1024-32768 0.995-0.999x.
+       its own LDS reads (0.95-0.97x the time).
+    Rules 2, 5 and 6 together: K 576 4 waves M32768 495 -> 466 us (415 TFLOPS).
     """
     if PAIRS == 0:
         return compile_shared_down_pp(N=N, K=K, KP=KP, OUT_AUX=OUT_AUX)

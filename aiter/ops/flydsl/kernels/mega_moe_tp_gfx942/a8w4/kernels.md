@@ -15,7 +15,7 @@ A8W4 的 GEMM kernel（prefill、decode 与流式的 Gate/Up、Down）共用 [co
 - 解码：[fp8_lut](common_a8w4.py#L64) 用 1 次 v_perm 广播 delta、2 次减法得 8 项 |e2m1|→fp8 表；
   [fp4x8_to_fp8](common_a8w4.py#L79) 每个 dword 用 2 次 v_perm 查表得 8 个 fp8，符号位另拼。流式与 decode kernel 字节相同、指令更少：
   LUT 对从 LDS 里预建的表按 delta 字节取（每行每步 1 条 VALU + 1 条 ds_read_b64，代替 4 条 VALU；块 64 的流式 Gate/Up 为省 LDS 仍现算），
-  一行两个 dword 的半字节移位合成一条 64 位移位（每行省 2 条；[_decode_row](stream_a8w4.py#L218)、[_decode_block](decode_a8w4.py#L244)）。
+  一行两个 dword 的半字节移位合成一条 64 位移位（每行省 2 条；[_decode_row](stream_a8w4.py#L215)、[_decode_block](decode_a8w4.py#L238)）。
 - 解码的下限（诊断：ISA 计数、numpy 逐位验证、VALU 微基准）：流式与 decode 每行 16 值 15 条 VALU——对齐 2（两条 64 位移位）、掩码 4、
   v_perm 4、符号合并 4（v_and_or_b32）、LUT 取字节 1，另 1 次 LDS 读，即每 8 值 7.5 条；块 64 流式 Gate/Up 每 8 值 9 条，prefill Gate/Up / Down 9 / 10 条。
   前 14 条是 4 位存储 + v_perm 查表的下限：v_perm 把整个字节当选择子、表只有 8 项，每个输出 dword 至少掩码、v_perm、符号合并各 1 条；
@@ -97,7 +97,7 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
 #   与 quant_row 的字节逐位相同，否则退回逐值除法
 # route_sum（TP 层的 sum_tp / tp_reduce / Down_tp 的求和语义）：out[t, :] = Σ_slot routes[loc_ids[t, slot], :]
 #   （f32 按槽顺序相加后转 bf16，不读 loc < 0 或 ≥ 行数的槽；每行按 64 位基址取，可超 4 GiB；同底座 sorted_sum 的序与舍入）
-# 调用顺序（host 见 moe_op.py；只跑 TP 层白名单的形状：Qwen3.8 H2560、DeepSeek-V4.1 H5120）：
+# 调用顺序（host 见 moe_op.py；只跑 TP 层白名单的形状：Qwen3.8 H2560、DeepSeek-V4.1 H5120；各形状逐条的序列见 TP 入口文档第 2 节路径表）：
 #   decode（不排序；M ≤ TP 层给的 decode_max_m：Qwen TP2 6、TP4 10、ds 6）：
 #     逐路由（无 shared）：gateup_decode（核内量化 x）→ [row_quant_decode(mid)：M ≥ 4] → 钩子的 Down（decode_tp，单槽 / 槽对）
 #   流式（decode 档之外且每 expert 平均行数 M·TOPK/E ≤ R；R = 44，Qwen TP4 排序块 64 尾部量化时 56，ds 主干 M·TOPK ≥ 4096 时 24；
@@ -182,7 +182,7 @@ Gluon 没有的操作写成伪操作。指令级的细节（sched_group 排布�
     与 256 MiB 写复现 MTP 的 ±4%，DS 的 routed 更重、再深 2–9%）；
   - HBM 有两个带宽态（约 50 ms 切换），访存 kernel 单次 ±6%；2–4 µs 的行量化双峰（≈ 2.4 / 3.9 µs）是前一个 kernel 的收尾记账（spacer），不是它本身。
 
-## A8W4 Gate/Up prefill（[gemm1_a8w4.py](gemm1_a8w4.py#L1949)）
+## A8W4 Gate/Up prefill（[gemm1_a8w4.py](gemm1_a8w4.py#L1944)）
 按排序块算 mid[token, slot, :] = swiglu(x·w1_gate, x·w1_up)；结构同底座 `gemm1.py` 的 prefill_1x4，权重换成 mxfp4。
 mid 写 bf16：每值 RNE 舍入（整数加偏置；有限值与 torch `.to(bfloat16)` 逐位相同，NaN 一律写
 0x7FC0，torch 在 GPU 上保留 NaN 的符号），两值一条 v_perm 拼成一个字，每 lane 8 B；4 wave、持久化与 `CHUNKED` 都如此：MFMA 与
@@ -244,7 +244,7 @@ def a8w4_gateup_prefill(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_exper
 | lane | g = l/16、i = l%16 | gate（i<8）或 up 块的相邻两行 2(i%8)、+1 在每个 128-K 步里的第 g 个 32-K 组；token i 的累加 |
 | K 步 | 128-K 步（两个 64-K 半块） | 每个半块每 wave 4·TILE_M/16 条 MFMA 16x16x32 |
 
-**XCD 分块**（`XCD_CHUNK` = C > 0，[Gate/Up](gemm1_a8w4.py#L1966)、[Down](gemm2_a8w4.py#L253)）：MI308X 把一次 launch 的 WG L 发到 XCD L % 4
+**XCD 分块**（`XCD_CHUNK` = C > 0，[Gate/Up](gemm1_a8w4.py#L1961)、[Down](gemm2_a8w4.py#L251)）：MI308X 把一次 launch 的 WG L 发到 XCD L % 4
 （`common_a8w4.XCDS`）；连续 C 个排序块的全部 WG 落在同一 XCD，同块各 N tile 共用激活行、同 expert 的相邻块共用权重。
 host 在 H ≥ 5120 且路由 ≥ 16384 时开（Gate/Up C = 1、Down C = 4）；只改哪个 WG 算哪块，结果逐位不变。
 K 置换：A 的 LDS 读视图把步内 MFMA 侧的 K 64h + 16g + 8c + v 映射到存储的 32g + 16h + 8c + v，权重按同一置换取址，
@@ -260,15 +260,15 @@ tile k  region 0：发 x(k+A_AHEAD)；读 buf 的第 0、1 块；解码 W(k) 第
 epilogue  ds_bpermute 交换偶 / 奇行累加器 → × 通道因子 × xs → [截断] → SiLU(gate)·up → RNE、v_perm 打包
           → 8 B buffer store 到 mid
 ```
-关键代码：[排序行号进 LDS](gemm1_a8w4.py#L2004)、[半块分支](gemm1_a8w4.py#L2051)、[K 置换读视图](gemm1_a8w4.py#L497)、
-[lane 取址](gemm1_a8w4.py#L556)、[权重加载](gemm1_a8w4.py#L609)、[解码与 LUT 复用](gemm1_a8w4.py#L636)、
-[指令排布](gemm1_a8w4.py#L676)、[一拍](gemm1_a8w4.py#L703)、[序言](gemm1_a8w4.py#L753)、[主循环](gemm1_a8w4.py#L765)、
-[反量化与截断](gemm1_a8w4.py#L779)、[SiLU 与写出](gemm1_a8w4.py#L334)、[1-D grid](gemm1_a8w4.py#L2089)。
+关键代码：[排序行号进 LDS](gemm1_a8w4.py#L1999)、[半块分支](gemm1_a8w4.py#L2046)、[K 置换读视图](gemm1_a8w4.py#L492)、
+[lane 取址](gemm1_a8w4.py#L551)、[权重加载](gemm1_a8w4.py#L604)、[解码与 LUT 复用](gemm1_a8w4.py#L631)、
+[指令排布](gemm1_a8w4.py#L671)、[一拍](gemm1_a8w4.py#L698)、[序言](gemm1_a8w4.py#L748)、[主循环](gemm1_a8w4.py#L760)、
+[反量化与截断](gemm1_a8w4.py#L774)、[SiLU 与写出](gemm1_a8w4.py#L329)、[1-D grid](gemm1_a8w4.py#L2084)。
 
 **资源**：LDS 2·BM·TILE_K = 16 KiB（排序行号的 1 KiB 与之复用）；VGPR 128（每 SIMD 4 wave，
 溢出 2–5 个）。
 
-#### 持久化 8 wave 双组乒乓（`PERSIST=1`，kernel [a8w4_gateup_prefill_pt](gemm1_a8w4.py#L1838)）
+#### 持久化 8 wave 双组乒乓（`PERSIST=1`，kernel [a8w4_gateup_prefill_pt](gemm1_a8w4.py#L1833)）
 同一 GEMM、同样的输出位（每个累加器的 MFMA 次序与收尾运算同上面的 4 wave kernel）：每 CU 一个 512 线程 WG 持久化地走
 （排序块，N tile）项，两组 4 wave 各走一条项流、组 1 晚一段，一组的计算段压在另一组的内存段下，上一项的收尾摊进下一项的头 15 步。
 只建 K % 512 = 0、K ≥ 2560（tile 同 4 wave 版）。分派（[`_gateup_persist`](moe_op.py)）：H % 512 = 0，
@@ -321,7 +321,7 @@ def a8w4_gateup_prefill_pt(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_ex
 | K 步 | 128-K，每项 K/128 步 | 内存段 + 计算段，各以 barrier 收口；计算段 32 条 MFMA |
 
 **流水线**（docstring 的 [K step 表](gemm1_a8w4.py#L71) 与 [规则 PT1–PT11](gemm1_a8w4.py#L90)；预取 2 个 tile，vmcnt 由
-[_pt_vmcnt](gemm1_a8w4.py#L231) 按每条 VMEM 一个事件推导、各项相同）
+[_pt_vmcnt](gemm1_a8w4.py#L229) 按每条 VMEM 一个事件推导、各项相同）
 | 步 | 内存段（prio 0，不发 VALU） | 计算段（prio 3） |
 |---|---|---|
 | 每步 k | LR A(k)；等 A(k+1)、W(k+1)；A(k+1) → LDS；发 A(k+2)、W(k+2) | 32 条 MFMA；夹解码 W(k,1)、W(k+1,0)（2–3 VALU / MFMA） |
@@ -330,9 +330,9 @@ def a8w4_gateup_prefill_pt(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_ex
 | 尾 T0–T3 | T0 建下一项的描述符与 N 偏移（钉在 SGPR）；T0 / T1 把 ids / x_scale 广播到收尾行；T2 / T3 的 DMA 即下一项 tile 0 / 1；T3 先读本项通道因子 | T0 / T1 算收尾行的 store 偏移 |
 
 序言见上；项衔接：流的最后一项之后，T2 / T3 走 0 字节视图；首项的头步 store 也走 0 字节视图（没有上一项）。MFMA 次序：每个累加器同
-4 wave kernel；跨累加器 K2560（没有体）K 半块在外层、其余行在外层（各快约 1%）。关键代码：[项与 XCD 发块](gemm1_a8w4.py#L895)、
-[项步进](gemm1_a8w4.py#L903)、[VALU 摊放](gemm1_a8w4.py#L191)、[一步](gemm1_a8w4.py#L1433)、[计算段](gemm1_a8w4.py#L1485)、
-[序言](gemm1_a8w4.py#L1527)、[项循环](gemm1_a8w4.py#L1663)、[尾](gemm1_a8w4.py#L1752)、[末项收尾](gemm1_a8w4.py#L1796)、[项数](gemm1_a8w4.py#L1878)。
+4 wave kernel；跨累加器 K2560（没有体）K 半块在外层、其余行在外层（各快约 1%）。关键代码：[项与 XCD 发块](gemm1_a8w4.py#L890)、
+[项步进](gemm1_a8w4.py#L898)、[VALU 摊放](gemm1_a8w4.py#L189)、[一步](gemm1_a8w4.py#L1428)、[计算段](gemm1_a8w4.py#L1480)、
+[序言](gemm1_a8w4.py#L1522)、[项循环](gemm1_a8w4.py#L1658)、[尾](gemm1_a8w4.py#L1747)、[末项收尾](gemm1_a8w4.py#L1791)、[项数](gemm1_a8w4.py#L1873)。
 
 **命名与不变量**：见 docstring 的 [Naming](gemm1_a8w4.py#L84) 与 Pipeline rules PT1–PT11（内存段无 VALU、预取与 vmcnt、组内 LDS 读写
 隔两个 barrier、delta 随偶数 tile、计算段 MFMA 次序与 VALU 摊放、收尾只在计算段、barrier 计数与组错位、元数据每段 ≤ 2 条、
@@ -372,7 +372,7 @@ def a8w4_gateup_prefill_pt(xq, xs, w1, w1_delta, w1_scale, sorted_ids, sorted_ex
 - 剩余差距（40 例 Σ(实测 − ①) 14.2 ms：4 wave 的 26 例 6.6 ms，空闲以访存、LDS + barrier、VALU 为主；持久化的 14 例 7.6 ms，见上一小节的余量）：
   4 wave 例可试激活走 direct-to-LDS 省 VGPR 暂存与 ds_write、TILE_K 256（barrier 减半；tile 现写死 128，要放开），把握中低。
 
-## A8W4 Down prefill（[gemm2_a8w4.py](gemm2_a8w4.py#L224)）
+## A8W4 Down prefill（[gemm2_a8w4.py](gemm2_a8w4.py#L222)）
 按排序块算 routes[排序行, :] = (mq 行 · w2ᵀ) × 通道因子 × ms × 路由权重，bf16 写出（Down_tp 的 X WG 按 route_sum 求和）；结构同底座 `gemm2.py` 的默认 prefill Down，
 计算段的分步、交织与优先级照 `gemm2_8x1`（`priority`、`schedule_pack`）。
 本 kernel 只编多卡层 prefill Down_tp 的形态：`compile_a8w4_gemm2(TP=DownTP[, CHUNKED=True])`，`TP` 必传，没有单卡形态；
@@ -452,12 +452,12 @@ compute_block  头：decode(k=0)；步 k = 0 … KB−1（每步 sched_barrier �
   barrier；LATE（K ≥ 512）比块后立即收尾快 10–12%，代价是上一块的累加器多活一块（+15–21 VGPR），K256 会掉到 3 wave/SIMD、
   K320 / 192 实测慢或持平，所以只在 K ≥ 512；decode(块 n, 0) 留在段头（挪进上一块末步慢 0.6–2.1%）。
 
-关键代码：[gather](gemm2_a8w4.py#L316)、[半块分支](gemm2_a8w4.py#L733)、[通道因子视图](gemm2_a8w4.py#L391)、
-[激活进 VGPR 与第二段](gemm2_a8w4.py#L500)、[行 scale](gemm2_a8w4.py#L525)、[读的次序与分步](gemm2_a8w4.py#L174)、
-[延后收尾的分步](gemm2_a8w4.py#L187)、[load_g2r](gemm2_a8w4.py#L427)、[decode](gemm2_a8w4.py#L569)、
-[epilogue_tile](gemm2_a8w4.py#L588)、[interleave](gemm2_a8w4.py#L632)、[compute_block](gemm2_a8w4.py#L648)、
-[block](gemm2_a8w4.py#L693)、[主循环](gemm2_a8w4.py#L719)、[bf16 打包（RTA）](gemm2_a8w4.py#L212)、[两段的划分](gemm2_a8w4.py#L148)、
-[角色与 XCD 置换](gemm2_a8w4.py#L251)、[task_pad 与 grid](gemm2_a8w4.py#L820)、[关 packed FP32](gemm2_a8w4.py#L818)。
+关键代码：[gather](gemm2_a8w4.py#L314)、[半块分支](gemm2_a8w4.py#L731)、[通道因子视图](gemm2_a8w4.py#L389)、
+[激活进 VGPR 与第二段](gemm2_a8w4.py#L498)、[行 scale](gemm2_a8w4.py#L523)、[读的次序与分步](gemm2_a8w4.py#L172)、
+[延后收尾的分步](gemm2_a8w4.py#L185)、[load_g2r](gemm2_a8w4.py#L425)、[decode](gemm2_a8w4.py#L567)、
+[epilogue_tile](gemm2_a8w4.py#L586)、[interleave](gemm2_a8w4.py#L630)、[compute_block](gemm2_a8w4.py#L646)、
+[block](gemm2_a8w4.py#L691)、[主循环](gemm2_a8w4.py#L717)、[bf16 打包（RTA）](gemm2_a8w4.py#L210)、[两段的划分](gemm2_a8w4.py#L146)、
+[角色与 XCD 置换](gemm2_a8w4.py#L249)、[task_pad 与 grid](gemm2_a8w4.py#L818)、[关 packed FP32](gemm2_a8w4.py#L816)。
 
 **资源**：LDS = max(64·I B 激活, 2 × 64 × 64 × 2 B 输出)；TWO_PASS 时激活只占较大的一段（I576：20 KiB，不分段 36 KiB）。
 64·I 须 ≤ 64 KiB 且每段 64·列数是 4096 的倍数（BM 只收 64 的倍数），所以 I_pad > 1024 时 prefill 不可用。
@@ -531,7 +531,7 @@ lane 数 L 从 64 起减半，直到整除每行的 16 B 片数且每 lane 至�
   只能并进 Gate/Up 收尾（②，要跨 N tile 的行 amax）——流式的核内量化实测比单独的行量化 kernel 更慢（块尾的串行链），这一项目前不可达；
   把握 prefill 中低、流式低。
 
-## A8W4 Gate/Up decode（[compile_a8w4_gateup_decode_mixed](decode_a8w4.py#L1042)，kernel `a8w4_gateup_decode`）
+## A8W4 Gate/Up decode（[compile_a8w4_gateup_decode_mixed](decode_a8w4.py#L1029)，kernel `a8w4_gateup_decode`）
 decode 档唯一的 Gate/Up kernel（逐路由与混合是同一个 kernel 的两种形态）。不带 `SHARED` 是逐路由形态（本节）：
 decode 档内（见文首调用顺序；H2560 与 H5120 都收，H % 512 = 0）
 不排序，每个 WG 算一条路由 (token, slot) 的 16 个 gate 与同号 16 个 up 通道，写 mid[token, slot, ch]（f32）；launcher 参数 `(x, x_scale,
@@ -631,9 +631,9 @@ x 行 → LDS xq
   tid < 16·B（块 tid//16 的通道 2m+h）：该块 4 个 wave 各取列 m + 列 m+8；gate = wave 0 + wave 2，up = wave 1 + wave 3
   × 通道因子 × scale → [截断] → gate · rcp(1 + exp2(−gate·log2e)) · up → f32 写 mid[route, j·16·B + tid]
 ```
-关键代码：[LUT 表](decode_a8w4.py#L208)、[x 行加载](decode_a8w4.py#L1184)、[按 WG 选描述符](decode_a8w4.py#L1222)、
-[权重加载](decode_a8w4.py#L1271)、[片写 LDS](decode_a8w4.py#L1301)、[核内量化](decode_a8w4.py#L1304)、[主循环](decode_a8w4.py#L1352)、
-[块解码](decode_a8w4.py#L244)、[收尾](decode_a8w4.py#L1420)。
+关键代码：[LUT 表](decode_a8w4.py#L202)、[x 行加载](decode_a8w4.py#L1171)、[按 WG 选描述符](decode_a8w4.py#L1209)、
+[权重加载](decode_a8w4.py#L1258)、[片写 LDS](decode_a8w4.py#L1288)、[核内量化](decode_a8w4.py#L1291)、[主循环](decode_a8w4.py#L1339)、
+[块解码](decode_a8w4.py#L238)、[收尾](decode_a8w4.py#L1407)。
 
 **命名**：rb 本 wave 的 16 行权重块号；kb0 本 wave 那半段 K 的首个 64-K 块；块对 p = 64-K 块 kb0+2p、kb0+2p+1；raws[p] 块对 p 的
 16 B，deltas[p/2] 块对 p、p+1 共用的 delta 8 B；accs[h] 行 2m+h（h = 0/1）的累加器。
@@ -672,13 +672,13 @@ x 行 → LDS xq
 - 剩余差距：FP4 解码（差距的 43%）——已在 4 位存储 + v_perm 的下限（见文首「解码的下限」：改排布最多省 LUT 那 0.5 条 / 行，decode Gate/Up
   −1.1…+0.1%），只能少解码；固定开销（34%）靠少发 WG / kernel（削序言未验证）。
 
-## A8W4 Down decode（核内量化，体 [down_decode_mixed_partials](decode_a8w4.py#L1585)）
+## A8W4 Down decode（核内量化，体 [down_decode_mixed_partials](decode_a8w4.py#L1570)）
 decode 档在 kernel 内量化 mid 的 Down 的体（逐路由与混合是同一个体的两种形态）：到各槽的部分和写进 LDS 为止
 （`down_decode_mixed_partials`），再按固定顺序树形相加（`down_decode_mixed_sum`）。kernel 只由多卡层的 decode_tp 编：不带 `SHARED`
 是单槽 `a8w4_down_decode_tp`（逐路由形态，本节；decode_tp 在 M1–2 用），带 `SHARED` 是 `a8w4_down_decode_mixed_tp`（混合形态，下文
 「混合 Down decode」）；相加的和是本卡 f32 partial，由 decode_tp 的交换 wave 跨卡求和后写 bf16 out（见多卡文档 decode_tp 节）。
 每个 WG 算一个 token 的 32 个输出通道（相邻两个 16 行块，行块对），每个路由槽一个 wave（2 ≤ topk ≤ 16）；
-[down_decode_mixed_fits](decode_a8w4.py#L1025)：K%64 = 0、2 ≤ topk ≤ 16、每个 wave 的 mid 行、部分和与 LUT 副本放得进 LDS。
+[down_decode_mixed_fits](decode_a8w4.py#L1012)：K%64 = 0、2 ≤ topk ≤ 16、每个 wave 的 mid 行、部分和与 LUT 副本放得进 LDS。
 
 **Gluon 风格**
 ```python
@@ -740,8 +740,8 @@ wave 内量化本槽 mid 行
   lane < 16：total[h] → LDS part[w, 16·(l/8) + 2(l%8) + h]；barrier
   topk 个 wave 的部分和树形相加（down_decode_mixed_sum）→ 本卡 f32 partial，交给 decode_tp 的交换（多卡文档）
 ```
-关键代码：[行块对偏移](decode_a8w4.py#L278)、[routed wave 的加载](decode_a8w4.py#L1751)、[wave 内量化](decode_a8w4.py#L1787)、
-[主循环](decode_a8w4.py#L1794)、[部分和](decode_a8w4.py#L1814)、[求和](decode_a8w4.py#L1837)、
+关键代码：[行块对偏移](decode_a8w4.py#L272)、[routed wave 的加载](decode_a8w4.py#L1736)、[wave 内量化](decode_a8w4.py#L1772)、
+[主循环](decode_a8w4.py#L1779)、[部分和](decode_a8w4.py#L1799)、[求和](decode_a8w4.py#L1822)、
 [交换与写出](../decode_tp.py)（`compile_down_decode_tp`）。
 
 **命名与不变量**：mids 本 lane 的 I/64 个 mid 值；raws[i] 第 i 个 64-K 块的 16 B；deltas[i/4] 4 块共用的 delta 8 B；PREFETCH：逐路由
@@ -772,7 +772,7 @@ wave 内量化本槽 mid 行
   冻结基线（单槽读法）拟合的参数残差中位 −2%（−12…+3%）：同一特征下没有系统性变快。
 - 剩余差距：固定开销（序言 + 规约前 barrier）是最大项：主要靠少一个 kernel（Gate/Up + Down 合一，②）或少发 WG；削序言未验证。
 
-## A8W4 Down decode 槽对（预量化，体 [down_decode_pq_partials](decode_a8w4.py#L403)）
+## A8W4 Down decode 槽对（预量化，体 [down_decode_pq_partials](decode_a8w4.py#L397)）
 decode_tp 槽对版（`a8w4_down_decode_pq_tp`，M ≥ 3）与槽对加 shared wave（`MIXED`，`a8w4_down_decode_pq_mixed_tp`，见多卡文档
 decode_tp 节）的体：读预量化的 mq fp8 与 ms；一条 16 B 加载覆盖两个路由槽的同一 64-K 块，其余同核内量化版；
 相加（`down_decode_pq_sum`）得到的本卡 f32 partial 交给 decode_tp 的交换。
@@ -852,9 +852,9 @@ mq 片 → LDS 行 [w, r, 半]（只写有效片）；wave 级 fence（不等别
   lane 0–7、40–47：vals[h] → LDS part[w, h]；barrier
   tid < 16（通道 2m+h）：各 wave 取列 m + 列 m+8 → 树形相加（down_decode_pq_sum）→ 本卡 f32 partial，交给 decode_tp 的交换
 ```
-关键代码：[零行](decode_a8w4.py#L465)、[槽对](decode_a8w4.py#L482)、[mq 片](decode_a8w4.py#L498)、
-[整张量寻址](decode_a8w4.py#L519)、[屏蔽 A 操作数](decode_a8w4.py#L589)、[主循环](decode_a8w4.py#L595)、[收尾](decode_a8w4.py#L641)、
-[求和](decode_a8w4.py#L732)。
+关键代码：[零行](decode_a8w4.py#L459)、[槽对](decode_a8w4.py#L476)、[mq 片](decode_a8w4.py#L492)、
+[整张量寻址](decode_a8w4.py#L513)、[屏蔽 A 操作数](decode_a8w4.py#L583)、[主循环](decode_a8w4.py#L589)、[收尾](decode_a8w4.py#L635)、
+[求和](decode_a8w4.py#L726)。
 
 **命名与不变量**：ROWS = 2·W·R 个暂存行，之后是零行；upper = l ≥ 32（高槽半）；keep = (l%2 == l/32)；chan_scale[q][h] 槽 q 的行 2(l%8)+h。
 1. 每个 wave 自己写 LUT 与零行（同字节同位置）和自己的 mq 行，之后只读这些：暂存与主循环之间只有 wave 级 fence，没有 WG barrier
@@ -886,7 +886,7 @@ mq 片 → LDS 行 [w, r, 半]（只写有效片）；wave 级 fence（不等别
 - 订正：“VALU 发射 78%”是权重留在 MALL 的热读；冷读下只有 65%、访存延迟受限，解码只占 kernel 3–9%。
 - 剩余差距：固定开销（差距的一半）——少发 WG（每 WG 更多轮槽对）或与 Gate/Up 合一（②）。
 
-## 行量化 decode（[compile_a8w4_row_quant](decode_a8w4.py#L751)）
+## 行量化 decode（[compile_a8w4_row_quant](decode_a8w4.py#L745)）
 槽对 Down 量化 mid（f32 [M·topk, I]）；每行一次倒数加 FMA
 修正（quant_fast：f32 两次，fast_ok 之外逐元素 IEEE 除法），字节与 [quant_a8w4.py](quant_a8w4.py) 逐位一致。
 
@@ -921,7 +921,7 @@ fast_ok：r = 1/scale（一次 IEEE 除法），q = RN(x·r) + 两次 FMA 修正
 q clamp ±240 → cvt_pk_fp8（RNE；两次转换写同一 dword）→ -0 改 +0（一次管 4 字节）→ 每 4 个打包成 32 位字
 有效片写回：每片 4 B；lane 0 写 scale
 ```
-关键代码：[读片](decode_a8w4.py#L778)、[scale](decode_a8w4.py#L795)、[写回](decode_a8w4.py#L797)、[-0 处理](decode_a8w4.py#L181)。
+关键代码：[读片](decode_a8w4.py#L772)、[scale](decode_a8w4.py#L789)、[写回](decode_a8w4.py#L791)、[-0 处理](decode_a8w4.py#L175)。
 
 **资源**：不用 LDS。
 
@@ -932,7 +932,7 @@ q clamp ±240 → cvt_pk_fp8（RNE；两次转换写同一 dword）→ -0 改 +0
   kernel 收尾记到它头上，不是它本身。核对：除这 3 次慢峰与 3 次快峰（共 6 次 >10%）外，T = 2.55 + 0.0052·行 µs 在 10% 内（与行数几乎无关）。
 - 剩余差距：只有并进相邻 kernel（②，末节）才能省掉整个 T0。
 
-## 混合 Gate/Up decode：shared FP8 作末路（Gate/Up decode 的 `SHARED` 形态，[decode_a8w4.py](decode_a8w4.py#L1042)）
+## 混合 Gate/Up decode：shared FP8 作末路（Gate/Up decode 的 `SHARED` 形态，[decode_a8w4.py](decode_a8w4.py#L1029)）
 与逐路由形态是同一个 kernel（`compile_a8w4_gateup_decode_mixed`，名字同为 `a8w4_gateup_decode`，last_path 在 Down 之后记 `shared_mixed`）。
 带 shared 的调用在 M·routed topk·I ≤ `DECODE_SHARED_MIXED_TP_MAX_WORK`（10368）、routed 列在
 decode 档时用，decode 档的其余 M 走槽对加 shared wave（多卡文档 decode_tp 节），decode 档外折叠（下文 shared 折叠一节）。按工作量而不按 M 划界：混合 kernel 每 token 的 wave 随 routed 列数
@@ -1013,9 +1013,9 @@ x 行 → LDS xq
           × 行 scale × x scale → [截断] → silu · up → f32 写 mid[t, R, 16j + 8h + tid]
   routed：同逐路由 Gate/Up → mid[t, s, 16j + tid]
 ```
-关键代码：[x 行加载](decode_a8w4.py#L1184)、[按 WG 选描述符](decode_a8w4.py#L1222)、[权重加载](decode_a8w4.py#L1271)、
-[行 scale 与通道因子](decode_a8w4.py#L1285)、[x 行量化](decode_a8w4.py#L1304)、[主循环](decode_a8w4.py#L1337)、[收尾](decode_a8w4.py#L1374)、
-[快速除法](decode_a8w4.py#L874)、[x 行暂存](decode_a8w4.py#L979)。
+关键代码：[x 行加载](decode_a8w4.py#L1171)、[按 WG 选描述符](decode_a8w4.py#L1209)、[权重加载](decode_a8w4.py#L1258)、
+[行 scale 与通道因子](decode_a8w4.py#L1272)、[x 行量化](decode_a8w4.py#L1291)、[主循环](decode_a8w4.py#L1324)、[收尾](decode_a8w4.py#L1361)、
+[快速除法](decode_a8w4.py#L861)、[x 行暂存](decode_a8w4.py#L966)。
 
 **命名与不变量**：R routed 列数（TOPK − 1）；SLOTS = TOPK + 1 每个 token 的 grid 行；half 是 shared 的哪 8 个通道；PAIRS 每 lane 的
 16 B 加载数（H/256）；S_BLOCK 一个 16 行 × 64-K 的 FP8 块（1024 B）；S_UP 从 gate 行块到同号 up 行块的字节距离。
@@ -1051,13 +1051,13 @@ Gate/Up 一次（BF16 x 对全部 BF16 行最大值穷举，FP8 字节与除法�
   冻结参数残差 −5…+11%（中位 0%），同一特征下没有系统性变快。
 - 剩余差距：固定开销（改法同 Gate/Up decode）与解码（已在下限，见文首「解码的下限」）；每 WG 两个通道块在混合形态实测 0.94–1.16×，不用。
 
-## 混合 Down decode：shared FP8 作末 wave（Down decode 核内量化体的 `SHARED` 形态，[down_decode_mixed_partials](decode_a8w4.py#L1585)）
+## 混合 Down decode：shared FP8 作末 wave（Down decode 核内量化体的 `SHARED` 形态，[down_decode_mixed_partials](decode_a8w4.py#L1570)）
 与逐路由形态是同一个体（`down_decode_mixed_partials` 带 `SHARED`）；kernel 是 decode_tp 的 `a8w4_down_decode_mixed_tp`
 （[compile_down_decode_mixed_tp](../decode_tp.py)：相加后跨卡交换、写 out，见多卡文档）。下面只写 shared 那个 wave 的差别。
 混合 Gate/Up 之后的 Down：每个 WG 算一个 token 的 32 个输出通道（行块对），每个路由列一个 wave（DS 7 个、MTP 4 个，与 M 无关），
 最后一个 wave 读 shared 的 FP8 Down；TOPK + 1 是 4 的倍数且放得下时（DS：8 个 wave）shared 列拆给两个 wave（见下「shared 列拆分」）。
 每个 wave 独立跑完自己那一列（自己的 LUT 副本与 LDS 行，量化与 MFMA 之间只有 wave 级
-fence），所以全部 wave 先发权重加载，整个 WG 只在求和前 barrier 一次。[down_decode_mixed_fits](decode_a8w4.py#L1025)：K%64 = 0、
+fence），所以全部 wave 先发权重加载，整个 WG 只在求和前 barrier 一次。[down_decode_mixed_fits](decode_a8w4.py#L1012)：K%64 = 0、
 2 ≤ TOPK ≤ 16、每个 wave 的 mid 行、部分和与 LUT 副本放得进 LDS。
 
 **Gluon 风格**
@@ -1126,8 +1126,8 @@ wave 内量化本列 mid 行
   total = live ? acc[·][0] × 因子 × scale × 路由权重 : 0；lane < 16：两个 total → LDS part[w, 通道]；barrier
   TOPK 个部分和 tree_sum（down_decode_mixed_sum）→ 本卡 f32 partial，交给 decode_tp 的交换（多卡文档）
 ```
-关键代码：[LUT 副本](decode_a8w4.py#L1656)、[shared wave](decode_a8w4.py#L1673)、[routed wave 的量化](decode_a8w4.py#L1787)、
-[部分和](decode_a8w4.py#L1825)、[求和](decode_a8w4.py#L1837)、[列数与拆分](decode_a8w4.py#L1546)。
+关键代码：[LUT 副本](decode_a8w4.py#L1641)、[shared wave](decode_a8w4.py#L1658)、[routed wave 的量化](decode_a8w4.py#L1772)、
+[部分和](decode_a8w4.py#L1810)、[求和](decode_a8w4.py#L1822)、[列数与拆分](decode_a8w4.py#L1533)。
 
 **命名与不变量**：KB / KBP 是 I 与 shared 补零后的 K（KP，128 的倍数）的 64-K 块数；R 是 shared 的 wave 号。
 1. 两个分支各自先发 mid 行、shared 分支用常数行号：否则 LLVM 把两边相同的 abs-max 提到分支前，等 mid 返回才发权重加载。
@@ -1158,7 +1158,7 @@ VGPR MTP TP8 70（7 wave/SIMD）。范围见混合 Gate/Up 一节
   R² 0.992），19/19 ≤ 10%；冻结参数残差 −11…+14%（中位 −2 / −3%），同一特征下没有系统性变快。
 - 剩余差距：固定开销（序言与求和前的 barrier）——主要靠与 Gate/Up 合一（②）或少发 WG；削序言未验证。
 
-## A8W4 Gate/Up 流式（[stream_a8w4.py](stream_a8w4.py#L509)）
+## A8W4 Gate/Up 流式（[stream_a8w4.py](stream_a8w4.py#L506)）
 流式档（decode 档之外、每个 expert 平均不超过流式上限，或 I > 1024）按排序块（同一 expert 的 16 / 32 / 64 行）
 算 swiglu(x·w1_gate, x·w1_up)：权重与激活直接从 global 读进 VGPR，不经 LDS 双缓冲；写 f32
 mid[token, slot, :]，或在尾部量化成 fp8 mq[route, :] 与 ms[route]。
@@ -1270,9 +1270,9 @@ ACT_STEPS = A > 1：序言只发组 0、1 的激活（每 lane 一条 16 B；排
         scale = amax/240（0 取 1）；q = v·rcp(scale) 在 ×(1∓2^-20) 两端 RNE 一致即用，否则整 wave 回退 IEEE 除法
         每 4 个 fp8 一次 4 B store → mq[route, ch … ch+3]；wave 0 的 lane < 16 写 ms[route]
 ```
-关键代码：[前导](stream_a8w4.py#L476)、[按 S 特化](stream_a8w4.py#L1002)、[共享激活](stream_a8w4.py#L798)、[ACT_STEPS 取址](stream_a8w4.py#L750)、
-[分组发与写](stream_a8w4.py#L882)、[预取](stream_a8w4.py#L847)、[提前解码](stream_a8w4.py#L879)、[主循环](stream_a8w4.py#L881)、[SiLU 与截断](stream_a8w4.py#L595)、
-[尾部量化](stream_a8w4.py#L640)、[夹逼与回退](stream_a8w4.py#L317)、分派的 tile [`_stream_gateup_kernel`](moe_op.py)。
+关键代码：[前导](stream_a8w4.py#L473)、[按 S 特化](stream_a8w4.py#L998)、[共享激活](stream_a8w4.py#L795)、[ACT_STEPS 取址](stream_a8w4.py#L747)、
+[分组发与写](stream_a8w4.py#L878)、[预取](stream_a8w4.py#L844)、[提前解码](stream_a8w4.py#L875)、[主循环](stream_a8w4.py#L877)、[SiLU 与截断](stream_a8w4.py#L592)、
+[尾部量化](stream_a8w4.py#L637)、[夹逼与回退](stream_a8w4.py#L314)、分派的 tile [`_stream_gateup_kernel`](moe_op.py)。
 
 **命名与不变量**：S 有效子块数；P 预取步数；SYNC / RING = 2·SYNC 激活环的步数与槽数；LOADER 每 lane 每步读的激活字节，
 LOADERS 读激活的 wave 数（其余 wave 写草稿槽）；A = ACT_STEPS。
@@ -1313,7 +1313,7 @@ BM·W·4 B amax；BM64 4 wave 带 LUT 表是 16.1 KiB ⇒ 每 CU 3 个 WG，去�
 - 剩余差距（流式档 Σ(实测 − ①) 10.8 ms 中）：块 16 H5120 16%（受 FP4 解码的 VALU 所限：delta 并进宽装载等 4 种写法都在噪声内，
   解码条数已在下限，见文首「解码的下限」）；块 32 H5120 10%（激活已是整线装载、占用受 VGPR 所限；只剩收尾的 lane 交换与余量待定位，把握低）；块 64 四族 10%（更短的 MFMA 链 / 更多 wave、权重提前一步，−10…−25%，低—中）；② 只多省 1–2%。
 
-## A8W4 Down 流式（[stream_a8w4.py](stream_a8w4.py#L1459)）
+## A8W4 Down 流式（[stream_a8w4.py](stream_a8w4.py#L1439)）
 流式档按排序块算 (mq 行 · w2ᵀ) × 通道因子 × ms × 路由权重。Qwen 用 `ATOMIC`：bf16x2 原子加直接累加进 prep 清零过的 out。
 ds 层经 `_TPHooks.stream_routes` 不带 `ATOMIC`：按排序行 bf16 写 routes（折叠的 shared 行接在末尾），由跨卡求和 kernel 按 loc
 求和，每次逐位相同。
@@ -1327,8 +1327,8 @@ ds 层经 `_TPHooks.stream_routes` 不带 `ATOMIC`：按排序行 bf16 写 route
 #       W1 时直接从 global 读；通道因子一条 16 B 加载后放 LDS（每 wave R·64 B，W1 为 1 KiB）；权重按 16 通道块对 global → VGPR（每 lane
 #       每 64-K 块一条 16 B：lane 0–7 读块 2u、8–15 读块 2u+1 的相邻两行；H ≥ 5120 时带 non-temporal 位），预取 PP 个块对
 #       （块对 u 算到第 kb 个 64-K 块时发块对 u+PP 的第 kb 个；PP = P/2，但至多 PAIRS−1：每 wave 两对的 R4·W8 开头只发第一对）；结果不经 LDS：写 routes 每 lane 16 B，或每行一条 bf16x2 原子加
-# 占用布局（_LAYOUTS 的 3 种原子共享 tile，行表进 LDS，每 CU 多 1 个 WG）：4 wave 块 64 I320 的 LDS 只放前 S−1 个子块的行、
-#       末子块行留 VGPR；I192（块 64 / 32）只把行表放进 LDS，块 64 I192 提前 1 对。本层形状只走到块 64 I320（tp2 的流式 Down_tp）
+# split 布局（_LAYOUTS 只有原子共享、激活留 VGPR 的 4 wave 块 64 I320，即 tp2 的流式 Down_tp；每 CU 多 1 个 WG）：
+#       LDS 只放前 S−1 个子块的行、末子块行留 VGPR，行表（每行的输出偏移与 row_scale）也进 LDS
 @gluon.jit
 def a8w4_down_stream(mq, ms, w2, w2_delta, w2_scale, sorted_ids, sorted_weights, sorted_expert_ids, num_valid,
                      routes_or_out):
@@ -1349,14 +1349,14 @@ def a8w4_down_stream(mq, ms, w2, w2_delta, w2_scale, sorted_ids, sorted_weights,
     if SHARE:
         A.store(xr); gl.barrier()
         a = A.load(B 操作数布局)                     # 每子块 I/64 个 16 B
-        # 布局 vgprs：末子块的 a 在序言里直读 global
+        # split 布局：末子块的 a 在序言里直读 global
     else:                                            # W1：激活在前 P 块权重之后、通道因子写进 LDS（要等 fr 返回）之后才发，
         a = cdna3.buffer_load(mq[route, :])          #   算第 0 块前要等齐这些加载；每子块直接读 I/64 个 16 B
     # a[kb, h]：第 kb 个 64-K 块中第 h 条 MFMA 的 B 操作数（两条 MFMA 的 K 按文首的布局交错，不是前后两半）
     row_scale = ms[route] * sorted_weights[rows]     # 中间激活 scale × 路由权重
     if ATOMIC:                                       # 子块里 4 行一组的行偏移（token·2H，填充行 −1）与 row_scale 经 ds_bpermute
         off4, f4 = (token·2H)[4 * (lane_id() // 16) + gl.arange(0, 4)] + 本 lane 通道对的字节, row_scale[同上]   # 换到 C 布局
-        # 行表进 LDS（_LAYOUTS 的 tile）：改为每行的偏移与 row_scale 写进 LDS 表（共享 barrier 之前），每个块对的收尾再读（省 32 VGPR）
+        # split 布局的行表进 LDS：改为每行的偏移与 row_scale 写进 LDS 表（共享 barrier 之前），每个块对的收尾再读（省 32 VGPR）
         full = token[16·s + 15] < M                  # 每子块：末行是真实行 ⇒ 整个子块无填充行（wave 一致）
     # delta：lane 组 b 与 b^1（相隔 16 个 lane）同属一个 32-K 组，要的 delta（两行各一个 dword）完全相同。于是每两个 256-K
     #   组只发一条 8 B 加载：偶数组取第 q 组、奇数组取第 q+1 组，再 xor-16 交换，各自拿齐，delta 加载减半；
@@ -1379,8 +1379,8 @@ def a8w4_down_stream(mq, ms, w2, w2_delta, w2_scale, sorted_ids, sorted_weights,
 ```
 
 **任务划分**（R、W 由分派选：排序块 ≥ 32 且共享激活行放得进 64 KiB LDS 时 R8·W4，否则 R16·W1；
-BM64 且 I ≥ 512 时（放得进 LDS 即 I ≤ 960）R4·W8：同样的 LDS 与网格，8 个 wave 各管 4 块，激活每步从 LDS 读；原子且共享行的 3 种
-tile 再按 [`_LAYOUTS`](stream_a8w4.py#L1419) 换占用布局，网格、wave 分工与每个通道的 MFMA 链不变）
+BM64 且 I ≥ 512 时（放得进 LDS 即 I ≤ 960）R4·W8：同样的 LDS 与网格，8 个 wave 各管 4 块，激活每步从 LDS 读；原子、共享行且激活留 VGPR 的
+块 64 I320 tile 再按 [`_LAYOUTS`](stream_a8w4.py#L1404) 换 split 布局，网格、wave 分工与每个通道的 MFMA 链不变）
 | 层级 | 形状 / 数量 | 负责的数据 |
 |---|---|---|
 | grid | (H/(16·R·W), 排序块数) | x：W·R 个 16 通道输出块；y：1 个排序块 |
@@ -1404,8 +1404,7 @@ ATOMIC 的两条 MMA 进同一条链，和的舍入次序变了（原子加的�
 不共享：每子块直接从 global 读 I/64 个 16 B → VGPR
 行 scale = ms[route] × sorted_weights[排序行]；ATOMIC：每子块 4 行一组的行偏移（token·2H + 本 lane 通道字节，填充行小于后者）
   与行 scale 经 ds_bpermute 换到 C 布局；每子块读第 15 行的 token（readlane）判断整块无填充行
-占用布局（_LAYOUTS）：行表一律进 LDS；vgprs：LDS 只放前 S−1 个子块的行，末子块的行在序言里直读 global 进 VGPR，其余每步读 LDS；
-  table：行全在 LDS
+split 布局（_LAYOUTS）：行表进 LDS；LDS 只放前 S−1 个子块的行，末子块的行在序言里直读 global 进 VGPR，其余每步读 LDS
 for u in 0 … R/2−1：
   块对 u+1 的 delta 经 xor-16 交换拼出两组（提前一对，藏住交换延迟；LATE_SWAP 时改在本对 MFMA 之后、收尾之前）
   for kb：发块对 u+PP 的第 kb 个 64-K 块（R4·W8：第二对在第一对里逐块发）；
@@ -1417,10 +1416,10 @@ for u in 0 … R/2−1：
     agent 范围原子加 out[token, 通道对]（SGPR 基址 + 行偏移 + 立即数 64·u；每子块 4 条；无填充行的子块走不带谓词的一支，
     否则填充行的 lane 不发）
 ```
-关键代码：[共享激活](stream_a8w4.py#L1695)、[行表](stream_a8w4.py#L1744)、[通道因子](stream_a8w4.py#L1752)、[权重与 delta](stream_a8w4.py#L1641)、
-[delta 交换](stream_a8w4.py#L1662)、[主循环](stream_a8w4.py#L1857)、[写 routes](stream_a8w4.py#L1959)、[原子累加](stream_a8w4.py#L1918)、
-[行偏移与整块判断](stream_a8w4.py#L1845)、[bf16x2 原子加](stream_a8w4.py#L166)、[LDS 预算](stream_a8w4.py#L1444)、[交换挪后](stream_a8w4.py#L1547)、
-[占用布局](stream_a8w4.py#L1419)、[末子块留 VGPR](stream_a8w4.py#L1731)、
+关键代码：[共享激活](stream_a8w4.py#L1670)、[行表](stream_a8w4.py#L1719)、[通道因子](stream_a8w4.py#L1727)、[权重与 delta](stream_a8w4.py#L1616)、
+[delta 交换](stream_a8w4.py#L1637)、[主循环](stream_a8w4.py#L1832)、[写 routes](stream_a8w4.py#L1934)、[原子累加](stream_a8w4.py#L1893)、
+[行偏移与整块判断](stream_a8w4.py#L1820)、[bf16x2 原子加](stream_a8w4.py#L163)、[LDS 预算](stream_a8w4.py#L1425)、[交换挪后](stream_a8w4.py#L1525)、
+[split 布局](stream_a8w4.py#L1404)、[末子块留 VGPR](stream_a8w4.py#L1706)、
 H5120 的权重缓存位（[`_stream_down_params`](moe_op.py) 的 `W_AUX`）。
 
 **命名与不变量**：S 有效子块数；P = min(PREFETCH, R) 预取的通道块数（PP = max(min(P/2, PAIRS−1), 1) 个块对）；PAIRS = R/2；REGION 每 wave 的
@@ -1433,7 +1432,7 @@ H5120 的权重缓存位（[`_stream_down_params`](moe_op.py) 的 `W_AUX`）。
 4. LDS 行表由各 wave 写同样的值（每 lane 写本行），共享时在激活的 barrier 之前写完；W1 时 wave 读自己的写，不需 barrier。
 5. ATOMIC 时 out 须由 prep（ZERO）先清零；填充行（token ≥ M）不发原子加、不写 routes；有效行在块首，所以子块第 15 行
    是真实行时整个子块都是（不带谓词的一支只在这时走）。
-6. 占用布局不改任何路由的 MFMA 链与收尾运算，输出逐位等于普通布局。
+6. split 布局不改任何路由的 MFMA 链与收尾运算，输出逐位等于普通布局。
 
 **资源**：LDS = 128 B LUT 表 + 通道因子（W1：1 KiB；共享：W·R·64 B）+ 共享时 BM·(I+16) B 激活（构建时断言 ≤ 64 KiB；TP2 BM32
 为 12.6 KiB，DS I576 BM32 20.6 KiB（3 WG/CU），I1024 BM64 要 67 KiB 所以不共享）；激活占 S·I/64·4 个 VGPR（BM64、I320 为 80）；写 routes 时 4 条累加链占 16·S 个（一块一读时
@@ -1442,9 +1441,8 @@ H5120 的权重缓存位（[`_stream_down_params`](moe_op.py) 的 `W_AUX`）。
 I192 LDS_ACTS 164 / 3；
 BM32 I320 125 / 4、I256 LDS_ACTS 108 / 4、I192 LDS_ACTS 90 / 5、I576 LDS_ACTS 134 / 3（LDS 限 3）；BM16 R16W1 I320 85 / 5、
 I576 124 / 4（LATE_SWAP；提前交换 130 / 3）、R8W4 I256 78 / 6；写 routes 的 BM32 I576 LDS_ACTS 116 / 3（LDS 限 3；不读 LDS 时 180 / 2）。
-块 32 / 64 原子 tile 里有 3 种换占用布局（`_LAYOUTS`）：VGPR 70–156、LDS 只留 S−1 个子块的行（I192 只加行表），每 CU 多放 1 个 WG
-（块 64 I320 2 → 3、I192 3 → 4，块 32 I192 5 → 7；各 tile 的 VGPR、LDS 与 Down 时间见其注释）；本层形状只走到块 64 I320
-（Qwen TP4 的块 32 / 64 只在流式 Down_tp 出现，它的 LDS_ACTS 按本层规则，I192 不读 LDS，查不到这两种）。块 16 / 32 在 I ≥ 512 也用原子
+块 64 I320 的原子共享 tile 换 split 布局（`_LAYOUTS`）：VGPR 239 → 156，LDS 只留 S−1 个子块的行并加行表（23680 → 18816 B），
+每 CU 2 → 3 个 WG（Qwen TP2 M2048 的 Down 0.90×）；本层只在 tp2 的流式 Down_tp（块 64）走到它。块 16 / 32 在 I ≥ 512 也用原子
 （DS I576、MiMo TP4 I512：Down 加求和对写 routes + route_sum 0.94–1.04，诊断）。BM64、I ≥ 512：激活 36 / 40 KiB（I512 / 576）
 每 CU 只放一个 WG，R8W4 把激活放 VGPR 要 313 / 338 + AGPR 57 / 82 → 1 wave/SIMD；R4W8 + LDS_ACTS 168 / 170、0 溢出，
 一个 8-wave 的 WG = 2 wave/SIMD，Down 快 9–16%（MiMo TP4 / DS TP4 M1024–32768，诊断）。所以这些形状流式到 44 行
@@ -1467,20 +1465,20 @@ I576 124 / 4（LATE_SWAP；提前交换 130 / 3）、R8W4 I256 78 / 6；写 rout
 - 原子收尾是块 32 / 64 的第一大项（占时长 14–29% / 18–36%；mimo_tp8 M8192 321 µs = 44%，537 MB 的 bf16x2 原子 ≈ 1.7 TB/s，大 M 边际 ≈ 0.75 TB/s），块 16 4–21%；
   R4W8（块 64、K ≥ 512）余量 69–108 µs（38–40%）最大：每 CU 只放一个 8-wave WG（LDS 36–40 KiB），ATT 停顿 waitcnt 23% + barrier 12% + LDS 10%
   （上表为第二对开头齐发时；逐块发后每 CU 在途均值 44–45、VMEM 发射停顿 6–8%，MiMo TP4 M1024 Down 0.93×）。
-- 占用布局（`_LAYOUTS`）的杠杆是每 CU 多一个相位不同的 WG（一个在序言 / 收尾时另一个在 MFMA），不是单 WG 加 wave：反例都更慢：
-  同 WG 加 wave（R2W16）1.01–1.07×、更少更大的 WG 1.02–1.41×、只降 VGPR 不加 WG 1.00–1.05×；块 32 与 K ≤ 256 的布局 Down 只快 1–7%。
+- split 布局（`_LAYOUTS`）的杠杆是每 CU 多一个相位不同的 WG（一个在序言 / 收尾时另一个在 MFMA），不是单 WG 加 wave：反例都更慢：
+  同 WG 加 wave（R2W16）1.01–1.07×、更少更大的 WG 1.02–1.41×、只降 VGPR 不加 WG 1.00–1.05×。
 - 链内比单独慢 4–10%，慢在解码与收尾、骨架不变：跟在 MFMA 重的 Gate/Up 后持续循环的时钟 1.58 → 1.39 GHz（ds_tp4 M64；tp2 M2048 1.65 → 1.57），
   bench 是持续循环，所以按链内对账（12/12；单独 8/12）。订正：lab 比官方快主要是这个时钟，冷 / 暖输入只差 ≤ 4 µs（mimo_tp8 M8192 39 µs）。
 - 块 16 K576（R16W1）交换挪后：每 SIMD 3 → 4 wave，Down −3.0…−3.7%（ds_tp4 M64 158 → 153 µs，2.50 → 2.59 TB/s，实测/① 1.56 → 1.51），
   整例 −0.3…−1%（Down 约占链路 1/3）；上面的分解表是挪后之前测的。
 - 占用（VGPR → wave/SIMD）：块 16 78–124 → 4–6、块 32 92–134 → 3–5、块 64 R8W4 240 → 2（原 1，mtp_layer_tp8 M1365 149 → 100 µs）、rowslds 134 → 3、R4W8 → 2；
-  `_LAYOUTS` 的 tile 再各多 1 个 WG/CU（见上面的资源）。
+  `_LAYOUTS` 的 tile 再多 1 个 WG/CU（见上面的资源）。
 - 核对：族模型 78/92 ≤ 10%（无侧流 41/46）；超出：块近满（TP4 M512 +24%、MiMo TP8 M256 +14%）、大 M 原子收尾 ∝ M·H（mimo_tp8 M2048 / M8192 +14 / −12%，
   按 M 的线性式 ≤ 4.1%）、TP2 M48 −11%、侧流 9 次（双流 eager 计时 −10…−16%、与 shared GEMM 并发 +10…+12%）。
 - 剩余差距（流式档 Σ(实测 − ①) 10.8 ms 中）：块 16 H5120 14%（delta 合装、提前两对等写法实测无收益，剩少用对时钟敏感的 VALU，把握低）；块 64 rowslds 9%（同 token 的多路先在
   WG 内合并再原子，大 M −10…−30%，低—中）；块 32 ldsacts H5120 6%（同样先在 WG 内合并再原子，余量要 ATT 定位，−10%，低）；R4W8 每 CU 只放一个 WG（LDS 36–40 KiB），降 LDS 放两个未做。
 
-## 流式 prep（排序 + 输入量化 + 清零）（[stream_a8w4.py](stream_a8w4.py#L1108)）
+## 流式 prep（排序 + 输入量化 + 清零）（[stream_a8w4.py](stream_a8w4.py#L1104)）
 流式档与 prefill 档（任意 M、H）用一次 launch 的 prep 代替 aiter 的 moe_sorting 与输入量化：
 排序结果格式相同（同一 token 重复的 expert 每条路由都保留），量化与 quant_row 逐位一致；流式档的原子 Down（Qwen）要清零的 out
 由同一次 launch 顺带清零（写 route 行的 ds 层不清零）。折叠 shared expert 时（「shared expert 折叠」一节）prep 直接读
@@ -1530,7 +1528,7 @@ def a8w4_stream_prep(topk_ids, topk_weight, x, sorted_ids, sorted_weights, sorte
 | `a8w4_stream_prep` 排序 | min(⌈M·topk/256⌉, 64) × 256 线程 | 线程每段放 1 条路由（span 段），扫描时管 ⌈E/256⌉ 个连续 expert |
 | `a8w4_stream_prep` 量化 | ⌈M/4⌉ × 256 线程 | wave 一行；lane 每 512 列块 16 B |
 
-排序 CTA 数由 [stream_prep_sizes](stream_a8w4.py#L1070) 给出（launch 参数，不是编译变体）：每个排序 CTA 都要统计全部 R 条路由，
+排序 CTA 数由 [stream_prep_sizes](stream_a8w4.py#L1066) 给出（launch 参数，不是编译变体）：每个排序 CTA 都要统计全部 R 条路由，
 CTA 数随 R 增长时排序总量 ∝ R²，封顶 64 后排序段随 R 线性。排序块 BM 由 host 选
 （[`_stream_block_m`](moe_op.py)：每 expert 平均 ≤ 12 行一律 16，与路由数和 H 无关）。
 
@@ -1547,8 +1545,8 @@ prep 量化 CTA（每 wave 一行）：读 16 B 片 → lane 内 max → 6 次 s
   fast_ok(amax)：r = 1/scale 每行一次，每值 v·r 加一次 FMA 修正（quant_fast）；否则（NaN、Inf、amax < 2^-60）逐值 IEEE 除法
   每片 8 B 写 xq；ZERO：同一片的 out 写 0（16 B）；lane 0 写 xs
 ```
-关键代码：[容量与排序 CTA 数](stream_a8w4.py#L1070)、[直方图](stream_a8w4.py#L1148)、[扫描](stream_a8w4.py#L1179)、
-[放置](stream_a8w4.py#L1205)、[量化与清零](stream_a8w4.py#L1222)、[排序 CTA 主体](stream_a8w4.py#L1277)。
+关键代码：[容量与排序 CTA 数](stream_a8w4.py#L1066)、[直方图](stream_a8w4.py#L1144)、[扫描](stream_a8w4.py#L1175)、
+[放置](stream_a8w4.py#L1201)、[量化与清零](stream_a8w4.py#L1218)、[排序 CTA 主体](stream_a8w4.py#L1273)。
 
 **命名与不变量**：n_sort 排序 CTA 数；span 每个排序 CTA 的段数（每段 256 条路由）；EPT = ⌈E/256⌉ 每线程扫描的 expert 数；
 CNT / BEF / CUR 三段 LDS 计数（每段后跟每 lane 一个哑槽）。
@@ -1559,7 +1557,7 @@ CNT / BEF / CUR 三段 LDS 计数（每段后跟每 lane 一个哑槽）。
 4. ZERO 时每个 lane 先读完自己那片 x 再把同一片 out 写 0，所以 out 可以就是 x。
 
 **资源**：prep 的 LDS 约 3·(256·⌈E/256⌉ + 64) 个字（E256 约 3.8 KiB、E513 约 9.8 KiB）。
-排序容量按每个 expert 至多多出 BM−1 个填充行估上界（[stream_prep_sizes](stream_a8w4.py#L1070)），grid 按它发射，多出的块 CTA 退出。
+排序容量按每个 expert 至多多出 BM−1 个填充行估上界（[stream_prep_sizes](stream_a8w4.py#L1066)），grid 按它发射，多出的块 CTA 退出。
 
 **roofline 与分解：prep**（最终代码（M12 / M14 复核）bench 中位数；诊断：消融（只发量化 WG：同一 kernel 设 n_sort = 0；只发排序 WG：副本只改 grid；冷输入）、row_quant(x) 对照、连发对照）
 - memory bound；流式 92 次 4.0–60 µs（中位 6.6，0.7–71% 线），实测/① 0.89–1.76（中位 1.28），22 次 ≤ 1.10×①；prefill 41 次 15–628 µs（32–73% 线），
@@ -1721,9 +1719,9 @@ def a8w4_shared_down(mq, ms, w2, w2_scale, out, M):
   的 1.04 / 1.02 / 1.00 / 0.95×，最快的 10 对 / 8 wave / 8 wave / 10 对为 0.74 / 0.85 / 0.82 / 0.84×）；80 CU 的 M8191 仍是 8 wave
   （乒乓隔离 98.7 对 117.9 µs，0.84×）。
 
-#### 持久化 8 wave 乒乓（[compile_shared_down_pp](shared_a8w4.py#L682)，`_shared_down_config` 返回 PAIRS 0）
+#### 持久化 8 wave 乒乓（[compile_shared_down_pp](shared_a8w4.py#L668)，`_shared_down_config` 返回 PAIRS 0）
 同一 GEMM、同样的输出位（docstring 规则 1），改为 256 行 × 1024 列的 tile：两组 wave 一算一装，权重经 LDS 给 256 行共用（上面的瓦片
-每 64 行重读一遍），WG 持久化地走多个 tile。分派（N % 1024 = 0、I 256–576：[shared_down_pp_supported](shared_a8w4.py#L671)；
+每 64 行重读一遍），WG 持久化地走多个 tile。分派（N % 1024 = 0、I 256–576：[shared_down_pp_supported](shared_a8w4.py#L657)；
 tile 数 = ⌈M/256⌉ · N/1024）：I576 从 8192 行起且每 CU ≥ 2 个 tile（80 CU 的 M8192 为 160 个，正好两满轮）、I ≤ 384 每 CU ≥ 8 个（80 CU 即
 M ≥ 32513），且整轮占满率 ≥ 7/8；其余照旧。
 
@@ -1778,8 +1776,8 @@ def a8w4_shared_down_pp(mq, ms, w2, w2_scale, out, M, G):
 
 序言：因子、W(0..2)、首 tile 的激活；W(0) 与因子 r→s，barrier，组 1 多一个 barrier。tile 衔接：末两段取的权重即下一 tile 的 W(1)、W(2)，
 下一 tile 的激活在末 3 段前发完，最后一个 column tile 的累加器与行 scale 随循环带入下一 tile，用上一 tile 的描述符收尾；收尾：末 tile 的
-最后一个 column tile 收尾并写回，组 0 多一个 barrier。关键代码：[静态计划](shared_a8w4.py#L610)、[序言](shared_a8w4.py#L883)、
-[tile 循环](shared_a8w4.py#L919)、[内存段](shared_a8w4.py#L957)、[计算段](shared_a8w4.py#L987)、[收尾](shared_a8w4.py#L1032)、[G](shared_a8w4.py#L1066)。
+最后一个 column tile 收尾并写回，组 0 多一个 barrier。关键代码：[静态计划](shared_a8w4.py#L596)、[序言](shared_a8w4.py#L869)、
+[tile 循环](shared_a8w4.py#L905)、[内存段](shared_a8w4.py#L943)、[计算段](shared_a8w4.py#L973)、[收尾](shared_a8w4.py#L1018)、[G](shared_a8w4.py#L1052)。
 
 **命名与不变量**：见 docstring 的 Naming 与 Pipeline rules 1–7（输出位、双槽与 lgkmcnt(0)、M 以外的行只走 VGPR 偏移、跨 tile 携带、下一 tile
 激活匀发、store 先发与每段收尾子块数、不打包 FP32 与 non-temporal）；静态计划 `shared_down_pp_plan`（纯 Python，也是下标的 CPU 模型）只在

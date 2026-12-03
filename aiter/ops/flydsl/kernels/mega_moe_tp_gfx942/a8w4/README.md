@@ -16,6 +16,7 @@
 - 不做：EP / expert_mask、bias、SiLU 以外的激活、gfx950。
 ## 2. 总体设计
 权重经 LUT 解成 fp8 走 fp8 MFMA；激活按行量化；按 M 与每 expert 行数分三档；shared 有混合、槽对、折叠三种；全文见 [kernels.md](kernels.md)。
+各形状逐条的 kernel 序列与每个 kernel 做什么见 [TP README](../README.md) 第 2 节的路径表与 kernel 表；本节只写 op 内的分档与取舍。
 ```text
 加载时 prepare_moe_a8w4_ptpc_weight：mxfp4 → 私有布局（按 MFMA K 序排的 fp4、每 32-K 组 delta、每通道因子），I 补零到 64 的倍数
   [shared FP8：块 scale 先折叠成每行 2 的幂 → e4m3fn 转 fnuz（scale ×2）→ I 补零 → shuffle(16,16)，作 expert E]
@@ -39,7 +40,7 @@ I 补零的权重：decode 与流式档的 kernel 跳过补零的通道块 / K �
 | （decode）M ≥ 4（decode_tp 从 M3 自己量化） | 先量化 mid，Down 用槽对版 | 16 B 读两槽 |
 | decode 档外，每 expert 平均 ≤ 44 行（Qwen TP4 块 64 为 56） | 流式：排序块 16（≤12 行）/ 32（≤28）/ 64 | 读权重为主；上限内比 prefill 快 2–7% |
 | （流式 Gate/Up）Qwen TP2 块 32、TP4 块 64 | 一个 WG 管全部 I、尾部量化 | 省一次行量化 |
-| （流式 Down）Qwen | 原子加进清零的 out；5 种 tile | 免 routes 读写与求和 |
+| （流式 Down）Qwen | 原子加进清零的 out；块 64 K320 用 split 布局 | 免 routes 读写与求和；split 每 CU 多 1 个 WG |
 | （流式 Down）ds | 写 route 行，钩子求和；块 64 用 8 wave | 逐位可复现；8 wave 快 9–16% |
 | （ds）流式路由 ≥ 4096；prefill 路由 ≥ 16384 | 流式上限 24 行；prefill 按 XCD 分块 | 流式快到约 26 行；XCD 快 1–4% |
 | 其余 M | prefill BM64·BN128·TK128，GU 写 bf16 mid | 多行共用权重；mid 读写减半（行量化快 20–34%） |

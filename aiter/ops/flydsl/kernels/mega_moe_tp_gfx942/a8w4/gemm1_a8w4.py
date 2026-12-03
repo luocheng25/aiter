@@ -49,7 +49,7 @@ Pipeline rules:
    refilled) copies it from slot 0.
 
 PERSIST (``PERSIST=1``; K % 512 == 0, K >= 2560): the persistent 8-wave ping-pong
-Gate/Up (M26; the non-persistent ping-pong of M21 lost its gains to the prologues and tails of one CTA per CU). One
+Gate/Up (persistent: with one CTA per CU a ping-pong loses its gains to the prologues and tails). One
 512-thread workgroup per CU (``PT_WGS``: the device's CUs rounded down to a multiple of the XCDs) of two 4-wave
 groups, each running its own stream of items, group 1 one stage behind: one group's
 MFMA stage runs under the other group's memory stage. Bit-identical to the 4-wave kernel (the same channels per
@@ -146,12 +146,10 @@ from . import common_a8w4 as a8w4
 from .chunks_a8w4 import DESC_WORDS
 
 # Prefetch distance of the persistent Gate/Up in K tiles (rule PT2): A and W of tile k + PT_AHEAD are issued in
-# memory stage k. 2 keeps a CU at about 32 loads in flight (ATT of M21's ping-pong: load latency 1120 cycles, VMEM
-# issue blocked 7% of wave time); 3 doubles both (60 in flight, 2316 cycles) and was 0.5% slower.
+# memory stage k. 2 keeps a CU at about 32 loads in flight (3 doubles them and the load latency, 0.5% slower).
 PT_AHEAD = 2
-# Sorted blocks per XCD chunk of the persistent Gate/Up (a power of 2). Measured in one process (Gate/Up time against
-# the 4-wave kernel) with chunks of 1 / 2 / 4 / 8: DeepSeek TP4 layer M32768 0.971 / 0.971 / 0.963 / 0.963, TP2
-# M32768 0.939 / 0.932 / 0.933 / 0.924.
+# Sorted blocks per XCD chunk of the persistent Gate/Up (a power of 2; chunks of 4 against 1: DeepSeek-V4.1 TP4 M32768
+# 0.99x the Gate/Up's time).
 PT_CHUNK = 4
 
 
@@ -311,9 +309,6 @@ def compile_a8w4_gemm1(
     fp8 = fx.Float8E4M3FNUZ
     NUM_N_BLOCKS = (N + BN - 1) // BN
     CHUNK = XCD_CHUNK * NUM_N_BLOCKS  # workgroups of one XCD chunk
-    # Bytes and type of one intermediate value in out (BF16).
-    MID_BYTES = 2
-    MID_TYPE = fx.BFloat16
 
     @fx.struct
     class GemmBuffers:
@@ -331,7 +326,7 @@ def compile_a8w4_gemm1(
         # First of the 4 channels (of the wave's 16) lane group G = 0, 1, 2, 3 holds after _unpair.
         return ((lane // 16) % 2) * 8 + (lane // 32) * 4
 
-    def _store_silu_f32(
+    def _store_silu_bf16(
         gate_frag, up_frag, tid, blk_n, contiguous_n, asc_idx, M, p_output
     ):
         # Lane holds channels _chan_base + v of token lane % 16 for each (m, n) MMA tile; it stores them as BF16
@@ -340,10 +335,10 @@ def compile_a8w4_gemm1(
         I = N // 2
         lane = tid % 64
         wave = tid // 64
-        oob = M * (TOPK * I * MID_BYTES)
+        oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
         out = fx.rocdl.make_buffer_tensor(
             fx.make_view(
-                fx.recast_iter(MID_TYPE, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
+                fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
             ),
             max_size=False,
             num_records_bytes=fx.Int64(oob),
@@ -355,7 +350,7 @@ def compile_a8w4_gemm1(
             sorted_id = asc_idx[0, n]
             token = sorted_id & 0xFFFFFF
             slot = (sorted_id >> 24) & 0xFF
-            row_bytes = (token * TOPK + slot) * (I * MID_BYTES)
+            row_bytes = (token * TOPK + slot) * (I * 2)
             for m in range_constexpr(m_reps):
                 gate = gate_frag[None, m, n].load()
                 up = up_frag[None, m, n].load()
@@ -366,7 +361,7 @@ def compile_a8w4_gemm1(
                     # per element; the SiLU tolerance is met with the approximations.
                     tmp = rocdl.exp2(T.f32, _raw(gate[j] * log2_exp1))
                     acc.append((gate[j] * rocdl.rcp(T.f32, 1.0 + tmp)) * up[j])
-                offset = row_bytes + (channel + m * 64) * MID_BYTES
+                offset = row_bytes + (channel + m * 64) * 2
                 # Padding rows carry token id >= M: redirect them past the buffer end.
                 offset = (token < M).select(offset, oob)
                 bits = [_bf16_rne_bits(v) for v in acc]
@@ -1280,8 +1275,8 @@ def compile_a8w4_gemm1(
         ), "loop-body vmcnt budgets must repeat every PT_UNROLL tiles"
 
         # ---- Epilogue of an item (rule PT6): dequant, SwiGLU limit, SiLU(gate) * up, store; as _apply_dequant /
-        # _store_silu_f32 element by element (same operations, same order). ----
-        oob = M * (TOPK * I * MID_BYTES)
+        # _store_silu_bf16 element by element (same operations, same order). ----
+        oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
         log2_exp1 = -1.4426950408889634
         as_buf = fx.rocdl.make_buffer_tensor(
             fx.make_view(
@@ -1349,7 +1344,7 @@ def compile_a8w4_gemm1(
             # Store offset of one epilogue row.
             token = sid & 0xFFFFFF
             slot = (sid >> 24) & 0xFF
-            row = (token * TOPK + slot) * (I * MID_BYTES) + chan_lane * MID_BYTES
+            row = (token * TOPK + slot) * (I * 2) + chan_lane * 2
             # Padding rows (token >= M) store past the buffer end, where the range check drops them.
             return fx.Int32((token < M).select(row, oob))
 
@@ -1405,7 +1400,7 @@ def compile_a8w4_gemm1(
                 else:
 
                     def silu(n=n, ch=ch):
-                        # Bare v_exp_f32 / v_rcp_f32 (raw rocdl) as _store_silu_f32.
+                        # Bare v_exp_f32 / v_rcp_f32 (raw rocdl) as _store_silu_bf16.
                         g, u = ep[("g", n, ch)], ep[("u", n, ch)]
                         tmp = rocdl.exp2(T.f32, _raw(g * log2_exp1))
                         ep[("o", n, ch)] = (g * rocdl.rcp(T.f32, 1.0 + tmp)) * u
@@ -1427,7 +1422,7 @@ def compile_a8w4_gemm1(
                 out_buf,
                 vec,
                 ep["st_voff"][n],
-                fx.Int32(n_tile * (contiguous_n * MID_BYTES)),
+                fx.Int32(n_tile * (contiguous_n * 2)),
             )
 
         def step(t, kt, k, it, comp_units=(), mid=None, post=None, pre=None, late=None):
@@ -1693,7 +1688,7 @@ def compile_a8w4_gemm1(
             # Before the first item there is nothing to store: a 0-byte view drops the stores.
             out_buf = fx.rocdl.make_buffer_tensor(
                 fx.make_view(
-                    fx.recast_iter(MID_TYPE, fxh._as_ptr(p_output)),
+                    fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)),
                     fx.make_layout(1, 1),
                 ),
                 max_size=False,
@@ -1806,7 +1801,7 @@ def compile_a8w4_gemm1(
         rocdl.s_waitcnt(vmcnt=0)
         out_last = fx.rocdl.make_buffer_tensor(
             fx.make_view(
-                fx.recast_iter(MID_TYPE, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
+                fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
             ),
             max_size=False,
             num_records_bytes=fx.Int64(oob),
@@ -2035,7 +2030,7 @@ def compile_a8w4_gemm1(
                     p_w_scale,
                     p_a_scale,
                 )
-                _store_silu_f32(
+                _store_silu_bf16(
                     c_gate_frag,
                     c_up_frag,
                     tid,

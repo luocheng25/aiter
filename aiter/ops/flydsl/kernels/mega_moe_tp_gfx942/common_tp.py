@@ -11,7 +11,7 @@ modules import from here under the same names.
 Constants: ``SYS`` (system-scope cache policy), ``POISON`` / ``_EPOCH_BITS`` (epoch flags), ``LIMIT_TICKS`` (the unit
 of a ``limit`` launch argument), the owner maps ``OWN_TILE`` / ``OWN_HOME``, the destinations ``DESTS`` and the kernel
 names (``tp_name``), the bits of ``err`` (``ERR_*``: each kernel module's ``ERR_TIMEOUT``). ``tp_reduce`` re-exports
-the constants it used to define (the layer reads ``tp_reduce.LIMIT_TICKS`` / ``OWN_HOME``).
+``LIMIT_TICKS`` (the layer reads ``tp_reduce.LIMIT_TICKS``).
 
 Device helpers (called from the kernels' bodies, so their ops are emitted in place): raw control flow (``_when``,
 ``_when_int``, ``_loop``, ``_loop_carry``); bounded waits (``tp_reduce`` rule 5: ``_spin``, ``_wave0_wait``,

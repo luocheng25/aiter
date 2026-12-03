@@ -126,7 +126,7 @@ routes、tree_sum、route_sum、wave_id、uniform、wait_vmem、ballot、atomic_
 #   s[t, k] = x_scale[t, k]·sorted_weights[loc[t, k]]（C 不开 XS 时乘的同一个 f32 积），折叠 shared 列为 1
 #   （其行已由 shared 的 Down 乘过），loc < 0 为 0
 # canonical(v)：恰为哨兵的值改成另一个 NaN（字 0x7FFFFFFF、半字 0x7FFF）：发出去的数据不会被当成「未到」
-# —— 各路径的条件与 kernel 调用顺序 ——
+# —— 各路径的条件与 kernel 调用顺序（逐条的 kernel 序列见入口文档第 2 节路径表 = 用例 PATHS；这里写分派条件、常量与钩子）——
 # host：forward（AR）/ _forward_ag_rs（DP）都经 _hooks(M, …) 建 moe_op._TPHooks 替换 op 的最后一步；op 的分档见 a8w4 先读。
 #   层只建白名单 SUPPORTED 的形状（Qwen3.8 TP2 / TP4 只 AR；DeepSeek-V4.1 主层与 MTP 层 TP4，AR 与 DP），表外建层即报错。
 #   层的按形状取值都在 TUNE[(WORLD, H)]（一个 LayerTune：decode_max_m、stream_pipe / stream_slim，ar 段 prefill /
@@ -638,10 +638,9 @@ def a8w4_route_sum_tp(loc, routes, out, tab, parity, err, M, rank, limit):   # D
 融合批里不走 Down_tp 的那些用它代替 all-reduce（DP：本卡的 route_sum 与 reduce-scatter）：token tile 归 owner，非 owner 把 tile 的部分和写进 owner 的 inbox（RS），owner 按 rank 序求和后写本卡 out
 与各同伴的 landing（AG），各卡再把 landing 拷进 out；各卡结果逐位相同。部分和两种来源：SUM（`TOPK` > 0）按 loc 把
 routes 按槽相加（与 route_sum 同序同舍入），COPY（`TOPK` = 0）直接读原子 Down 写好的行。层里由 `reduce`
-钩子 [`_reducer`](../../mega_moe_tp_gfx942.py) 发起，用在 Down_tp 没接管的融合档：tp4 M205–384
-`a8w4_down_stream_bm16>a8w4_sum_tile_tp`（原子流式 Down 之后，COPY）；DP M_r 26–384 的末个 kernel
-`a8w4_route_sum_tile_tp_rs`（`OWNER=OWN_HOME`；ds 的流式 Down 非原子，为 SUM，`TOPK` = topk + 1，前接
-`shared_join`：它不是 kernel，折叠的 shared expert 此前已写好 routes 行与 loc 末列）。层只用这两种组合：AR 的 COPY、DP 的 SUM。
+钩子 [`_reducer`](../../mega_moe_tp_gfx942.py) 发起，用在 Down_tp 没接管的融合档，只有两种组合（[入口文档](README.md)第 2 节路径表）：
+路径 #5 是 AR 的 COPY（`a8w4_sum_tile_tp`，原子流式 Down 之后）；#8 是 DP 的 SUM（`a8w4_route_sum_tile_tp_rs`，`OWNER=OWN_HOME`，
+`TOPK` = topk + 1：折叠的 shared expert 在 `shared_join` 前已写好 routes 末尾的行与 loc 末列）。
 命名与规则 1–6 见 [docstring](tp_reduce.py)，这里不重复。
 
 **Gluon 风格**
@@ -757,11 +756,8 @@ COPY 时同「原子 Down + tp_reduce 拷贝模式」（原子加的次序本身
 不变；stream_routes 时写 route 行、否则原子加即 COPY）。层里由 [`_hooks`](../../mega_moe_tp_gfx942.py) 经
 [`_prefill`](../../mega_moe_tp_gfx942.py)（另给分块的 `prefill_chunks`）/ [`_stream_down`](../../mega_moe_tp_gfx942.py) 挂上，kernel 名
 `a8w4_down_{prefill,stream}_bm{bm}_tp[_rs]`（[`DownTP.down_name`](down_tp.py)），之后
-[`_gather`](../../mega_moe_tp_gfx942.py)（[`DownTP.gather_name`](down_tp.py)）：例如 tp2 M410–2052
-`a8w4_down_stream_bm16_tp>a8w4_down_tp_gather`（原子 Down，COPY；M ≥ 560 为 bm32、≥ 1306 为 bm64）；
-ds M1025–1536 `a8w4_down_stream_bm32_tp>a8w4_down_tp_gather`（stream_routes：写 route 行）；
-ds M ≥ 1537 `a8w4_down_prefill_bm64_tp>a8w4_down_tp_gather`；
-DP M_r ≥ 385 `a8w4_down_prefill_bm64_tp_rs>a8w4_down_tp_wait_rs`（`OWNER=OWN_HOME`）。各形状的档见入口文档第 2 节；
+[`_gather`](../../mega_moe_tp_gfx942.py)（[`DownTP.gather_name`](down_tp.py)）：用在[入口文档](README.md)第 2 节路径表的
+路径 #9–#11（流式：Qwen 原子 Down 为 COPY，ds 写 route 行）、#12–#13（prefill；DP 为 `OWNER=OWN_HOME`、gather 只等）与 #14（分块）；
 规则 7–10 见 [docstring](down_tp.py)；规则 11–12 是 (2, 2560) ar prefill 大批的 token 分块（`OS`，one-shot 求和），
 见「token 分块 + SDMA one-shot 求和」节，本节只写不分块的路径。
 
@@ -871,9 +867,10 @@ DP：prefill 同表再加 [`_dest`](../../mega_moe_tp_gfx942.py) 的 `OWNER=OWN_
 的 XS（改结果位，所以不放进只改调度的 `dp.prefill_tune`；ds AR 不开 XS，见「资源」）与 `dp.prefill_tune`：
 NSPLIT 4、CW (4, 3, 2, 1)，批 M = 4·M_r ≤ 8192（M_r ≤ 2048）时 PG、更大不开；DP 的流式档不经 Down_tp，走 tp_reduce。
 流式 C 取 4 wave、R = 8，其余编译参数由 [`_stream_down_tp_params`](../../mega_moe_tp_gfx942.py) 给：先取单卡推导
-[`_stream_down_params`](a8w4/moe_op.py)（行表不进 LDS），SHARE / PREFETCH（bm64 为 4，否则 2）/ W_AUX（H ≥ 5120 时 nt）照用，
-再显式覆盖两处：不用单卡的八波 tile（单卡在 bm64、K ≥ 512 时换 R4·W8）；LDS_ACTS 用本层规则（bm32 且 K % 256 = 0，或
-stream_slim、SHARE 且 bm32）。单卡规则另在八波 tile、bm64 且 K ≤ 256、bm32 且 K 不在 (256, 512) 内时从 LDS 读激活：
+[`_stream_down_params`](a8w4/moe_op.py)，SHARE / PREFETCH（bm64 为 4，否则 2）/ W_AUX（H ≥ 5120 时 nt）照用，
+再显式覆盖两处：不用单卡的八波 tile（单卡在 bm64、K ≥ 512 时换 R4·W8）；LDS_ACTS 用本层规则（stream_slim、SHARE 且 bm32）。
+原子（COPY）的块 64 K320（tp2）在 kernel 内按 `_LAYOUTS` 取 split 布局（行表进 LDS，见 a8w4 kernels.md 的 A8W4 Down 流式节）。
+单卡规则另在八波 tile、bm64 且 K ≤ 256、bm32 且 K 不在 (256, 512) 内时从 LDS 读激活：
 与单卡不同是有意保留的（Qwen TP4 的 K192、ds 不开 SLIM 时的 K576 在本层留在 VGPR）。
 另加 PIPE（stream_pipe）、K_REAL（I 补零时，`moe_op._unpad_inter`），不配 CW（[`_stream_down`](../../mega_moe_tp_gfx942.py)）；
 prefill C 的 TWO_PASS 同单卡 [`_prefill_two_pass`](a8w4/moe_op.py)（排序块估计 · S > 80，S 取本层的列块数）。

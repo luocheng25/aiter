@@ -5,85 +5,49 @@
 It runs the layers of ``SUPPORTED`` only, those ``TUNE`` is tuned for: Qwen3.8 TP2 / TP4 (``comm_mode="ar"``),
 DeepSeek-V4.1 TP4 and its MTP layer (both modes); the constructor rejects any other shape.
 
-Experts are replicated over the TP group and ``inter_dim`` is sharded. ``comm_mode="ar"``: every rank gets the same
-input rows and routing; ``forward`` runs this rank's slice with the A8W4 op
-(``moe_op._flydsl_moe_a8w4_ptpc_tp``: FP8 per-token activations, MXFP4 routed experts, an optional FP8 shared expert)
-and sums the partial outputs over the ranks:
+Experts are replicated over the TP group and ``inter_dim`` is sharded: every rank runs its slice of the layer with the
+A8W4 op (``moe_op._flydsl_moe_a8w4_ptpc_tp``: FP8 per-token activations, MXFP4 routed experts, an optional FP8 shared
+expert), whose hooks (``moe_op._TPHooks``, ``_hooks``) fuse the sum of the ranks' partial outputs into its last
+kernels: over hipIpc symmetric memory, in f32 in rank order, rounded to BF16 once. Where the sum runs, by batch (the
+paths and their kernels: ``kernels/mega_moe_tp_gfx942/README.md``):
 
-* batches on the op's decode tier (up to TUNE's ``decode_max_m`` rows; the shared expert's mixed decode and its
-  slot-pair Down included): the sum is fused into the Down decode kernel
-  (``kernels/mega_moe_tp_gfx942/decode_tp.py``, ``a8w4_down_decode[_pq[_mixed]|_mixed]_tp``: each workgroup
-  sends its f32 partials of 16 channels to the other ranks' inboxes over hipIpc symmetric memory and adds the ranks'
-  partials in rank order; the slot-pair ``_pq`` kernel from ``DECODE_TP_PREQUANT_MIN_M`` rows on);
-* DeepSeek-V4.1's batches past the decode tier up to ``ar.mid_max_m`` rows (ag_rs: those whose BF16 output has fewer
-  than ``FUSED_MIN_BYTES[world_size]`` bytes), on the op's streaming tier: the route sum and the sum are one kernel
-  (``kernels/mega_moe_tp_gfx942/sum_tp.py``, ``a8w4_route_sum_tp``: the custom all-reduce's two-shot push protocol
-  over hipIpc symmetric memory);
-* batches whose BF16 output has at least ``FUSED_MIN_BYTES[world_size]`` bytes (ar: more than ``ar.mid_max_m``
-  rows), on the op's streaming and prefill tiers: the sum is fused into the last kernels (the op's private entry
-  ``moe_op._flydsl_moe_a8w4_ptpc_tp`` with ``moe_op._TPHooks``). The sum streams out of the prefill Down kernel
-  (``ar.prefill``) and, where ``ar.stream`` has an entry for the batch, out of the streaming Down kernel
-  (``kernels/mega_moe_tp_gfx942/down_tp.py``, ``a8w4_down_prefill_bm*_tp`` / ``a8w4_down_stream_bm*_tp``:
-  workgroups of the Down launch reduce, scatter and gather each column block of the output while the next ones
-  compute), and ``a8w4_down_tp_gather`` only copies the rows the other ranks summed into the output; otherwise
-  (Qwen3.8 TP4 up to 384 rows) the op's last reduction after its atomic streaming Down is
-  ``kernels/mega_moe_tp_gfx942/tp_reduce.py`` (``a8w4_sum_tile_tp``: reduce-scatter of token tiles to their owner
-  rank over hipIpc symmetric memory, f32 sum in rank order, all-gather of the BF16 rows). TP2 batches of the shapes
-  with ``ar.chunks`` run the prefill tier in token chunks instead (``a8w4_chunk_blocks``, then per chunk the Gate/Up of
-  its sorted blocks, the quantization and the one-shot ``a8w4_down_prefill_bm*_tp``): each chunk's Down stores this
-  rank's partials, which this device's SDMA queue (``kernels/mega_moe_tp_gfx942/sdma.py``, issued from the Down
-  kernel) pushes to the peer while the next chunk computes, and ``a8w4_down_tp_pair_sum`` adds the two ranks'
-  partials. A shared expert folded into the routed experts' last reduction (``moe_op._SharedFold``) is one more
-  route of that sum.
-* otherwise (Qwen3.8's other batches): the BF16 partials are all-reduced: aiter's custom all-reduce
-  (``CustomAllreduce``) below ``layer_comm.AR_RCCL_MIN_BYTES[world_size]`` bytes where its ``should_custom_ar``
-  accepts the tensor, else RCCL (``torch.distributed.all_reduce`` on ``group``).
+* the op's decode tier (up to TUNE's ``decode_max_m`` rows): in the Down decode kernel (``decode_tp``);
+* DeepSeek-V4.1's batches past it up to ``ar.mid_max_m`` rows (ag_rs: below ``FUSED_MIN_BYTES``): in the op's route
+  sum (``sum_tp``);
+* the other batches from ``FUSED_MIN_BYTES[world_size]`` bytes of BF16 output on: in workgroups of the prefill Down
+  (``ar.prefill``) or of the streaming Down (``ar.stream``) that sum each column block while the next ones compute
+  (``down_tp``), then a gather kernel; else (Qwen3.8 TP4 up to 384 rows) in ``tp_reduce`` after the op's atomic
+  streaming Down. Qwen3.8 TP2 batches from ``ar.chunks`` rows run the prefill tier in token chunks, whose partials
+  this device's SDMA queue (``sdma``) pushes to the peer while the next chunk computes;
+* otherwise (Qwen3.8's other batches): an all-reduce of the BF16 partials after the op (``layer_comm``).
 
-The outputs of all ranks are bitwise identical.
+``comm_mode="ar"``: every rank gets the same rows and routing and returns the whole output, bitwise the same on every
+rank. ``comm_mode="ag_rs"`` (data-parallel attention in front; the layers with a shared expert): every rank passes its
+own M_r tokens (the same M_r on every rank) and gets their output. ``quant_ag_tp`` quantizes every rank's own rows as
+the op does and stores them with their routing on every rank (rank r's rows at [r * M_r, (r + 1) * M_r)); the op runs
+on all M = world_size * M_r rows without quantizing them again (``_TPHooks.x_scale``), and every batch's sum is fused
+as above (the stream path in ``tp_reduce``) with each token's home rank as its owner, which alone stores it (the
+reduce-scatter; the kernels' names end in ``_rs``). Without ``quant_ag_tp``'s buffers (``Workspace.add_entry``: a
+``max_local_tokens`` past their 32-bit offsets) ``layer_comm`` gathers the BF16 rows and the op quantizes them.
 
-``comm_mode="ag_rs"`` (data-parallel attention in front, sequence-parallel in and out; the layers with a shared
-expert): every rank passes its own M_r tokens (the same M_r on every rank) and gets their output. ``forward`` gathers
-every rank's rows and routing (all-gather; rank r's rows at [r * M_r, (r + 1) * M_r), the tokens r is the home rank
-of), runs this rank's slice of the layer on all M = world_size * M_r rows with the same op and sends each rank the sum
-of the partials of its rows (reduce-scatter). The all-gather and the op's input quantization are one kernel,
-``quant_ag_tp`` (``a8w4_quant_ag_tp``; the op takes the rows its caller quantized, ``moe_op._TPHooks.x_scale``):
-every rank quantizes only its own rows (the op's FP8 rows and scales, bitwise) and stores them with the routing into
-every rank's buffers; the op then runs without quantizing x. Where the workspace has no buffers for it
-(``layer_workspace.Workspace.add_entry``: a ``max_local_tokens`` past their 32-bit offsets) the all-gather is one
-``custom_all_gatherv`` of x and the routing below ``layer_comm.AG_RCCL_MIN_BYTES[world_size]`` bytes of x where it
-takes them, else RCCL for x (``all_gather_into_tensor``) and the custom gather (RCCL where it declines) for the
-routing. At every M_r the home rank of a token sums the ranks' partials of it in f32 in rank order 0, 1, ... and
-rounds to BF16 once: every batch's sum is fused as in the ar mode, the home rank of each token its owner and nothing
-gathered back (the kernels' names end in ``_rs``): ``decode_tp`` with ``DEST="dp"``
-(``a8w4_down_decode[_pq_mixed|_mixed]_tp_rs``); ``down_tp`` with ``OWNER=OWN_HOME`` and ``AG=0``
-(``a8w4_down_prefill_bm*_tp_rs``, then ``a8w4_down_tp_wait_rs`` only waits) on the prefill Down of ``ar.prefill``
-(column blocks ``dp.prefill_tune``, the route rows' arithmetic ``dp.prefill_fields``); else (the stream path too)
-``tp_reduce`` with ``OWNER=OWN_HOME`` and ``AG=0`` (``a8w4_route_sum_tile_tp_rs``). Tile ``r + world_size * i``
-holds rank r's tokens ``i * TT ..``: the tiles in flight together go to every owner; ``sum_tp`` with ``DEST="dp"``
-(``a8w4_route_sum_tp_rs``) below the fused Down.
-
-The buffers of the fused sums (``layer_workspace.Workspace``) are allocated once per (communicator, ``model_dim``,
-``max_local_tokens``) and shared by those instances; the SDMA queue of the token chunks once per device (and engine,
-``sdma.push_engine``), on the first batch in token chunks (outside a CUDA graph capture: a batch captured before then
-takes the path without chunks; without a queue on every rank, with a warning, every batch does). Both modes are
-deterministic: the same inputs give bitwise the same outputs, but for the streaming Down that adds its routes with
-BF16 atomics (padded I below ``STREAM_ROUTES_MIN_I``; from it on the layers' streaming Down writes the route rows,
-``moe_op._TPHooks.stream_routes``), as in the single-GPU op.
+The fused sums' buffers (``layer_workspace.Workspace``) are allocated once per (communicator, ``model_dim``,
+``max_local_tokens``) and shared by those instances; the SDMA queue once per device, on the first batch in token
+chunks (a batch captured into a CUDA graph before then takes the path without chunks, and so does every batch, with a
+warning, without a queue on every rank). Both modes are deterministic, but for the streaming Down that adds its routes
+with BF16 atomics (padded I below ``STREAM_ROUTES_MIN_I``: Qwen3.8), as in the single-GPU op.
 
 Weights: the routed experts come in the ``MegaMoeTP`` layout (MXFP4, ``shuffle_weight(16, 16)`` + ``e8m0_shuffle``)
 and are unshuffled and converted once (constructor / ``set_weights``) by ``moe_op.prepare_moe_a8w4_ptpc_weight``;
-``inter_dim`` is zero-padded to a multiple of 64. The optional shared expert (DeepSeek-V4.1-Flash; all four of
-``shared_w1``, ``shared_w1_scale``, ``shared_w2``, ``shared_w2_scale`` or none) is this rank's TP slice of it in the
-formats ``prepare_moe_a8w4_ptpc_weight`` takes: FP8 (``float8_e4m3fn`` or ``float8_e4m3fnuz``) ``shared_w1``
-[2 * inter_dim, model_dim] (this rank's gate rows, then its up rows) and ``shared_w2`` [model_dim, inter_dim], with
-float32 per-row scales ([N] or [N, 1]) or E8M0 scales of 32x32 blocks ([N / 32, K / 32]). Whether a layer has a
-shared expert is fixed at construction.
+``inter_dim`` is zero-padded to a multiple of 64. The optional shared expert (all four of ``shared_w1``,
+``shared_w1_scale``, ``shared_w2``, ``shared_w2_scale`` or none; fixed at construction) is this rank's TP slice of it:
+FP8 (``float8_e4m3fn`` or ``float8_e4m3fnuz``) ``shared_w1`` [2 * inter_dim, model_dim] (this rank's gate rows, then
+its up rows) and ``shared_w2`` [model_dim, inter_dim], with float32 per-row scales ([N] or [N, 1]) or E8M0 scales of
+32x32 blocks ([N / 32, K / 32]).
 
 Routing (ATOM's convention, as the single-GPU op): ``cfg.experts`` / ``cfg.topk`` are the routed experts' E / topk.
-Without a shared expert ``topk_ids`` / ``topk_weights`` are [M, topk]; with one they are [M, topk + 1], the last
-column holding the shared expert's id E (DeepSeek-V4.1-Flash: E385 / topk 7 around E = 384 routed experts). Routed
-ids lie in [0, E) or are -1 (a masked route); a row's shared expert counts with its last-column weight when its first
-id is >= 0 and its last id is E, else with weight 0.
+``topk_ids`` / ``topk_weights`` are [M, topk], with a shared expert [M, topk + 1], the last column holding its id E.
+Routed ids lie in [0, E) or are -1 (a masked route); a row's shared expert counts with its last-column weight when its
+first id is >= 0 and its last id is E, else with weight 0.
 
 Contract (as ``MegaMoeTP``):
 
@@ -94,10 +58,10 @@ Contract (as ``MegaMoeTP``):
   then checks every rank's watchdog (``reset()`` and retry once on a timeout, else raise).
 * A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds (``FIRST_WAIT_S`` on an instance's first
   forward of a batch size, which may still be compiling on a peer), sets a sticky bit and goes on: that launch's
-  output is invalid, never a hang. ``error_flag()`` is that bit as a device tensor (no sync);
-  ``check_errors()`` synchronizes and raises; ``reset()`` (collective) restarts the cross-rank state (device-side
-  epochs, flags, counters, decode and sum_tp inboxes and parities shared by the instances of the workspace), which a
-  timed-out launch leaves inconsistent.
+  output is invalid, never a hang. ``error_flag()`` is that bit as a device tensor (no sync); ``check_errors()``
+  synchronizes and raises; ``reset()`` (collective) restarts the cross-rank state (device-side epochs, flags,
+  counters, inboxes and parities shared by the instances of the workspace), which a timed-out launch leaves
+  inconsistent.
 * ``activation`` must be ``Silu``; a finite ``swiglu_limit`` L > 0 computes
   ``SiLU(gate.clamp(max=L)) * up.clamp(-L, L)`` (DeepSeek-V4.1), the shared expert's too. The collectives are BF16
   (the ag_rs routing int32 / float32) whatever ``comm_dtype`` says; the gfx950 fields (``schedule``, ``act_dtype``,
@@ -105,19 +69,19 @@ Contract (as ``MegaMoeTP``):
 
 Errors: the constructor raises ValueError off gfx942, for an unknown ``comm_mode``, for the rejected config fields
 above, for a layer outside ``SUPPORTED`` (its shape, shared expert and ``comm_mode``) and for a cfg rank / world_size
-other than the group's. The constructor and
-``set_weights`` raise TypeError for routed weights of another dtype, ValueError for other shapes or another device
-than the layer's, pass the shared expert's errors of ``prepare_moe_a8w4_ptpc_weight`` on (ValueError for a partial
-set, other dtypes, shapes or devices, mixed scale formats, NaN elements or scales and the E8M0 code 255; TypeError
-for an argument that is no tensor), and ``set_weights`` raises ValueError when it would add or drop the shared
-expert. ``forward`` raises ValueError for a tail, an x that is no bfloat16 [M, model_dim], routing of another shape
-than [M, topk] ([M, topk + 1] with a shared expert), more than ``max_local_tokens * world_size`` rows and an ``out``
-that is no contiguous bfloat16 [M, model_dim]; the single-GPU op's checks follow (TypeError for routing of other
-dtypes, ValueError for a non-contiguous x). In the ag_rs mode it checks everything before the first collective:
-ValueError for a tail, an x that is no contiguous bfloat16 [M_r, model_dim], routing of another shape than
-[M_r, topk] ([M_r, topk + 1]), inputs on another device than the layer's, M_r > ``max_local_tokens`` and an ``out``
-that is no contiguous bfloat16 [M_r, model_dim]; TypeError for ids other than int32 / int64 or weights that are not
-floating. ``prepare`` raises RuntimeError when the warmup launches time out twice.
+other than the group's. The constructor and ``set_weights`` raise TypeError for routed weights of another dtype,
+ValueError for other shapes or another device than the layer's, pass the shared expert's errors of
+``prepare_moe_a8w4_ptpc_weight`` on (ValueError for a partial set, other dtypes, shapes or devices, mixed scale
+formats, NaN elements or scales and the E8M0 code 255; TypeError for an argument that is no tensor), and
+``set_weights`` raises ValueError when it would add or drop the shared expert. ``forward`` raises ValueError for a
+tail, an x that is no bfloat16 [M, model_dim], routing of another shape than [M, topk] ([M, topk + 1] with a shared
+expert), more than ``max_local_tokens * world_size`` rows and an ``out`` that is no contiguous bfloat16
+[M, model_dim]; the single-GPU op's checks follow (TypeError for routing of other dtypes, ValueError for a
+non-contiguous x). In the ag_rs mode it checks everything before the first collective: ValueError for a tail, an x
+that is no contiguous bfloat16 [M_r, model_dim], routing of another shape than [M_r, topk] ([M_r, topk + 1]), inputs
+on another device than the layer's, M_r > ``max_local_tokens`` and an ``out`` that is no contiguous bfloat16
+[M_r, model_dim]; TypeError for ids other than int32 / int64 or weights that are not floating. ``prepare`` raises
+RuntimeError when the warmup launches time out twice.
 """
 
 from __future__ import annotations
@@ -196,86 +160,41 @@ def _check_weight(name, w, shape):
 # ---------------------------------------------------------------------------------------------------------------
 # fused cross-rank sum (its symmetric buffers: layer_workspace, one per communicator, hidden size and batch bound)
 # ---------------------------------------------------------------------------------------------------------------
-# Batches of at least FUSED_MIN_BYTES[world] bytes of BF16 output fuse the cross-rank sum into the last kernel
-# (tp_reduce). Smaller outputs keep the all-reduce: the reduce-scatter and the
-# all-gather are two dependent cross-GPU trips, the custom all-reduce one (paired timing on MI308X: TP2 fused from
-# 2.6 MB, all-reduce up to 1.3 MB; TP4 fused from 1.3 MB, all-reduce up to 0.66 MB).
+# Batches of at least FUSED_MIN_BYTES[world] bytes of BF16 output fuse the cross-rank sum into the last kernel; smaller
+# ones keep the all-reduce, one cross-GPU trip instead of two (TP2: fused faster from 2.6 MB, the all-reduce to 1.3 MB).
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
-# Decode batches of at most DECODE_TP_MAX_M rows sum across the ranks in the Down decode kernel (decode_tp): every
-# batch of the decode path (MI308X, bench protocol, paired with the all-reduce: 32 rows TP2 0.972x, TP4 0.997x the
-# time). The op's decode tier ends earlier in these layers (TUNE's decode_max_m): the bound is decode_tp's inbox
-# (MAX_M rows).
+# Decode batches of at most DECODE_TP_MAX_M rows (decode_tp's inbox) sum across the ranks in the Down decode kernel
+# (TP2 32 rows 0.97x the time with the all-reduce); TUNE's decode_max_m ends the decode tier earlier.
 DECODE_TP_MAX_M = decode_tp.MAX_M
-# From DECODE_TP_PREQUANT_MIN_M rows on (below moe_op.DECODE_PREQUANT_MIN_M) the fused Down is the slot-pair kernel
-# on pre-quantized rows (MI308X, bench protocol, single-slot / slot-pair fused: 2 rows TP2 25.7 / 28.6 us, TP4
-# 21.2 / 23.4 us; 3 rows TP2 35.7 / 35.0 us, TP4 27.2 / 27.2 us).
+# From DECODE_TP_PREQUANT_MIN_M rows on the fused Down is the slot-pair kernel on pre-quantized rows (TP2 3 rows 0.98x
+# the single-slot kernel's time, 2 rows 1.11x).
 DECODE_TP_PREQUANT_MIN_M = 3
-# From DECODE_TP_DEFER_MIN_M rows on the fused mixed Down (comm_mode "ar") defers the blocks of every even token
-# with a next one to the next token's workgroups (decode_tp, DEFER): its workgroups (7 waves at DeepSeek-V4.1 TP4,
-# two per CU) run in more than one round there, and a workgroup that waits for the peers holds its CU's next one
-# (MI308X, bench protocol, paired with DEFER off: ds_layer_tp4 2 rows 0.983x the time; MTP layer (topk 3) 3 rows
-# 0.982x, 4 rows 1.003x).
+# From DECODE_TP_DEFER_MIN_M rows on the fused mixed Down (comm_mode "ar") defers the blocks of every even token to the
+# next token's workgroups (decode_tp DEFER), so that fewer workgroups wait for the peers (ds_layer_tp4 2 rows 0.983x).
 DECODE_TP_DEFER_MIN_M = 2
-# The batches past the decode tier up to TUNE's ar.mid_max_m rows (DeepSeek-V4.1's layers, whose streaming Down
-# writes the route rows; ag_rs: those below FUSED_MIN_BYTES) sum across the ranks in the op's route sum (sum_tp: the
-# route sum, then the custom all-reduce's two-shot protocol, one launch for both; MI308X, bench protocol, ds_layer_tp4
-# 16 / 32 / 48 / 64 rows 0.969 / 0.981 / 0.985 / 0.979x the time with the all-reduce; ``_mid_rows``). Qwen3.8's
-# layers (the atomic streaming Down: no route sum) keep the custom all-reduce: tp2 / tp4 48-256 rows took 0.5-1 %
-# longer with the sum alone in sum_tp's protocol (TP2 measured with a one-shot variant of it, since dropped), and so
-# did the non-atomic Down with sum_tp at TP4.
+# Past the decode tier DeepSeek-V4.1's batches up to TUNE's ar.mid_max_m rows (ag_rs: below FUSED_MIN_BYTES) sum across
+# the ranks in the op's route sum (sum_tp, ``_mid_rows``): 0.97-0.99x the time with the all-reduce, and in ar up to
+# 1024 rows 0.98-0.99x that of the fused Down. Qwen3.8 (the atomic streaming Down, no route sum) keeps the all-reduce.
 #
-# comm_mode "ar" (TUNE's ar.mid_max_m): the batches of a layer up to that many rows take sum_tp past
-# FUSED_MIN_BYTES too, in place of the fused Down (tp_reduce, the streaming Down_tp from 513 rows). MI308X, bench
-# protocol, paired in one process (4 rounds), sum_tp / fused Down, DeepSeek-V4.1 TP4 M 128 / 256 / 512 / 1024 / 1536 /
-# 2048: 0.983 / 0.987 / 0.985 / 0.989 / 1.014 / 1.071x the time. ag_rs keeps FUSED_MIN_BYTES: M_r 32 / 48 / 64 (M
-# 128-256) 0.996 / 1.001 / 1.010x.
+# TUNE's decode_max_m: the op's decode tier ends at that many rows (``moe_op._TPHooks.decode_max_m``, both modes): with
+# I sharded the streaming tier overtakes the fused decode kernels earlier than in the single-GPU op (Qwen3.8 TP2 M8
+# 0.94x the time).
+# TUNE's stream_pipe: the layer's streaming Down kernels load the delta dwords two block pairs ahead (``PIPE``,
+# ``moe_op._TPHooks.stream_pipe``; DeepSeek-V4.1 0.99x the time). TUNE's stream_slim: those with shared blocks of 32
+# rows read the activations from LDS at every 64-K step (``LDS_ACTS``, ``moe_op._TPHooks.stream_slim``): DeepSeek-V4.1
+# TP4 2 -> 3 workgroups per CU, 0.96x the time.
 #
-# TUNE's decode_max_m: the op's decode tier stops at that many rows in a layer (``moe_op._TPHooks.decode_max_m``,
-# both modes; at most DECODE_TP_MAX_M): with the inter dim sharded the streaming tier and the custom all-reduce
-# overtake the decode kernels with the fused sum (decode_tp) well below the single-GPU op's decode range. MI308X,
-# bench protocol, paired in one process (3 rounds), streaming / decode: Qwen3.8 TP2 M 4 / 5 / 6 / 7 / 8 / 10: 1.18 /
-# 1.11 / 1.03 / 0.99 / 0.94 / 0.90x; TP4 M 6 / 8 / 10 / 12 / 14 / 16: 1.23 / 1.11 / 1.09 / 0.99 / 0.94 / 0.89x. With
-# DeepSeek-V4.1's shared expert the streaming tier (sum_tp) overtakes the slot-pair modes and the fold
-# (``moe_op._moe_shared``) earlier than the single-GPU op's 10 rows: the main TP4 layer M 4 / 5 / 6 / 7 / 8 / 10
-# 1.02 / 1.04 / 0.98 / 0.94 / 0.93 / 0.90x (the base arm skipped, M 6-10: 0.97 / 0.91 / 0.88 / 0.85x), its MTP layer
-# (mixed up to M 6) M 6 / 7 / 8 / 10 1.05 / 0.99 / 0.90 / 0.93x, ag_rs M_r 1 / 2 1.05 / 0.97x.
-#
-# Fused batches on the prefill path stream the sum out of the Down kernel (down_tp, TUNE's ar.prefill), those on the
-# stream path out of the streaming Down (ar.stream) in four waves of 8 row blocks.
-# TUNE's stream_pipe: the streaming Down kernels of a layer, the fused one and the op's own under sum_tp /
-# tp_reduce, load the delta dwords two block pairs ahead (``compile_a8w4_down_stream``'s ``PIPE``: blocks of 16 / 32
-# rows; ``moe_op._TPHooks.stream_pipe``). MI308X, bench protocol, paired in one process (4 rounds), PIPE / not,
-# DeepSeek-V4.1 TP4 M 64 / 256 / 512 / 1024: 0.995 / 0.995 / 0.995 / 0.991x the time, ag_rs M_r 32 / 128 / 256:
-# 0.995 / 0.994 / 0.991x; Qwen3.8 TP2 / TP4 M256 1.003 / 1.003x.
-#
-# TUNE's stream_slim: the streaming Down kernels of a layer (as stream_pipe), with shared blocks of 32 rows, read the
-# activations from LDS at every 64-K step (``compile_a8w4_down_stream``'s ``LDS_ACTS``; ``moe_op._TPHooks.stream_slim``;
-# the kernel now stages only the channel factors and no loader scratch in LDS for every shared tile): more workgroups
-# per CU (DeepSeek-V4.1 TP4 K 576: LDS 27264 -> 21120 B, 181 -> 120 VGPRs, 2 -> 3 workgroups per CU). Paired as
-# stream_pipe, SLIM / not (before the integration of the single-GPU op's occupancy layouts): DeepSeek-V4.1 TP4
-# M1024 0.964x, ag_rs M_r 256 0.967x, Qwen3.8 TP2 M1024 0.971x; Qwen3.8 TP4 M1024 1.000x (K 192: already four
-# workgroups per CU), blocks of 64 rows (TP4 M2048) 1.006x. On the single-GPU op's streaming Down (its slim LDS of
-# shared tiles by default; DeepSeek-V4.1's K 576 blocks of 32 read the activations from LDS already), Qwen3.8 TP2
-# M1024 (K 320) 0.983x, paired in one process (3 rounds).
-#
-# With zero-padded weights (I % 64 != 0: Qwen3.8 TP4, I 160 padded to 192) the layer's kernels skip the padding
-# (``moe_op._unpad_inter``): the streaming Gate/Up of blocks of 16 rows covers only the real 16-row blocks
-# (Qwen3.8 TP4 M16 .. 512: 0.90-0.96x) and the streaming Down's last 64-K step only its real 32-K half
-# (``compile_a8w4_down_stream``'s ``K_REAL``; its atomic Down M16 .. 256 0.90-0.94x); the decode Gate/Up covers only
-# the real channels (``compile_a8w4_gateup_decode_mixed``'s ``I_REAL``) and the decode Down's last 64-K step only its
-# real 32-K half (``decode_tp``'s ``K_REAL``): M1 / 2 / 4 / 8 0.97 / 0.90 / 0.95 / 0.92x (the Down's part 0.99 /
-# 0.97 / 0.99 / 0.98x).
-# From this padded I on the layers' streaming Down writes the route rows (``moe_op._TPHooks.stream_routes``) for
-# the fused sums (sum_tp, tp_reduce, the streamed Down_tp) instead of adding them with BF16 atomics: only these layers
-# (DeepSeek-V4.1, padded I 576) give the same bits at every call. Below it (Qwen) the single-GPU op's atomic Down in
-# both modes: outputs, ag_rs ones too, may differ in the last bits between calls.
+# Zero-padded weights (I % 64 != 0: Qwen3.8 TP4, I 160 padded to 192): the decode and streaming tiers skip the padding
+# (``moe_op._unpad_inter``; streaming M16-512 0.90-0.96x the time), the prefill tier does not.
+# From this padded I on (DeepSeek-V4.1) the layer's streaming Down writes the route rows for the fused sums instead of
+# adding them with BF16 atomics (``moe_op._TPHooks.stream_routes``): the same bits at every call. Below it (Qwen3.8)
+# the atomic Down's outputs may differ in the last bits between calls.
 STREAM_ROUTES_MIN_I = 512
 
 
 # The tuning of the layers by shape: TUNE[(world size, hidden size)], one LayerTune each (``_tune_of``; every layer of
-# SUPPORTED has its entry). The comments above and below say what each field does, with its
-# measurements, by field name. Every use reads TUNE anew (``_tune_of``): replacing the table takes effect at the next
-# call (a workspace takes ar.mid_max_m once, when it is created: ``_mid_rows``).
+# SUPPORTED has its entry); the comments around it say what each field does. Every use reads TUNE anew (a workspace
+# takes ar.mid_max_m once, when it is created: ``_mid_rows``).
 @dataclasses.dataclass(frozen=True)
 class DownSpec:
     """A streamed Down_tp (``down_tp.DownTP``, ``_down_tp``): column blocks, reduce workgroups, owner workgroups per
@@ -336,123 +255,46 @@ class LayerTune:
     dp: DpTune = dataclasses.field(default_factory=DpTune)
 
 
-# ar.prefill: the streamed Down of a fused prefill batch, a DownSpec (column blocks, reduce workgroups, owner
-# workgroups per block, tokens per tile, other DownTP fields), or pairs (largest batch, DownSpec) in increasing
-# order, the first one the batch fits. Paired timing on MI308X against the single-GPU Down kernel and tp_reduce: TP2
-# 0.87-0.90 (M 2048-32768),
-# TP4 0.96-0.99 (M 4096-32768), DeepSeek-V4.1 TP4 0.93-0.95 (M 2048-32768; 10 column blocks 0.97 at M 2048).
-# DeepSeek-V4.1 TP4 with the compute schedule of ar.prefill_tune: 5 column blocks with 32 / 16 reduce / owner
-# workgroups against 10 column blocks 0.96-0.97 (M 4096-32768) and against 64 / 32 0.98 (M 2048); there 64 / 32 or
-# 96 / 48 0.99-1.04 and 16 / 8, 24 / 12, 32 / 8 or 16 / 16 0.96-1.00 against 10 column blocks, 2 column blocks
-# 1.16-1.20. TP2 / TP4 with fewer reduce / owner workgroups 1.00-1.02. DeepSeek-V4.1 TP4 on the a8w4 Down (a
-# folded shared expert's column), paired in one process (4 rounds), 4-token tiles in groups of 8 / 4 (the rows per
-# flag of 8-token tiles in groups of 4 / 2) against 8-token tiles: 0.989-0.997x the time at M 2048-32768, ag_rs M_r
-# 1024-8192 0.994-0.997x (4-token tiles alone 0.993-0.998x, 16-token tiles 1.17-1.19x, UX 1 0.993-1.004x, PRO
-# 1.18-1.20x, 64 / 32 reduce / owner workgroups 1.015-1.03x). DeepSeek-V4.1 TP4 with column blocks of 3 / 3 / 2 / 1 /
-# 1 * 512 columns (ar.prefill_tune's DownTP.CW: the last block's reduce-scatter and all-gather follow the compute,
-# about half as long): paired in one process (3 rounds) against five of 1024 0.989-0.993x the time at M 2048-8192,
-# 0.996-1.000x at M 16384-32768; 3 / 2 / 2 / 2 / 1 0.992x at M 2048-8192 but 1.008x at M 32768 (block 3's owners then
-# end after the compute: its reduce-scatter and all-gather take longer than block 4's compute), 4 / 3 / 2 / 1 1.009x
-# there. With DownTP.PG (ar.prefill_tune; paired in one process, 3 rounds, against none): 0.992-0.997x at M
-# 2048-32768, ag_rs (with dp.prefill_tune) 0.988-0.998x at M_r 512-2048 but 1.001-1.006x at M_r 4096-8192. RTA (the
-# route rows rounded to BF16 to nearest, ties away; every prefill Down_tp) and DownTP.XS (the reduce workgroups apply
-# the route rows' row scales) give other bits than without them (the same on every rank and in every run). The Down
-# kernel paired in one process (4 rounds, against neither): DeepSeek-V4.1 TP4 RTA 0.989-0.994x the time at M 2048-32768,
-# with XS (and WPE 2) 0.991-1.002x (XS alone 1.000-1.015x; without WPE 2 276 VGPRs, one wave per SIMD: 1.27-1.48x);
-# ag_rs RTA 0.980-0.998x at M_r 512-8192 (with dp.prefill_fields' XS 0.972-0.997x); Qwen3.8 TP2 / TP4 RTA with XS
-# 0.973-0.981x / 0.972-0.977x at M 4096-16384 / 8192-32768 (RTA alone 1.003-1.008x / 0.990-0.999x).
+# ar.prefill: the streamed Down of a fused prefill batch (down_tp), a DownSpec or pairs (largest batch, DownSpec) in
+# increasing order, the first one the batch fits (TP2 0.87-0.90x the time of the single-GPU Down and tp_reduce). Its
+# route rows rounded ties away and XS (the reduce workgroups apply the row scales) give other bits than the single-GPU
+# Down, the same on every rank and run.
 #
-# ar.prefill_tune: the schedule of the compute workgroups of the streamed prefill Down (ar.prefill; down_tp.DownTP
-# PRO / LAS / PG with WPE, and ROUTE_AUX: the same bits), fields or pairs (largest batch, fields) as there. The Down_tp
-# kernel on the compute body of a8w4/gemm2_a8w4.py paired against the TP Down's former body of its own
-# (gfx9_fp8/gemm2_tp.py, removed; rocprofv3, ABBA, 2-4 rounds; with the tables of then): DeepSeek-V4.1 TP4
-# 0.94-0.98x the time at M 2048-32768, ag_rs 0.90-0.95x at M_r 512-8192; Qwen3.8 TP2 with LAS and without PRO 1.00 /
-# 0.98 / 0.97 / 0.97x at M 4096 / 8192 / 16384 / 32768 (PRO and LAS 0.97-0.98x from M 8192, neither 1.00x), TP4 with
-# PRO and LAS 0.98 / 1.01 / 1.00 / 1.00x (LAS -1% at each M). DeepSeek-V4.1 TP4 there: without PG 1.00-1.02x, PRO
-# 1.29-1.41x (its registers live across the half-block branch), five blocks of 1024 columns 0.99-1.01x, four (4 / 3 /
-# 2 / 1) 1.00-1.04x, down_tp.SYS_NT 1.00x.
-# down_tp.SYS_NT only from TP4 M 16384 on: 0.98-1.01 at TP4 M 4096-8192, TP2 and DeepSeek-V4.1 TP4 (the reduce
-# workgroups' reads of the rows then miss more; measured on the former body).
-# Qwen3.8 TP4 past M 8192: four column blocks of 2 / 1 / 1 / 1 * 512 columns (DownTP.CW; the same bits), each sorted
-# block's activations gathered four times instead of five (rocprofv3 per-kernel traces, bench protocol, ABAB pairs, the
-# BF16 intermediate): M 32768 the Down_tp 0.982 / 0.981x, the call 0.987 / 0.987x; M 16384 the call
-# 0.998 / 0.994 / 0.996 / 0.996x (1 / 2 / 1 / 1 0.997x); not taken at M 4096 / 8192 (the call 1.005 / 1.008x, one
-# run). Qwen3.8 TP2 without token chunks loses with them (2 / 1 / 1 / 1 or 1 / 2 / 1 / 1: 1.025-1.034x at M
-# 8192-32768), so its token chunks (ar.chunks, which take no CW) keep five blocks.
+# ar.prefill_tune: DownTP fields of that Down's compute schedule (PRO / LAS / PG / WPE, CW, ROUTE_AUX: the same bits;
+# down_tp.DownTP), or pairs as there. Qwen3.8 TP4 past M 8192 takes SYS_NT route rows and four column blocks of 2 / 1 /
+# 1 / 1 * 512 columns (each sorted block's activations gathered four times instead of five: M 32768 0.987x the time).
 _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
 _DOWN_TUNE_TP4_WIDE = {"NSPLIT": 4, "CW": (2, 1, 1, 1)}
-#
-# ar.stream: the same for the fused batches on the stream path of comm_mode "ar" (the streaming Down's own column
-# blocks, DownTP.COPY set by the caller). Paired timing on MI308X against the Down kernel and tp_reduce: TP2 0.94 /
-# 0.89 (M 512 / 1024), TP4 0.97 / 0.93 / 0.92 (M 512 / 1024 / 2048) but 1.05 at M 256; DeepSeek-V4.1 TP4 1.01-1.04 (M
-# 128-512) and 0.98 (M 1024), whose batches up to ar.mid_max_m now take sum_tp. ag_rs (the home-rank owners) streams
-# none: its fused batches of the stream path end in tp_reduce (a8w4_route_sum_tile_tp_rs, after the atomic streaming
-# Down a8w4_sum_tile_tp_rs). Paired timing on MI308X, DeepSeek-V4.1 DP4 against the ag_rs reduce-scatter: tp_reduce
-# 0.98-1.00, the streaming Down 1.01-1.06 (M_r 32-256).
+# ar.stream: the same for the fused batches on the stream path (the streaming Down's own column blocks, DownTP.COPY set
+# by the caller); none up to 384 rows at Qwen3.8 TP4 (M256 1.05x the time of the Down and tp_reduce). ag_rs streams
+# none: its stream path ends in tp_reduce.
 _STREAM_TIER_TP = DownSpec(5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
 _STREAM_TIER_H5120 = DownSpec(5, 16, 8, 8, {"NXT": 128, "NYT": 64})
-# The DownTP fields of the ag_rs layer (module docstring of down_tp, Owners). The prefill Down of ar.prefill
-# streams the sum out in ag_rs too: 0.92-0.93 against the ag_rs reduce-scatter, tp_reduce 0.95-0.96 (DeepSeek-V4.1
-# DP4 M_r 512-8192).
+# The DownTP fields of the ag_rs layer (down_tp module docstring, Owners).
 _HOME_OWNERS = {"OWNER": down_tp.OWN_HOME}
-# dp.prefill_tune: DownTP fields over those of ar.prefill / ar.prefill_tune for the ag_rs prefill Down, or pairs
-# (largest batch, fields) as there (the batch: world * M_r rows). Without the all-gather a column block's sum takes
-# less time, so fewer, wider blocks before the narrow last one. Paired in one process (3 rounds), DeepSeek-V4.1 DP4:
-# 4 / 3 / 2 / 1 * 512 columns 0.987-0.991x the time of five blocks of 1024 at M_r 512-8192 (3 / 3 / 2 / 1 / 1
-# 0.992-0.996x); DownTP.PG see ar.prefill.
+# dp.prefill_tune: DownTP fields over those of ar.prefill / ar.prefill_tune for the ag_rs prefill Down, or pairs as
+# there (the batch: world * M_r rows). Without the all-gather a column block's sum takes less time: fewer, wider blocks
+# before the narrow last one (0.99x the time of five blocks of 1024 columns).
 _DOWN_TUNE_DP4 = {"NSPLIT": 4, "CW": (4, 3, 2, 1)}
-# dp.prefill_fields: DownTP fields over those of ar.prefill for the ag_rs prefill Down that change its bits, unlike
-# dp.prefill_tune's: DownTP.XS (the reduce workgroups apply the route rows' row scales; timing see ar.prefill).
+# dp.prefill_fields: DownTP fields over those of ar.prefill for the ag_rs prefill Down that change its bits (XS).
 #
-# The folded shared expert's FP8 GEMMs (moe_op._shared_gemm, aiter's FlyDSL preshuffle GEMM) by (N, K): pairs (from
-# M rows, (tile_m, tile_n, tile_k)) in increasing order, the last one the batch reaches (none:
-# moe_op._shared_gemm_tiles); the batch: every token the layer computes (ag_rs: world * M_r rows). DeepSeek-V4.1
-# TP4 (Gate/Up N1152 K5120, Down N5120 K640), one GPU, paired (30 rounds) against _shared_gemm_tiles' 64 x 128 x 256 /
-# 64 x 128 x 128 (the same bits): Gate/Up 64 x 192 x 256 0.91-0.97x the time at M 4096-32768 (1.06 / 1.35x at M
-# 2048 / 1024); Down 64 x 256 x 128 with xcd_swizzle 8 0.97 / 0.94x at M 16384 / 32768 (1.02-1.07x at M 1024-8192;
-# 128 x 128 x 128 or 128 x 256 x 128 slower, without the swizzle within the noise). The layer with both, paired in one
-# process (3 rounds): 0.990-0.995x at M 4096-32768, ag_rs 0.988-0.995x at M_r 1024-8192. Since the single-GPU op's
-# shared chain runs its own shared Down GEMM from moe_op.SHARED_DOWN_MIN_M rows on (persistent from 8192), the Down
-# takes no entry; the Gate/Up's against the op's moe_op._shared_gemm_tiles, the layers paired in one process (3
-# rounds): 0.994-0.997x the time at M 4096-32768, ag_rs 0.994-0.997x at M_r 1024-8192.
+# The folded shared expert's FP8 GEMMs (moe_op._shared_gemm) by (N, K): pairs (from M rows, (tile_m, tile_n, tile_k))
+# in increasing order, the last one the batch reaches (none: moe_op._shared_gemm_tiles; the batch: every row the layer
+# computes). DeepSeek-V4.1 TP4's Gate/Up 64 x 192 x 256 from M 4096: 0.91-0.97x the GEMM's time, the same bits.
 SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256)),)}
-# Items (tiles of a column block) per workgroup of the gather kernel (down_tp.compile_tp_gather, G) of a call
-# with at least GATHER_FROM items, else 1. Paired timing on MI308X, 4 against 1 item: 0.5-1.0 % faster at TP2 /
-# TP4 M 8192 and 32768 and DeepSeek-V4.1 TP4 M 4096 and 16384, unchanged at 640-1280 items.
+# Items (tiles of a column block) per workgroup of the gather kernel (down_tp.compile_tp_gather, G) of a call with at
+# least GATHER_FROM items, else 1 (0.5-1.0 % faster at M 8192-32768).
 GATHER_ITEMS = 4
 GATHER_FROM = 2048
-# ar.chunks: token chunks of the streamed prefill Down with the one-shot cross-rank sum (down_tp rules 11-12), a
-# ChunkSpec (from M rows, split points as fractions of M, DownTP fields of the one-shot Down) -- the ar
-# batches of at least that many rows run in token chunks (the split points rounded to whole tiles of every rank;
-# chunk c's Gate/Up, quantization and Down after chunk c - 1's Down), and every rank's SDMA queue (on KFD's
-# recommended engine, sdma.push_engine) pushes each chunk's partials into the peer's landing block by block while the
-# Downs go on; the gather sums both ranks'. Only with an SDMA queue on every rank (else the batch takes the path
-# without chunks). Paired timing on MI308X against the path without chunks: TP2 0.93 / 0.91 / 0.90 (M 8192 / 16384 /
-# 32768) but 1.01-1.04 at M 4096 and 1.17 at M 2048; one chunk 0.99-1.02. With a chunk's Gate/Up persistent from
-# GATEUP_PERSIST_MIN_ROUTES of its routes on (moe_op._prefill_chunks), paired in one process (3 rounds): 0.955 /
-# 0.925 / 0.909 against the path without chunks, 0.985 / 0.966 / 0.953 against chunks that never persist (every chunk
-# persistent 0.991 / 0.970 / 0.952: the second chunk's 20k / 40k routes at M 8192 / 16384 take longer persistent);
-# the split at 0.74 / 0.82 / 0.86 instead of 0.78 1.008-1.011 / 1.013-1.029 / 1.032-1.048. TP4 with an SDMA
-# all-gather of the owners' sums instead: 0.99 at M 32768, 1.01-1.06 at M 8192 - 16384; DeepSeek-V4.1 TP4 1.01-1.04
-# (M 16384 / 32768): none. The one-shot Down has no owner workgroups
-# (NY = 0), so it takes more reduce workgroups: NX 96 instead of 32, 0.98-0.99 at TP2 M 8192 - 32768 (NX 64 / 128
-# within 0.3 %).
+# ar.chunks: token chunks of the prefill tier with the one-shot cross-rank sum (down_tp rules 11-12), a ChunkSpec (from
+# M rows, split points as fractions of M, DownTP fields of the one-shot Down): chunk c's Gate/Up, quantization and Down
+# run while every rank's SDMA queue (sdma.push_engine) pushes chunk c - 1's partials into the peer's landing, and the
+# gather sums both ranks'. Only with an SDMA queue on every rank (Qwen3.8 TP2 M 8192-32768 0.91-0.96x the time
+# without chunks; NX 96: the one-shot Down has no owner workgroups).
 #
-# The prefill tier's Gate/Up writes its intermediate in BF16 (moe_op._moe_routed, a8w4/gemm1_a8w4.py: round to
-# nearest even) for the prefill Down_tp (ar.prefill, and ag_rs on it), and the row quantization reads the
-# BF16 rows (half the bytes written and read again; per-row FP8 of
-# the BF16 values: as accurate against the unquantized intermediate as per-row FP8 of the f32 one, the test file's
-# precision guard). rocprofv3 per-kernel traces under the bench protocol against
-# the f32 intermediate, Qwen3.8 M 4096-32768: the row quantization 0.70-0.78x its time (TP2 21 -> 16 .. 200 -> 140 us,
-# TP4 17 -> 13 .. 116 -> 87 us), the Gate/Up 0.973-0.989x at TP2 and 0.993-1.003x at TP4, the call 0.983-0.991x /
-# 0.995-0.997x. DeepSeek-V4.1 TP4 M 2048-32768 and DP4 (ag_rs) M_r 512-8192, the routed experts' intermediate (the
-# folded shared expert's chain unchanged), two ABAB runs: the row quantization 0.66-0.80x its time (12 -> 10 .. 170 ->
-# 113 us), the Gate/Up 0.990-1.009x, the Down_tp 0.983-1.007x, the call 0.991-1.000x (geomean 0.996x over the 10
-# batches, both runs). Quantizing the BF16 rows in the prefill Down_tp's prologue instead (moe-a8w4-roofline M32's
-# QUANT_A) took 1.004x the call of this at best (geomean, 0.992-1.016x per batch): each of the NSPLIT column blocks'
-# workgroups (about 16 us long at TP4 M 8192) quantizes the rows again (prologue 5.4 -> 7.1 us); with only column
-# block 0 quantizing (the FP8 rows published in place, the others waiting for its flag) 1.012x, the flag's round trip
-# costing the others as much.
+# The prefill tier's Gate/Up writes its intermediate in BF16 for the prefill Down_tp (moe_op._moe_routed, round to
+# nearest even): half the bytes for the row quantization (0.66-0.80x its time), as accurate as per-row FP8 of the f32
+# intermediate (the test file's precision guard).
 TUNE = {
     (2, 2560): LayerTune(
         decode_max_m=6,
@@ -553,7 +395,7 @@ def _dest(home_out):
 def _stream_down_tp_params(N, K, block_m, slim):
     """``SHARE`` / ``PREFETCH`` / ``LDS_ACTS`` / ``W_AUX`` of ``down_tp.compile_down_stream_tp`` (the streamed Down_tp
     of hidden size ``N``, K and blocks of ``block_m`` rows; ``slim``: TUNE's stream_slim): the single-GPU op's
-    derivation (``moe_op._stream_down_params``; the rows' table never in LDS) with two overrides of this layer's.
+    derivation (``moe_op._stream_down_params``) with two overrides of this layer's.
     """
     p = moe_op._stream_down_params(N, K, block_m, slim=slim)
     # (1) No eight-wave tile: compile_down_stream_tp runs four waves of 8 row blocks, which share the block's rows

@@ -10,22 +10,17 @@ intermediate dimension and leaves with the sum over the ranks, bitwise equal on 
 tile); the output is not symmetric memory, so an owner pushes the sums into every peer's ``landing`` and every rank
 copies them into its output; route row bases are 64-bit (a prefill's routes can exceed 2 GiB).
 
-Kernel names: ``tp_name`` (``common_tp``) names every TP kernel of this package (the symbol, which ``MegaMoeTPGfx942``
-also records in ``moe_op.last_path``): a name with the word "tp", ``_rs`` appended for the destination ``DEST``
-"dp". This module's kernel (``reduce_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp`` (COPY
-mode), ``_rs`` with ``OWN_HOME``.
+Kernel name (``reduce_name``, ``common_tp.tp_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp``
+(COPY mode), ``_rs`` with ``OWN_HOME``.
 
 Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked at M) and is owned by rank
 ``i % WORLD`` (tiles in flight together use every link). A workgroup of 4 waves takes the tiles ``w, w + nwg,
 ..``; a wave takes the (token, 512-column chunk) items ``wave, wave + 4, ..`` of a tile, 8 columns per lane.
 
-Owners (``OWNER``): ``OWN_TILE`` (the all-reduce layer) as above; ``OWN_HOME`` (data parallelism): the batch is
-``M = WORLD * M_r`` tokens, rank r's being ``[r * M_r, (r + 1) * M_r)``, tiled per rank (``tpr = ceil(M_r / TT)``
-tiles each: tile ``r + WORLD * i`` holds the tokens ``r * M_r + i * TT ..`` masked at ``(r + 1) * M_r``, inbox row
-``i * TT + t``, ``rps = tpr * TT``) and owned by its tokens' rank, the owners interleaved as above. With
-``OWN_HOME`` (``AG`` = 0: no all-gather) the owner stores the sums into its own ``out`` only (BF16 [M_r, H], its
-tokens), nothing into ``landing``; it still publishes the AG flags (they tell the peers that it has read their
-partials, rule 3), which the second loop waits for, copying nothing. As in ``down_tp`` (its Owners).
+Owners (``OWNER``): ``OWN_TILE`` (the all-reduce layer) as above; ``OWN_HOME`` (data parallelism) as in ``down_tp``
+(its Owners: tile ``r + WORLD * i`` holds rank r's tokens ``r * M_r + i * TT ..``, inbox row ``i * TT + t``,
+``rps = tpr * TT``): with ``AG`` = 0 the owner stores the sums into its own ``out`` only (BF16 [M_r, H]) and still
+publishes the AG flags (rule 3), which the second loop waits for, copying nothing.
 
 * partial: SUM mode (``TOPK > 0``): ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0),
   rounded to BF16; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the

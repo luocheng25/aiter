@@ -374,9 +374,8 @@ def recommended(gpu_id, peer_gpu_id):
 def push_engine(gpu_id, peer_gpu_id):
     """The engine of the queue of a rank's pushes into ``peer_gpu_id``'s memory: the first one of ``XGMI_ENGINES``
     that KFD recommends for those copies (``recommended``), else ``XGMI_ENGINES[0]``. Pushing on another engine can
-    slow this GPU's kernels meanwhile at the same copy bandwidth (MI308X: 51 GB/s on every engine; the one-shot push of
-    down_tp rule 12 on engine 2 of the second of GPUs 0 .. 3, where KFD recommends engine 5, folded to 4, makes the
-    whole TP2 layer 5 % slower at M 32768)."""
+    slow this GPU's kernels meanwhile at the same copy bandwidth (the whole TP2 layer 5 % slower at M 32768).
+    """
     rec = recommended(gpu_id, peer_gpu_id)
     return next((e for e in XGMI_ENGINES if e in rec), XGMI_ENGINES[0])
 

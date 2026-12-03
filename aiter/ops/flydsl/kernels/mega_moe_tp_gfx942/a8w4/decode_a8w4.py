@@ -78,26 +78,20 @@ _LUT_BYTES = 8 * (a8w4.MAX_DELTA + 1)
 
 # Block pairs per wave whose loads the Gate/Up decode kernel issues before it quantizes the token row itself (without
 # PREQUANT); each further pair's loads go out as the MFMA loop consumes one. Fewer registers in flight (85 VGPRs instead
-# of 153 at H 5120: 5 waves per SIMD instead of 3) let more waves hide the loads: measured per launch (eager) at
-# DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), per-route kernel M 1 / 2 / 4 0.88x / 0.88x / 0.93x the time of all 20
-# pairs first; Qwen TP2 (H 2560, 10 pairs) 0.97x / 0.94x / 0.97x. With PREQUANT it gains nothing (Qwen TP2 M 16 / 32
-# within 1%) and keeps all pairs first.
+# of 153 at H 5120: 5 waves per SIMD instead of 3) let more waves hide the loads (DeepSeek-V4.1 TP4 M1 0.88x the time
+# of all pairs first); PREQUANT gains nothing and keeps all pairs first.
 GATEUP_PREFETCH_PAIRS = 6
 
 
 # 64-K blocks (per wave, over its rounds in order) whose loads the slot-pair Down issues before staging its
-# intermediate rows; each further block's loads go out as the MFMA loop consumes one. Measured per launch (eager) at
-# DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6) M 4 / 8 / 16 / 32 0.99x / 0.99x / 0.94x / 0.95x the time of all blocks
-# first, Qwen TP2 (I 320, two rounds of 5 blocks) M 4 / 8 / 16 / 32 0.97x / 0.95x / 0.95x / 0.98x. (The Down that
-# quantizes its rows itself: ``down_decode_mixed_prefetch``.)
+# intermediate rows; each further block's loads go out as the MFMA loop consumes one (DeepSeek-V4.1 TP4 M16 0.94x the
+# time of all blocks first). The Down that quantizes its rows itself: ``down_decode_mixed_prefetch``.
 DOWN_PQ_PREFETCH_BLOCKS = 6
 
 
 def _down_pq_waves(TOPK):
-    """Waves of the slot-pair Down by default: one per slot pair, at most 3 (pairs in rounds). Measured in one process
-    against 2 / 4 waves: Qwen TP2 / TP4 (H 2560, topk 11) 1.008-1.022x / 1.056-1.071x the time, DeepSeek-V4.1 TP4
-    (H 5120, topk 6) 1.060-1.077x / 0.995-1.000x, the DeepSeek-V4.1 main TP4 layer under CUDA graph replay
-    1.073-1.074x / 1.008-1.032x."""
+    """Waves of the slot-pair Down by default: one per slot pair, at most 3 (pairs in rounds; 2 or 4 waves take up to
+    1.07x the time)."""
     return min((TOPK + 1) // 2, 3)
 
 
@@ -838,17 +832,10 @@ def compile_a8w4_row_quant(*, COLS):
 
 
 # -- Gate/Up and the Down that quantizes its rows; with SHARED a shared FP8 expert (DeepSeek-V4.1) as one more column --
-# compile_a8w4_gateup_decode_mixed / down_decode_mixed_partials with SHARED (the mixed decode) run a shared FP8
-# expert with per-row scales as one more routing column of the two decode launches. Its weights are FP8 E4M3FNUZ in
-# 16-row x 64-K blocks of 1024 bytes ([N / 16][K / 64][4][16 rows][16 B], twice a routed block's bytes, K in order: the
-# layout aiter.ops.shuffle.shuffle_weight(layout=(16, 16)) gives an FP8 [N, K] with K % 64 == 0), so lane 16 g + n of a
-# wave loads K group g of row n with one 16-byte load per block and feeds the bytes to the MFMA with no delta and no
-# LUT; the row scale takes the place of the channel factor. Gate/Up gives the shared expert two workgroups per channel
-# block (8 gate and the same 8 up rows each, K split over the 4 waves), so that every workgroup reads as many bytes with
-# as many loads as a routed one; Down gives it the last of its TOPK waves.
-# Both kernels are bound by the VALU work of their waves (with two or more workgroups per CU), a third of which was the
-# IEEE division of the row quantization (one per value). They divide once per row (the reciprocal) and correct each
-# product with FMAs (``_quant_fast``): the same FP8 bytes as the division (rows outside ``_fast_div_ok`` keep the
+# (the mixed decode: its FP8 weights in 16-row x 64-K blocks feed the MFMA directly, with no delta and no LUT; the
+# layout and the workgroups: compile_a8w4_gateup_decode_mixed / down_decode_mixed_partials). Both kernels are bound by
+# the VALU work of their waves, a third of it the row quantization's IEEE division per value: they divide once per row
+# and correct each product with FMAs (``_quant_fast``, the same FP8 bytes; rows outside ``_fast_div_ok`` keep the
 # division).
 
 
@@ -1551,7 +1538,7 @@ def _down_mixed_waves(K, TOPK, SHARED):
     way.
     """
     # The shared column's two 16-row blocks on waves R and R + 1 where a wave more fits and the waves become a
-    # multiple of 4 (DeepSeek-V4.1's 6 routed experts; 5 waves of 3 routed ones measured 1.04-1.07x the time).
+    # multiple of 4 (DeepSeek-V4.1's 6 routed experts; not the MTP layer's 3: 5 waves 1.04-1.07x the time).
     SPLIT = SHARED and (TOPK + 1) % 4 == 0 and down_decode_mixed_fits(K, TOPK + 1)
     return SPLIT, TOPK + 1 if SPLIT else TOPK
 
@@ -1560,10 +1547,8 @@ def down_decode_mixed_prefetch(K, SHARED):
     """64-K blocks each wave of the Down that quantizes its rows (``down_decode_mixed_partials``) loads before staging
     its row: all with ``SHARED``, else 3."""
     KB = K // 64
-    # The mixed Down issues all blocks first: measured in one process under CUDA graph replay at the DeepSeek-V4.1
-    # layers M 1-4 (9 blocks), 3 first took 1.00-1.03x the time. The per-route Down issues 3 first: measured per launch
-    # (eager) at DeepSeek-V4.1 TP4 (H 5120, I 576, topk 6), M 1 / 2 / 3 0.92x / 0.86x / 0.83x the time of all 9 first
-    # (under graph replay 1.01x / 0.97x / 1.00x; Qwen TP2 / TP4, MiMo TP8 / TP4 M 1-3 0.99-1.02x).
+    # The mixed Down issues all blocks first (3 first: 1.00-1.03x the time), the per-route Down 3 first (DeepSeek-V4.1
+    # TP4 M1-3 0.83-0.92x the time of all 9 first).
     return min(KB, KB if SHARED else 3)
 
 

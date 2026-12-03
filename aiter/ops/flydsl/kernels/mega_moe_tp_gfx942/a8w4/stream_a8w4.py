@@ -38,10 +38,9 @@ its rows' FP8 activations (all of K = I) in VGPRs (with ``LDS_ACTS`` it reads th
 at every 64-K step), stages its ``R * 16`` channel factors in LDS and
 streams ``R`` 16-row blocks of the hidden dimension, writing BF16 rows by sorted position (padding
 rows are not written), or, with ``ATOMIC`` (what ``moe_op`` dispatches), adding each route into its token's output
-row with BF16x2 atomics. The atomic Down that shares a block's rows takes, for the tiles of ``_LAYOUTS``, a layout
-that fits one more workgroup per CU, always with the rows' table in LDS: the four-wave tile at K 320 (blocks
-of 64) reads all but the last sub-block's rows from LDS at every step and holds the last one's
-in VGPRs; at K 192 the table alone does it.
+row with BF16x2 atomics. The atomic Down that shares a block's rows takes, for the tiles of ``_LAYOUTS`` (the
+four-wave tile of blocks of 64 at K 320), a split layout that fits one more workgroup per CU: it reads all but the last
+sub-block's rows from LDS at every step, holds the last one's in VGPRs and keeps the rows' table in LDS.
 ``compile_stream_prep`` (sorting, input quantization and the zeroed output in one launch)
 is the sorting front end of the streaming and the prefill tiers.
 
@@ -54,7 +53,7 @@ delta loads of 64-K step k, B(k) = the rows' activations, u = the Down's block p
               step; LR B(k); decode W(k) (S = 4 with one gate   P steps)
               / up pair: W(k+1)); 4S MFMA per pair; write the
               next group at a group's last step
-    Down      issue W(u+PP, k); LR B(k) (LDS_ACTS; "vgprs":     PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
+    Down      issue W(u+PP, k); LR B(k) (LDS_ACTS; split:      PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
               the last sub-block from VGPRs); decode W(u, k);    wave of two pairs issues the second during the
               4S MFMA; after the pair its epilogue (BF16         first, not with it at the start)
               rounding, atomics)
@@ -72,8 +71,6 @@ Raw operations: these kernels address global memory through raw buffer descripto
 MFMA on register operands built in the kernel and keep LDS as a flat byte array; each raw ``rocdl`` / ``llvm`` /
 ``scf`` call names the stable FlyDSL 0.5.3 API it lacks at the call (``aiter/ops/flydsl/AGENTS.md``).
 """
-
-from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -873,9 +870,8 @@ def compile_a8w4_gateup_stream(
             return _decode_row(w[j][2 * p : 2 * p + 2], lut)
 
         # With four sub-blocks (16 MMAs per 64-K step for the 36 decode VALU of its two rows) step k + 1 is decoded
-        # during step k's MMAs, three VALU after each MFMA (MiMo TP8 M2048-8192 0.97-0.98x the Gate/Up's time, VALU
-        # issued beside an MFMA 46% -> 70%); with fewer the step's decode VALU outnumber its MMAs three to one and
-        # decoding ahead only costs VGPRs (every body: 1.00-1.03x, blocks of 32 with 8 waves 6 -> 4 waves per SIMD).
+        # during step k's MMAs, three VALU after each MFMA (VALU issued beside an MFMA 46% -> 70%); with fewer the
+        # step's decode VALU outnumber its MMAs three to one and decoding ahead only costs VGPRs.
         AHEAD = S == 4 and len(rbs) == 1
         ahead = None
         for kb in range(KB):
@@ -1402,36 +1398,21 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
     return launch
 
 
-class _Layout(NamedTuple):
-    """An occupancy layout of the atomic Down (``_down_layout``): ``mode`` "vgprs" (only the rows of all but the last
-    sub-block in LDS; a block with all of them live holds the last one's rows in VGPRs) or "table" (all rows in LDS),
-    always with the rows' table in LDS (each row's output offset and factor instead of VGPRs, one per workgroup: the
-    shared tile writes it before its barrier); ``one_pair`` one pair of weight blocks ahead instead of PREFETCH / 2.
-    """
-
-    mode: str
-    one_pair: bool
-
-
-# Tiles of the atomic Down that shares a block's rows, (BLOCK_M, W, K, rows: "lds" with LDS_ACTS, "vgprs" without
-# LDS_ACTS) -> layout, each raising the workgroups per CU (by LDS and VGPRs); VGPRs, LDS bytes and workgroups per CU
-# before -> after, then the Down's time (same-process lab, cold weights, every route's bits unchanged):
-_LAYOUTS = {
-    # 239 -> 156, 23680 -> 18816, 2 -> 3: Qwen TP2 M2048 0.90x, the DeepSeek / MTP TP8 layers' M2048 0.89x
-    (64, 4, 320, "vgprs"): _Layout("vgprs", False),
-    # 158 -> 118, 15488 -> 16000, 3 -> 4: Qwen TP4 M2048 0.96x
-    (64, 4, 192, "lds"): _Layout("table", True),
-    # 90 -> 70, 8832 -> 9088, 5 -> 7: Qwen TP4 M1024 0.96x
-    (32, 4, 192, "lds"): _Layout("table", False),
-}
+# Tiles (BLOCK_M, W, K) of the atomic Down that shares a block's rows that take the split layout when they hold the
+# rows in VGPRs (``_down_layout``): one more workgroup per CU, every route's bits unchanged (64 x 4 at K 320: 239 -> 156
+# VGPRs, 23680 -> 18816 B of LDS, 2 -> 3 workgroups per CU; Qwen3.8 TP2 M2048 0.90x the Down's time).
+_LAYOUTS = {(64, 4, 320)}
 
 
 def _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS):
-    """The ``_LAYOUTS`` entry of a tile, or None (the plain layout; blocks of 32 / 64 at other K are not measured)."""
-    if not (SHARE and W > 1 and ATOMIC):
-        return None
-    rows = "lds" if LDS_ACTS else "vgprs"
-    return _LAYOUTS.get((BLOCK_M, W, K, rows))
+    """Whether a tile takes the split layout of ``_LAYOUTS``: all but the last sub-block's rows in LDS, read at every
+    64-K step (a block with all of them live holds the last one's rows in VGPRs), and the rows' table in LDS (each
+    row's output offset and factor instead of VGPRs, one per workgroup: the shared tile writes it before its barrier).
+    """
+    return (
+        bool(SHARE and W > 1 and ATOMIC and not LDS_ACTS)
+        and (BLOCK_M, W, K) in _LAYOUTS
+    )
 
 
 def _down_row_bytes(K, K_REAL):
@@ -1445,15 +1426,14 @@ def down_stream_lds(K, BLOCK_M, W=1, SHARE=True, R=16, ATOMIC=False, LDS_ACTS=Fa
     """LDS bytes of ``compile_a8w4_down_stream``: the FP8 LUT table (``_LUT_LDS``) and the channel factors of every
     wave (1 KiB, or with ``SHARE`` and ``W > 1`` its ``R * 64`` bytes), then with ``SHARE`` and ``W > 1`` the block's
     activation rows (stride ``K + 16``: a loader lane past the rows, or past the wave's factors, writes into the 16
-    unread bytes at the end of a row; all but the last sub-block's rows with a ``_down_layout`` "vgprs"), and
-    with a ``_down_layout`` the rows' offsets and factors (``8 * BLOCK_M``).
+    unread bytes at the end of a row; with the split layout of ``_down_layout`` all but the last sub-block's rows and
+    the rows' offsets and factors, ``8 * BLOCK_M``).
     """
-    layout = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
-    table = 8 * BLOCK_M if layout else 0
+    split = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
     if not (SHARE and W > 1):
-        return _LUT_LDS + W * 1024 + table
-    rows = BLOCK_M - 16 if layout and layout.mode != "table" else BLOCK_M
-    return _LUT_LDS + W * R * 64 + rows * (K + 16) + table
+        return _LUT_LDS + W * 1024
+    rows = BLOCK_M - 16 if split else BLOCK_M
+    return _LUT_LDS + W * R * 64 + rows * (K + 16) + (8 * BLOCK_M if split else 0)
 
 
 def compile_a8w4_down_stream(
@@ -1493,9 +1473,9 @@ def compile_a8w4_down_stream(
     token's row with agent-scope BF16x2 atomics: the MFMA takes the rows as A, so lane ``16b + j`` holds
     channels ``2j`` and ``2j + 1`` of the pair (chains 0 and 1) of rows ``4b .. 4b+3``, and one atomic instruction
     covers 64 contiguous bytes of four rows (unpredicated where the sub-block has no padding row). The atomic shared
-    tiles of ``_LAYOUTS`` take a layout with one more workgroup per CU (the rows' table in LDS, see there): four waves
-    read all but the last sub-block's rows from LDS at every step (as ``LDS_ACTS``) and hold the last one's in VGPRs,
-    or only add the rows' table. Every route's MFMAs and epilogue are unchanged, and so are the bits.
+    tiles of ``_LAYOUTS`` take the split layout, one more workgroup per CU: the waves read all but the last
+    sub-block's rows from LDS at every step (as ``LDS_ACTS``), hold the last one's in VGPRs and read the rows' table
+    from LDS. Every route's MFMAs and epilogue are unchanged, and so are the bits.
 
     The tensor-parallel options (``moe_op._TPHooks``; without them the kernel above):
 
@@ -1510,11 +1490,10 @@ def compile_a8w4_down_stream(
     loaders skip the padded half.
 
     ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``W == 4``, ``TP.COPY == ATOMIC``, none of ``TP.PRO`` / ``LAS``
-    / ``WPE``): the streamed Down of
-    ``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``TP.NSPLIT`` column blocks one after the other (the
-    ``16 * R * W``-column groups of a column block of one sorted block on consecutive workgroups) and runs the
-    cross-rank sum of the finished blocks in workgroups of the same launch inserted between the compute workgroups
-    (``DownTP.segments``, ``down_tp`` module docstring). The route rows (without ``ATOMIC``) are stored written
+    / ``WPE``): the streamed Down of ``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``TP.NSPLIT`` column blocks
+    one after the other (the ``16 * R * W``-column groups of a column block of one sorted block on consecutive
+    workgroups) and runs the cross-rank sum of the finished blocks in workgroups of the same launch inserted between
+    the compute workgroups (``down_tp`` module docstring). The route rows (without ``ATOMIC``) are stored written
     through (``TP.ROUTE_AUX``). The launcher then takes, after ``task_num``, ``loc`` (int32 [M, TP.TOPK], the sorted
     row of each route; a folded shared expert's column, the last, included), the result ``out`` BF16 [M, N],
     ``ctr``, ``tab``, ``epoch``, ``err``, rank, tpq and limit (``down_tp.TPArgs``).
@@ -1534,8 +1513,7 @@ def compile_a8w4_down_stream(
     P = min(PREFETCH, R)
     # Block pairs of the wave and pairs in flight (P blocks), never all of them at once: with R = 4 (two pairs) the
     # second pair goes out block by block during the first instead of with it at the start, where each wave queued 16-18
-    # weight loads behind its activation loads (MiMo TP4 M1024, MTP TP4 M1280 / 1365: 0.91-0.93x the Down's time, VMEM
-    # loads in flight per CU 71-74 -> 44-45 on average, VMEM issue stalls 15-17% -> 6-8% of a wave's life).
+    # weight loads behind its activation loads (VMEM loads in flight per CU 71-74 -> 44-45, 0.91-0.93x the Down's time).
     PAIRS = R // 2
     PP = max(min(P // 2, PAIRS - 1), 1)
     W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
@@ -1550,12 +1528,9 @@ def compile_a8w4_down_stream(
     LDS_ACTS = LDS_ACTS and SHARE
     KP = K + 16  # LDS row stride: 16-byte reads of 16 rows hit distinct banks
     SUBS = BLOCK_M // 16
-    # The tile's occupancy layout (``_LAYOUTS``: one more workgroup per CU, the Down's time 0.77-0.99x, lab), with the
-    # rows' table in LDS and, where it says so, one pair ahead.
-    LAYOUT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
-    SPLIT = LAYOUT.mode if LAYOUT and LAYOUT.mode != "table" else None
-    if LAYOUT and LAYOUT.one_pair:
-        PP = 1
+    # The tile's split layout (``_LAYOUTS``: one more workgroup per CU): the last sub-block's rows in VGPRs, the rows'
+    # table in LDS.
+    SPLIT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
     # Pairs of delta dwords in flight: PP, with PIPE one more (a single pair of weights in flight).
     PIPE = PIPE and PP == 1 and PAIRS >= 2 and KQ > 1
     DA = PP + 1 if PIPE else PP
@@ -1565,12 +1540,12 @@ def compile_a8w4_down_stream(
     # Rows whose unread ends take a loader lane's pad: a power of two within the rows in LDS.
     PAD_MASK = 16 * (1 << (ACT_SUBS.bit_length() - 1)) - 1
     # Rows' output offsets, then their factors (one i32 / f32 per sorted row of the block).
-    TABLE = LAYOUT is not None
+    TABLE = SPLIT
     LDS = _LUT_LDS + W * REGION + ACT_LDS + (8 * BLOCK_M if TABLE else 0)
     assert LDS == down_stream_lds(K, BLOCK_M, W, SHARE, R, ATOMIC, LDS_ACTS)
     assert LDS <= a8w4.LDS_BYTES, f"Down needs {LDS} B of LDS (K={K})"
-    # SPLIT "vgprs" reads all but the last sub-block's rows from LDS at every 64-K step.
-    LDS_ACTS = LDS_ACTS or SPLIT == "vgprs"
+    # SPLIT reads all but the last sub-block's rows from LDS at every 64-K step.
+    LDS_ACTS = LDS_ACTS or SPLIT
     ROUTE_AUX = 0
     if TP is not None:
         # Column groups (16 * R * W columns each) per column block of TP.
@@ -1697,7 +1672,7 @@ def compile_a8w4_down_stream(
             # are issued before the weights so waiting for them never waits for weights. The tail step: the first
             # KL bytes of each row.
             chunks = KL // 16
-            # Rows in LDS: sub-blocks 0 .. LS - 1 (SPLIT "vgprs": the last one's in VGPRs, below).
+            # Rows in LDS: sub-blocks 0 .. LS - 1 (SPLIT: the last one's in VGPRs, below).
             LS = min(S, ACT_SUBS)
             total = LS * 16 * chunks
             pending = []
@@ -1727,7 +1702,7 @@ def compile_a8w4_down_stream(
                         words,
                     )
                 )
-        # Rows past those in LDS (SPLIT "vgprs", all sub-blocks live): in VGPRs, as the unshared tile holds its rows.
+        # Rows past those in LDS (SPLIT, all sub-blocks live): in VGPRs, as the unshared tile holds its rows.
         extra = []
         for r in route[ACT_SUBS:]:
             words = [

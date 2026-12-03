@@ -56,10 +56,8 @@ Rules:
    its kernel of the earlier call -- sentinel resets included -- completed. The parity of a unit flips once per call
    that uses it, on every rank alike (every rank makes the same calls with the same M): no host state, so CUDA graph
    replays advance it too.
-3. Bounded waits: a wait gives up after ``limit * LIMIT_TICKS`` ticks of the 100 MHz timer (after its first poll if
-   ``err`` is already set), ORs ``ERR_TIMEOUT`` into ``err`` and goes on: wrong output, never a hang. A timeout can
-   leave the buffers dirty (a late peer's pack): later calls are wrong until they are refilled with 0xFF and the
-   parities zeroed (``MegaMoeTPGfx942.reset``).
+3. Bounded waits as ``tp_reduce`` rule 5. A timeout can leave the buffers dirty (a late peer's pack): later calls are
+   wrong until ``MegaMoeTPGfx942.reset`` refills them with 0xFF and zeroes the parities.
 4. Bitwise equal outputs ("ar"): only the owner sums, every rank stores its bits.
 """
 

@@ -7,8 +7,8 @@ queue (``Workspace.sdma_table``). ``tile_tokens``: tp_reduce's tokens per tile, 
 layer's tp_reduce launches alike.
 
 The size that depends on the layer module's settings comes from the layer module, as ``acquire``'s ``mid_m`` (sum_tp's
-rows, its ``_mid_rows``: TUNE's ``ar.mid_max_m``; it takes effect when ``acquire`` creates the
-workspace). This module does not import the layer module.
+rows, its ``_mid_rows``: TUNE's ``ar.mid_max_m``; it takes effect when ``acquire`` creates the workspace). This module
+does not import the layer module.
 """
 
 import warnings
@@ -21,9 +21,8 @@ from . import decode_tp, down_tp, quant_ag_tp, sum_tp
 
 def tile_tokens(m, H):
     """Tokens per tile of tp_reduce for an m-row batch of hidden size H: one below 1024 rows, else about 10 KB
-    of BF16 per tile (one tile per workgroup: larger tiles hold more VGPRs, fewer workgroups in flight; paired
-    timing on MI308X at 4096-32768 rows, against 4-token tiles: TP4 1.1-1.9 %, DeepSeek-V4.1 TP4 1.5-1.9 % faster,
-    TP2 within 0.3 %)."""
+    of BF16 per tile (one tile per workgroup: larger tiles hold more VGPRs, fewer workgroups in flight; DeepSeek-V4.1
+    TP4 1.5-1.9 % faster than 4-token tiles)."""
     if m < 1024:
         return 1
     return 4 if H <= 1280 else 2 if H <= 2560 else 1

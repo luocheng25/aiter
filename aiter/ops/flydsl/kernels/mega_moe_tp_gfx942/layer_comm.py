@@ -6,11 +6,7 @@ group and aiter's ``CustomAllreduce``), one per (``group``, ``cpu_group``, devic
 the ar mode's all-reduce of the BF16 partials (``Comm.all_reduce``) and the ag_rs mode's all-gather of the rows and
 their routing where the layer has no buffers for the fused one (``Comm.all_gather``), each on aiter's custom
 collective where it takes the tensors, else on RCCL (the all-reduce from ``AR_RCCL_MIN_BYTES``, the all-gather of x
-from ``AG_RCCL_MIN_BYTES`` bytes on).
-
-``Comm`` reads the two thresholds from this module on every call. The layer module re-exports them (the same dicts,
-for the tests' imports): to patch a threshold, patch it here (``layer_comm.AR_RCCL_MIN_BYTES = ...``); rebinding the
-layer module's name does not reach ``Comm`` (changing a dict's items in place does, through either name). This module
+from ``AG_RCCL_MIN_BYTES`` bytes on). ``Comm`` reads the two thresholds from this module on every call. This module
 does not import the layer module.
 """
 
@@ -20,14 +16,12 @@ import torch
 import torch.distributed as dist
 
 # The all-reduce of the BF16 partials: aiter's custom all-reduce below AR_RCCL_MIN_BYTES[world_size] bytes (where its
-# should_custom_ar accepts the tensor), RCCL from there on; other TP sizes take the custom all-reduce wherever it
-# accepts. Cold paired timing on MI308X (CA / RCCL us): TP2 5 MiB 136 / 143, 6.25 MiB 173 / 173, 7.5 MiB 202 / 200;
-# TP4 11.25 MiB 168 / 168, 12.5 MiB 187 / 188, 13.75 MiB 201 / 198.
+# should_custom_ar accepts the tensor), RCCL from there on, where the two take the same time (MI308X: TP2 6.25 MiB
+# 173 us each); other TP sizes take the custom all-reduce wherever it accepts.
 AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
 # ag_rs: the all-gather takes one custom_all_gatherv of x and the routing below AG_RCCL_MIN_BYTES[world_size] bytes of
-# x per rank, RCCL for x from there on (the routing still through the custom gather). Other TP sizes take the custom
-# all-gather wherever it accepts. Cold paired timing on idle MI308X, TP4 H5120 (custom / RCCL us): all-gather at M_r
-# 576 / 614 / 640 171 / 173, 184 / 183, 192 / 188 (DeepSeek x: M_r <= 614 custom).
+# x per rank, RCCL for x from there on (the routing still through the custom gather), where the two take the same time
+# (TP4 H5120 M_r 614: 184 / 183 us); other TP sizes take the custom all-gather wherever it accepts.
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
 
 

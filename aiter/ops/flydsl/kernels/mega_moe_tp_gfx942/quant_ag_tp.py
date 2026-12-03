@@ -30,21 +30,16 @@ rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``c
 
 Rules (``tp_reduce``'s protocol):
 
-1. Epochs live on the device: workgroup w's epoch is ``epoch[w] + 1``, stored back once it is done. Every rank makes
-   the same calls with the same ``nwg``, so the epochs agree without a host counter (CUDA graph replays advance
-   them). Flags hold the last epoch's low 30 bits and are never cleared between calls.
-2. Release: payload stores (system scope), ``s_waitcnt vmcnt(0)``, workgroup barrier, then the flag stores (system
-   scope). Acquire: wave 0 polls the flags with system-scope loads, workgroup barrier, then the inbox loads (system
-   scope: past the caches).
+1. Epochs live on the device (``tp_reduce`` rule 1): workgroup w's epoch is ``epoch[w] + 1``, stored back once it is
+   done (every rank makes the same calls with the same ``nwg``); flags hold the last epoch's low 30 bits.
+2. Release / acquire as ``tp_reduce`` rule 2: payload stores, ``s_waitcnt vmcnt(0)``, barrier, flag stores; wave 0
+   polls the flags, barrier, then the inbox loads (all system scope).
 3. Reuse across calls: a rank writes a peer's inbox again only in its next call's kernel, which follows the layer's
    reduce-scatter of this call (fused or not) on its stream. That needs data every peer sends after its own kernel of
    this call, copies included, ended (every rank has M_r >= 1 home tokens, so every exit hears from every peer).
-4. No deadlock: the pushes never wait, and workgroup w only waits for workgroup w of the peers; workgroups are
-   dispatched in index order on every XCD, so the lowest unfinished one is resident on every rank (``tp_reduce``
-   rule 4).
-5. Bounded waits: as ``tp_reduce`` rule 5 (``ERR_TIMEOUT`` here): a wait gives up after ``limit * LIMIT_TICKS``
-   ticks (after its first poll if ``err`` is already set), ORs ``ERR_TIMEOUT`` into ``err`` and copies what the
-   inbox holds: wrong output, never a hang. ``MegaMoeTPGfx942.reset`` zeroes the flags and epochs.
+4. No deadlock (``tp_reduce`` rule 4): the pushes never wait, and workgroup w only waits for workgroup w of the peers.
+5. Bounded waits as ``tp_reduce`` rule 5 (``ERR_TIMEOUT`` here); a wait that gave up copies what the inbox holds.
+   ``MegaMoeTPGfx942.reset`` zeroes the flags and epochs.
 """
 
 import functools

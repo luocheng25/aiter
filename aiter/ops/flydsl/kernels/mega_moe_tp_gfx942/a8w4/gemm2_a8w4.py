@@ -52,11 +52,9 @@ EPI_AT and WRITE_AT are the trace-time tables of the loads, epilogue tiles and t
 ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``down_tp.compile_down_tp``): the streamed Down_tp of
 ``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``NSPLIT`` column blocks one after the other (part-major) and runs
 the cross-rank sum of the finished blocks in workgroups of the same launch inserted between the compute workgroups
-(``DownTP.segments``, ``down_tp`` docstring); route and ``loc`` stores take its cache policy (``ROUTE_AUX``); its
-``PRO`` / ``PG`` move loads ahead in the prologue and ``LAS`` (K < 512) puts block n-1's store stage after block n's
-compute stage (the same results; ``DownTP`` docstring); with ``CW`` the column blocks have widths of their own (the
-block loop's bound is then a run-time value); the route rows are rounded to nearest, ties away (``RTA``), and with
-``XS`` leave their row scales to the reduce workgroups. ``CHUNKED``: the blocks of one token chunk.
+(``down_tp`` docstring); its fields ``ROUTE_AUX``, ``PRO`` / ``PG`` / ``LAS`` / ``WPE``, ``CW`` (a run-time block
+loop bound) and ``XS`` (``DownTP`` docstring); the route rows are rounded to nearest, ties away (``RTA``).
+``CHUNKED``: the blocks of one token chunk.
 
 Pipeline rules, to keep when editing the kernel body:
 
@@ -65,7 +63,7 @@ Pipeline rules, to keep when editing the kernel body:
    block n+1 retire loads issued 0.7-1 block of MFMAs earlier. Issuing them batched at the stage head (all waves at
    once) brought the memory stalls back (thread trace at K = 576: 2.4% -> 12.8% of a wave's span).
 2. The sched_barrier of every step keeps LLVM from hoisting the next block's decode and MFMAs across the stage and
-   sinking its loads to the stage end (the tree before M20: waits 1-4 MFMAs after a load, VMEM stall 8.9%).
+   sinking its loads to the stage end (left free: waits 1-4 MFMAs after a load, VMEM stall 8.9%).
 3. C[2]: a block's BF16 tile is written before an s_barrier and read (store stage) after it; C[b] is written again
    two blocks later, after the next s_barrier, when every wave has read it. The late write sits in step WRITE_AT (the
    step after the last epilogue tile, at most the last) so that its LDS writes retire under the remaining MFMAs
