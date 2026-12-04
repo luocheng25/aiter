@@ -1,83 +1,90 @@
-# mega_moe_tp_gfx942：设计说明
+# mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-04 09:12）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 10 个里程碑（含本提交 M10） · 最佳累计 — · 下一步：写报告
+> 由 mf 生成（12-04 14:35）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 11 个里程碑（含本提交 M11） · 最佳累计 — · 下一步：写报告
 
 <!-- /mf:summary -->
 
-> 面向 tech lead 与评审者（约 10 分钟读完）：回答**做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步**。
-> 本文只写骨架；每个 kernel 怎么排、为什么、实测见 [kernels.md](kernels.md)；精确取值与接口契约在源码 docstring、`TUNE` 与用例。
+`MegaMoeTPGfx942` 是 MI308X（gfx942）上与 `MegaMoeTP` 同接口的 TP MoE 层：FP8 激活 × MXFP4 routed expert，多数档把跨卡求和融进末个 kernel。
 
-## 1. 目标与范围
+> README：用法、设计概要、性能与测试覆盖，从这里开始读。
+> [kernels.md](kernels.md)：每个 kernel 怎么做、为什么这样做、实测。
 
-在 MI308X 上提供与 `MegaMoeTP` 同接口的 TP MoE 层 `MegaMoeTPGfx942`：FP8 激活（按行量化）× MXFP4 routed 权重，各卡持有全部 expert 的中间维 1/W（本卡 I）。
-- AR（`comm_mode="ar"`）：各卡输入相同的 x（bf16 [M, H]）与路由，各卡输出整层 y [M, H]。
-- DP（`comm_mode="ag_rs"`，DP4 attention + TP4 MoE）：每卡输入自己的 M_r 个 token（各卡 M_r 相同，padding 行路由全 −1），输出它们的 [M_r, H]。
-- 形状只支持白名单 `SUPPORTED`（建层时查，表外报 ValueError 并列出支持的形状）：
+## 1. 是什么与支持范围
+
+各卡持有全部 expert、中间维的 1/W（本卡 I）。只支持白名单 `SUPPORTED` 的 4 种层（建层时查，表外报 ValueError 并列出支持的形状）：
 
 | 模型层 | 卡数 W | H | routed E | topk | 每卡 I | shared expert | 模式 |
 |---|---|---|---|---|---|---|---|
 | Qwen3.8-Flash-Next TP2 / TP4 | 2 / 4 | 2560 | 513（第 513 个是融合的 MXFP4 shared，占每个 token 的末槽） | 11 | 320 / 160（补零到 192） | 无单独的 | AR |
 | DeepSeek-V4.1-Flash 主干（DS）/ MTP 层（MTP） | 4 | 5120 | 384 / 128 | 6 / 3 | 576 | 1 个 FP8，Gate/Up 限幅 10 | AR、DP |
 
-- 验收（正确性）：对独立 FP32 参考 calc_diff ≤ 1e-3、误差 ≤ 4.5%·max|ref|；AR 各卡逐位相同；再调一次逐位相同（Qwen 流式按容差）；性能对照 PTPC 见第 4 节。
-- 不做：表外形状（含 Qwen 的 DP、DS 的 TP2）、fused tail、gfx950 字段、非 bf16 的 x（都在建层或首个集合操作前报错）。
+- AR（`comm_mode="ar"`）：各卡输入相同的 x（bf16 [M, H]）与路由，各卡输出整层 y [M, H]。
+- DP（`comm_mode="ag_rs"`，DP4 attention + TP4 MoE）：每卡输入自己的 M_r 个 token，输出它们的 [M_r, H]。
+- 精度：对独立 FP32 参考 calc_diff ≤ 1e-3、误差 ≤ 4.5%·max|ref|，用例与 bench 的每次输出都核；对照 PTPC 的性能见第 4 节。
+- 确定性：各卡逐位相同；两次调用逐位相同，Qwen 流式档除外（bf16 原子加，按容差）；DP 与 AR 逐位相同只在 decode 与流式档。
+- 不支持：表外形状（含 Qwen 的 DP、DS 的 TP2）、fused tail、gfx950 字段、非 bf16 的 x（都在建层或首个集合操作前报错）。
 
-## 2. 总体设计
+## 2. 用法
 
-每卡用同一套单卡 A8W4 kernel 算本卡 I 切片，跨卡求和融进末个 kernel；按批大小分 decode / stream / prefill 三档，档决定本卡怎么算，输出大小决定跨卡怎么求和。
-- 路由与槽列：token t 选的第 k 个 expert 是一条路由 (t, k)；路由张量的第 k 列叫槽列，id −1 表示屏蔽，DS / MTP 的末槽列是 shared（id E）。
-- R 与排序块：R = M·topk/E 是每个 expert 平均分到的行数（DP 的 M = 4·M_r）；排序块是同一 expert 的路由补齐成的 B 行（R ≤ 12 取 16、≤ 28 取 32、否则 64）。
-- routes 与 loc：stream / prefill 档的 Down 把每条路由的结果写成 routes 的一行（Qwen 流式直接原子加进 out），loc[t, k] 记它在哪一行。
-- partial：一张卡在本卡 I 切片上算出的整层输出，W 份相加才是结果；owner 负责相加某组 token，DP 里由 token 来自的卡（home）当；列指 Down 的输出通道（沿 H）。
+```python
+from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPConfig, MegaMoeTPGfx942
 
-### 2.1 一次调用
-
-```text
-DP 入口       quant_ag_tp：各卡只量化本卡 M_r 行，连同路由推给各卡；此后与 AR 相同，在 M = 4·M_r 行上算
-→ ① 前端      decode 档不排序；其余档把路由排成排序块，并按行量化 x（DP 只排序）
-→ ② Gate/Up   mid = SiLU(gate)·up，本卡 I 个通道（DS / MTP 先限幅）
-→ ③ 量化      mid 按行量化成 FP8（有的路径并进 ② 的收尾或 ④）
-→ ④ Down      每条路由乘路由权重，按 token 相加 → 本卡 partial
-→ ⑤ 跨卡求和  W 份 partial 按卡号序在 f32 里相加 → 输出
-钩子          _TPHooks 把各档末步换成带跨卡求和的版本（见 2.2）
-shared 分支   DS / MTP 的 shared：decode 档并进 ② ④；其余档另起三个 kernel 当一条路由（见 2.3）
+cfg = MegaMoeTPConfig(rank=rank, world_size=4, comm_mode="ar",  # DS 主干，AR；inter_dim 填本卡 I
+                      model_dim=5120, inter_dim=576, experts=384, topk=6, swiglu_limit=10.0,
+                      max_local_tokens=8192)  # 一次调用最多的本卡 token 数：AR 为 ⌈M/W⌉，DP 为 M_r
+layer = MegaMoeTPGfx942(cfg, **weights,  # 本卡 I 切片的 w1 / w1_scale / w2 / w2_scale（MegaMoeTP 布局）与 shared_*
+                        group=tp_group, cpu_group=tp_gloo_group)  # 两个组都可不传（见下）
+layer.set_weights(**next_weights)        # 换同形状另一层的权重（只转换一次）；有无 shared 须与构造时一致
+y = layer.forward(x, topk_weights, topk_ids, out=None)  # AR：x [M, 5120] bf16、路由 [M, 7] → y [M, 5120] bf16
+y_r = dp_layer.forward(x_r, topk_weights_r, topk_ids_r)  # DP（comm_mode="ag_rs" 建的层）：本卡 M_r 行 → [M_r, 5120]
+layer.prepare([1, 2, 4, 8])              # CUDA graph 捕获前：编译并跑一遍这些本卡 token 数的批（见下）
+layer.check_errors()                     # 本卡上次检查后有过等待超时就抛 RuntimeError（错误恢复见下）
+layer.close()                            # 释放权重与本实例占的工作区、通信器
 ```
 
-### 2.2 分档与跨卡求和
+- 集体调用：构造、`forward`、`prepare`、`reset`、`close` 各卡都要调，次数与顺序相同；AR 各卡给相同的 x 与路由。
+- 进程组：`group` 是 TP 进程组（不传为默认组，即全体进程）；`cpu_group` 是同一组卡的 gloo 组，给 custom all-reduce 用。
+- 不传 `cpu_group` 时构造里调 `new_group`（全体进程的集体操作），所以每个进程都要在同一处构造；只有 TP 组的卡构造时要传它。
+- 输出：`forward` 返回 bf16（AR `[M, H]`，DP `[M_r, H]`）；传了 `out`（同形状、连续的 bf16）就写进它并返回它。
+- 路由宽度：Qwen `[M, 11]`，末槽是融合的 shared，即第 513 个 expert（id 512，调用方填），不另加一列；DS / MTP `[M, topk + 1]`。
+- 路由取值：routed id 取 [0, E) 或 −1（屏蔽）；DS / MTP 末列是 shared、id 为 E，首个 id ≥ 0 且末列为 E 才算（ATOM 约定）。
+- DP：各卡的 M_r 必须相同（不检查）；凑数的 padding 行路由全 −1，输出 0，连 shared 一起丢掉。
+- `prepare(local_tokens)`：AR 编译并跑一遍 ⌈M/W⌉ 落在列表里的全部批（W = 4、列表含 2 时是 M 5–8），DP 是 M_r 在列表里的批。
+- 某实例第一次跑某个批大小时别卡可能还在编译，等待上限放宽到 300 s（之后 10 s）；上线前用 `prepare` 预编译。
+- GPU 要独占：跨卡 kernel 在 GPU 内自旋等别卡，等超时只置本卡的粘滞错误位、不挂住（第 6 节）。
+- 错误恢复：`check_errors()` 只查本卡，抛错即本卡上次检查后的输出作废；晚到的卡自己可能没超时、不报错。
+- 所以上层要跨卡汇总错误（例如对一个标志做一次 all-reduce），任一卡出错就各卡一起 `reset()`；`prepare` 内部就这样做。
+- 运行要求：MI308X（gfx942）× 4（TP2 用 2 张）、FlyDSL 0.5.3；TP2 大批的分段 + SDMA 经 `/dev/kfd` 建队列，建不成就不分段、照常能跑。
+- 完整契约与报错清单：[mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py) 的模块 docstring 与各方法的 docstring。
 
-decode 按 M 分，stream / prefill 按 R 分，跨卡求和的做法按输出字节 M·H·2 选；路由数 = M·topk。
+## 3. 设计概要
 
-| 档（路径） | M 区间（Qwen TP2 / TP4、DS / MTP；DP 为 M_r） | 按什么分（依据见 [kernels.md 1.5](kernels.md#15-分档规则与依据)） | 瓶颈 | 本卡怎么算 | 跨卡怎么求和 | 为什么（一个数字） |
-|---|---|---|---|---|---|---|
-| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | M ≤ 按形状给的 decode 上限（`TUNE`）：TP2 M8 stream 耗时已是 decode 的 0.94×、TP4 M16 0.90× | 读权重的延迟与指令数、kernel 固定开销 | 不排序：Gate/Up 每个 WG 管一条路由，Down 每个 WG 管一个 token 的一段列；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对） | 融进 Down 末步：各卡交换未舍入的 f32 partial，各自按卡号序相加 | 是对照（单卡 op 的 decode kernel + 单独 custom all-reduce）的 0.89–0.94×（Qwen TP2 M1–4，第 4 节 bench） |
-| stream · 小输出（#4、#6、#7） | TP2 7–409、TP4 11–204；DS / MTP 7–1024；DP 2–25 | 未到 prefill；Qwen 输出 < 2 MiB（TP2）/ 1 MiB（TP4）；DS / MTP：AR M ≤ 1024，DP 输出 < 1 MiB | 读一遍权重的带宽 | 排成 B 行的排序块，权重直读寄存器、只读一遍；Down：Qwen 原子加进 out，DS / MTP 每条路由写一行 routes | Qwen：op 后一次 custom all-reduce；DS / MTP：sum_tp 在一个 kernel 里按 token 加 routes、再跨卡求和 | 一趟往返最快：TP2 的 all-reduce 到 1.3 MB 都更快、融进 Down 从 2.6 MB 起更快，门槛取其间的 2 MiB；DS AR 1024 行内 sum_tp 是融进 Down 的 0.98–0.99× |
-| stream · 中间（#5、#8） | TP4 205–384；DP：DS 26–384、MTP 26–341 | Qwen TP4 输出 ≥ 1 MiB 且 M ≤ 384；DS / MTP DP 输出 ≥ 1 MiB | 同上 | 同上 | Down 之后一个 tp_reduce：各卡 partial（DP 先按 token 加 routes）送 owner，owner 相加后广播（DP 不广播） | 行少时 Down_tp 摊不开：TP4 M256 融进 Down 是 1.05× |
-| stream · 大输出（#9–#11） | TP2 410–2052、TP4 385–2611；DS 1025–1536、MTP 1025–1365 | Qwen 输出 ≥ 2 MiB（TP2）/ M > 384（TP4）；DS / MTP AR M > 1024 | 同上 | 同上；#10 的 Gate/Up 收尾直接量化 | 流式 Down_tp：Down 沿 H 等宽分 5 个列块，同 grid 的求和 WG 把上一列块的跨卡和藏在下一列块的计算下 | Down 后单独求和时通信占 12–33% |
-| prefill（#12、#13） | TP2 2053–8191、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | R > 44（Qwen TP4 56；H5120 且路由数 ≥ 4096 时 24） | MFMA 吞吐 | 64 行排序块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid，路由数多时（Qwen ≥ 65536、DS ≥ 98304）换持久化版 | prefill Down_tp：4–5 个列块、前宽后窄（DS DP 与 Qwen TP4 M > 8192 为 4 块）；DP 由 home 卡求和，末个 kernel 只等不拷 | TP2 是 Down 后接 tp_reduce 的 0.87–0.90× |
-| Qwen TP2 大批（#14） | TP2 ≥ 8192 | TP2、M ≥ 8192，且两卡都建成 SDMA 队列 | 同上 | 同上，按 token 切两段（切点 0.78·M）依次算 | 两卡互送 partial：SDMA 把前一段推给对卡，与后一段的计算重叠，最后相加 | 0.91–0.96×（对比不分段） |
+- 一次调用五步：（DP 先过入口 `quant_ag_tp`）→ ① 前端：路由排成排序块、按行量化 x（decode 不排序；DP 已在入口量化）→ ② Gate/Up → ③ 行量化 mid → ④ Down → ⑤ 跨卡求和。
+- 单卡 kernel 只有一套：每卡在本卡 I 切片上算出整层输出的一份 partial（W 份相加才是结果），TP 层经钩子 `_TPHooks` 把每档末步换成带跨卡求和的版本，所以 ④⑤ 常是同一个 kernel。
+- 按批大小分三档：decode 看 M，stream / prefill 看每个 expert 平均分到的行数 R = M·topk/E（DP 的 M = 4·M_r）；档决定本卡怎么算。
+- 输出字节 M·H·2 决定跨卡求和的做法：小输出一趟往返最快，大输出把求和藏进 Down 后续列块的计算下。
+- DS / MTP 的 shared：decode 档并进 routed 的 kernel（混合版当末条路由，槽对版另开 shared wave 算）；其余档用三个 kernel 当一条路由算（折叠，[kernels.md 3.6](kernels.md#36-shared-expert)）。
+- shared 为什么：decode 不另发 kernel（DS AR M4 混合是折叠的 0.91×）；工作量大时混合版 wave 多，换槽对 + shared wave（DS M4 混合是它的 1.02×）。
+- 折叠：stream 档并进 routed kernel（DS M16）只快约 1.5%、要多约 700 行；stream 档放侧流（是串行的 0.96–1.03×），prefill 侧流没收益（1.00–1.02×）不开。
+- DP：入口各卡只量化本卡 M_r 行再汇集（[kernels.md 3.1 A](kernels.md#a-dp-入口)），之后同 AR 在 4·M_r 行上算；出口由 token 的来源卡按卡号序求和、只写本卡的行。
 
-- stream → prefill 档界（耗时比）：TP2 R44 stream 是 prefill 的 0.93×、R88 1.00×，DS R24 / 26 0.97 / 1.00×。
-- 取 R44 不取更高：单卡 op 只把 bench 上 stream 已更快的 TP2 M2048 划进 stream，R44–88 间没有 case；TP 下估约 60 行更好，因 bench 无 case 没改。
-- 持久化 Gate/Up 的起点：TP2 M16384 是 4 wave 版的 0.91×、M4096 1.06×（不满的块也算整 64 行）；DS M16384 0.94×；MTP 1.01×，不用。
-- 跨卡求和共六种做法：decode 交换、custom all-reduce、sum_tp、tp_reduce、Down_tp、分段 + SDMA，按档与输出字节选（上表）。
-- 不统一在 op 后接一次 all-reduce：它的通信全露在计算之后、多发一个 kernel（decode 还多舍入一次）；只在 Qwen 小输出时最快，才保留。
+### 3.1 分档与跨卡求和
 
-### 2.3 shared 与 DP
+| 档（路径） | M 区间（Qwen TP2 / TP4、DS / MTP；DP 为 M_r） | 本卡怎么算 | 跨卡怎么求和 | 一个数字 |
+|---|---|---|---|---|
+| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序：Gate/Up 每个 WG 管一条路由，Down 每个 WG 管一个 token 的一段 H；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对） | 融进 Down 末步：各卡交换未舍入的 f32 partial，各自按卡号序相加 | 是对照（单卡 op 的 decode kernel + 单独 custom all-reduce）的 0.89–0.94×（Qwen TP2 M1–4，第 4 节） |
+| stream · 小输出（#4、#6、#7） | TP2 7–409、TP4 11–204；DS / MTP 7–1024；DP 2–25 | 路由排成 16 / 32 / 64 行的排序块，权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | Qwen：op 后一次 custom all-reduce；DS / MTP：sum_tp 在一个 kernel 里按 token 加 routes、再跨卡求和 | TP2 的 all-reduce 到 1.3 MB 都更快、融进 Down 从 2.6 MB 起更快，门槛取其间的 2 MiB |
+| stream · 中间（#5、#8） | TP4 205–384；DP：DS 26–384、MTP 26–341 | 同上 | Down 之后一个 tp_reduce：各卡 partial（DP 先按 token 加 routes）送到负责的卡相加，再广播（DP 不广播） | 行少时 Down_tp 摊不开：TP4 M256 融进 Down 是 1.05× |
+| stream · 大输出（#9–#11） | TP2 410–2052、TP4 385–2611；DS 1025–1536、MTP 1025–1365 | 同上；#10 的 Gate/Up 收尾直接量化 | 流式 Down_tp：Down 沿 H 等宽分 5 个列块，同 grid 的求和 WG 把上一列块的跨卡和藏在下一列块的计算下 | Down 后单独求和时通信占 12–33% |
+| prefill（#12、#13） | TP2 2053–8191、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | 64 行排序块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid，路由多时换持久化版 | prefill Down_tp：4–5 个列块（DS / MTP 前宽后窄；Qwen 5 个等宽，TP4 M > 8192 为 4 个）；DP 由来源卡求和，末个 kernel 只等不拷 | TP2 是 Down 后接 tp_reduce 的 0.87–0.90× |
+| Qwen TP2 大批（#14） | TP2 ≥ 8192（两卡都建成 SDMA 队列） | 同上，按 token 切两段（切点 0.78·M）依次算 | 两卡互送 partial：SDMA 把前一段推给对卡，与后一段的计算重叠，最后相加 | 0.91–0.96×（对比不分段） |
 
-- shared · decode 档：当末条路由并进 routed 的 Gate/Up 与 Down（混合版；槽对版另开一个 shared wave 专算它），不另发 kernel：DS AR M4 混合是折叠的 0.91×。
-- shared · 其余档折叠：`shared_fold_gemm_gateup` → `shared_fold_mid` → `shared_fold_gemm_down` 写出 shared 行，loc 的末槽列指向它，当一条路由。
-- 为什么不并进 routed kernel：stream / prefill 的 routed kernel 不认 shared；并进 stream 档评估过，DS M16 只快约 1.5%、要多约 700 行，没做。
-- 折叠排在哪：stream 档放侧流与 routed 并行（是串行的 0.96–1.03×），主流发出 Gate/Up 后才发（是先发的 0.89–1.00×）；prefill 档侧流没收益（1.00–1.02×），不开。
-- 怎么进 partial：求和时按 loc 把各槽列的 routes 行连同 shared 行一起加；Down_tp 的求和 WG 在 Down 还在算时就读 routes，所以 #11 要在 ④ 前汇合。
-- DP 入口：`quant_ag_tp` 顶替“all-gather bf16 + 各卡再量化全部 M 行”：各卡只量化本卡 M_r 行、传 FP8，字节减半，DP 约快 6%。
-- DP 出口：home 卡当 owner，按卡号 0..3 在 f32 里相加、只舍入一次，只写本卡 out；`route_sum_tile_tp_rs` 先按 token 加 routes 再送 home 卡。
-- DP 与 AR 逐位相同只在 decode 与流式档（#3、#7、#8，用例核 M_r 1 / 4 / 32）；prefill 的 #13 与 DS / MTP AR 的 #12 bit 不同，只在容差内一致。
-- #13 与 Qwen 的 #12 由求和 WG 边加边乘行 scale，计算 WG 收尾每 16 行 VALU 10 → 6 条；DS / MTP AR 这样只快 0.5–1%（66 例 < 0.05%），要改用例期望的 bit，没做。
+<details><summary>14 条路径：各形状、各 M 依次调哪些 kernel</summary>
 
-### 2.4 查阅：14 条路径与各 kernel
+DS / MTP 的 shared 折叠是三个 kernel：`shared_fold_gemm_gateup` → `shared_fold_mid` → `shared_fold_gemm_down`；下表末列写它排在哪。
 
-| # | 形状与模式 | M 区间（DP 为 M_r） | kernel 序列（省略前缀 `a8w4_`；bmB 的 B 见第 2 节开头） | shared / 备注 |
+| # | 形状与模式 | M 区间（DP 为 M_r） | kernel 序列（省略前缀 `a8w4_`；bmB 的 B：R ≤ 12 取 16、≤ 28 取 32、否则 64） | shared / 备注 |
 |---|---|---|---|---|
 | 1 | Qwen TP2 / TP4 | TP2 1–6；TP4 1–10 | `gateup_decode` → [`row_quant_decode` →] `down_decode[_pq]_tp` | M ≥ 3 走槽对：出现 `[…]` 与 `_pq` |
 | 2 | DS / MTP AR | 1–6 | `gateup_decode` → [`row_quant_decode` →] `down_decode[_pq]_mixed_tp` | shared 在这两个 kernel 里；DS 4–6 走槽对 + shared wave，其余混合 |
@@ -90,37 +97,22 @@ decode 按 M 分，stream / prefill 按 R 分，跨卡求和的做法按输出�
 | 9 | Qwen TP2 / TP4 | TP2 410–2052；TP4 385–2611（除 #10） | `stream_prep` → `gateup_stream_bmB` → `row_quant_fp8` → `down_stream_bmB_tp` → `down_tp_gather` | Down 原子加进 out |
 | 10 | Qwen TP2 / TP4 | TP2 560–1305（B 32）；TP4 1306–2611（B 64） | `stream_prep` → `gateup_quant_stream_bmB` → `down_stream_bmB_tp` → `down_tp_gather` | Gate/Up 收尾直接量化，省掉 `row_quant_fp8` |
 | 11 | DS / MTP AR | DS 1025–1536；MTP 1025–1365 | `stream_prep` → `gateup_stream_bmB` → `row_quant_fp8` → `down_stream_bmB_tp` → `down_tp_gather` | shared 折叠在侧流，Down_tp 前汇合 |
-| 12 | Qwen；DS / MTP AR | TP2 2053–8191；TP4 ≥ 2612；DS ≥ 1537；MTP ≥ 1366 | `stream_prep` → `gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp` → `down_tp_gather` | DS / MTP 的 shared 折叠在主流，排在 `stream_prep` 后 |
-| 13 | DS / MTP DP | DS ≥ 385；MTP ≥ 342 | `quant_ag_tp` → `stream_sort` → `gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp_rs` → `down_tp_wait_rs` | shared 折叠在主流，排在 `stream_sort` 后 |
-| 14 | Qwen TP2 | ≥ 8192（两卡都建成 SDMA 队列，否则走 #12） | `moe_sorting_opus` → `row_quant_fp8` → `chunk_blocks` → 两段各（`gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp`）→ `down_tp_pair_sum` | 切点 0.78·M；SDMA 推送 partial |
+| 12 | Qwen；DS / MTP AR | TP2 2053–8191；TP4 ≥ 2612；DS ≥ 1537；MTP ≥ 1366 | `stream_prep` → `gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp` → `down_tp_gather` | 路由数 M·topk ≥ 65536（Qwen，M ≥ 5958）/ 98304（DS，M ≥ 16384）时 Gate/Up 换持久化版，标签相同，MTP 不用；DS / MTP 的 shared 折叠在主流，排在 `stream_prep` 后 |
+| 13 | DS / MTP DP | DS ≥ 385；MTP ≥ 342 | `quant_ag_tp` → `stream_sort` → `gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp_rs` → `down_tp_wait_rs` | 持久化门槛同 #12（DS M_r ≥ 4096）；shared 折叠在主流，排在 `stream_sort` 后 |
+| 14 | Qwen TP2 | ≥ 8192（两卡都建成 SDMA 队列，否则走 #12） | `moe_sorting_opus` → `row_quant_fp8` → `chunk_blocks` → 两段各（`gateup_prefill_bm64_bn128_tk128` → `row_quant_fp8` → `down_prefill_bm64_tp`）→ `down_tp_pair_sum` | 切点 0.78·M；持久化按每段的路由数判；SDMA 推送 partial |
 
-| 步 | kernel（省略前缀 `a8w4_`） | 做什么（一句话） | 详见 [kernels.md](kernels.md) |
-|---|---|---|---|
-| ① 前端 | `quant_ag_tp` | DP 入口：各卡量化本卡 M_r 行，连同路由写进各卡 | 4.1 |
-| | `stream_prep` / `stream_sort`；#14 用 `moe_sorting_opus` → `chunk_blocks` | 把路由排成排序块并按行量化 x（`stream_sort` 只排序；#14 用 aiter 的保序排序，再按 token 界把块分给两段） | 3.1、4.6 |
-| ② Gate/Up | `gateup_decode` | 逐路由 Gate/Up，核内量化 x，写 f32 mid；混合版把 shared 当末条路由 | 3.3 |
-| | `gateup_stream_bmB` / `gateup_quant_stream_bmB` | 流式 Gate/Up：权重直读寄存器、只读一遍，写 f32 mid（quant 版收尾直接量化） | 3.4 |
-| | `gateup_prefill_bm64_bn128_tk128` | 64 行排序块共用权重，写 bf16 mid；路由数多时换持久化乒乓版（标签相同） | 3.5 |
-| ③ 量化 | `row_quant_fp8` / `row_quant_decode` | 按行量化成 FP8 + 行 scale（mid；#14 也用它量化 x） | 3.2 |
-| ④ Down | `down_decode[_pq][_mixed]_tp[_rs]` | decode Down，末步与各卡交换 f32 partial；`_pq` 槽对读预量化行，`_mixed` 带 shared | 3.3、4.2 |
-| | `down_stream_bmB` | 流式 Down：Qwen 原子加进 out，DS / MTP 每条路由写一行 routes | 3.4 |
-| ④ + ⑤ | `down_stream_bmB_tp` / `down_prefill_bm64_tp[_rs]`，后接 `down_tp_gather` / `down_tp_wait_rs` / `down_tp_pair_sum` | Down_tp：同 grid 的求和 WG 求上一列块的跨卡和；第二个 kernel 拷回别卡的和 / 只等 / 两卡相加 | 3.4、3.5、4.5、4.6 |
-| ⑤ 跨卡求和 | `route_sum_tp[_rs]` | sum_tp：按 token 加 routes 与跨卡求和合在一个 kernel | 4.3 |
-| | `sum_tile_tp` / `route_sum_tile_tp_rs` | tp_reduce：Down 之后按 token tile 送 owner 相加、广播（DP 先按 token 加 routes，不广播） | 4.4 |
-| shared | `shared_fold_gemm_gateup` → `shared_fold_mid` → `shared_fold_gemm_down` | FP8 Gate/Up GEMM → SiLU·up、按行量化、乘路由权重 → FP8 Down GEMM，写在 routes 末尾当一条路由 | 3.6 |
+</details>
 
-## 3. 关键决策
+### 3.2 为什么这样设计
 
-| 决策 | 备选 | 为什么（一个数字） | 代价 / 限制 |
+| 决策 | 备选 | 为什么 | 代价 |
 |---|---|---|---|
 | 建层查白名单 `SUPPORTED` | 表外形状走通用回退 | 表外形状未测未调；删回退省约 560 行代码 | 新形状要先加进白名单、`TUNE` 与用例 |
 | 单卡 kernel 只一套，TP 经编译期钩子 `_TPHooks` 换末步 | 维护独立的 TP kernel 分支 | 一套代码不分叉；跨卡角色直接插在 Down 的计算体上 | 各卡要同序、同参数调用 |
-| 按 M 与 R 分 decode / stream / prefill 三档 | 统一用 64 行 prefill 块 | M128（Qwen）时 64 行块约 95% 是填充（单卡测量） | 三套 kernel 与分档边界要维护 |
-| 大输出用 Down_tp：同 grid 交错计算 WG 与求和 WG | Down 后单独跑 tp_reduce | 单独求和时通信占 12–33%；Down_tp 只露最后一个列块 | 列块与求和 WG 数按形状写在 `TUNE` |
-| prefill mid 写 bf16，再行量化 | f32 mid；或在 Down_tp 序言里量化 | mid 字节减半，行量化 0.66–0.80×；序言量化要按列块重复 4–5 遍 | 多一次 bf16 舍入（精度守护用例） |
-| DS / MTP 流式档写 routes 再求和；Qwen 原子加 | 全部原子加 | DS 的 AR / DP 要逐位可复现、可核对求和序；Qwen 省 routes 与求和 kernel | Qwen 流式档两次调用末位可能不同 |
-| TP2 M ≥ 8192 按 token 切两段 + 设备端 SDMA | 不分段的 Down_tp | 两卡无 owner，SDMA 推送与后一段计算重叠：0.91–0.96× | 依赖 KFD ioctl；排序换保序的 `moe_sorting_opus` |
-| DP 入口 `quant_ag_tp` 合并量化与汇集；home 卡按卡号序求和 | all-gather bf16 再各卡量化；RCCL reduce-scatter | 字节减半、不重复量化：DP 约快 6%；RCCL 逐跳 bf16 相加，不能逐位核对 | `max_local_tokens > 102300` 时入口缓冲超 32 位偏移，退回 bf16 all-gather |
+| 确定性取舍：DS / MTP 流式档写 routes 再求和，Qwen 原子加 | 全部原子加 | DS 的 AR / DP 要逐位可复现、可核对求和序；Qwen 省 routes 与求和 kernel | Qwen 流式档两次调用末位可能不同 |
+| DP 先量化后汇集（`quant_ag_tp`），来源卡按卡号序求和 | all-gather bf16 再各卡量化；RCCL reduce-scatter | 字节减半、不重复量化：DP 约快 6%；RCCL 逐跳 bf16 相加，不能逐位核对 | `max_local_tokens > 102300` 时入口缓冲超 32 位偏移，退回 bf16 all-gather |
+
+每步各档调哪个 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档)，档界的实测依据见 [1.4](kernels.md#14-分档边界与确定性)，kernel 级的取舍（Down_tp、bf16 mid、分段 + SDMA 等）见 [1.3](kernels.md#13-相对标准-2-stage-moe-的改动)。
 
 ## 4. 性能与精度
 
@@ -290,11 +282,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 
 - DS 大 M：Down_tp 里求和 WG 与计算 WG 争 CU 占位，提速只兑现一部分 → 改求和 WG 的结构；sum_tp 缓冲每卡约 105 MB（到 M1024）→ 显存紧时调小 `ar.mid_max_m`。
 - bench 代表性：路由均匀随机、不重复 expert，偏斜路由下的分档边界与 ÷ 对照没评估 → 拿到真实路由分布后复测；tp2_m32 的对照随运行顺序变约 6% → 单独查。
-- 共用 GPU：跨卡 kernel 在 GPU 内自旋等别卡，超过 `WAIT_S`（10 s，每档首次 300 s）就放弃、置粘滞错误位 → 独占 GPU；`check_errors()` 报错后集体 `reset()`。
+- 共用 GPU：跨卡 kernel 在 GPU 内自旋等别卡，超过 `WAIT_S`（10 s，每个批大小首次 300 s）就放弃、置粘滞错误位 → 独占 GPU；`check_errors()` 报错后集体 `reset()`。
 - SDMA 环境：用户态队列靠 KFD ioctl 自建、复用 ROCr 的 doorbell，阈值只在 MI308X × 4 上测过 → 升级 ROCm 或换机器时复测；任一卡建不成队列自动走 #12。
 - 合入 roofline 的单卡改动：差异在 TP 块、TP 参数与已删代码 → 先改路径（gfx9_fp8 → a8w4/、moe_a8w4 → moe_op），丢掉落在已删代码的 hunk，同版 black 格式化后三方合并。
 
-## 7. 代码分层与入口
+## 7. 代码与文档索引
 
 | 层 | 代码 | 职责与入口 |
 |---|---|---|
@@ -314,7 +306,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M7 ✅ 已推送 · 维护 · bench 补 MTP 的三个分档 case（mtp_layer_tp4_m1… · [提交](https://github.com/luocheng25/aiter/commit/50a0d322a1655cd3bc48e44e5c09585da08e989b)
 - M8 ✅ 已推送 · 维护 · kernel 设计文档重写：以 kernels_v2 为底稿，补流水线理由与实… · [提交](https://github.com/luocheng25/aiter/commit/617d03606a6f8f1567b14c2c44e55ad2cdcb1d7d)
 - M9 ✅ 已推送 · 维护 · 入口文档第 5 节在 GitHub 上渲染不出来：性能生成块的 </detai… · [提交](https://github.com/luocheng25/aiter/commit/f2a92d3c10b6a67e77285db39edc0e198661bcb5)
-- M10 ✅ 本提交 · 维护 · 设计文档重组：README 以 v3 为底稿，第 2 节按五步 → 分档与跨卡…
+- M10 ✅ 已推送 · 维护 · 设计文档重组：README 以 v3 为底稿，第 2 节按五步 → 分档与跨卡… · [提交](https://github.com/luocheng25/aiter/commit/fb2c4ceeff494d9233a22b3ead6cf21e5110d08d)
+- M11 ✅ 本提交 · 维护 · 文档按用户 12-04 的新写法定稿：README 改为总入口（新增用法、设计…
 
 下一步（本提交的承诺）：写报告
 
