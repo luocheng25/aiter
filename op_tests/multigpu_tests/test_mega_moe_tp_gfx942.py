@@ -470,8 +470,8 @@ def _rows(results, shape):
 
 
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
-# A path: layer.last_path joined by ">", the op's kernels in launch order (the cross-rank sum fused into the last ones,
-# "tp" in their names, ag_rs "_rs" after the entry a8w4_quant_ag_tp; or an all-reduce). PATHS (README section 2): shape,
+# A path: layer.last_path joined by ">", the kernels in launch order (the cross-rank sum fused into the last ones,
+# "tp" in their names, ag_rs "_rs" after the entry a8w4_quant_ag_tp; or an all-reduce). PATHS (README 3.1): shape,
 # M (ag_rs: M_r per rank), the reference's intermediate quantization ("bf16": the prefill Gate/Up writes BF16), path
 # ({NAME}: PARTS[NAME], "-": none), every path of the supported shapes at the first batch of its range (but ds 2: the
 # deferred exchange, mtp 6: the mixed decode's last, tp2 9999: token chunks). Basic: the first row of each path; the
@@ -614,6 +614,8 @@ def _job_errors(state):
         (V, "keep that", lambda: T.set_weights(**w, **shared_kwargs(extra))),
         (V, "keep that", lambda: D.set_weights(**wd)),
         (V, "x must be", lambda: T.forward(x.float(), tw, ids)),
+        (V, "contiguous", lambda: T.forward(x.t().contiguous().t(), tw, ids)),
+        (V, "x is on", lambda: T.forward(x.cpu(), tw, ids)),
         (V, "topk", lambda: D.forward(xd, twd[:, :-1], idsd[:, :-1])),
         (V, "max_local_tokens", lambda: T.forward(*big)),
         (V, "out", lambda: T.forward(x, tw, ids, out=x.float())),
@@ -782,7 +784,7 @@ def test_mid_precision_guard(pool):
 
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise ----------------------------------------------------
 # Why: the tolerance passes another quantization of the gathered rows and another sum order. The rule: the entry
-# (a8w4_quant_ag_tp) quantizes every row as the op's own entry does; every token's home rank adds the ranks' partials in
+# (a8w4_quant_ag_tp) quantizes every row as the ar front end does; every token's home rank adds the ranks' partials in
 # f32 in rank order 0..3, rounded to BF16 once. ds_dp4 has ds_layer_tp4's weights, so on the decode, sum_tp and
 # tp_reduce paths (M_r 1, 4, 32) its rows are bitwise ds_layer_tp4's, for M_r > 1 on _hard_rows (0, -0, a BF16
 # subnormal, peaks around 240 * 2^-60 -- the entry's IEEE division -- and at FP8 ties, inf / NaN / 3e38: non-finite

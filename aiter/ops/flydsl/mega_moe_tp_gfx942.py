@@ -1,88 +1,7 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Tensor-parallel MoE layer for gfx942 with the interface of ``MegaMoeTP`` (``comm_mode="ar"`` and ``"ag_rs"``).
-
-It runs the layers of ``SUPPORTED`` only, those ``TUNE`` is tuned for: Qwen3.8 TP2 / TP4 (``comm_mode="ar"``),
-DeepSeek-V4.1 TP4 and its MTP layer (both modes); the constructor rejects any other shape.
-
-Experts are replicated over the TP group and ``inter_dim`` is sharded: every rank runs its slice of the layer with the
-A8W4 op (``moe_op._flydsl_moe_a8w4_ptpc_tp``: FP8 per-token activations, MXFP4 routed experts, an optional FP8 shared
-expert), whose hooks (``moe_op._TPHooks``, ``_hooks``) fuse the sum of the ranks' partial outputs into its last
-kernels: over hipIpc symmetric memory, in f32 in rank order, rounded to BF16 once. Where the sum runs, by batch (the
-paths and their kernels: ``kernels/mega_moe_tp_gfx942/README.md``):
-
-* the op's decode tier (up to TUNE's ``decode_max_m`` rows): in the Down decode kernel (``decode_tp``);
-* DeepSeek-V4.1's batches past it up to ``ar.mid_max_m`` rows (ag_rs: below ``FUSED_MIN_BYTES``): in the op's route
-  sum (``sum_tp``);
-* the other batches from ``FUSED_MIN_BYTES[world_size]`` bytes of BF16 output on: in workgroups of the prefill Down
-  (``ar.prefill``) or of the streaming Down (``ar.stream``) that sum each column block while the next ones compute
-  (``down_tp``), then a gather kernel; else (Qwen3.8 TP4 up to 384 rows) in ``tp_reduce`` after the op's atomic
-  streaming Down. Qwen3.8 TP2 batches from ``ar.chunks`` rows run the prefill tier in token chunks, whose partials
-  this device's SDMA queue (``sdma``) pushes to the peer while the next chunk computes;
-* otherwise (Qwen3.8's other batches): an all-reduce of the BF16 partials after the op (``layer_comm``).
-
-``comm_mode="ar"``: every rank gets the same rows and routing and returns the whole output, bitwise the same on every
-rank. ``comm_mode="ag_rs"`` (data-parallel attention in front; the layers with a shared expert): every rank passes its
-own M_r tokens (the same M_r on every rank) and gets their output. ``quant_ag_tp`` quantizes every rank's own rows as
-the op does and stores them with their routing on every rank (rank r's rows at [r * M_r, (r + 1) * M_r)); the op runs
-on all M = world_size * M_r rows without quantizing them again (``_TPHooks.x_scale``), and every batch's sum is fused
-as above (the stream path in ``tp_reduce``) with each token's home rank as its owner, which alone stores it (the
-reduce-scatter; the kernels' names end in ``_rs``). Without ``quant_ag_tp``'s buffers (``Workspace.add_entry``: a
-``max_local_tokens`` past their 32-bit offsets) ``layer_comm`` gathers the BF16 rows and the op quantizes them.
-
-The fused sums' buffers (``layer_workspace.Workspace``) are allocated once per (communicator, ``model_dim``,
-``max_local_tokens``) and shared by those instances; the SDMA queue once per device, on the first batch in token
-chunks (a batch captured into a CUDA graph before then takes the path without chunks, and so does every batch, with a
-warning, without a queue on every rank). Both modes are deterministic, but for the streaming Down that adds its routes
-with BF16 atomics (padded I below ``STREAM_ROUTES_MIN_I``: Qwen3.8), as in the single-GPU op.
-
-Weights: the routed experts come in the ``MegaMoeTP`` layout (MXFP4, ``shuffle_weight(16, 16)`` + ``e8m0_shuffle``)
-and are unshuffled and converted once (constructor / ``set_weights``) by ``moe_op.prepare_moe_a8w4_ptpc_weight``;
-``inter_dim`` is zero-padded to a multiple of 64. The optional shared expert (all four of ``shared_w1``,
-``shared_w1_scale``, ``shared_w2``, ``shared_w2_scale`` or none; fixed at construction) is this rank's TP slice of it:
-FP8 (``float8_e4m3fn`` or ``float8_e4m3fnuz``) ``shared_w1`` [2 * inter_dim, model_dim] (this rank's gate rows, then
-its up rows) and ``shared_w2`` [model_dim, inter_dim], with float32 per-row scales ([N] or [N, 1]) or E8M0 scales of
-32x32 blocks ([N / 32, K / 32]).
-
-Routing (ATOM's convention, as the single-GPU op): ``cfg.experts`` / ``cfg.topk`` are the routed experts' E / topk.
-``topk_ids`` / ``topk_weights`` are [M, topk], with a shared expert [M, topk + 1], the last column holding its id E.
-Routed ids lie in [0, E) or are -1 (a masked route); a row's shared expert counts with its last-column weight when its
-first id is >= 0 and its last id is E, else with weight 0.
-
-Contract (as ``MegaMoeTP``):
-
-* ``forward`` is a collective: every rank calls it the same number of times, in the same order, with the same
-  input and routing (ar) or the same number of local tokens M_r (ag_rs; pad a shorter batch with rows whose
-  ``topk_ids`` are all -1: such a row gets 0, and a first id of -1 also drops the row's shared expert).
-* ``prepare(local_tokens)`` before CUDA graph capture: it compiles and runs every kernel these batches launch,
-  then checks every rank's watchdog (``reset()`` and retry once on a timeout, else raise).
-* A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds (``FIRST_WAIT_S`` on an instance's first
-  forward of a batch size, which may still be compiling on a peer), sets a sticky bit and goes on: that launch's
-  output is invalid, never a hang. ``error_flag()`` is that bit as a device tensor (no sync); ``check_errors()``
-  synchronizes and raises; ``reset()`` (collective) restarts the cross-rank state (device-side epochs, flags,
-  counters, inboxes and parities shared by the instances of the workspace), which a timed-out launch leaves
-  inconsistent.
-* ``activation`` must be ``Silu``; a finite ``swiglu_limit`` L > 0 computes
-  ``SiLU(gate.clamp(max=L)) * up.clamp(-L, L)`` (DeepSeek-V4.1), the shared expert's too. The collectives are BF16
-  (the ag_rs routing int32 / float32) whatever ``comm_dtype`` says; the gfx950 fields (``schedule``, ``act_dtype``,
-  ``lb_*``, ``bigm_min_tokens``, Situ betas, ``ar_gather="fp8"``) and the fused tail are rejected.
-
-Errors: the constructor raises ValueError off gfx942, for an unknown ``comm_mode``, for the rejected config fields
-above, for a layer outside ``SUPPORTED`` (its shape, shared expert and ``comm_mode``) and for a cfg rank / world_size
-other than the group's. The constructor and ``set_weights`` raise TypeError for routed weights of another dtype,
-ValueError for other shapes or another device than the layer's, pass the shared expert's errors of
-``prepare_moe_a8w4_ptpc_weight`` on (ValueError for a partial set, other dtypes, shapes or devices, mixed scale
-formats, NaN elements or scales and the E8M0 code 255; TypeError for an argument that is no tensor), and
-``set_weights`` raises ValueError when it would add or drop the shared expert. ``forward`` raises ValueError for a
-tail, an x that is no bfloat16 [M, model_dim], routing of another shape than [M, topk] ([M, topk + 1] with a shared
-expert), more than ``max_local_tokens * world_size`` rows and an ``out`` that is no contiguous bfloat16
-[M, model_dim]; the single-GPU op's checks follow (TypeError for routing of other dtypes, ValueError for a
-non-contiguous x). In the ag_rs mode it checks everything before the first collective: ValueError for a tail, an x
-that is no contiguous bfloat16 [M_r, model_dim], routing of another shape than [M_r, topk] ([M_r, topk + 1]), inputs
-on another device than the layer's, M_r > ``max_local_tokens`` and an ``out`` that is no contiguous bfloat16
-[M_r, model_dim]; TypeError for ids other than int32 / int64 or weights that are not floating. ``prepare`` raises
-RuntimeError when the warmup launches time out twice.
-"""
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Tensor-parallel A8W4 MoE layer for gfx942 with the interface of ``MegaMoeTP``: usage, paths and design in
+kernels/mega_moe_tp_gfx942/README.md, the kernels in its kernels.md."""
 
 from __future__ import annotations
 
@@ -105,101 +24,69 @@ from .kernels.mega_moe_tp_gfx942 import (
     sum_tp,
     tp_reduce,
 )
-from .kernels.mega_moe_tp_gfx942.a8w4 import chunks_a8w4, moe_op
+from .kernels.mega_moe_tp_gfx942.a8w4 import (
+    chunks_a8w4,
+    decode_a8w4,
+    shared_a8w4,
+    stream_a8w4,
+)
+from .kernels.mega_moe_tp_gfx942.a8w4 import common_a8w4 as layout
+from .kernels.mega_moe_tp_gfx942.a8w4.gemm1_a8w4 import compile_a8w4_gemm1
+from .kernels.mega_moe_tp_gfx942.a8w4.quant_a8w4 import compile_row_quant_fp8
+from .kernels.mega_moe_tp_gfx942.a8w4.weights import (
+    SHARED_NAMES,
+    prepare_moe_a8w4_ptpc_weight,
+)
+from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
+from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .mega_moe_tp import MegaMoeTPConfig
 
 __all__ = ["MegaMoeTPConfig", "MegaMoeTPGfx942", "mega_moe_tp_gfx942_supported"]
 
 COMM_MODES = ("ar", "ag_rs")
+# Wait bounds of the fused kernels in seconds: every forward, and an instance's first forward of a batch size.
+WAIT_S = 10.0
+FIRST_WAIT_S = 300.0
+_TIMER_HZ = 100e6  # s_memrealtime on gfx942
 
-
-def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
-    """Whether this device runs ``MegaMoeTPGfx942`` (gfx942)."""
-    return (get_gfx_runtime() if gfx is None else gfx) == "gfx942"
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# MegaMoeTP weight layout -> standard MXFP4
-# ---------------------------------------------------------------------------------------------------------------
-def _unshuffle_weight(w, rows, cols_bytes):
-    """Inverse of ``shuffle_weight(layout=(16, 16))`` for packed FP4: [E, rows, cols_bytes] uint8."""
-    E = w.shape[0]
-    t = w.view(torch.uint8).reshape(E, rows // 16, cols_bytes // 16, 16, 16)
-    return t.permute(0, 1, 3, 2, 4).reshape(E, rows, cols_bytes)
-
-
-def _unshuffle_scale(s, experts, rows, groups):
-    """Inverse of ``e8m0_shuffle`` (``shuffle_scale``) of an [experts * rows, groups] E8M0 tensor (padded to
-    [ceil256, ceil8]) -> [experts, rows, groups] uint8."""
-    m = experts * rows
-    sm, sn = -(-m // 256) * 256, -(-groups // 8) * 8
-    if s.dim() != 2 or tuple(s.shape) != (sm, sn):
-        raise ValueError(
-            f"expected an e8m0_shuffle'd scale of shape ({sm}, {sn}), got {tuple(s.shape)}"
-        )
-    t = (
-        s.view(torch.uint8)
-        .reshape(sm // 32, sn // 8, 4, 16, 2, 2)
-        .permute(0, 5, 3, 1, 4, 2)
-        .reshape(sm, sn)
-    )
-    return t[:m, :groups].reshape(experts, rows, groups)
-
-
-def _check_weight(name, w, shape):
-    if w.dtype not in (torch.float4_e2m1fn_x2, torch.uint8):
-        raise TypeError(
-            f"MegaMoeTPGfx942: {name} must be float4_e2m1fn_x2 or uint8, got {w.dtype}"
-        )
-    if tuple(w.shape) != shape:
-        raise ValueError(
-            f"MegaMoeTPGfx942: {name} must have shape {shape}, got {tuple(w.shape)}"
-        )
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# fused cross-rank sum (its symmetric buffers: layer_workspace, one per communicator, hidden size and batch bound)
-# ---------------------------------------------------------------------------------------------------------------
-# Batches of at least FUSED_MIN_BYTES[world] bytes of BF16 output fuse the cross-rank sum into the last kernel; smaller
-# ones keep the all-reduce, one cross-GPU trip instead of two (TP2: fused faster from 2.6 MB, the all-reduce to 1.3 MB).
+# Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of SUPPORTED only.
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
-# Decode batches of at most DECODE_TP_MAX_M rows (decode_tp's inbox) sum across the ranks in the Down decode kernel
-# (TP2 32 rows 0.97x the time with the all-reduce); TUNE's decode_max_m ends the decode tier earlier.
-DECODE_TP_MAX_M = decode_tp.MAX_M
-# From DECODE_TP_PREQUANT_MIN_M rows on the fused Down is the slot-pair kernel on pre-quantized rows (TP2 3 rows 0.98x
-# the single-slot kernel's time, 2 rows 1.11x).
 DECODE_TP_PREQUANT_MIN_M = 3
-# From DECODE_TP_DEFER_MIN_M rows on the fused mixed Down (comm_mode "ar") defers the blocks of every even token to the
-# next token's workgroups (decode_tp DEFER), so that fewer workgroups wait for the peers (ds_layer_tp4 2 rows 0.983x).
 DECODE_TP_DEFER_MIN_M = 2
-# Past the decode tier DeepSeek-V4.1's batches up to TUNE's ar.mid_max_m rows (ag_rs: below FUSED_MIN_BYTES) sum across
-# the ranks in the op's route sum (sum_tp, ``_mid_rows``): 0.97-0.99x the time with the all-reduce, and in ar up to
-# 1024 rows 0.98-0.99x that of the fused Down. Qwen3.8 (the atomic streaming Down, no route sum) keeps the all-reduce.
-#
-# TUNE's decode_max_m: the op's decode tier ends at that many rows (``moe_op._TPHooks.decode_max_m``, both modes): with
-# I sharded the streaming tier overtakes the fused decode kernels earlier than in the single-GPU op (Qwen3.8 TP2 M8
-# 0.94x the time).
-# TUNE's stream_pipe: the layer's streaming Down kernels load the delta dwords two block pairs ahead (``PIPE``,
-# ``moe_op._TPHooks.stream_pipe``; DeepSeek-V4.1 0.99x the time). TUNE's stream_slim: those with shared blocks of 32
-# rows read the activations from LDS at every 64-K step (``LDS_ACTS``, ``moe_op._TPHooks.stream_slim``): DeepSeek-V4.1
-# TP4 2 -> 3 workgroups per CU, 0.96x the time.
-#
-# Zero-padded weights (I % 64 != 0: Qwen3.8 TP4, I 160 padded to 192): the decode and streaming tiers skip the padding
-# (``moe_op._unpad_inter``; streaming M16-512 0.90-0.96x the time), the prefill tier does not.
-# From this padded I on (DeepSeek-V4.1) the layer's streaming Down writes the route rows for the fused sums instead of
-# adding them with BF16 atomics (``moe_op._TPHooks.stream_routes``): the same bits at every call. Below it (Qwen3.8)
-# the atomic Down's outputs may differ in the last bits between calls.
+DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
 STREAM_ROUTES_MIN_I = 512
+STREAM_MAX_ROWS = 44
+STREAM_MAX_ROWS_FUSED_QUANT = 56
+STREAM_BM32_ROWS = 28
+STREAM_MAX_ROWS_H5120 = 24
+STREAM_H5120_MIN_ROUTES = 4096
+STREAM_UNPAD_QUANT_MIN_BM = 64
+STREAM_DOWN_PREFETCH = 4
+STREAM_DOWN_PREFETCH_SMALL = 2
+STREAM_DOWN_W_AUX = 0
+STREAM_DOWN_W_AUX_H5120 = 2
+STREAM_GATEUP_SYNC = 2
+STREAM_GATEUP_PREFETCH = 5
+STREAM_GATEUP_W_AUX = 2
+STREAM_GATEUP_ACT_BYTES_H5120 = 16
+GATEUP_XCD_CHUNK_H5120 = 1
+DOWN_XCD_CHUNK_H5120 = 4
+XCD_MIN_ROUTES_H5120 = 16384
+GATEUP_PERSIST_MIN_ROUTES = 65536
+GATEUP_FEW_WAVES_MIN_E = 256
+GATEUP_FEW_WAVES_MIN_ROUTES = 98304
+DOWN_TWO_PASS_MIN_WGS = 80
+GATHER_ITEMS = 4
+GATHER_FROM = 2048
+SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
+SHARED_DOWN_MIN_M = 1024
+SHARED_MID_WAVE_ROW_MAX_M = 512
+# The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
+_MAX_BYTES = 1 << 31
 
 
-# The tuning of the layers by shape: TUNE[(world size, hidden size)], one LayerTune each (``_tune_of``; every layer of
-# SUPPORTED has its entry); the comments around it say what each field does. Every use reads TUNE anew (a workspace
-# takes ar.mid_max_m once, when it is created: ``_mid_rows``).
 @dataclasses.dataclass(frozen=True)
 class DownSpec:
-    """A streamed Down_tp (``down_tp.DownTP``, ``_down_tp``): column blocks, reduce workgroups, owner workgroups per
-    block, tokens per tile and other DownTP fields."""
-
     NSPLIT: int
     NX: int
     NY: int
@@ -209,9 +96,6 @@ class DownSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ChunkSpec:
-    """The token chunks of the ar prefill Down_tp (``_chunks``): from ``min_m`` rows on, split points as fractions of
-    M, DownTP fields of the one-shot Down."""
-
     min_m: int
     fracs: tuple
     fields: dict = dataclasses.field(default_factory=dict)
@@ -219,12 +103,6 @@ class ChunkSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ArTune:
-    """comm_mode "ar": the prefill Down_tp (``prefill``, a DownSpec; ``prefill_tune``, DownTP fields of its compute
-    schedule), the streaming tier's Down_tp (``stream``, a DownSpec), the token chunks (``chunks``) and the batches
-    on sum_tp (up to ``mid_max_m`` rows). ``prefill``, ``prefill_tune`` and ``stream`` may also be pairs (largest
-    batch, value) in increasing order, the first one the batch fits (None: any; ``_by_batch``).
-    """
-
     prefill: object = None
     prefill_tune: object = None
     stream: object = None
@@ -234,67 +112,28 @@ class ArTune:
 
 @dataclasses.dataclass(frozen=True)
 class DpTune:
-    """comm_mode "ag_rs": DownTP fields over those of the ar prefill Down_tp, ``prefill_fields`` (that change its
-    bits) and ``prefill_tune`` (fields or pairs as ``ArTune``'s, the batch: world * M_r rows).
-    """
-
     prefill_fields: dict = dataclasses.field(default_factory=dict)
     prefill_tune: object = None
 
 
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
-    """The tuning of one shape: the op's decode tier limit (``decode_max_m``), the streaming Down's ``stream_pipe`` /
-    ``stream_slim`` (``moe_op._TPHooks``) and the modes' parts.
-    """
-
-    decode_max_m: int
+    decode_max_m: int  # at most decode_tp.MAX_M
     stream_pipe: bool = False
     stream_slim: bool = False
     ar: ArTune = dataclasses.field(default_factory=ArTune)
     dp: DpTune = dataclasses.field(default_factory=DpTune)
 
 
-# ar.prefill: the streamed Down of a fused prefill batch (down_tp), a DownSpec or pairs (largest batch, DownSpec) in
-# increasing order, the first one the batch fits (TP2 0.87-0.90x the time of the single-GPU Down and tp_reduce). Its
-# route rows rounded ties away and XS (the reduce workgroups apply the row scales) give other bits than the single-GPU
-# Down, the same on every rank and run.
-#
-# ar.prefill_tune: DownTP fields of that Down's compute schedule (PRO / LAS / PG / WPE, CW, ROUTE_AUX: the same bits;
-# down_tp.DownTP), or pairs as there. Qwen3.8 TP4 past M 8192 takes SYS_NT route rows and four column blocks of 2 / 1 /
-# 1 / 1 * 512 columns (each sorted block's activations gathered four times instead of five: M 32768 0.987x the time).
 _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
 _DOWN_TUNE_TP4_WIDE = {"NSPLIT": 4, "CW": (2, 1, 1, 1)}
-# ar.stream: the same for the fused batches on the stream path (the streaming Down's own column blocks, DownTP.COPY set
-# by the caller); none up to 384 rows at Qwen3.8 TP4 (M256 1.05x the time of the Down and tp_reduce). ag_rs streams
-# none: its stream path ends in tp_reduce.
 _STREAM_TIER_TP = DownSpec(5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
 _STREAM_TIER_H5120 = DownSpec(5, 16, 8, 8, {"NXT": 128, "NYT": 64})
-# The DownTP fields of the ag_rs layer (down_tp module docstring, Owners).
 _HOME_OWNERS = {"OWNER": down_tp.OWN_HOME}
-# dp.prefill_tune: DownTP fields over those of ar.prefill / ar.prefill_tune for the ag_rs prefill Down, or pairs as
-# there (the batch: world * M_r rows). Without the all-gather a column block's sum takes less time: fewer, wider blocks
-# before the narrow last one (0.99x the time of five blocks of 1024 columns).
 _DOWN_TUNE_DP4 = {"NSPLIT": 4, "CW": (4, 3, 2, 1)}
-# dp.prefill_fields: DownTP fields over those of ar.prefill for the ag_rs prefill Down that change its bits (XS).
-#
-# The folded shared expert's FP8 GEMMs (moe_op._shared_gemm) by (N, K): pairs (from M rows, (tile_m, tile_n, tile_k))
-# in increasing order, the last one the batch reaches (none: moe_op._shared_gemm_tiles; the batch: every row the layer
-# computes). DeepSeek-V4.1 TP4's Gate/Up 64 x 192 x 256 from M 4096: 0.91-0.97x the GEMM's time, the same bits.
+# The folded shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing.
 SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256)),)}
-# Items (tiles of a column block) per workgroup of the gather kernel (down_tp.compile_tp_gather, G) of a call with at
-# least GATHER_FROM items, else 1 (0.5-1.0 % faster at M 8192-32768).
-GATHER_ITEMS = 4
-GATHER_FROM = 2048
-# ar.chunks: token chunks of the prefill tier with the one-shot cross-rank sum (down_tp rules 11-12), a ChunkSpec (from
-# M rows, split points as fractions of M, DownTP fields of the one-shot Down): chunk c's Gate/Up, quantization and Down
-# run while every rank's SDMA queue (sdma.push_engine) pushes chunk c - 1's partials into the peer's landing, and the
-# gather sums both ranks'. Only with an SDMA queue on every rank (Qwen3.8 TP2 M 8192-32768 0.91-0.96x the time
-# without chunks; NX 96: the one-shot Down has no owner workgroups).
-#
-# The prefill tier's Gate/Up writes its intermediate in BF16 for the prefill Down_tp (moe_op._moe_routed, round to
-# nearest even): half the bytes for the row quantization (0.66-0.80x its time), as accurate as per-row FP8 of the f32
-# intermediate (the test file's precision guard).
+# TUNE[(world size, hidden size)]: a field given as pairs (largest batch or None, value) takes the first one M fits.
 TUNE = {
     (2, 2560): LayerTune(
         decode_max_m=6,
@@ -343,110 +182,7 @@ TUNE = {
         ),
     ),
 }
-
-
-def _by_batch(spec, M):
-    """A field of TUNE for an M-row batch: of pairs (largest batch, value), the first one M fits."""
-    if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple):
-        return next((t for up_to, t in spec if up_to is None or M <= up_to), None)
-    return spec
-
-
-def _tune_of(world, H):
-    """The LayerTune of the shape (world size, hidden size) in TUNE as it is now."""
-    return TUNE[(world, H)]
-
-
-def _shared_gemm_cfg(M, N, K):
-    """``moe_op._TPHooks.shared_gemm`` of the layers: SHARED_GEMM's config for the GEMM, None if it has none."""
-    return next((c for m, c in reversed(SHARED_GEMM.get((N, K), ())) if M >= m), None)
-
-
-def _down_tp(world, H, topk, M, spec, tune=None, **over):
-    """The ``down_tp.DownTP`` of an M-row batch of a shape from ``spec`` (a DownSpec of TUNE, or pairs: ``_by_batch``)
-    with the fields of ``tune`` (TUNE's fields or pairs) and ``over`` (more fields, ``NSPLIT`` too) over its own; None
-    if the batch does not stream (no spec for it)."""
-    s = _by_batch(spec, M)
-    if s is None:
-        return None
-    tune = _by_batch(tune, M) or {}
-    return down_tp.DownTP(
-        WORLD=world,
-        H=H,
-        TOPK=topk,
-        TT=s.TT,
-        NX=s.NX,
-        NY=s.NY,
-        **{"NSPLIT": s.NSPLIT, **tune, **s.fields, **over},
-    )
-
-
-def _dest(home_out):
-    """Where the fused sums of a batch go, (destination, owner fields, output -> where to store): comm_mode "ar"
-    (``home_out`` None) ("ar", {}, the output itself), every rank storing every token's sum; ag_rs ("dp",
-    ``_HOME_OWNERS``, ``home_out``): the tokens' home ranks own their sums and store them into ``home_out`` ([M /
-    world_size, H]) only (the kernels' ``DEST`` "dp", ``OWNER`` = ``OWN_HOME``, ``AG`` = 0), the reduce-scatter.
-    """
-    if home_out is None:
-        return "ar", {}, lambda out: out
-    return "dp", _HOME_OWNERS, lambda out: home_out
-
-
-def _stream_down_tp_params(N, K, block_m, slim):
-    """``SHARE`` / ``PREFETCH`` / ``LDS_ACTS`` / ``W_AUX`` of ``down_tp.compile_down_stream_tp`` (the streamed Down_tp
-    of hidden size ``N``, K and blocks of ``block_m`` rows; ``slim``: TUNE's stream_slim): the single-GPU op's
-    derivation (``moe_op._stream_down_params``) with two overrides of this layer's.
-    """
-    p = moe_op._stream_down_params(N, K, block_m, slim=slim)
-    # (1) No eight-wave tile: compile_down_stream_tp runs four waves of 8 row blocks, which share the block's rows
-    # through LDS where the op's four-wave tile does (SHARE).
-    shared = p["shared"]
-    # (2) LDS_ACTS by this layer's rule: shared blocks of 32 rows with slim (the op's rule reads the activations from
-    # LDS at more K, which this layer does not take).
-    lds_acts = slim and shared and block_m == 32
-    return {
-        "SHARE": shared,
-        "PREFETCH": p["PREFETCH"],
-        "LDS_ACTS": lds_acts,
-        "W_AUX": p["W_AUX"],
-    }
-
-
-# Wait bounds of the fused kernels in seconds: every forward, and an instance's first forward of a batch size.
-WAIT_S = 10.0
-FIRST_WAIT_S = 300.0
-# s_memrealtime frequency on gfx942.
-_TIMER_HZ = 100e6
-
-
-def _chunk_starts(M, unit, fracs):
-    """First tokens of the token chunks of an M-row batch (``ar.chunks``): 0, then each split point rounded to
-    a multiple of ``unit`` (empty chunks dropped)."""
-    starts = [0]
-    for f in fracs:
-        first = round(M * f / unit) * unit
-        if starts[-1] < first < M:
-            starts.append(first)
-    return tuple(starts)
-
-
-def _wait_limit(seconds):
-    """The ``limit`` launch argument of tp_reduce for a wait bound in seconds."""
-    return max(1, math.ceil(seconds * _TIMER_HZ / tp_reduce.LIMIT_TICKS))
-
-
-def _mid_rows(world, H, m_max):
-    """``mid_m`` of ``layer_workspace.Workspace``, sum_tp's rows (the comment on TUNE's ar.mid_max_m): up to
-    ar.mid_max_m rows (DeepSeek-V4.1's layers; it covers their ag_rs batches below FUSED_MIN_BYTES too). A workspace
-    takes it once, when it is created (``layer_workspace.acquire``)."""
-    return min(m_max, _tune_of(world, H).ar.mid_max_m)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# the layer
-# ---------------------------------------------------------------------------------------------------------------
-# The layers this implementation runs (those of TUNE and the tests): (world_size, model_dim, experts, topk, this rank's
-# inter_dim, a shared expert) -> the comm modes. The constructor rejects any other (``_check_supported``).
+# (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
 SUPPORTED = {
     (2, 2560, 513, 11, 320, False): ("ar",),  # Qwen3.8 TP2
     (4, 2560, 513, 11, 160, False): ("ar",),  # Qwen3.8 TP4
@@ -455,8 +191,12 @@ SUPPORTED = {
 }
 
 
-def _check_supported(cfg: MegaMoeTPConfig, shared: bool) -> None:
-    """Reject a layer outside SUPPORTED (``shared``: whether it has a shared expert)."""
+def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
+    """Whether this device (or ``gfx``) runs ``MegaMoeTPGfx942``: gfx942."""
+    return (get_gfx_runtime() if gfx is None else gfx) == "gfx942"
+
+
+def _check_supported(cfg, shared):
     key = (cfg.world_size, cfg.model_dim, cfg.experts, cfg.topk, cfg.inter_dim, shared)
     if cfg.comm_mode in SUPPORTED.get(key, ()):
         return
@@ -469,8 +209,7 @@ def _check_supported(cfg: MegaMoeTPConfig, shared: bool) -> None:
     )
 
 
-def _check_config(cfg: MegaMoeTPConfig) -> float:
-    """Reject what this implementation does not run; returns the SwiGLU limit (0.0: off)."""
+def _check_config(cfg):
     if cfg.comm_mode not in COMM_MODES:
         raise ValueError(
             f"MegaMoeTPGfx942: unknown comm_mode {cfg.comm_mode!r} (one of {COMM_MODES})"
@@ -517,11 +256,418 @@ def _check_config(cfg: MegaMoeTPConfig) -> float:
     return float(limit)
 
 
-_SHARED_NAMES = ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale")
+def _check_weight(name, w, shape):
+    if w.dtype not in (torch.float4_e2m1fn_x2, torch.uint8):
+        raise TypeError(
+            f"MegaMoeTPGfx942: {name} must be float4_e2m1fn_x2 or uint8, got {w.dtype}"
+        )
+    if tuple(w.shape) != shape:
+        raise ValueError(
+            f"MegaMoeTPGfx942: {name} must have shape {shape}, got {tuple(w.shape)}"
+        )
+
+
+def _unshuffle_weight(
+    w, rows, cols_bytes
+):  # inverse of shuffle_weight(layout=(16, 16))
+    t = w.view(torch.uint8).reshape(w.shape[0], rows // 16, cols_bytes // 16, 16, 16)
+    return t.permute(0, 1, 3, 2, 4).reshape(w.shape[0], rows, cols_bytes)
+
+
+def _unshuffle_scale(s, experts, rows, groups):  # inverse of e8m0_shuffle
+    m = experts * rows
+    sm, sn = -(-m // 256) * 256, -(-groups // 8) * 8
+    if s.dim() != 2 or tuple(s.shape) != (sm, sn):
+        raise ValueError(
+            f"expected an e8m0_shuffle'd scale of shape ({sm}, {sn}), got {tuple(s.shape)}"
+        )
+    t = s.view(torch.uint8).reshape(sm // 32, sn // 8, 4, 16, 2, 2)
+    t = t.permute(0, 5, 3, 1, 4, 2).reshape(sm, sn)
+    return t[:m, :groups].reshape(experts, rows, groups)
+
+
+def _by_batch(spec, M):
+    if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple):
+        return next((t for up_to, t in spec if up_to is None or M <= up_to), None)
+    return spec
+
+
+def _down_tp(world, H, topk, M, spec, tune=None, **over):
+    s = _by_batch(spec, M)
+    if s is None:
+        return None
+    fields = {"NSPLIT": s.NSPLIT, **(_by_batch(tune, M) or {}), **s.fields, **over}
+    return down_tp.DownTP(
+        WORLD=world, H=H, TOPK=topk, TT=s.TT, NX=s.NX, NY=s.NY, **fields
+    )
+
+
+def _chunk_starts(M, unit, fracs):
+    starts = [0]
+    for f in fracs:
+        first = round(M * f / unit) * unit
+        if starts[-1] < first < M:
+            starts.append(first)
+    return tuple(starts)
+
+
+def _wait_limit(seconds):
+    return max(1, math.ceil(seconds * _TIMER_HZ / tp_reduce.LIMIT_TICKS))
+
+
+@functools.cache
+def _kernel(compile_fn, device, *args, **kw):
+    # One launcher per configuration and device: a compiled handle runs on one GPU.
+    return compile_fn(*args, **kw)
+
+
+@functools.cache
+def _cu_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _arg(t):
+    # Pointers typed by dtype as the gfx9_fp8 launchers pass them (uint8 and FP8 as Uint8).
+    return ptr_arg(t, _TORCH_TO_FX.get(t.dtype))
+
+
+def _unpad_inter(w):
+    # The real I of zero-padded weights: the decode and streaming kernels skip the padding (the prefill ones do not).
+    return w.inter if w.inter < w.inter_padded else None
+
+
+def _stream_fused_quant(inter, block_m, hidden):
+    return block_m > 16 and hidden < 4096 and 8 * (inter // 64) * (block_m // 16) <= 96
+
+
+def _stream_quant(inter, block_m, hidden, real=None):
+    if real is not None and real < inter and block_m < STREAM_UNPAD_QUANT_MIN_BM:
+        return False
+    return _stream_fused_quant(inter, block_m, hidden)
+
+
+def _stream_down_shared(N, K, block_m):
+    return (
+        block_m >= 32
+        and N % 512 == 0
+        and stream_a8w4.down_stream_lds(K, block_m, W=4, R=8, ATOMIC=True)
+        <= layout.LDS_BYTES
+    )
+
+
+def _stream_down_params(N, K, block_m, slim):
+    # (four waves of 8 row blocks share the activation rows in LDS, eight waves of 4 in their place, the options).
+    shared = _stream_down_shared(N, K, block_m)
+    eight = shared and block_m == 64 and K >= 512
+    small = K <= 256 if block_m == 64 else block_m == 32 and not 256 < K < 512
+    lds_acts = eight or small or (slim and shared and block_m == 32)
+    prefetch = STREAM_DOWN_PREFETCH if block_m == 64 else STREAM_DOWN_PREFETCH_SMALL
+    w_aux = STREAM_DOWN_W_AUX_H5120 if N >= 5120 else STREAM_DOWN_W_AUX
+    return shared, eight, {"PREFETCH": prefetch, "W_AUX": w_aux, "LDS_ACTS": lds_acts}
+
+
+def _stream_max_rows(hidden, inter, routes):
+    if hidden >= 5120 and routes >= STREAM_H5120_MIN_ROUTES:
+        rows = STREAM_MAX_ROWS_H5120
+    elif _stream_fused_quant(inter, 64, hidden):
+        rows = STREAM_MAX_ROWS_FUSED_QUANT
+    else:
+        rows = STREAM_MAX_ROWS
+    if inter >= 512:
+        shared = _stream_down_shared(hidden, inter, 64)
+        return min(rows, STREAM_MAX_ROWS if shared else STREAM_BM32_ROWS)
+    return rows
+
+
+def _stream_block_m(tokens, topk, experts):
+    rows = tokens * topk / experts
+    if rows <= 12:
+        return 16
+    return 32 if rows <= STREAM_BM32_ROWS else 64
+
+
+def _stream_gateup_unpad(tile, inter):
+    # The light waves over the real 16-row blocks only: the fewest waves from the padded W on that divide them.
+    if tile.get("QUANT") or tile["ACT_STEPS"] > 1:
+        return None
+    blocks = -(-inter // 16)
+    for w in range(tile["W"], 2 * tile["W"] + 1):
+        if blocks % w == 0:
+            return dict(tile, W=w, I_REAL=inter)
+    return None
+
+
+@functools.cache
+def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=None):
+    wide = block_m == 64 and K % 128 == 0
+    if _stream_quant(N // 2, block_m, K, inter):
+        G = N // 2 // 64
+        tile = dict(G=G, PREFETCH=(4, 3), QUANT=True, SHARE=G <= 4)  # noqa: C408
+        if wide and G <= 4:
+            tile.update(ACT_STEPS=2, LUT_LDS=False)
+    else:
+        W = 8 if block_m > 16 and (N // 2) % 128 == 0 else 4
+        steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
+        tile = dict(  # noqa: C408
+            G=1,
+            W=W,
+            PREFETCH=(STREAM_GATEUP_PREFETCH, STREAM_GATEUP_PREFETCH),
+            SYNC=STREAM_GATEUP_SYNC,
+            ACT_STEPS=max(steps, 2) if wide else steps,
+            LUT_LDS=not wide,
+        )
+    if inter is not None and inter < N // 2:
+        tile = _stream_gateup_unpad(tile, inter) or tile
+    return stream_a8w4.compile_a8w4_gateup_stream(
+        N=N,
+        K=K,
+        TOPK=topk,
+        BLOCK_M=block_m,
+        E=experts,
+        W_AUX=STREAM_GATEUP_W_AUX,
+        SWIGLU_LIMIT=limit,
+        **tile,
+    )
+
+
+@functools.cache
+def _stream_down_kernel(
+    N, K, topk, block_m, experts, atomic, device, pipe, slim, k_real
+):
+    shared, eight, options = _stream_down_params(N, K, block_m, slim)
+    tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
+    return stream_a8w4.compile_a8w4_down_stream(
+        N=N,
+        K=K,
+        TOPK=topk,
+        BLOCK_M=block_m,
+        E=experts,
+        ATOMIC=atomic,
+        **options,
+        **tile,
+        **({"PIPE": True} if pipe else {}),
+        **({} if k_real is None else {"K_REAL": k_real}),
+    )
+
+
+def _prefill_two_pass(tokens, topk, experts, block_m, nsplit):
+    blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
+    return blocks * nsplit > DOWN_TWO_PASS_MIN_WGS
+
+
+def _xcd_chunk(chunk, hidden, routes):
+    return chunk if hidden >= 5120 and routes >= XCD_MIN_ROUTES_H5120 else 0
+
+
+def _gateup_persist(hidden, inter, experts, routes):
+    return hidden % 512 == 0 and (
+        hidden >= 5120
+        and experts >= GATEUP_FEW_WAVES_MIN_E
+        and routes >= GATEUP_FEW_WAVES_MIN_ROUTES
+        or 2560 <= hidden < 4096
+        and routes >= GATEUP_PERSIST_MIN_ROUTES
+    )
+
+
+def _gateup_block_pairs(blocks, device):
+    # Two 16-channel blocks per workgroup where that keeps the busiest CU's share (the blocks per CU round up even).
+    return -(-blocks // _cu_count(device)) % 2 == 0
+
+
+_SIDE_STREAMS = {}
+
+
+def _side_stream(device):
+    stream = _SIDE_STREAMS.get(device.index)
+    if stream is None:
+        stream = _SIDE_STREAMS[device.index] = torch.cuda.Stream(device=device)
+    return stream
+
+
+def _shared_gemm_tiles(M, N, K):
+    if K >= 2048:
+        if M <= 64 or (M <= 128 and N <= 640):
+            return 16, 64, 512
+        if M <= 256:
+            return 32, 64, 512
+        if 1024 < M <= 1152 or (1152 < M <= 1408 and N % 192):
+            return (48, 192, 256) if N % 192 == 0 else (48, 128, 256)
+        return (64, 128, 512) if M <= 512 else (64, 128, 256)
+    if M <= 48:
+        return 16, 32, 128
+    return (32, 64, 128) if M <= 192 else (64, 128, 128)
+
+
+def _shared_chunk(M, hidden):
+    from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
+
+    chunks = -(-M // max(1, SHARED_GEMM_CHUNK_BYTES // hidden))
+    return min(PRESHUFFLE_M_MAX, -(-M // max(1, chunks)))
+
+
+def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None):
+    # out = BF16 (xq @ wq.T) * x_scale * w_scale.T with aiter's FlyDSL preshuffle FP8 GEMM, in row chunks.
+    from aiter.ops.flydsl.gemm_kernels import (
+        PRESHUFFLE_M_MAX,
+        flydsl_preshuffle_gemm_a8,
+    )
+
+    M, K = xq.shape
+    chunk = chunk or PRESHUFFLE_M_MAX
+    if M > chunk:
+        for r in range(0, M, chunk):
+            part = slice(r, min(r + chunk, M))
+            _shared_gemm(xq[part], wq, x_scale[part], w_scale, out[part])
+        return
+    N = wq.shape[0]
+    tuned = next((c for m, c in reversed(SHARED_GEMM.get((N, K), ())) if M >= m), None)
+    tile_m, tile_n, tile_k = tuned or _shared_gemm_tiles(M, N, K)
+    # The A tile's one 16-byte load per thread must not reach rows past tile_m (the other LDS stage).
+    assert tile_m * tile_k >= (128 if tile_n == 32 else 256) * 16
+    flydsl_preshuffle_gemm_a8(xq, wq, x_scale, w_scale, out, tile_m, tile_n, tile_k)
+
+
+def _shared_down_config(M, N, K):
+    # (PAIRS, OUT_AUX[, WAVES]) of shared_a8w4.compile_shared_down, or None: the preshuffle GEMM.
+    if M < SHARED_DOWN_MIN_M:
+        return None
+    cus = _cu_count(torch.cuda.current_device())
+    if M < 8192:
+        best = None
+        for config, cols, cost in (
+            ((4, 2), 1024, 4),
+            ((10, 2), 1280, 4),
+            ((4, 2, 4), 512, 5),
+        ):
+            blocks = -(-M // 64) * (N // cols)
+            slots = -(-blocks // cus) * cus
+            if best is None or slots * cols * cost < best[1] * best[2] * best[3]:
+                best = (config, slots, cols, cost, blocks)
+        return None if best[4] * 4 * 8 < best[1] * best[3] * 5 else best[0]
+    if shared_a8w4.shared_down_pp_supported(N, K):
+        tiles = -(-M // 256) * (N // 1024)
+        wgs = min(tiles, cus - cus % (N // 1024))
+        if tiles >= 2 * cus and tiles * 8 >= -(-tiles // wgs) * wgs * 7:
+            return 0, 2
+    return (10 if M <= 16384 else 20), 2
+
+
+def _shared_down(mq, wq, m_scale, w_scale, out, inter):
+    # The shared Down GEMM over the useful K (inter) in chunks; the same bits as the preshuffle GEMM.
+    from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
+
+    M, KP = mq.shape
+    N = wq.shape[0]
+    if M > PRESHUFFLE_M_MAX:
+        for r in range(0, M, PRESHUFFLE_M_MAX):
+            c = slice(r, min(r + PRESHUFFLE_M_MAX, M))
+            _shared_down(mq[c], wq, m_scale[c], w_scale, out[c], inter)
+        return
+    config = _shared_down_config(M, N, inter)
+    if config is None:
+        _shared_gemm(mq, wq, m_scale, w_scale, out)
+        return
+    pairs, aux, *waves = config
+    if not waves:
+        waves = [8 if inter > 384 and pairs == 4 and N % 1024 == 0 else 4]
+    wide = {"WAVES": 8, "LDS_ACTS": True} if waves[0] == 8 else {}
+    kernel = _kernel(
+        shared_a8w4.compile_shared_down,
+        mq.device.index,
+        N=N,
+        K=inter,
+        KP=KP,
+        PAIRS=pairs,
+        OUT_AUX=aux,
+        **wide,
+    )
+    args = (mq, m_scale, wq, w_scale, out)
+    _run_compiled(kernel, *map(_arg, args), M, current_stream_arg(mq.device))
+
+
+class _SharedFold:
+    # The shared expert as one more route of the routed experts' last reduction (kernels.md 3.6): its Gate/Up GEMM,
+    # shared_fold_mid and Down GEMM write M rows of the routes buffer from the routed path's FP8 input. With a side
+    # stream: start records the dependency on the current stream, fork issues the chain there (after the routed
+    # Gate/Up launch), join makes the current stream wait for it (before the kernel that reads its rows).
+    def __init__(self, layer, tw, ids, side):
+        self.layer, self.tw, self.ids, self.side = layer, tw, ids, side
+        self.current = torch.cuda.current_stream(layer.device)
+        self.pending = None
+
+    def _chain(self, xq, xs, out, loc, base):
+        layer, w = self.layer, self.layer._weights
+        M, H = xq.shape
+        dev = xq.device
+        gate_up = torch.empty(
+            (M, w.shared_w1.shape[0]), dtype=torch.bfloat16, device=dev
+        )
+        gemm = (xq, w.shared_w1, xs.view(M, 1), w.shared_w1_scale, gate_up)
+        _shared_gemm(*gemm, _shared_chunk(M, H))
+        layer._path.append("shared_fold_gemm_gateup")
+        kp = w.shared_w2.shape[1]
+        mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=dev)
+        ms = torch.empty((M, 1), dtype=torch.float32, device=dev)
+        lanes = (
+            64
+            if M <= SHARED_MID_WAVE_ROW_MAX_M
+            else shared_a8w4.mid_row_lanes(w.inter_padded)
+        )
+        mid = _kernel(
+            shared_a8w4.compile_shared_mid,
+            dev.index,
+            I=w.inter_padded,
+            KP=kp,
+            COLS=self.ids.shape[1],
+            E=w.experts,
+            SWIGLU_LIMIT=layer._limit,
+            LANES=lanes,
+        )
+        layer._launch(
+            "shared_fold_mid", mid, gate_up, self.ids, self.tw, mq, ms, loc, M, base
+        )
+        down = (mq, w.shared_w2, ms, w.shared_w2_scale, out)
+        _shared_down(*down, w.shared_w1.shape[0] // 2)
+        layer._path.append("shared_fold_gemm_down")
+
+    def start(self, xq, xs, out, loc, base):
+        if self.side is None:
+            self._chain(xq, xs, out, loc, base)
+            return
+        ready = torch.cuda.Event()
+        ready.record(self.current)
+        self.pending = (ready, xq, xs, out, loc, base)
+
+    def fork(self):
+        if self.pending is None:
+            return
+        ready, *args = self.pending
+        self.pending = None
+        self.side.wait_event(ready)
+        self.layer._path.append("shared_fork")
+        with torch.cuda.stream(self.side):
+            self._chain(*args)
+        for t in (*args[:4], self.tw, self.ids):
+            t.record_stream(self.side)
+
+    def join(self):
+        self.fork()
+        if self.side is not None:
+            self.current.wait_stream(self.side)
+            self.layer._path.append("shared_join")
 
 
 class MegaMoeTPGfx942:
-    """One TP MoE layer on gfx942 (see the module docstring)."""
+    """One rank of a tensor-parallel MoE layer on gfx942 with ``MegaMoeTP``'s interface, for the layers of
+    ``SUPPORTED``: every rank holds every expert and its slice of ``inter_dim``; the ranks' partial outputs are summed
+    in f32 in rank order and rounded to BF16 once, fused into the last kernels (over hipIpc symmetric memory) from
+    ``FUSED_MIN_BYTES`` of output on, else by an all-reduce after them.
+
+    ``comm_mode="ar"``: every rank passes the same rows and routing and gets the whole output, bitwise the same on
+    every rank. ``comm_mode="ag_rs"`` (data-parallel attention in front): every rank passes its own M_r tokens (the
+    same M_r on every rank) and gets their output. The constructor, ``forward``, ``prepare``, ``reset`` and ``close``
+    are collectives: every rank calls them the same number of times in the same order.
+    """
 
     def __init__(
         self,
@@ -539,13 +685,18 @@ class MegaMoeTPGfx942:
         device: torch.device | None = None,
         cpu_group=None,
     ):
-        """``shared_*``: this rank's slice of an optional shared expert (all four or none; see the module docstring),
-        which then takes the last routing column. ``group``: the TP process group (RCCL; None: the default group).
-        ``cpu_group``: a gloo group of the same ranks for the custom all-reduce; None: created with
-        ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same point (pass it
-        when only the TP group's ranks construct). The instances of one (group, cpu_group, device) share one
-        communicator, and those of one communicator, ``model_dim`` and ``max_local_tokens`` the fused sum's buffers
-        (collective when first created / allocated).
+        """``cfg``: a layer of ``SUPPORTED`` (``inter_dim``: this rank's slice), activation Silu, ``swiglu_limit`` L
+        (None / inf: off; else SiLU(gate.clamp(max=L)) * up.clamp(-L, L), the shared expert's too), the gfx950 fields
+        at their defaults; the collectives are BF16 whatever ``comm_dtype`` says. ``w1``, ``w1_scale``, ``w2``,
+        ``w2_scale`` and ``shared_*``: as ``set_weights``; a shared expert takes the last routing column.
+        ``group``: the TP process group (None: the default group); ``cpu_group``: a gloo group of its ranks (None:
+        created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
+        point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
+        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers.
+
+        Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
+        ``swiglu_limit``, a layer outside ``SUPPORTED`` and a cfg rank / world_size other than the group's; and as
+        ``set_weights``.
         """
         if not mega_moe_tp_gfx942_supported():
             raise ValueError("MegaMoeTPGfx942: needs gfx942")
@@ -562,34 +713,22 @@ class MegaMoeTPGfx942:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
-        self._group = group
-        self._weights = None
-        # Whether the layer has a shared expert (fixed by the constructor's weights).
-        self._shared = None
-        # Kernels of the most recent forward in launch order (moe_op.last_path; a fused kernel by its symbol,
-        # common_tp.tp_name). ar: fused, the last one is "a8w4_sum_tile_tp" (tp_reduce),
-        # "a8w4_down_tp_gather" / "a8w4_down_tp_pair_sum" (after "a8w4_down_{prefill,stream}_bm<block_m>_tp",
-        # down_tp), "a8w4_route_sum_tp" (sum_tp) or "a8w4_down_decode[_pq[_mixed]|_mixed]_tp" (decode_tp;
-        # the shared expert's mixed decode, pair included, then its step "shared_mixed"); else the all-reduce follows
-        # ("custom_all_reduce" / "rccl_all_reduce"). ag_rs: its all-gather first ("a8w4_quant_ag_tp"; without its
-        # buffers "custom_all_gather" / "rccl_all_gather"), then the kernels, the same names ending in "_rs"
-        # (tp_reduce's "a8w4_route_sum_tile_tp_rs", down_tp's second kernel "a8w4_down_tp_wait_rs"). Tests check the
-        # dispatch with it.
+        self._weights = self._shared = None
+        # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
+        self._path = []
         self.set_weights(
             w1=w1,
             w1_scale=w1_scale,
             w2=w2,
             w2_scale=w2_scale,
-            shared_w1=shared_w1,
-            shared_w1_scale=shared_w1_scale,
-            shared_w2=shared_w2,
-            shared_w2_scale=shared_w2_scale,
+            **dict(zip(SHARED_NAMES, shared)),
         )
         self._comm_key, self._comm = layer_comm.acquire(group, cpu_group, device)
         self._ws_key, self._ws = None, None
         try:
             m_max = cfg.max_local_tokens * world
+            mid_m = min(m_max, TUNE[(world, cfg.model_dim)].ar.mid_max_m)
             self._ws_key, self._ws = layer_workspace.acquire(
                 self._comm_key,
                 self._comm,
@@ -597,9 +736,8 @@ class MegaMoeTPGfx942:
                 world,
                 cfg.model_dim,
                 m_max,
-                mid_m=_mid_rows(world, cfg.model_dim, m_max),
+                mid_m=mid_m,
             )
-            # quant_ag_tp's buffers: the ag_rs layers (a shared expert) gather their rows quantized (_quant_gather).
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
         except Exception:
@@ -609,15 +747,12 @@ class MegaMoeTPGfx942:
             layer_comm.release(self._comm_key)
             self._comm = None
             raise
-        # Sticky watchdog bits of this instance's fused launches (tp_reduce.ERR_TIMEOUT, decode_tp.ERR_TIMEOUT,
-        # sum_tp.ERR_TIMEOUT, quant_ag_tp.ERR_TIMEOUT).
+        # Sticky watchdog bits of this instance's fused launches (error_flag).
         self._err = torch.zeros(1, dtype=torch.int32, device=device)
-        # Batch sizes this instance ran fused (their next forwards wait WAIT_S, not FIRST_WAIT_S).
+        # Batch sizes (token chunks: (M, starts)) this instance ran fused: they wait WAIT_S, else FIRST_WAIT_S.
         self._seen: set = set()
-        # The token chunks' descriptors (_chunk_desc) by (batch size, split, sorted blocks).
         self._chunk_descs: dict = {}
 
-    # -- weights ------------------------------------------------------------------------------------------------
     def set_weights(
         self,
         *,
@@ -630,9 +765,19 @@ class MegaMoeTPGfx942:
         shared_w2: torch.Tensor | None = None,
         shared_w2_scale: torch.Tensor | None = None,
     ) -> None:
-        """Run the next forwards on another layer's weights of the same shape (converted here, once), with a shared
-        expert exactly when the layer was constructed with one. The previous weights are released first: after an
-        error the layer holds none until the next successful call."""
+        """Run the next forwards on another set of this rank's weights of the layer's shape, converted here once.
+
+        ``w1`` [E, 2I, H/2] (gate rows, then up rows) and ``w2`` [E, H, I/2]: MXFP4 (``float4_e2m1fn_x2`` or uint8)
+        in the ``MegaMoeTP`` layout (``shuffle_weight(layout=(16, 16))``), ``w1_scale`` / ``w2_scale`` their E8M0
+        scales of 32-K groups after ``e8m0_shuffle``; I is zero-padded to a multiple of 64. ``shared_*``: all four
+        exactly when the layer was constructed with a shared expert: FP8 (``float8_e4m3fn`` or
+        ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
+        [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]). The previous weights are released first.
+
+        Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
+        other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
+        other shared dtypes or mixed scale formats, NaN shared elements or scales and the E8M0 code 255.
+        """
         E, H, inter = self.cfg.experts, self.cfg.model_dim, self.cfg.inter_dim
         _check_weight("w1", w1, (E, 2 * inter, H // 2))
         _check_weight("w2", w2, (E, H, inter // 2))
@@ -643,13 +788,9 @@ class MegaMoeTPGfx942:
                 f"MegaMoeTPGfx942: the layer was constructed {'with' if self._shared else 'without'} a shared "
                 f"expert (routing width topk{' + 1' if self._shared else ''}); set_weights must keep that"
             )
-        named = [
-            ("w1", w1),
-            ("w1_scale", w1_scale),
-            ("w2", w2),
-            ("w2_scale", w2_scale),
-        ] + [
-            (n, t) for n, t in zip(_SHARED_NAMES, shared) if isinstance(t, torch.Tensor)
+        named = [("w1", w1), ("w1_scale", w1_scale), ("w2", w2), ("w2_scale", w2_scale)]
+        named += [
+            (n, t) for n, t in zip(SHARED_NAMES, shared) if isinstance(t, torch.Tensor)
         ]
         for name, t in named:
             if t.device != self.device:
@@ -662,19 +803,11 @@ class MegaMoeTPGfx942:
             q2 = _unshuffle_weight(w2, H, inter // 2)
             c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
             self._weights = None
-            self._weights = moe_op.prepare_moe_a8w4_ptpc_weight(
-                q1,
-                c1,
-                q2,
-                c2,
-                shared_w1=shared_w1,
-                shared_w1_scale=shared_w1_scale,
-                shared_w2=shared_w2,
-                shared_w2_scale=shared_w2_scale,
+            self._weights = prepare_moe_a8w4_ptpc_weight(
+                q1, c1, q2, c2, **dict(zip(SHARED_NAMES, shared))
             )
         self._shared = has_shared
 
-    # -- forward ------------------------------------------------------------------------------------------------
     def forward(
         self,
         x_local: torch.Tensor,
@@ -684,519 +817,538 @@ class MegaMoeTPGfx942:
         tail=None,
         bf16: bool = False,
     ) -> torch.Tensor:
-        """x [M, H] BF16, replicated on every rank, with its routing (topk_weights / topk_ids [M, topk], with a shared
-        expert [M, topk + 1] ending in its id E; see the module docstring) -> y [M, H] BF16, the whole layer's
-        output, identical on every rank (``out`` if given, else a new tensor).
+        """ar: ``x_local`` [M, H] BF16 with its routing ``topk_weights`` / ``topk_ids`` [M, topk] ([M, topk + 1] with
+        a shared expert, its id E in the last column), the same on every rank -> the layer's output [M, H] BF16.
+        ag_rs: this rank's M_r tokens and their routing (pad a shorter batch with rows routed to -1: they get 0) ->
+        their output [M_r, H] BF16. ``out``: a contiguous BF16 tensor of the output's shape to write and return.
 
-        ag_rs: x_local [M_r, H] BF16 holds this rank's own tokens (the same M_r on every rank, padding rows routed to
-        -1) with their routing [M_r, topk] ([M_r, topk + 1]) -> their output [M_r, H] BF16 (``out`` if given).
+        Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
+        id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
+        (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
+
+        Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
+        another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, an ``out``
+        that is no contiguous BF16 of the output's shape and a batch past 32-bit byte offsets; TypeError for ids
+        other than int32 / int64 or weights that are not floating.
         """
-        if tail is not None:
-            raise ValueError("MegaMoeTPGfx942: no fused tail (gfx950 ag_rs only)")
-        if self.cfg.comm_mode == "ag_rs":
-            return self._forward_ag_rs(x_local, topk_weights, topk_ids, out)
-        cfg = self.cfg
-        if (
-            x_local.dim() != 2
-            or x_local.shape[1] != cfg.model_dim
-            or x_local.dtype != torch.bfloat16
-        ):
-            raise ValueError(
-                f"MegaMoeTPGfx942: x must be bfloat16 [M, {cfg.model_dim}], got {x_local.dtype} "
-                f"{tuple(x_local.shape)}"
-            )
-        M = x_local.shape[0]
-        width = cfg.topk + 1 if self._shared else cfg.topk
-        if tuple(topk_ids.shape) != (M, width) or tuple(topk_weights.shape) != (
-            M,
-            width,
-        ):
-            what = (
-                " (topk routed columns, then the shared expert's)"
-                if self._shared
-                else ""
-            )
-            raise ValueError(
-                f"MegaMoeTPGfx942: topk_ids / topk_weights must be [{M}, {width}]{what}, got "
-                f"{tuple(topk_ids.shape)} / {tuple(topk_weights.shape)}"
-            )
-        if -(-M // cfg.world_size) > cfg.max_local_tokens:
-            raise ValueError(
-                f"MegaMoeTPGfx942: {M} rows exceed max_local_tokens {cfg.max_local_tokens} x "
-                f"world_size {cfg.world_size}"
-            )
-        if out is not None and (
-            out.dtype != torch.bfloat16
-            or tuple(out.shape) != (M, cfg.model_dim)
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"MegaMoeTPGfx942: out must be a contiguous bfloat16 [{M}, {cfg.model_dim}] tensor"
-            )
-        part = (
-            out
-            if out is not None
-            else torch.empty(
-                (M, cfg.model_dim), dtype=torch.bfloat16, device=self.device
-            )
-        )
-        if M == 0:
-            self.last_path = ()
-            return part
-        fused = []
-        moe_op._flydsl_moe_a8w4_ptpc_tp(
-            x_local,
-            self._weights,
-            topk_weights,
-            topk_ids,
-            output=part,
-            swiglu_limit=self._limit,
-            hooks=self._hooks(M, fused),
-        )
-        if fused:
-            self._seen.add(M)
-            self.last_path = tuple(moe_op.last_path)
-            return part
-        y = self._comm.all_reduce(part)
-        self.last_path = (*moe_op.last_path, self._comm.last)
-        if out is not None and y is not out:
-            out.copy_(y)
-            return out
-        return y
-
-    __call__ = forward
-
-    def _forward_ag_rs(self, x_local, topk_weights, topk_ids, out):
-        """``forward`` of comm_mode ag_rs: all-gather, the op on every rank's rows, reduce-scatter (fused into the
-        last kernels, module docstring). It checks everything before the first collective, so that a rank that raises
-        leaves no peer waiting in one.
-        """
-        cfg, dev = self.cfg, self.device
-        if (
-            x_local.dim() != 2
-            or x_local.shape[1] != cfg.model_dim
-            or x_local.dtype != torch.bfloat16
-            or not x_local.is_contiguous()
-        ):
-            raise ValueError(
-                f"MegaMoeTPGfx942: x must be a contiguous bfloat16 [M_r, {cfg.model_dim}] tensor (ag_rs), got "
-                f"{x_local.dtype} {tuple(x_local.shape)}"
-            )
-        m = x_local.shape[0]
-        width = cfg.topk + 1 if self._shared else cfg.topk
-        if tuple(topk_ids.shape) != (m, width) or tuple(topk_weights.shape) != (
-            m,
-            width,
-        ):
-            what = (
-                " (topk routed columns, then the shared expert's)"
-                if self._shared
-                else ""
-            )
-            raise ValueError(
-                f"MegaMoeTPGfx942: topk_ids / topk_weights must be [{m}, {width}]{what}, got "
-                f"{tuple(topk_ids.shape)} / {tuple(topk_weights.shape)}"
-            )
-        if (
-            topk_ids.dtype not in (torch.int32, torch.int64)
-            or not topk_weights.is_floating_point()
-        ):
-            raise TypeError(
-                f"MegaMoeTPGfx942: topk_ids must be int32 / int64 and topk_weights floating, got "
-                f"{topk_ids.dtype} / {topk_weights.dtype}"
-            )
-        for name, t in (
-            ("x", x_local),
-            ("topk_weights", topk_weights),
-            ("topk_ids", topk_ids),
-        ):
-            if t.device != dev:
-                raise ValueError(
-                    f"MegaMoeTPGfx942: {name} is on {t.device}, the layer on {dev}"
-                )
-        if m > cfg.max_local_tokens:
-            raise ValueError(
-                f"MegaMoeTPGfx942: M_r {m} exceeds max_local_tokens {cfg.max_local_tokens}"
-            )
-        if out is not None and (
-            out.dtype != torch.bfloat16
-            or tuple(out.shape) != (m, cfg.model_dim)
-            or not out.is_contiguous()
-            or out.device != dev
-        ):
-            raise ValueError(
-                f"MegaMoeTPGfx942: out must be a contiguous bfloat16 [{m}, {cfg.model_dim}] tensor on {dev}"
-            )
-        comm = self._comm
-        if out is None:
-            out = torch.empty((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
-            given = False
-        else:
-            given = True
+        cfg, dev, H = self.cfg, self.device, self.cfg.model_dim
+        m = self._check_args(x_local, topk_weights, topk_ids, out, tail)
         if m == 0:
             self.last_path = ()
+            if out is None:
+                return torch.empty((0, H), dtype=torch.bfloat16, device=dev)
             return out
+        self._path = []
+        ids = topk_ids.to(torch.int32).contiguous()
+        tw = topk_weights.to(torch.float32).contiguous()
+        if cfg.comm_mode == "ar":
+            part = out
+            if out is None:
+                part = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
+            # The streaming Down's BF16x2 atomics need an output at a 4-byte boundary: else one more copy.
+            dst = part if part.data_ptr() % 4 == 0 else torch.empty_like(part)
+            fused = self._run(x_local, tw, ids, dst)
+            if dst is not part:
+                part.copy_(dst)
+                self._path.append("output_copy")
+            if fused:
+                self._seen.add(m)
+                self.last_path = tuple(self._path)
+                return part
+            y = self._comm.all_reduce(part)
+            self.last_path = (*self._path, self._comm.last)
+            if out is not None and y is not out:
+                out.copy_(y)
+                return out
+            return y
         M = cfg.world_size * m
-        ids32 = topk_ids.to(torch.int32).contiguous()
-        tw32 = topk_weights.to(torch.float32).contiguous()
-        part = torch.empty((M, cfg.model_dim), dtype=torch.bfloat16, device=dev)
+        home = out
+        if out is None:
+            home = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
         if self._ws.qinbox is not None:
-            xs, x_scale, ids, tw = self._quant_gather(M, x_local, ids32, tw32)
-            entry = quant_ag_tp.NAME
+            x, xs, ids, tw = self._quant_gather(M, x_local, ids, tw)
         else:
-            # No quant_ag_tp buffers (Workspace.add_entry): the all-gather, then the op quantizes the rows.
-            xs, ids, tw = comm.all_gather(x_local, ids32, tw32)
-            x_scale, entry = None, comm.last_ag
-        # The Down kernels store this rank's tokens' sums into out, the decode Down into part's rows of them.
-        fused, decoded = [], []
-        moe_op._flydsl_moe_a8w4_ptpc_tp(
-            xs,
-            self._weights,
-            tw,
-            ids,
-            output=part,
-            swiglu_limit=self._limit,
-            hooks=self._hooks(M, fused, out, decoded, x_scale),
-        )
-        # Every batch of the ag_rs layers fuses its sum (module docstring).
-        assert fused or decoded, f"MegaMoeTPGfx942: ag_rs batch of {M} rows not fused"
+            x, ids, tw = self._comm.all_gather(x_local, ids, tw)
+            xs = None
+            self._path.append(self._comm.last_ag)
+        part = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
+        self._run(x, tw, ids, part, home, xs)
         self._seen.add(M)
-        self.last_path = (entry, *moe_op.last_path)
-        if not decoded:
-            return out
+        self.last_path = tuple(self._path)
+        if M > self._tune().decode_max_m:
+            return home
+        # The decode Down stores this rank's tokens' sums into their rows of part.
         mine = part[cfg.rank * m : (cfg.rank + 1) * m]
-        if not given:
+        if out is None:
             return mine
         out.copy_(mine)
         return out
 
-    def _quant_gather(self, M, x_local, ids, tw):
-        """quant_ag_tp (``a8w4_quant_ag_tp``): every rank's rows quantized as the op quantizes its input, with their
-        int32 / float32 routing, on every rank: (FP8 [M, H], f32 [M] scales, ids, weights).
-        """
-        cfg, ws, dev = self.cfg, self._ws, self.device
-        m, width = x_local.shape[0], ids.shape[1]
-        xq = torch.empty((M, cfg.model_dim), dtype=torch.float8_e4m3fnuz, device=dev)
-        xs = torch.empty((M,), dtype=torch.float32, device=dev)
-        ido = torch.empty((M, width), dtype=torch.int32, device=dev)
-        two = torch.empty((M, width), dtype=torch.float32, device=dev)
-        moe_op._launch(
-            quant_ag_tp.NAME,
-            quant_ag_tp.compile_quant_ag_tp(
-                WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
-            ),
-            x_local,
-            ids,
-            tw,
-            xq,
-            xs,
-            ido,
-            two,
-            ws.qtab,
-            ws.qepoch,
-            self._err,
-            m,
-            cfg.rank,
-            self._limit_of(M),
-            quant_ag_tp.grid(m),
-        )
-        return xq, xs, ido, two
+    __call__ = forward
 
-    def _balanced_batch(self, start, m):
-        """Rows [start, start + m) of the warm-up batch: x 0, token i's slot j routed to expert
-        (i * topk + j) % experts (distinct within a token), the shared expert E last with weight 1.
-        """
-        cfg, dev = self.cfg, self.device
-        x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
-        ids = (
-            torch.arange(start, start + m, device=dev)[:, None] * cfg.topk
-            + torch.arange(cfg.topk, device=dev)
-        ) % cfg.experts
-        tw = torch.full((m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev)
-        if self._shared:
-            ids = torch.cat([ids, torch.full_like(ids[:, :1], cfg.experts)], dim=1)
-            tw = torch.cat([tw, torch.ones_like(tw[:, :1])], dim=1)
-        return x, tw, ids.to(torch.int32)
-
-    def _hooks(self, M, fused, home_out=None, decoded=None, x_scale=None):
-        """The ``moe_op._TPHooks`` of an M-row batch in either mode (the hooks that fuse the sum append M to
-        ``fused``). ag_rs: ``home_out`` ([M / world_size, H], ``_dest``) takes this rank's tokens' sums, the decode
-        Down appends to ``decoded`` and writes them into the op's output (decode_tp ``DEST`` "dp"), ``x_scale``: the
-        row scales of the rows the entry quantized (``_quant_gather``)."""
-        fuses = self._fuses(M)
-        reduce = (
-            self._reducer(M, fused, home_out)
-            if fuses
-            else self._mid_reducer(M, fused, home_out) if self._mid_fuses(M) else None
-        )
-        down, chunks = self._prefill(M, fused, home_out) if fuses else (None, None)
-        return moe_op._TPHooks(
-            reduce=reduce,
-            prefill_down=down,
-            prefill_chunks=chunks,
-            stream_down=self._stream_down(M, fused, home_out) if fuses else None,
-            decode_down=(
-                (
-                    self._decode_down(M, fused)
-                    if decoded is None
-                    else self._decode_down(M, decoded, "dp")
+    def _check_args(self, x, tw, ids, out, tail):
+        cfg, dev, H = self.cfg, self.device, self.cfg.model_dim
+        if tail is not None:
+            raise ValueError("MegaMoeTPGfx942: no fused tail (gfx950 ag_rs only)")
+        if (
+            x.dim() != 2
+            or x.shape[1] != H
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            raise ValueError(
+                f"MegaMoeTPGfx942: x must be a contiguous bfloat16 [M, {H}] tensor, got {x.dtype} "
+                f"{tuple(x.shape)}"
+            )
+        m, width = x.shape[0], self._width()
+        if tuple(ids.shape) != (m, width) or tuple(tw.shape) != (m, width):
+            what = " (topk routed columns, then the shared expert's)"
+            raise ValueError(
+                f"MegaMoeTPGfx942: topk_ids / topk_weights must be [{m}, {width}]{what if self._shared else ''}, "
+                f"got {tuple(ids.shape)} / {tuple(tw.shape)}"
+            )
+        if ids.dtype not in (torch.int32, torch.int64) or not tw.is_floating_point():
+            raise TypeError(
+                f"MegaMoeTPGfx942: topk_ids must be int32 / int64 and topk_weights floating, got "
+                f"{ids.dtype} / {tw.dtype}"
+            )
+        for name, t in (
+            ("x", x),
+            ("topk_weights", tw),
+            ("topk_ids", ids),
+            ("out", out),
+        ):
+            if t is not None and t.device != dev:
+                raise ValueError(
+                    f"MegaMoeTPGfx942: {name} is on {t.device}, the layer on {dev}"
                 )
-                if self._decode_fuses(M)
-                else None
-            ),
-            stream_routes=self._stream_routes(),
-            decode_max_m=self._tune().decode_max_m,
-            x_scale=x_scale,
-            stream_pipe=self._stream_pipe(),
-            stream_slim=self._stream_slim(),
-            shared_gemm=_shared_gemm_cfg,
-        )
+        world = cfg.world_size
+        M = m * world if cfg.comm_mode == "ag_rs" else m
+        if -(-M // world) > cfg.max_local_tokens:
+            raise ValueError(
+                f"MegaMoeTPGfx942: {M} rows exceed max_local_tokens {cfg.max_local_tokens} x world_size {world}"
+            )
+        if out is not None and (
+            out.dtype != torch.bfloat16
+            or tuple(out.shape) != (m, H)
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"MegaMoeTPGfx942: out must be a contiguous bfloat16 [{m}, {H}] tensor"
+            )
+        if max(M * cfg.topk * self._weights.inter_padded * 4, M * H * 2) >= _MAX_BYTES:
+            raise ValueError(
+                f"MegaMoeTPGfx942: M={M} is too large: M * topk * I_padded * 4 and M * H * 2 must be below 2**31"
+            )
+        return m
 
     def _tune(self):
-        """This layer's LayerTune (``_tune_of``), read anew at every use."""
-        return _tune_of(self.cfg.world_size, self.cfg.model_dim)
+        return TUNE[(self.cfg.world_size, self.cfg.model_dim)]
+
+    def _width(self):
+        return self.cfg.topk + (1 if self._shared else 0)
 
     def _fuses(self, M):
-        """Whether an M-row batch fuses the cross-rank sum into its last kernel (ar: past ``ar.mid_max_m`` too)."""
+        # Whether the batch fuses the cross-rank sum into its last kernels (ar: past ar.mid_max_m too).
         cfg = self.cfg
         return M * cfg.model_dim * 2 >= FUSED_MIN_BYTES[cfg.world_size] and (
             cfg.comm_mode == "ag_rs" or M > self._tune().ar.mid_max_m
         )
 
-    def _decode_fuses(self, M):
-        """Whether an M-row batch on the decode path sums across the ranks in its Down kernel."""
-        return M <= DECODE_TP_MAX_M
+    def _limit_of(self, key):
+        # The `limit` launch argument of a batch's waits (key: M; token chunks: (M, starts)).
+        return _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
 
-    def _mid_fuses(self, M):
-        """Whether an M-row batch below the fused Down (``_fuses``) sums across the ranks in its last reduction
-        (sum_tp) on the streaming path (``_mid_rows``: DeepSeek-V4.1's layers, whose rows give every rank a unit,
-        sum_tp rule 2)."""
-        return M <= self._ws.mid_m
+    def _launch(self, name, kernel, *args):
+        args = (_arg(a) if isinstance(a, torch.Tensor) else a for a in args)
+        _run_compiled(kernel, *args, current_stream_arg(self.device))
+        self._path.append(name)
 
-    def _mid_reducer(self, M, fused, home_out=None):
-        """The ``reduce`` hook (``moe_op._TPHooks``) of the batches of ``_mid_fuses``: sum_tp in place of the op's
-        route sum and the all-reduce (appends to ``fused``). ``home_out`` (ag_rs, [M / world_size, H], ``_dest``): the
-        tokens' home ranks own their sums and store them there only (sum_tp's ``DEST`` "dp",
-        ``a8w4_route_sum_tp_rs``), the reduce-scatter.
-        """
-        cfg, ws = self.cfg, self._ws
-        limit = self._limit_of(M)
-        nwg = -(-M * (cfg.model_dim // 512) // 4)
-        dest, _, target = _dest(home_out)
+    def _run(self, x, tw, ids, out, home=None, xs=None):
+        # This rank's MoE of x (FP8 rows with their scales xs: ag_rs) into out, with the ranks' sum fused into the
+        # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier); False: not summed.
+        w, M = self._weights, x.shape[0]
+        if M <= self._tune().decode_max_m:
+            self._decode(x, tw, ids, out, home, xs)
+            return True
+        routes = M * self.cfg.topk
+        stream = (
+            routes <= _stream_max_rows(x.shape[1], w.inter_padded, routes) * w.experts
+        )
+        fold = None
+        if self._shared:
+            side = _side_stream(self.device) if stream else None
+            fold = _SharedFold(self, tw, ids, side)
+        if stream:
+            return self._stream(x, tw, ids, out, home, xs, fold)
+        self._prefill(x, tw, ids, out, home, xs, fold)
+        return True
 
-        def reduce(output, loc_ids, routes):
+    def _quantize(self, x, rows, cols, dtype=None, out=None):
+        # Per-row FP8 of x [rows, cols]; dtype None: the decode tier's kernel of the f32 intermediate (same bits).
+        q, s = out or (
+            torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=self.device),
+            torch.empty((rows,), dtype=torch.float32, device=self.device),
+        )
+        dev = self.device.index
+        if dtype is None:
+            kernel = _kernel(decode_a8w4.compile_a8w4_row_quant, dev, COLS=cols)
+            self._launch("a8w4_row_quant_decode", kernel, x, q, s, rows)
+        else:
+            kernel = _kernel(compile_row_quant_fp8, dev, cols, dtype)
+            self._launch("a8w4_row_quant_fp8", kernel, x, q, s, rows)
+        return q, s
+
+    def _decode(self, x, tw, ids, out, home, xs):
+        cfg, w, ws = self.cfg, self._weights, self._ws
+        M, H = x.shape
+        cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
+        dest = "ar" if home is None else "dp"
+        mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
+        w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
+        tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
+        if not self._shared:
+            unpad = _unpad_inter(w)
+            pairs = _gateup_block_pairs(M * cols * ((unpad or I) // 16), dev)
+            gateup = _kernel(
+                decode_a8w4.compile_a8w4_gateup_decode_mixed,
+                dev,
+                N=2 * I,
+                K=H,
+                TOPK=cols,
+                SWIGLU_LIMIT=self._limit,
+                SHARED=False,
+                PREQUANT=False,
+                BLOCKS=2 if pairs else 1,
+                **({} if unpad is None else {"I_REAL": unpad}),
+            )
+            self._launch("a8w4_gateup_decode", gateup, x, tw, ids, *w1, mid, M)
+            paired = M >= DECODE_TP_PREQUANT_MIN_M
+            mq, ms = self._quantize(mid, M * cols, I) if paired else (mid, tw)
+            down = decode_tp.compile_down_decode_tp(
+                N=H,
+                K=I,
+                TOPK=cols,
+                WAVES=decode_a8w4._down_pq_waves(cols) if paired else cols,
+                WORLD=cfg.world_size,
+                PAIRED=paired,
+                DEST=dest,
+                K_REAL=unpad,
+            )
+            name = decode_tp.down_name(dest, PAIRED=paired)
+            self._launch(name, down, mq, ms, ids, tw, *w2, *tail)
+            return
+        # The shared expert (the last column) runs as one more route in both kernels.
+        gateup = _kernel(
+            decode_a8w4.compile_a8w4_gateup_decode_mixed,
+            dev,
+            N=2 * I,
+            K=H,
+            TOPK=cols,
+            E=w.experts,
+            SWIGLU_LIMIT=self._limit,
+            SHARED=True,
+            **({} if xs is None else {"PREQUANT": True}),
+        )
+        rows = (x,) if xs is None else (x, xs)
+        shared1, shared2 = (w.shared_w1, w.shared_w1_scale), (
+            w.shared_w2,
+            w.shared_w2_scale,
+        )
+        self._launch("a8w4_gateup_decode", gateup, *rows, ids, *w1, *shared1, mid, M)
+        if M * (cols - 1) * I <= DECODE_SHARED_MIXED_TP_MAX_WORK:
+            down = decode_tp.compile_down_decode_mixed_tp(
+                N=H,
+                K=I,
+                KP=w.shared_w2.shape[1],
+                TOPK=cols,
+                E=w.experts,
+                WORLD=cfg.world_size,
+                DEST=dest,
+                DEFER=dest == "ar" and M >= DECODE_TP_DEFER_MIN_M,
+            )
+            name = decode_tp.mixed_name(dest)
+            self._launch(name, down, mid, ids, tw, *w2, *shared2, *tail)
+        else:
+            mq, ms = self._quantize(mid, M * cols, I)
+            down = decode_tp.compile_down_decode_tp(
+                N=H,
+                K=I,
+                TOPK=cols,
+                WAVES=decode_a8w4._down_pq_waves(cols - 1) + 1,
+                WORLD=cfg.world_size,
+                PAIRED=True,
+                DEST=dest,
+                MIXED=(w.experts, w.shared_w2.shape[1]),
+            )
+            name = decode_tp.down_name(dest, PAIRED=True, MIXED=True)
+            self._launch(name, down, mq, ms, ids, tw, *w2, *shared2, *tail)
+        self._path.append("shared_mixed")
+
+    def _prep(self, x, tw, ids, block_m, out, zero, xs):
+        # Sort the routes into blocks of block_m rows and quantize x (xs given: x is FP8 already), zero out
+        # (the atomic Down's); a shared expert's column is never sorted.
+        w = self._weights
+        M, H = x.shape
+        cols, E, dev = ids.shape[1], w.experts, self.device
+        n_sort, rows, blocks = stream_a8w4.stream_prep_sizes(M, cols, E, block_m)
+        if self._shared:
+            _, rows, blocks = stream_a8w4.stream_prep_sizes(M, cols - 1, E, block_m)
+        i32 = torch.int32
+        sort = (
+            torch.empty((rows,), dtype=i32, device=dev),
+            torch.empty((rows,), dtype=torch.float32, device=dev),
+            torch.empty((blocks,), dtype=i32, device=dev),
+            torch.empty((2,), dtype=i32, device=dev),
+        )
+        loc_ids = torch.empty((M, cols), dtype=i32, device=dev)
+        quant = xs is None
+        if quant:
+            xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=dev)
+            xs = torch.empty((M,), dtype=torch.float32, device=dev)
+        else:
+            xq = x
+        prep = _kernel(
+            stream_a8w4.compile_stream_prep,
+            dev.index,
+            H=H,
+            TOPK=cols,
+            E=E,
+            BM=block_m,
+            ZERO=zero,
+            SHARED=self._shared,
+            **({} if quant else {"QUANT": False}),
+        )
+        name = "a8w4_stream_prep" if quant else "a8w4_stream_sort"
+        args = (ids, tw, x, *sort, loc_ids, xq, xs, out, M, n_sort, rows)
+        self._launch(name, prep, *args)
+        return sort, loc_ids, xq, xs
+
+    def _stream(self, x, tw, ids, out, home, xs, fold):
+        cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
+        M, H = x.shape
+        topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
+        block_m = _stream_block_m(M, topk, E)
+        # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable).
+        atomic = I < STREAM_ROUTES_MIN_I
+        sort, loc_ids, xq, xs = self._prep(x, tw, ids, block_m, out, atomic, xs)
+        task_num = sort[2].numel()
+        rows = task_num * block_m
+        routes = None
+        if not atomic:
+            routes = torch.empty(
+                (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
+            )
+        if fold:
+            fold.start(xq, xs, routes[rows:], loc_ids, rows)
+        unpad = _unpad_inter(w)
+        gateup = _stream_gateup_kernel(
+            2 * I,
+            H,
+            topk,
+            block_m,
+            E,
+            self._limit,
+            dev.index,
+            **({} if unpad is None else {"inter": unpad}),
+        )
+        w1 = (w.w1, w.w1_delta)
+        blocks = (sort[0], sort[2], sort[3], w.w1_scale, xs)
+        if _stream_quant(I, block_m, H, unpad):
+            mq = torch.empty((M * topk, I), dtype=torch.float8_e4m3fnuz, device=dev)
+            ms = torch.empty((M * topk,), dtype=torch.float32, device=dev)
+            name = f"a8w4_gateup_quant_stream_bm{block_m}"
+            self._launch(name, gateup, xq, *w1, mq, *blocks, ms, M, task_num)
+        else:
+            mid = torch.empty((M, topk, I), dtype=torch.float32, device=dev)
+            name = f"a8w4_gateup_stream_bm{block_m}"
+            self._launch(name, gateup, xq, *w1, mid, *blocks, xs, M, task_num)
+            if fold:
+                fold.fork()
+            mq, ms = self._quantize(mid, M * topk, I, "f32")
+        limit, fuses = self._limit_of(M), self._fuses(M)
+        down = (mq, w.w2, w.w2_delta, out if atomic else routes, *sort, w.w2_scale)
+        spec = None
+        if fuses and home is None:
+            spec = _down_tp(
+                cfg.world_size, H, self._width(), M, t.ar.stream, COPY=int(atomic)
+            )
+        if spec is not None:
+            # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
+            if fold:
+                fold.join()
+            shared, _, options = _stream_down_params(H, I, block_m, t.stream_slim)
+            launch = down_tp.compile_down_stream_tp(
+                N=H,
+                K=I,
+                TOPK=topk,
+                BLOCK_M=block_m,
+                E=E,
+                SHARE=shared,
+                PREFETCH=options["PREFETCH"],
+                LDS_ACTS=t.stream_slim and shared and block_m == 32,
+                W_AUX=options["W_AUX"],
+                tp=spec,
+                PIPE=t.stream_pipe,
+                K_REAL=unpad,
+            )
+            sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
+            name = spec.down_name("stream", block_m)
+            self._launch(name, launch, *down, ms, M, task_num, loc_ids, out, *sync)
+            self._gather(M, spec, out, limit)
+            return True
+        kernel = _stream_down_kernel(
+            H,
+            I,
+            topk,
+            block_m,
+            E,
+            atomic,
+            dev.index,
+            t.stream_pipe,
+            t.stream_slim,
+            unpad,
+        )
+        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *down, ms, M, task_num)
+        if fold:
+            fold.join()
+        dest = "ar" if home is None else "dp"
+        target = out if home is None else home
+        if fuses:
+            # tp_reduce: each tile's partials (and routes) summed by its owner rank.
+            tt = layer_workspace.tile_tokens(M, H)
+            topk_r = 0 if atomic else loc_ids.shape[1]
+            world = cfg.world_size
+            tiles = -(-M // tt) if home is None else world * -(-(M // world) // tt)
+            owners = {} if home is None else _HOME_OWNERS
+            launch = tp_reduce.compile_tp_reduce(
+                WORLD=world, H=H, TOPK=topk_r, TT=tt, **owners
+            )
+            first = (ws.epoch, out) if atomic else (loc_ids, routes)
+            sync = (ws.tab, ws.epoch, self._err, M, cfg.rank, ws.slots, limit, tiles)
+            name = tp_reduce.reduce_name(topk_r, dest)
+            self._launch(name, launch, *first, target, *sync)
+            return True
+        if M <= ws.mid_m:
+            # sum_tp: the route sum and the cross-rank sum in one kernel.
             launch = sum_tp.compile_sum_tp(
                 WORLD=cfg.world_size,
-                H=cfg.model_dim,
+                H=H,
                 TOPK=loc_ids.shape[1],
                 UNITS=ws.munits,
                 DEST=dest,
             )
-            moe_op._launch(
-                sum_tp.route_sum_name(dest),
-                launch,
-                loc_ids,
-                routes,
-                target(output),
-                ws.mtab,
-                ws.mparity,
-                self._err,
-                M,
-                cfg.rank,
-                limit,
-                nwg,
+            nwg = -(-M * (H // 512) // 4)
+            sync = (ws.mtab, ws.mparity, self._err, M, cfg.rank, limit, nwg)
+            name = sum_tp.route_sum_name(dest)
+            self._launch(name, launch, loc_ids, routes, target, *sync)
+            return True
+        assert atomic, "routes written by sorted row need a fused sum"
+        return False
+
+    def _prefill(self, x, tw, ids, out, home, xs, fold):
+        cfg, w, ws = self.cfg, self._weights, self._ws
+        M, H = x.shape
+        cols, topk, E, I, dev = (
+            ids.shape[1],
+            cfg.topk,
+            w.experts,
+            w.inter_padded,
+            self.device,
+        )
+        spec = self._prefill_spec(M, home)
+        starts = ()
+        if home is None:
+            starts, spec = self._chunks(M, spec)
+        key = (M, starts) if starts else M
+        limit = self._limit_of(key)
+        if starts:
+            # Token chunks: aiter's moe_sorting keeps the token order within an expert, which their block lists need.
+            from aiter.fused_moe import moe_sorting
+
+            sort = moe_sorting(ids, tw, E, H, torch.bfloat16, 64, accumulate=False)[:4]
+            self._path.append("moe_sorting_opus")
+            loc_ids = torch.full((M, cols), -1, dtype=torch.int32, device=dev)
+            xq, xs = self._quantize(x, M, H, "bf16")
+        else:
+            sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs)
+        grid = sort[2].numel()
+        rows = grid * 64
+        routes = torch.empty(
+            (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
+        )
+        if fold:
+            fold.start(xq, xs, routes[rows:], loc_ids, rows)
+        mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
+        mq = torch.empty((M * topk, I), dtype=torch.float8_e4m3fnuz, device=dev)
+        ms = torch.empty((M * topk,), dtype=torch.float32, device=dev)
+        if starts:
+            desc = self._chunk_desc(M, starts, grid)
+            build = chunks_a8w4.compile_chunk_blocks(
+                CHUNKS=len(starts),
+                K=-(-grid // (64 * chunks_a8w4.WAVES)),
+                BM=64,
+                ROW=desc.shape[1],
             )
-            fused.append(M)
-
-        return reduce
-
-    def _decode_down(self, M, fused, dest="ar"):
-        """The ``decode_down`` hook (``moe_op._TPHooks``): decode_tp in place of the Down decode kernel and the
-        all-reduce (appends to ``fused``); from DECODE_TP_PREQUANT_MIN_M rows on the slot-pair kernel, on rows it
-        quantizes itself if the op passes the single-slot kernel's inputs. The shared expert's mixed decode takes its
-        mixed Down (``_mixed``; with "ar" from DECODE_TP_DEFER_MIN_M rows on with deferred blocks) or, on rows the op
-        quantized (shared "pair"), the slot-pair kernel with the shared expert's FP8 Down in one more wave
-        (``_pq_mixed``). Labels: the kernels' symbols (``decode_tp.down_name`` / ``mixed_name``). ``dest``: decode_tp's
-        ``DEST`` ("dp", ag_rs: the kernel writes only this rank's tokens' rows of the op's output, the reduce-scatter).
-        """
-        cfg, ws = self.cfg, self._ws
-        limit = self._limit_of(M)
-        H = cfg.model_dim
-
-        def down(
-            paired, mid, mid_scale, topk_ids, topk_weight, weights, output, *, shared
-        ):
-            cols = topk_ids.shape[1]
-            tail = (output, M, ws.dtab, ws.parity, self._err, cfg.rank, limit)
-            if shared == "mixed":
-                launch = decode_tp.compile_down_decode_mixed_tp(
-                    N=H,
-                    K=weights.inter_padded,
-                    KP=weights.shared_w2.shape[1],
-                    TOPK=cols,
-                    E=weights.experts,
-                    WORLD=cfg.world_size,
-                    DEST=dest,
-                    DEFER=dest == "ar" and M >= DECODE_TP_DEFER_MIN_M,
-                )
-                moe_op._launch(
-                    decode_tp.mixed_name(dest),
-                    launch,
-                    mid,
-                    topk_ids,
-                    topk_weight,
-                    weights.w2,
-                    weights.w2_delta,
-                    weights.w2_scale,
-                    weights.shared_w2,
-                    weights.shared_w2_scale,
-                    *tail,
-                )
-                fused.append(M)
-                return
-            if shared == "pair":
-                launch = decode_tp.compile_down_decode_tp(
-                    N=H,
-                    K=weights.inter_padded,
-                    TOPK=cols,
-                    WAVES=moe_op._decode_waves(cols - 1, True) + 1,
-                    WORLD=cfg.world_size,
-                    PAIRED=True,
-                    DEST=dest,
-                    MIXED=(weights.experts, weights.shared_w2.shape[1]),
-                )
-                moe_op._launch(
-                    decode_tp.down_name(dest, PAIRED=True, MIXED=True),
-                    launch,
-                    mid,
-                    mid_scale,
-                    topk_ids,
-                    topk_weight,
-                    weights.w2,
-                    weights.w2_delta,
-                    weights.w2_scale,
-                    weights.shared_w2,
-                    weights.shared_w2_scale,
-                    *tail,
-                )
-                fused.append(M)
-                return
-            I = weights.inter_padded
-            if not paired and M >= DECODE_TP_PREQUANT_MIN_M:
-                mid, mid_scale = moe_op._quantize_decode(mid, M * cols, I)
-                paired = True
-            launch = decode_tp.compile_down_decode_tp(
+            self._launch("a8w4_chunk_blocks", build, sort[0], sort[3], desc)
+        dst = out if home is None else home
+        sync = (dst, ws.ctr, ws.tab3 if starts else ws.tab2, ws.epoch2, self._err, M)
+        sync += (cfg.rank, ws.tpq, limit)
+        # Per chunk (one without chunks): its Gate/Up, the quantization of its routes onwards, its Down.
+        for c, (first, end) in enumerate(zip(starts or (0,), (*starts[1:], M))):
+            if starts:
+                bound = chunks_a8w4.chunk_bound(end - first, topk, 64, E, grid)
+                part = (*sort[:3], desc[c])
+            else:
+                bound, part = grid, sort
+            persist = _gateup_persist(H, I, E, (end - first) * topk)
+            gateup = _kernel(
+                compile_a8w4_gemm1,
+                dev.index,
+                N=2 * I,
+                K=H,
+                TOPK=topk,
+                E=E,
+                SWIGLU_LIMIT=self._limit,
+                XCD_CHUNK=(
+                    0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
+                ),
+                PERSIST=int(persist),
+                **({"CHUNKED": True} if starts else {}),
+            )
+            name = "a8w4_gateup_prefill_bm64_bn128_tk128"
+            self._launch(
+                name, gateup, xq, w.w1, w.w1_delta, mid, *part, w.w1_scale, xs, M, bound
+            )
+            if fold:
+                fold.fork()
+            r0 = first * topk
+            self._quantize(mid[r0:], M * topk - r0, I, "bf16", out=(mq[r0:], ms[r0:]))
+            if fold:
+                fold.join()
+            launch = down_tp.compile_down_tp(
                 N=H,
                 K=I,
-                TOPK=cols,
-                WAVES=moe_op._decode_waves(cols, paired),
-                WORLD=cfg.world_size,
-                PAIRED=paired,
-                DEST=dest,
-                K_REAL=moe_op._unpad_inter(weights),
+                TOPK=topk,
+                BLOCK_TILE_SIZE_M=64,
+                E=E,
+                TWO_PASS=_prefill_two_pass(M, topk, E, 64, spec.NSPLIT),
+                XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
+                tp=spec,
             )
-            moe_op._launch(
-                decode_tp.down_name(dest, PAIRED=paired),
-                launch,
-                mid,
-                mid_scale,
-                topk_ids,
-                topk_weight,
-                weights.w2,
-                weights.w2_delta,
-                weights.w2_scale,
-                *tail,
-            )
-            fused.append(M)
+            args = (mq, w.w2, w.w2_delta, routes, *part, w.w2_scale, ms, loc_ids)
+            self._launch(spec.down_name("prefill", 64), launch, *args, *sync, bound)
+        self._gather(M, spec, dst, limit, starts)
+        if starts:
+            self._seen.add(key)
 
-        return down
-
-    def _width(self):
-        """Columns of the routing (and of ``loc_ids``): the routed experts, then a shared expert's."""
-        return self.cfg.topk + (1 if self._shared else 0)
-
-    def _limit_of(self, key):
-        """The ``limit`` launch argument of a batch's waits by its key in ``_seen`` (M; token chunks: (M, starts)):
-        WAIT_S once this instance ran it fused, else FIRST_WAIT_S."""
-        return _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
-
-    def _gather(self, M, spec, output, limit, starts=()):
-        """The second kernel after a streamed Down (``down_tp.compile_tp_gather``, ``spec.gather_name()``): copy the
-        rows the other ranks summed into ``output`` (``down_tp.OWN_HOME``: only wait until the owners have read this
-        rank's partials); after the one-shot Downs of token chunks (``spec.OS``, chunk c from token ``starts[c]`` on):
-        add the peer's pushed partials to this rank's (down_tp rule 12).
-        """
-        cfg, ws = self.cfg, self._ws
-        if spec.OWNER == down_tp.OWN_HOME:
-            tiles = cfg.world_size * -(-(M // cfg.world_size) // spec.TT)
-        else:
-            tiles = -(-M // spec.TT)
-        items = spec.NSPLIT * tiles
-        per_wg = GATHER_ITEMS if items >= GATHER_FROM else 1
-        one_shot, extra = {}, ()
-        if spec.OS:
-            # The first tile of every later chunk (unused ones past the last tile), then the chunks.
-            firsts = [s // spec.TT for s in starts[1:]]
-            one_shot = {"OS": 1}
-            extra = (
-                *firsts,
-                *[tiles] * (down_tp.MAX_CHUNKS - 1 - len(firsts)),
-                len(starts),
-            )
-        gather = down_tp.compile_tp_gather(
-            WORLD=cfg.world_size,
-            H=cfg.model_dim,
-            TT=spec.TT,
-            NSPLIT=spec.NSPLIT,
-            G=per_wg,
-            OWNER=spec.OWNER,
-            CW=spec.CW,
-            **one_shot,
-        )
-        moe_op._launch(
-            spec.gather_name(),
-            gather,
-            output,
-            ws.tab3 if spec.OS else ws.tab2,
-            ws.epoch2,
-            ws.ctr,
-            self._err,
-            M,
-            cfg.rank,
-            ws.tpq,
-            limit,
-            -(-items // per_wg),
-            *extra,
-        )
-
-    def _chunks(self, M, spec):
-        """The token chunks of an ar batch (``ar.chunks``: TP2 shapes): (first token of every chunk, the one-shot
-        ``spec``), or ((), ``spec``) if the batch takes the path without chunks (or not every rank has its SDMA queue,
-        ``Workspace.sdma_table``). ``spec``: the batch's prefill Down_tp (``_prefill_spec``).
-        """
-        cfg, ws = self.cfg, self._ws
-        entry = self._tune().ar.chunks
-        if entry is None or M < entry.min_m or ws.sdma_table() is None:
-            return (), spec
-        starts = _chunk_starts(M, cfg.world_size * spec.TT, entry.fracs)
-        spec = dataclasses.replace(spec, NY=0, NYT=0, OS=1, **entry.fields)
-        return starts, spec
-
-    def _prefill_spec(self, M, home_out=None):
-        """The ``down_tp.DownTP`` of the prefill Down_tp of an M-row batch (``ar.prefill`` with ``ar.prefill_tune``;
-        with ``home_out``, ``_dest``'s owners and ``dp.prefill_fields`` / ``dp.prefill_tune`` over them).
-        """
+    def _prefill_spec(self, M, home):
+        # The prefill Down_tp (ar.prefill / prefill_tune; ag_rs: the home owners and dp's fields over them).
         cfg, t = self.cfg, self._tune()
-        dest, owners, _ = _dest(home_out)
-        over = (
-            {}
-            if dest == "ar"
-            else {
-                **owners,
-                **t.dp.prefill_fields,
-                **(_by_batch(t.dp.prefill_tune, M) or {}),
-            }
-        )
+        over = {}
+        if home is not None:
+            over = {**_HOME_OWNERS, **t.dp.prefill_fields}
+            over.update(_by_batch(t.dp.prefill_tune, M) or {})
         return _down_tp(
             cfg.world_size,
             cfg.model_dim,
@@ -1207,92 +1359,16 @@ class MegaMoeTPGfx942:
             **over,
         )
 
-    def _prefill(self, M, fused, home_out=None):
-        """The ``prefill_down`` and ``prefill_chunks`` hooks (``moe_op._TPHooks``): the prefill Down with the cross-rank
-        sum streamed out of it (down_tp), then ``a8w4_down_tp_gather`` copying the other ranks' rows (appends to
-        ``fused``). ``home_out`` (ag_rs, [M / world_size, H], ``_dest``): the owners are the tokens' home ranks and
-        store the sums of their own tokens there only (``down_tp.OWN_HOME``, ``AG`` = 0; ``a8w4_down_tp_wait_rs`` only
-        waits), the reduce-scatter. In token chunks (ar, ``ar.chunks``; ``prefill_chunks`` (starts, desc), else None):
-        one one-shot Down per chunk (``DownTP.OS``), then ``a8w4_down_tp_pair_sum`` summing both ranks' partials
-        (``compile_tp_gather(OS=1)``). Labels: the kernels' symbols (``DownTP.down_name`` / ``gather_name``).
-        """
-        cfg, ws = self.cfg, self._ws
-        dest, _, target = _dest(home_out)
-        spec = self._prefill_spec(M, home_out)
-        starts = ()
-        if dest == "ar":
-            starts, spec = self._chunks(M, spec)
-        key = (M, starts) if starts else M
-        limit = self._limit_of(key)
-        tab = ws.tab3 if starts else ws.tab2
-
-        def down(
-            mid,
-            mid_scale,
-            routing,
-            loc_ids,
-            routes,
-            output,
-            weights,
-            grid,
-            *,
-            topk,
-            block_m,
-            xcd_chunk,
-            c=0,
-        ):
-            launch = down_tp.compile_down_tp(
-                N=cfg.model_dim,
-                K=weights.inter_padded,
-                TOPK=topk,
-                BLOCK_TILE_SIZE_M=block_m,
-                E=weights.experts,
-                # The prefill Down's activation staging rule (moe_op._prefill_two_pass) at this hidden split.
-                TWO_PASS=moe_op._prefill_two_pass(
-                    M, topk, weights.experts, block_m, spec.NSPLIT
-                ),
-                XCD_CHUNK=xcd_chunk,
-                tp=spec,
-            )
-            dst = target(output)
-            moe_op._launch(
-                spec.down_name("prefill", block_m),
-                launch,
-                mid,
-                weights.w2,
-                weights.w2_delta,
-                routes,
-                *routing,
-                weights.w2_scale,
-                mid_scale,
-                loc_ids,
-                dst,
-                ws.ctr,
-                tab,
-                ws.epoch2,
-                self._err,
-                M,
-                cfg.rank,
-                ws.tpq,
-                limit,
-                grid,
-            )
-            if c < len(starts) - 1:
-                return
-            self._gather(M, spec, dst, limit, starts)
-            fused.append(M)
-            if starts:
-                self._seen.add(key)
-
-        if not starts:
-            return down, None
-        return down, (starts, functools.partial(self._chunk_desc, M, starts))
+    def _chunks(self, M, spec):
+        # ar.chunks: (the chunks' first tokens, the one-shot spec), or ((), spec) without them (or an SDMA queue).
+        entry = self._tune().ar.chunks
+        if entry is None or M < entry.min_m or self._ws.sdma_table() is None:
+            return (), spec
+        starts = _chunk_starts(M, self.cfg.world_size * spec.TT, entry.fracs)
+        return starts, dataclasses.replace(spec, NY=0, NYT=0, OS=1, **entry.fields)
 
     def _chunk_desc(self, M, starts, grid):
-        """The chunk descriptors of ``moe_op._TPHooks.prefill_chunks`` for a call of ``grid`` sorted blocks
-        (int32 [chunks, ``chunks_a8w4.desc_row_words(grid)``], ``a8w4/chunks_a8w4.py``; cached per batch size,
-        split and grid; the host sets the tokens and indices, the sort's block lists the rest).
-        """
+        # The chunks' descriptors (chunks_a8w4.py): the host sets their tokens and index, the sort the rest.
         desc = self._chunk_descs.get((M, starts, grid))
         if desc is None:
             words = chunks_a8w4.desc_row_words(grid)
@@ -1306,124 +1382,67 @@ class MegaMoeTPGfx942:
             self._chunk_descs[(M, starts, grid)] = desc
         return desc
 
-    def _stream_routes(self):
-        """``moe_op._TPHooks.stream_routes`` of this layer (``STREAM_ROUTES_MIN_I``)."""
-        return self._weights.inter_padded >= STREAM_ROUTES_MIN_I
-
-    def _stream_pipe(self):
-        """``moe_op._TPHooks.stream_pipe`` of this layer (``stream_pipe``)."""
-        return self._tune().stream_pipe
-
-    def _stream_slim(self):
-        """``moe_op._TPHooks.stream_slim`` of this layer (``stream_slim``)."""
-        return self._tune().stream_slim
-
-    def _stream_down(self, M, fused, home_out=None):
-        """The ``stream_down`` hook (``moe_op._TPHooks``): the streaming Down kernel with the cross-rank sum
-        streamed out of it (down_tp, four waves of 8 row blocks), then ``a8w4_down_tp_gather`` copying
-        the other ranks' rows (appends to ``fused``; labels ``DownTP.down_name`` / ``gather_name``); None if the batch
-        does not stream (``ar.stream``) and with ``home_out`` (``_dest`` "dp", ag_rs: the stream path ends in
-        tp_reduce, ``_reducer``).
-        """
+    def _gather(self, M, spec, out, limit, starts=()):
+        # After a streamed Down_tp: copy the rows the other ranks summed (OWN_HOME: wait for the owners only);
+        # after the one-shot Downs of token chunks (spec.OS): add the peer's pushed partials to this rank's.
         cfg, ws = self.cfg, self._ws
-        world, H, width = cfg.world_size, cfg.model_dim, self._width()
-        if (
-            _dest(home_out)[0] == "dp"
-            or _down_tp(world, H, width, M, self._tune().ar.stream) is None
-        ):
-            return None
-        limit = self._limit_of(M)
+        if spec.OWNER == down_tp.OWN_HOME:
+            tiles = cfg.world_size * -(-(M // cfg.world_size) // spec.TT)
+        else:
+            tiles = -(-M // spec.TT)
+        items = spec.NSPLIT * tiles
+        per_wg = GATHER_ITEMS if items >= GATHER_FROM else 1
+        one_shot, extra = {}, ()
+        if spec.OS:
+            # The first tile of every later chunk (unused ones past the last tile), then the chunks.
+            firsts = [s // spec.TT for s in starts[1:]]
+            one_shot = {"OS": 1}
+            unused = [tiles] * (down_tp.MAX_CHUNKS - 1 - len(firsts))
+            extra = (*firsts, *unused, len(starts))
+        gather = down_tp.compile_tp_gather(
+            WORLD=cfg.world_size,
+            H=cfg.model_dim,
+            TT=spec.TT,
+            NSPLIT=spec.NSPLIT,
+            G=per_wg,
+            OWNER=spec.OWNER,
+            CW=spec.CW,
+            **one_shot,
+        )
+        tab = ws.tab3 if spec.OS else ws.tab2
+        sync = (ws.epoch2, ws.ctr, self._err, M, cfg.rank, ws.tpq, limit)
+        grid = -(-items // per_wg)
+        self._launch(spec.gather_name(), gather, out, tab, *sync, grid, *extra)
 
-        def down(
-            mid,
-            mid_scale,
-            routing,
-            loc_ids,
-            routes,
-            output,
-            weights,
-            block_m,
-            task_num,
-            *,
-            topk,
-        ):
-            K = weights.inter_padded
-            # The atomic Down (no routes buffer) adds the routes onto output: the owners read its rows (COPY).
-            atomic = routes is None
-            tp = _down_tp(world, H, width, M, self._tune().ar.stream, COPY=int(atomic))
-            launch = down_tp.compile_down_stream_tp(
-                N=H,
-                K=K,
-                TOPK=topk,
-                BLOCK_M=block_m,
-                E=weights.experts,
-                **_stream_down_tp_params(H, K, block_m, self._stream_slim()),
-                tp=tp,
-                PIPE=self._stream_pipe(),
-                K_REAL=moe_op._unpad_inter(weights),
-            )
-            moe_op._launch(
-                tp.down_name("stream", block_m),
-                launch,
-                mid,
-                weights.w2,
-                weights.w2_delta,
-                output if atomic else routes,
-                *routing,
-                weights.w2_scale,
-                mid_scale,
-                M,
-                task_num,
-                loc_ids,
-                output,
-                ws.ctr,
-                ws.tab2,
-                ws.epoch2,
-                self._err,
-                cfg.rank,
-                ws.tpq,
-                limit,
-            )
-            self._gather(M, tp, output, limit)
-            fused.append(M)
+    def _quant_gather(self, M, x_local, ids, tw):
+        # quant_ag_tp: every rank's rows quantized as the tiers quantize x, with their routing, on every rank.
+        cfg, ws, dev = self.cfg, self._ws, self.device
+        m, width = x_local.shape[0], ids.shape[1]
+        xq = torch.empty((M, cfg.model_dim), dtype=torch.float8_e4m3fnuz, device=dev)
+        xs = torch.empty((M,), dtype=torch.float32, device=dev)
+        ido = torch.empty((M, width), dtype=torch.int32, device=dev)
+        two = torch.empty((M, width), dtype=torch.float32, device=dev)
+        launch = quant_ag_tp.compile_quant_ag_tp(
+            WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
+        )
+        args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
+        sync = (cfg.rank, self._limit_of(M), quant_ag_tp.grid(m))
+        self._launch(quant_ag_tp.NAME, launch, *args, *sync)
+        return xq, xs, ido, two
 
-        return down
-
-    def _reducer(self, M, fused, home_out=None):
-        """The ``reduce`` hook (``moe_op._TPHooks``): tp_reduce in place of the op's last reduction (appends to
-        ``fused``; label ``tp_reduce.reduce_name``). ``home_out``: as ``_prefill``'s (``_dest``: ``OWN_HOME``,
-        ``AG`` = 0; the kernel names end in ``_rs``).
-        """
-        cfg, ws = self.cfg, self._ws
-        world = cfg.world_size
-        tt = layer_workspace.tile_tokens(M, cfg.model_dim)
-        limit = self._limit_of(M)
-        dest, over, target = _dest(home_out)
-        tiles = -(-M // tt) if dest == "ar" else world * -(-(M // world) // tt)
-
-        def reduce(output, loc_ids, routes):
-            topk = 0 if loc_ids is None else loc_ids.shape[1]
-            launch = tp_reduce.compile_tp_reduce(
-                WORLD=world, H=cfg.model_dim, TOPK=topk, TT=tt, **over
-            )
-            moe_op._launch(
-                tp_reduce.reduce_name(topk, dest),
-                launch,
-                ws.epoch if loc_ids is None else loc_ids,
-                output if routes is None else routes,
-                target(output),
-                ws.tab,
-                ws.epoch,
-                self._err,
-                M,
-                cfg.rank,
-                ws.slots,
-                limit,
-                tiles,
-            )
-            fused.append(M)
-
-        return reduce
+    def _balanced_batch(self, start, m):
+        # Rows [start, start + m) of the warm-up batch: x 0, token i's slot j on expert (i * topk + j) % experts.
+        cfg, dev = self.cfg, self.device
+        x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
+        ids = (
+            torch.arange(start, start + m, device=dev)[:, None] * cfg.topk
+            + torch.arange(cfg.topk, device=dev)
+        ) % cfg.experts
+        tw = torch.full((m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev)
+        if self._shared:
+            ids = torch.cat([ids, torch.full_like(ids[:, :1], cfg.experts)], dim=1)
+            tw = torch.cat([tw, torch.ones_like(tw[:, :1])], dim=1)
+        return x, tw, ids.to(torch.int32)
 
     def prepare(
         self,
@@ -1432,10 +1451,10 @@ class MegaMoeTPGfx942:
         tail_bf16: bool = False,
         warmup: bool = True,
     ) -> None:
-        """Collective: compile and run once every kernel of the batches of these local token counts (ar: every
-        replicated batch M with ceil(M / world_size) in ``local_tokens``; ag_rs: every M_r in ``local_tokens``), so
-        that serving and CUDA graph capture compile nothing; then check every rank's watchdog: on a timeout
-        ``reset()`` and retry once, else raise.
+        """Collective, before serving or CUDA graph capture: compile and run once every kernel of the batches of
+        these local token counts (ar: every M with ceil(M / world_size) in ``local_tokens``; ag_rs: every M_r in
+        it), then check every rank's watchdog, ``reset()`` and retry once on a timeout. Raises ValueError for a fused
+        tail and RuntimeError when the warm-up launches time out twice.
         """
         if tail or tail_bf16:
             raise ValueError("MegaMoeTPGfx942: no fused tail (gfx950 ag_rs only)")
@@ -1445,20 +1464,10 @@ class MegaMoeTPGfx942:
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
         tp = cfg.world_size
         if cfg.comm_mode == "ag_rs":
-            # this rank's rows of the warm-up batch of tp * t rows
             batches = [(cfg.rank * t, t) for t in sorted({t for t in ts if t > 0})]
         else:
-            batches = [
-                (0, m)
-                for m in sorted(
-                    {
-                        m
-                        for t in ts
-                        for m in range((t - 1) * tp + 1, t * tp + 1)
-                        if m > 0
-                    }
-                )
-            ]
+            ms = {m for t in ts for m in range((t - 1) * tp + 1, t * tp + 1) if m > 0}
+            batches = [(0, m) for m in sorted(ms)]
         for _ in range(2):
             for start, m in batches:
                 self.forward(*self._balanced_batch(start, m))
@@ -1474,26 +1483,25 @@ class MegaMoeTPGfx942:
 
     @property
     def max_local_tokens(self) -> int:
+        """``cfg.max_local_tokens``: the most rows per rank of a forward (ar: ceil(M / world_size), ag_rs: M_r)."""
         return self.cfg.max_local_tokens
 
     def tail_ok(self, local_tokens: int) -> bool:
-        """forward(tail=...) runs for this local token count: never (no fused tail)."""
+        """Whether forward(tail=...) runs for this local token count: never (no fused tail)."""
         return False
 
-    # -- errors / lifetime --------------------------------------------------------------------------------------
     def error_flag(self) -> torch.Tensor:
-        """Sticky watchdog bits (nonzero: a wait of a fused launch gave up; ``tp_reduce.ERR_TIMEOUT`` = 1,
-        ``decode_tp.ERR_TIMEOUT`` = 2, ``sum_tp.ERR_TIMEOUT`` = 4, ``quant_ag_tp.ERR_TIMEOUT`` = 8) as a device tensor
-        (no sync).
+        """The sticky watchdog bits as a device tensor (no sync): nonzero once a fused wait gave up (1 tp_reduce /
+        Down_tp, 2 decode, 4 sum_tp, 8 the ag_rs entry); the outputs since are invalid.
         """
         return self._err
 
     def poll_errors(self) -> int:
-        """Nonzero if a wait inside a fused launch gave up (a peer never arrived); synchronizes."""
+        """``error_flag()`` on the host (synchronizes)."""
         return int(self._err.item())
 
     def check_errors(self) -> None:
-        """Raise RuntimeError (and clear) if a wait gave up since the last check."""
+        """Raise RuntimeError (and clear the bits) if a wait gave up since the last check."""
         bits = self.poll_errors()
         if bits:
             self.clear_errors()
@@ -1503,17 +1511,18 @@ class MegaMoeTPGfx942:
             )
 
     def clear_errors(self) -> None:
+        """Clear this instance's error bits."""
         self._err.zero_()
 
     def reset(self) -> None:
-        """Collective: restart the cross-rank state (after a timeout / desync) and clear this instance's errors."""
+        """Collective: restart the cross-rank state shared by the instances of the workspace (after a timeout) and
+        clear this instance's error bits."""
         if self._ws is not None:
             self._ws.reset()
         self.clear_errors()
 
     def close(self) -> None:
-        """Collective: release the weights and this instance's share of the fused sum's buffers and of the
-        communicator (unusable afterwards)."""
+        """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = None
         if self._ws is not None:
             layer_workspace.release(self._ws_key)
