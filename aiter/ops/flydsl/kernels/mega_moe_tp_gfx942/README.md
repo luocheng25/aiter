@@ -1,6 +1,6 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（12-03 17:22）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 7 个里程碑（含本提交 M7） · 最佳累计 — · 下一步：写报告
+> 由 mf 生成（12-04 03:46）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 8 个里程碑（含本提交 M8） · 最佳累计 — · 下一步：写报告
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -19,12 +19,14 @@
 - 不做：表外形状（含 Qwen 的 ag_rs、DS 的 TP2 / TP8）、fused tail、gfx950 字段、非 bf16 的 x（都明确报错）；Qwen 流式档（原子加）两次调用不保证逐位相同。
 ## 2. 总体设计
 数据流：x →（DP：`quant_ag_tp` 量化并汇集各卡的行）→ 本卡 I 切片上的 a8w4 op → 末个 kernel 内跨卡求和 → y；共 14 条路径。
-- 跨卡求和经 `_TPHooks` 换掉 op（[a8w4/](a8w4/README.md)）的末个 kernel：f32 按 rank 序相加、只舍入一次；只有 Qwen 流式小批在 op 后单独 AR。
+- 跨卡求和经 `_TPHooks` 换掉 op 的末个 kernel（[分层](kernels.md#13-软件分层)）：f32 按 rank 序相加、只舍入一次；只有 Qwen 流式小批在 op 后单独 AR。
+- 目录：`a8w4/` = 本卡 op 与它的 kernel（TP 私有）；本目录 = 跨卡 kernel 与主机侧（工作区、通信器、SDMA 队列）。
 - 下表是用例字面路径表 `PATHS`（25 种 `last_path`，基本功能用例逐条核对）按 `[…]`（按条件出现）与 B 合并。
 - 记法：kernel 名省略前缀 `a8w4_`，按调用顺序以 `>` 相连；tp2 / tp4 = Qwen TP2 / TP4，ds / mtp = DS 主干 / MTP 层 TP4。
 - `bmB`：排序块 B 行，每 expert 平均 ≤ 12 行为 16、≤ 28 行为 32、其余 64。未标 DP 的为 AR；DP 只有 ds、mtp，区间按每卡 M_r。
 - 缩写同用例的 `PARTS`：AG = `quant_ag_tp>stream_sort`；SG = `shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down`。
-- FOLD = `shared_fork>SG>row_quant_fp8`：SG 在侧流上与 routed 的行量化并行，到 `shared_join` 汇合。
+- FOLD = `shared_fork>SG>row_quant_fp8`：侧流在 Gate/Up 发出前记下事件，SG 在 Gate/Up 之后才发到侧流；
+  #6–#8 的 SG 与 Gate/Up、行量化、Down 都并行，`shared_join` 在求和前；#11 的在 Down_tp 前（它要读 shared 行）。
 - PF = `gateup_prefill_bm64_bn128_tk128>row_quant_fp8>down_prefill_bm64_tp`；PF_rs 的末个 kernel 加 `_rs`。
 
 | # | 触发（形状 / 模式 / M 区间） | kernel 序列 |
@@ -72,7 +74,7 @@
 - AR 的 out 不在 4 B 边界上时末尾多一次 `output_copy`；空批（M 或 M_r = 0）不发 kernel。
 - 跨卡等待有界：等 peer 超过 `WAIT_S`（10 s；每档首次 300 s）即放弃、置粘滞错误位，`check_errors()` 报错，`reset()` 恢复。
 - 构造：权重反 shuffle 后经 `prepare_moe_a8w4_ptpc_weight` 转一次；同组实例共用通信器（CA + RCCL）与 hipIpc 对称工作区。
-- 分档阈值与 Down_tp 的列块、WG 数按形状写在 `TUNE`；完整任务划分与逐拍流水线见 [kernels.md](kernels.md)、[a8w4/kernels.md](a8w4/kernels.md)。
+- 分档阈值与 Down_tp 的列块、WG 数按形状写在 `TUNE`，规则与来历见 [kernels.md 1.5](kernels.md#15-分档边界与它们的来历)；各 kernel 的流水线见其第 3、4 节。
 ## 3. 关键决策
 单卡 kernel 只留一套（roofline 版），跨卡求和经编译期钩子融进末个 kernel；ds 流式档保留逐位可复现的 route 行 Down；只支持白名单形状。
 | 决策 | 备选 | 为什么（关键数字） | 代价 / 限制 |
@@ -82,8 +84,6 @@
 | 大 M：Down 内专分 WG 做 RS / 求和 / AG | Down 后接 tp_reduce | 接在后面露出 12–33% | 列块与 WG 数按形状调（`TUNE`） |
 | ds 流式档在钩子里写 route 行再求和 | 单卡 op 的原子加 | ds 的 DP / AR 要逐位可复现、可核对求和序 | 多一个只由钩子编译的流式 Down |
 | TP2 大 M：token 分块，SDMA 推 partial | 不分块的 Down_tp | M ≥ 8192 快 7–10% | 依赖 KFD ioctl；分块仍用 moe_sorting |
-| prefill：GU 写 bf16 mid，再行量化 | Down_tp 序幕量化（单卡 M32）；ds 留 f32 | 4–5 列块各量化一遍，Down_tp 慢 2–15% | 仍读写一遍 bf16 mid；ds 只快 0.4% |
-| ds decode M4–6：shared 并进槽对 Down（多一 wave） | 单卡 op 的混合 decode；折叠 | 比混合快 2–5%，比折叠快 0–13% | M ≥ 7 走流式档（快 6–10%） |
 | DP：AG 并进量化，home 卡按 rank 序求和 | AG bf16 再各卡量化；RCCL RS（逐跳舍入） | AG 字节减半、快约 6%；可逐位核对 | 缓冲超 2^31 时入口退回 AG bf16 |
 ## 4. 性能与精度
 对 PTPC（单卡 op + 通信）：100 例几何均值 0.889（MTP AR 0.909、MTP DP 0.836）、逐例 0.76–0.99；除 tp2 流式 + CA 档持平外都更快，增益来自跨卡求和融进末个 kernel。
@@ -261,12 +261,12 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - 不测：各卡 M_r 不同（约定相同，主机侧不查）、多 stream 并发 forward。
 ## 6. 风险与待定
 - ds：大 M 的 Down_tp 里 X / Y WG 与计算 WG 争占位，提速只兑现一部分 → 改 X / Y 角色的结构；sum_tp 缓冲每卡约 105 MB（到 M1024）→ 显存紧时调小 `ar.mid_max_m`。
-- 臂序：tp2_m32 紧跟跑过同一串流式 kernel 的臂时多约 8 µs，现两臂互为前序 → 该例 µs 与 ÷ 对照随臂序变约 6% → 单独查。
+- bench 代表性：路由是均匀随机的不重复 expert，偏斜路由下的分档边界与 ÷ 对照没评估 → 拿到真实路由后复测；tp2_m32 随臂序变约 6% → 单独查。
 - 多卡作业共用 GPU：TP kernel 在 GPU 内自旋等别卡，两个作业会互等到 `WAIT_S` 放弃 → 输出错且置错误位直到 `reset()`（Down_tp 也不再等本卡计数）→ 独占无影响；调用方查错误位并 reset。
 - 环境：SDMA 靠 KFD ioctl 自建队列、复用 ROCr 的 doorbell，阈值只在本机（MI308X × 4，常有外部租户）测 → 升级 ROCm / 换机器时复测；SDMA 建不成自动不分块。
 - 合入 roofline 的单卡改动：差异在 TP 块、TP 参数与已删的单卡代码 → 先改路径（gfx9_fp8 → a8w4/、moe_a8w4 → moe_op）、丢弃落在已删代码的 hunk，同版 black 格式化后三方合并。
 ## 7. 进一步阅读
-- 代码入口：[mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py)（类、分档常量与 `TUNE`、接口约定与报错清单在 docstring）；kernel：[kernels.md](kernels.md)、[a8w4/kernels.md](a8w4/kernels.md)。
+- 代码入口：[mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py)（类、分档常量与 `TUNE`、接口约定与报错清单在 docstring）；kernel 设计与流水线：[kernels.md](kernels.md)。
 - 本卡 op：[moe_op.py](a8w4/moe_op.py)（同源于 moe-a8w4-roofline 的单卡 op；`_flydsl_moe_a8w4_ptpc_tp`、`_TPHooks` 的 docstring 是接口契约）。
 - TP 侧：[common_tp.py](common_tp.py) 放共用设备函数与 `tp_name`；主机侧 [layer_workspace.py](layer_workspace.py)（对称工作区、[sdma.py](sdma.py)）、[layer_comm.py](layer_comm.py)（CA / RCCL）。
 <!-- mf:roadmap -->
@@ -276,7 +276,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M4 ✅ 已推送 · 维护 · 删 kernel 侧的表外回退：decode_dedup 整个文件、非 TP … · 1.001× 对 M3 · [提交](https://github.com/luocheng25/aiter/commit/da7fb893d892db23b12474e18b07fda8b503620d)
 - M5 ✅ 已推送 · 维护 · 精简代码注释与 docstring，顺带删 stream 两个已走不到的 19… · 1.001× 对 M4 · [提交](https://github.com/luocheng25/aiter/commit/613ef6e9cc3127891e46409c3c046ee70f503f4b)
 - M6 ✅ 已推送 · 维护 · bench 补 DS 流式 Down_tp 档与 MTP 层（AR / ag_… · [提交](https://github.com/luocheng25/aiter/commit/14e8de3085ea5d184556603dc226ffc87b8209eb)
-- M7 ✅ 本提交 · 维护 · bench 补 MTP 的三个分档 case（mtp_layer_tp4_m1…
+- M7 ✅ 已推送 · 维护 · bench 补 MTP 的三个分档 case（mtp_layer_tp4_m1… · [提交](https://github.com/luocheng25/aiter/commit/50a0d322a1655cd3bc48e44e5c09585da08e989b)
+- M8 ✅ 本提交 · 维护 · kernel 设计文档重写：以 kernels_v2 为底稿，补流水线理由与实…
 
 下一步（本提交的承诺）：写报告
 <!-- /mf:roadmap -->
