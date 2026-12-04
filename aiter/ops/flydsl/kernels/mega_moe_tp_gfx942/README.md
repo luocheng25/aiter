@@ -1,6 +1,7 @@
 # mega_moe_tp_gfx942（gfx942 TP MoE 层：FP8 激活（按 token）× MXFP4 routed + FP8 shared expert，all-reduce 与 DP（ag_rs）两种模式）：设计说明
 <!-- mf:summary -->
-> 由 mf 生成（12-04 03:46）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 8 个里程碑（含本提交 M8） · 最佳累计 — · 下一步：写报告
+> 由 mf 生成（12-04 04:25）· 目标：从 mega-tp-a8w4-glue-M4（663a4777b9）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline：① 删除未使用的代码（死代码、只给用例用的开关、可写死的配置、调试仪表；加构造期形状白名单后删表外形状回退；精简注释与 docstring），约 −3k 行；② 用例按 shape 覆盖重写到约 1100 行（基础功能 / 性能 / 其他），bench 去掉 mega_tp_m7 臂、对照改为 PTPC（roofline M32 单卡 op + AR / AG+RS）并重新冻结；③ 入口文档第 2 节改为路径表 + kernel 表。维护型：生产形状的 kernel ISA 不变，66 例逐例 ≥0.99×（1× 相对冻结基线）· 已完成 9 个里程碑（含本提交 M9） · 最佳累计 — · 下一步：写报告
+
 <!-- /mf:summary -->
 <!-- 设计文档标准（skill myflow-review）：读者是 tech lead，10 分钟读完，只靠本文能回答
      做什么 · 整体怎么做 · 为什么这样做 · 做到什么程度 · 风险与下一步。
@@ -218,7 +219,9 @@
 TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，括号内占峰值（带宽 5.3 TB/s、算力 606 TFLOPS）；对照 = a8w4_ptpc（MF_REF，同一 bench 进程、同一协议）
 
 </details>
+
 <!-- /mf:perf -->
+
 ## 5. 测试覆盖
 三类都在 [test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py)（56 例全过 + bench 100 case），只经生产接口，判据见第 4 节。\
 **基本功能测试**（`commands.correctness` = `pytest <文件> -m basic`，27 例，热 70 s、冷 143 s）：字面路径表 `PATHS` 每条路径一行
@@ -277,7 +280,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M5 ✅ 已推送 · 维护 · 精简代码注释与 docstring，顺带删 stream 两个已走不到的 19… · 1.001× 对 M4 · [提交](https://github.com/luocheng25/aiter/commit/613ef6e9cc3127891e46409c3c046ee70f503f4b)
 - M6 ✅ 已推送 · 维护 · bench 补 DS 流式 Down_tp 档与 MTP 层（AR / ag_… · [提交](https://github.com/luocheng25/aiter/commit/14e8de3085ea5d184556603dc226ffc87b8209eb)
 - M7 ✅ 已推送 · 维护 · bench 补 MTP 的三个分档 case（mtp_layer_tp4_m1… · [提交](https://github.com/luocheng25/aiter/commit/50a0d322a1655cd3bc48e44e5c09585da08e989b)
-- M8 ✅ 本提交 · 维护 · kernel 设计文档重写：以 kernels_v2 为底稿，补流水线理由与实…
+- M8 ✅ 已推送 · 维护 · kernel 设计文档重写：以 kernels_v2 为底稿，补流水线理由与实… · [提交](https://github.com/luocheng25/aiter/commit/617d03606a6f8f1567b14c2c44e55ad2cdcb1d7d)
+- M9 ✅ 本提交 · 维护 · 入口文档第 5 节在 GitHub 上渲染不出来：性能生成块的 </detai…
 
 下一步（本提交的承诺）：写报告
+
 <!-- /mf:roadmap -->
