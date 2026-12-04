@@ -1,76 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""A8W4 MoE weight-streaming Gate/Up and Down kernels (gfx942) for the memory-bound token range.
-
-``moe_op`` uses them above the decode range while each routed expert sees at most a few dozen
-tokens on average (``STREAM_MAX_ROWS`` rows per expert there), where the cost is reading the MXFP4 weights once.
-Both kernels walk moe_sorting blocks of ``BLOCK_M`` (16/32/64) rows in sub-blocks of 16
-and use MFMA 16x16x32 FP8 with the weights as A and 16 sorted rows as B. Every wave owns a few 16-row
-weight blocks of the block's expert and reads them straight into VGPRs in the ``common_a8w4`` layout
-(several 64-K steps in flight; the weight loads can carry the non-temporal cache bit, ``W_AUX``),
-decodes FP4 -> FP8 with the per-group LUT and multiplies. Lane
-``16b + t`` of the B operand holds bytes ``16b .. 16b+15`` of row ``t`` in each 64-K block, which is
-the K permutation of the weight layout; the rows come straight from global memory or, with ``SHARE``
-and several waves per workgroup, are loaded once per workgroup into LDS (in Gate/Up a ring of
-``2 * SYNC`` 64-K steps: step k + SYNC is written during step k, one barrier every ``SYNC`` steps; in Down
-the block's whole rows).
-
-Row pairs: the weights are read 16 bytes per lane, two 16-row blocks per load. Lane ``16b + i`` loads layout lanes
-``16b + 2(i & 7)`` and ``+ 1`` (two adjacent rows, K group b) of the first block (``i < 8``) or of the second
-(``i >= 8``), so every quad of lanes reads 64 contiguous bytes, and the two rows' delta dwords are adjacent (one
-8-byte load). MFMA chain p takes row p of every lane's pair: row R of the 16 x 16 tile is channel ``2(R & 7) + p`` of
-the first (R < 8) or second block, and each lane of the C layout holds 8 consecutive channels of one block. The pairs
-are Gate/Up's gate block and the up block of the same channels (lanes l and l ^ 32 then trade half of the values,
-so each lane holds gate and up of 4 channels for the epilogue) and Down's blocks 2u and 2u + 1 of the wave (lanes hold
-8 consecutive channels for a 16-byte BF16 store, or with ``ATOMIC`` a channel pair per row). The decode reads the LUT
-pair of each row and step from a table that every wave writes into LDS (``_lut_table``: one VALU and an 8-byte LDS
-read instead of four VALU; the Gate/Up with ``LUT_LDS`` False computes it) and shifts the nibbles of a row's two
-dwords with 64-bit shifts (``_decode_row``); the
-bytes are those of ``common_a8w4.fp8_lut`` / ``fp4x8_to_fp8``, and every channel's MFMAs run in the same order as
-with one block per 8-byte load, so the results are unchanged bit for bit.
-
-Gate/Up: wave ``w`` of workgroup ``(g, block)`` owns gate 16-row blocks ``(g * W + w) * G + j`` and
-the matching up blocks, accumulates over the whole K and writes SiLU(gate) * up as float32 by
-(token, slot), the same epilogue arithmetic as ``gemm1_a8w4``; with ``QUANT`` (the waves cover all of
-I) it quantizes those rows to FP8 itself, exchanging the row maxima through LDS. Down: the wave keeps
-its rows' FP8 activations (all of K = I) in VGPRs (with ``LDS_ACTS`` it reads them from the shared LDS rows
-at every 64-K step), stages its ``R * 16`` channel factors in LDS and
-streams ``R`` 16-row blocks of the hidden dimension, writing BF16 rows by sorted position (padding
-rows are not written), or, with ``ATOMIC`` (what ``moe_op`` dispatches), adding each route into its token's output
-row with BF16x2 atomics. The atomic Down that shares a block's rows takes, for the tiles of ``_LAYOUTS`` (the
-four-wave tile of blocks of 64 at K 320), a split layout that fits one more workgroup per CU: it reads all but the last
-sub-block's rows from LDS at every step, holds the last one's in VGPRs and keeps the rows' table in LDS.
-``compile_stream_prep`` (sorting, input quantization and the zeroed output in one launch)
-is the sorting front end of the streaming and the prefill tiers.
-
-Schedule per wave (S = the block's live 16-row sub-blocks, one compiled body per S; W(k) / D(k) = the wave's weight /
-delta loads of 64-K step k, B(k) = the rows' activations, u = the Down's block pair):
-
-    kernel    per 64-K step k                                    in flight
-    Gate/Up   issue W(k+P), D(k+P) every 4th step, the shared   P = PREFETCH steps of weights; activations two
-              activations' group two ahead at a group's first   groups of ACT_STEPS steps ahead (ACT_STEPS 1:
-              step; LR B(k); decode W(k) (S = 4 with one gate   P steps)
-              / up pair: W(k+1)); 4S MFMA per pair; write the
-              next group at a group's last step
-    Down      issue W(u+PP, k); LR B(k) (LDS_ACTS; split:      PP = PREFETCH / 2 pairs, at most PAIRS - 1 (a
-              the last sub-block from VGPRs); decode W(u, k);    wave of two pairs issues the second during the
-              4S MFMA; after the pair its epilogue (BF16         first, not with it at the start)
-              rounding, atomics)
-
-Pipeline rules: (1) every Gate/Up step and every Down pair is one scheduling region (``sched_barrier``), which keeps
-the loads, the ring's writes and the barriers in their step; (2) with four sub-blocks (and one gate / up pair per wave)
-the Gate/Up decodes step k + 1 during step k's MFMAs, three VALU after each MFMA (``sched_group_barrier``): 16 MFMAs
-per step cover the two rows' 36 decode VALU there, while fewer sub-blocks are VALU-bound and decode in their own step
-(decoding ahead holds 8 more VGPRs); (3) the Down is built without packed FP32 VALU (``-packed-fp32-ops``, as
-gemm2_8x1): its epilogue's products are the same IEEE multiplies as v_mul_f32, which issue beside another wave's MFMA
-where v_pk_mul_f32 does not.
-
-Raw operations: these kernels address global memory through raw buffer descriptors built from 64-bit addresses
-(``_rsrc`` / ``_load`` / ``_store``: per-lane byte offsets, ``_DROP`` past every buffer instead of a branch), run
-MFMA on register operands built in the kernel and keep LDS as a flat byte array; each raw ``rocdl`` / ``llvm`` /
-``scf`` call names the stable FlyDSL 0.5.3 API it lacks at the call (``aiter/ops/flydsl/AGENTS.md``).
-"""
+"""Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup[_quant]_stream_bmB and Down
+a8w4_down_stream_bmB[_tp]. Design: ../kernels.md, 3.1 B, 3.2 B and 3.4 C."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -86,8 +18,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from . import common_a8w4 as a8w4
 from .decode_a8w4 import _fast_div_ok, _fp8_word_q, _quant_fast
 
-# Byte offset past every buffer used here: loads return 0, stores are dropped.
-_DROP = 0x7FFFFF00
+_DROP = 0x7FFFFF00  # past every buffer: loads return 0, stores are dropped
 _LOG2_EXP1 = -1.4426950408889634
 
 
@@ -96,10 +27,7 @@ def _address(p):
 
 
 def _rsrc(address, nbytes):
-    # Raw descriptor (llvm.inttoptr + rocdl.make_buffer_rsrc) for the raw loads / stores of _load / _store, which
-    # have no typed form (see there). The flags 0x27000 are those of the typed fx.rocdl.make_buffer_ptr on CDNA;
-    # the base is a 64-bit address computed in the kernel (an expert's weights or channel factors, routing tables,
-    # activation rows) and the byte count depends on the runtime token count.
+    # Raw descriptor of a 64-bit address (flags 0x27000 as fx.rocdl.make_buffer_ptr's on CDNA).
     pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr"), fx.Int64(address).ir_value())
     return rocdl.make_buffer_rsrc(
         ir.Type.parse("!llvm.ptr<8>"),
@@ -111,10 +39,6 @@ def _rsrc(address, nbytes):
 
 
 def _load(rsrc, voffset, soffset, dwords, aux=0):
-    """Raw buffer load of ``dwords`` dwords -> list of Uint32 (``aux``: cache policy bits, 2 = non-temporal)."""
-    # Raw buffer load: the typed fx.copy with a BufferCopy atom addresses through a view layout and fills a vector
-    # fragment, while these loads take a per-lane VGPR byte offset (_DROP for lanes past the data: the range
-    # check returns 0, no branch) plus an SGPR one and the cache policy bits, and return the dwords as scalars.
     if dwords == 1:
         value = rocdl.raw_ptr_buffer_load(
             fx.Int32.ir_type,
@@ -136,10 +60,7 @@ def _load(rsrc, voffset, soffset, dwords, aux=0):
 
 
 def _store(rsrc, words, voffset, aux=0):
-    # Raw buffer store (aux: cache policy bits): the typed fx.copy store takes its offset from a view layout; here a
-    # per-lane byte offset, _DROP drops the store in the hardware range check (no branch).
     words = list(words)
-    # A one-element vector store cannot be scalarized by the backend: store a plain i32.
     value = (
         fx.Int32(words[0])
         if len(words) == 1
@@ -155,16 +76,10 @@ def _store(rsrc, words, voffset, aux=0):
 
 
 def _uniform(value):
-    # Raw readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the shuffle family,
-    # whose result is a VGPR); the value stays scalar for the offsets and branches built on it.
     return fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(value).ir_value()))
 
 
 def _atomic_add_bf16x2(address, word):
-    """``*address += word`` (two BF16, one agent-scope atomic, no return)."""
-    # Raw llvm.inttoptr + llvm.AtomicRMWOp (fadd on <2 x bf16>, no return: global_atomic_pk_add_bf16): the typed
-    # fx.inttoptr + fx.atomic_add take the alignment from an fx.PointerType, the address here is a per-lane 64-bit
-    # integer with the 4-byte alignment given per access.
     pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), fx.Int64(address).ir_value())
     pair = Vec.from_elements([fx.Int32(word)], fx.Int32).bitcast(fx.BFloat16)
     llvm.AtomicRMWOp(
@@ -178,9 +93,7 @@ def _atomic_add_bf16x2(address, word):
 
 
 def _if(cond, then_fn, else_fn=None):
-    """``then_fn()`` where ``cond`` holds (per lane, or a wave-uniform branch), else ``else_fn()``, as one scf.if."""
-    # Raw scf.IfOp: FlyDSL 0.5.3 lowers a dynamic `if` only in the AST of a @flyc.kernel / @flyc.jit function and
-    # has no typed if builder for a plain helper.
+    # Raw scf.IfOp: FlyDSL lowers a dynamic if only in the AST of a @flyc.kernel / @flyc.jit function.
     loc = ir.Location.unknown()
     if_op = scf.IfOp(_raw(cond), [], has_else=else_fn is not None, loc=loc)
     with ir.InsertionPoint(if_op.regions[0].blocks[0]):
@@ -203,7 +116,6 @@ def _pack64(lo, hi):
 
 
 def _decode(raw, lut):
-    """One layout dword (8 FP4) -> 8 FP8 E4M3FNUZ as one i64 MFMA operand (``common_a8w4`` order)."""
     lo, hi = lut
     sign = fx.Uint32(0x80808080)
     mag = fx.Uint32(0x07070707)
@@ -213,9 +125,6 @@ def _decode(raw, lut):
 
 
 def _decode_row(raw, lut):
-    """The two layout dwords of one row of a 64-K block (16 FP4) -> the i64 operands of its two MFMAs, the bytes of
-    ``_decode``: the nibble shifts of both dwords are single 64-bit shifts (the bits crossing the dword boundary are
-    masked off), two VALU fewer per row."""
     lo, hi = lut
     sign = fx.Uint32(0x80808080)
     mag = fx.Uint32(0x07070707)
@@ -232,9 +141,6 @@ def _decode_row(raw, lut):
 
 
 def _mfma(a, b, acc):
-    # Raw MFMA on register values: the typed MMA atom (fx.make_mma_atom with fx.gemm) takes fragments described by
-    # layouts, while each operand here is one i64 built in registers (a decoded weight dword pair, 16 bytes of an
-    # activation row) and used by the next MFMA.
     return Vec(
         rocdl.mfma_f32_16x16x32_fp8_fp8(
             ir.VectorType.get([4], fx.Float32.ir_type), [a, b, acc, 0, 0, 0]
@@ -247,10 +153,6 @@ def _zeros():
 
 
 def _no_packed_fp32():
-    """Kernel attributes of the streaming Down (as gemm2_8x1's): no packed FP32 VALU. gfx942 otherwise pairs the
-    epilogue's f32 multiplies into v_pk_mul_f32, which does not issue beside an MFMA; two v_mul_f32 give the same IEEE
-    products."""
-    # Raw llvm.target_features attribute of the kernel function: FlyDSL 0.5.3 has no typed per-kernel target feature.
     return {
         "llvm.target_features": ir.Attribute.parse(
             '#llvm.target_features<["-packed-fp32-ops"]>'
@@ -259,10 +161,6 @@ def _no_packed_fp32():
 
 
 def _lds(address):
-    # LDS by byte address (raw llvm.inttoptr to !llvm.ptr<3>, then llvm.load / store / atomicrmw at the callers):
-    # the typed fx.inttoptr + fx.generic_load / generic_store / atomic_add take the alignment from an
-    # fx.PointerType, while these accesses compute per-lane byte addresses (XOR swizzles, ring and scratch slots)
-    # into one flat allocation and give the alignment (4 or 16 bytes) per access.
     return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.Int32(address).ir_value())
 
 
@@ -272,17 +170,13 @@ def _lds_base(nbytes):
 
 
 def _fp8_raw(q):
-    """``quant_a8w4`` rounding of ``x / scale`` before -0 -> +0: clamp to +-240, RNE to FP8 E4M3FNUZ (a byte)."""
     q = q.maximumf(fx.Float32(-240.0)).minimumf(fx.Float32(240.0))
-    # FlyDSL 0.5.3 cannot lower the typed `.to(fx.Float8E4M3FNUZ)` (arith.truncf to FP8 has no LLVM translation);
-    # the rocdl op is v_cvt_pk_fp8_f32, two values per op.
     return fx.Uint32(
         rocdl.cvt_pk_fp8_f32(T.i32, q, fx.Float32(0.0), fx.Int32(0), False)
     ) & fx.Uint32(0xFF)
 
 
 def _fp8_byte(q):
-    """``quant_a8w4`` rounding of ``x / scale``: clamp to +-240, RNE to FP8 E4M3FNUZ, -0 -> +0 (as a byte)."""
     byte = _fp8_raw(q)
     return (byte == fx.Uint32(0x80)).select(fx.Uint32(0), byte)
 
@@ -294,8 +188,6 @@ def _clamp240(q):
 
 
 def _uniform_if(cond, then_fn, else_words):
-    """``then_fn()`` (dwords) when the wave-uniform ``cond`` holds, else ``else_words``, as one scf.if."""
-    # Raw scf.IfOp with results: no typed if builder for a plain helper (see _if).
     loc = ir.Location.unknown()
     if_op = scf.IfOp(_raw(cond), [T.i32] * len(else_words), has_else=True, loc=loc)
     with ir.InsertionPoint(if_op.regions[0].blocks[0]):
@@ -307,27 +199,16 @@ def _uniform_if(cond, then_fn, else_words):
     return [fx.Uint32(r) for r in if_op.results]
 
 
-# Relative bracket of the reciprocal quotient: 2^-20, far above its error of under 3 ulp (2^-21).
-_BRACKET = 2.0**-20
+_BRACKET = 2.0**-20  # relative bracket of the reciprocal quotient (error < 3 ulp)
 
 
 def _fp8_bytes(values, scale):
-    """FP8 bytes of ``values / scale`` exactly as ``quant_a8w4``: IEEE division, clamp +-240, RNE, -0 -> +0.
-
-    ``v * rcp(scale)`` is within 3 ulp of ``v / scale``; when the FP8 roundings of the quotient scaled by
-    1 -+ 2^-20 agree, no FP8 rounding boundary lies within the error of either quotient and that byte
-    is exact (rounding is monotonic). Otherwise (some lane near a boundary, or a scale that is not a
-    finite normal number) the wave redoes the IEEE divisions.
-    """
-    # Bare v_rcp_f32 (raw rocdl.rcp): FlyDSL 0.5.3 has no typed approximate reciprocal (the f32 division lowers to
-    # the correctly rounded divide, several VALU ops per element); with the bracket below the bytes stay exact.
+    # Exact bytes: where v * rcp(scale) * (1 -+ _BRACKET) round alike, else the wave redoes IEEE divisions.
     y = fx.Float32(rocdl.rcp(T.f32, _raw(scale)))
     y_lo, y_hi = y * (1.0 - _BRACKET), y * (1.0 + _BRACKET)
-    # scale != scale: the NaN test of the device value (an fx.Float32 comparison, not a Python self-comparison).
     miss = (scale < 2.0**-126) | (scale > 3.0e38) | (scale != scale)  # noqa: PLR0124
     fast = []
     for v in values:
-        # v_cvt_pk_fp8_f32 of both bracket ends (no typed FP8 conversion, see _fp8_raw).
         pair = fx.Uint32(
             rocdl.cvt_pk_fp8_f32(
                 T.i32, _clamp240(v * y_lo), _clamp240(v * y_hi), fx.Int32(0), False
@@ -336,8 +217,6 @@ def _fp8_bytes(values, scale):
         byte = pair & fx.Uint32(0xFF)
         miss = miss | (byte != ((pair >> 8) & fx.Uint32(0xFF)))
         fast.append(byte)
-    # rocdl.ballot: FlyDSL 0.5.3 has no typed wave vote (fx.gpu offers only the shuffle family); the 64-lane mask
-    # makes the redo branch wave-uniform.
     redo = fx.Int64(rocdl.ballot(T.i64, _raw(miss))) != fx.Int64(0)
     exact = _uniform_if(redo, lambda: [_fp8_raw(v / scale) for v in values], fast)
     return [(b == fx.Uint32(0x80)).select(fx.Uint32(0), b) for b in exact]
@@ -355,7 +234,7 @@ def _umax(a, b):
 
 
 def _abs_bits_max(values):
-    """Bits of max |v| (non-negative floats order as unsigned integers; NaN beats Inf, so it propagates)."""
+    # |v| bits order as unsigned integers; NaN beats Inf, so a NaN propagates.
     peak = values[0].bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF)
     for v in values[1:]:
         peak = _umax(peak, v.bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF))
@@ -374,7 +253,6 @@ def _lanes_max(peak, steps):
 
 
 def _bf16_pair(lo, hi):
-    """Two f32 -> one dword of BF16 (``lo`` in the low half), round to nearest even (finite values and Inf)."""
     words = []
     for value in (lo, hi):
         bits = value.bitcast(fx.Uint32)
@@ -389,32 +267,26 @@ def _lds_store(address, words):
         if len(words) == 1
         else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
     )
-    # Raw llvm.store at an LDS byte address (see _lds).
     llvm.store(value.ir_value(), _lds(address), alignment=4 * len(words))
 
 
 def _lds_load4(address):
-    # Raw 16-byte llvm.load at an LDS byte address (see _lds).
     return Vec(
         llvm.load(ir.VectorType.get([4], fx.Int32.ir_type), _lds(address), alignment=16)
     ).bitcast(fx.Uint32)
 
 
 def _lds_load2(address):
-    # Raw 8-byte llvm.load at an LDS byte address (see _lds).
     return Vec(
         llvm.load(ir.VectorType.get([2], fx.Int32.ir_type), _lds(address), alignment=8)
     ).bitcast(fx.Uint32)
 
 
-# LDS bytes of the FP8 LUT table (``_lut_table``): 16 entries of 8 bytes, of which deltas 0 .. MAX_DELTA are read.
 _LUT_LDS = 16 * 8
 
 
 def _lut_table(lut_lds, lane):
-    """The ``common_a8w4.fp8_lut`` pairs of every delta in LDS, the entry of the stored delta byte B (= 8 * delta) at
-    byte B: lane l writes entry l & 15. Every wave writes the whole (identical) table, so a wave reads its own writes
-    (LDS accesses of a wave execute in order) and no barrier is needed."""
+    # Every wave writes the whole (identical) table and reads its own writes, in order: no barrier.
     d = fx.Uint32((lane & 15) * 8) * fx.Uint32(0x01010101)
     lo = (fx.Uint32(0x6C686080) - d) & fx.Uint32(0xFFFFFF00)
     hi = fx.Uint32(0x7C787470) - d
@@ -422,10 +294,7 @@ def _lut_table(lut_lds, lane):
 
 
 def _lut_at(lut_lds, deltas, j):
-    """``common_a8w4.fp8_lut(deltas, j * 0x01010101)`` from the LDS table: one VALU (the byte) and one 8-byte LDS read
-    instead of four VALU."""
     byte = (fx.Uint32(deltas) >> (8 * j)) & fx.Uint32(0xFF)
-    # Raw 8-byte llvm.load at an LDS byte address (see _lds).
     pair = Vec(
         llvm.load(
             ir.VectorType.get([2], fx.Int32.ir_type),
@@ -437,10 +306,7 @@ def _lut_at(lut_lds, deltas, j):
 
 
 def _lds_barrier():
-    """Wait for this wave's LDS accesses, then the workgroup barrier (no wait on global loads)."""
-    # Raw s_waitcnt(lgkmcnt=0) + s_barrier, no memory fence: FlyDSL 0.5.3's gpu.barrier lowers to fence release /
-    # s_barrier / fence acquire at workgroup scope over every address space, which also orders the global weight
-    # loads in flight (several 64-K steps ahead) against the barrier; it has no typed barrier without the fences.
+    # Raw s_waitcnt(lgkmcnt=0) + s_barrier: gpu.barrier's fences would also wait for the weight loads in flight.
     rocdl.s_waitcnt(lgkmcnt=0)
     rocdl.s_barrier()
 
@@ -451,8 +317,6 @@ def _row_scale(peak):
 
 
 class _Block:
-    """Per-wave view of the 16-row sub-blocks of one moe_sorting block (B rows), with the block's expert."""
-
     def __init__(self, position, token, slot, expert):
         self.position, self.token, self.slot, self.expert = (
             position,
@@ -463,8 +327,7 @@ class _Block:
 
 
 def _first(block, subs):
-    """The first ``subs`` sub-blocks (a plain function: the kernel AST rewriter treats a method call
-    inside a dynamic ``if`` as mutating its receiver)."""
+    # A plain function: FlyDSL's AST rewriter treats a method call in a dynamic if as mutating its receiver.
     return _Block(
         block.position[:subs], block.token[:subs], block.slot[:subs], block.expert
     )
@@ -473,11 +336,7 @@ def _first(block, subs):
 def _block_head(
     blk, block_m, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
 ):
-    """``(live, block)`` with every load in one round trip: the uniform count of the block's 16-row
-    sub-blocks holding a real row (0 past the sorted range), its expert and this lane's sorted ids.
-
-    Real rows of an expert come before its padding, so the live sub-blocks are a prefix.
-    """
+    # Real rows of an expert precede its padding: the live sub-blocks are a prefix.
     num_valid = _uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0]))
     expert = _uniform(
         fx.Int32(
@@ -493,8 +352,6 @@ def _block_head(
     slot = [fx.Int32((i >> 24) & fx.Uint32(0xFF)) for i in ids]
     count = fx.Int32(0)
     for t in token:
-        # Raw readlane: FlyDSL 0.5.3 has no typed readlane (fx.gpu offers only the shuffle family, whose result
-        # is a VGPR); lane 0's token of each sub-block stays scalar for the uniform count.
         head = fx.Int32(
             rocdl.readlane(fx.Int32.ir_type, t.ir_value(), fx.Int32(0).ir_value())
         )
@@ -522,32 +379,14 @@ def compile_a8w4_gateup_stream(
     LUT_LDS=True,
     I_REAL=None,
 ):
-    """Build the streaming A8W4 Gate/Up launcher.
-
-    ``N`` = 2 * I (gate rows ``[0, I)``, up rows ``[I, 2I)``, ``I % (16 * G * W) == 0``), ``K`` = hidden
-    (``K % 64 == 0``), ``BLOCK_M`` the sorting block (16, 32 or 64). ``I_REAL`` (< I): the checkpoint's I, the gate and
-    up rows from it on zero padding (``prepare_moe_a8w4_ptpc_weight``): the waves cover only the 16-row blocks holding
-    real channels (``ceil(I_REAL / 16)`` in place of ``I / 16`` in the rules here) and the owners of the last real
-    blocks store zeros into the padded channels of ``out`` (``moe_op._unpad_inter``). Launch arguments: x FP8 [M, K],
-    w and w_delta (``common_a8w4`` layout, uint8), out, sorted_ids, sorted_expert_ids, num_valid_ids,
-    w_scale f32 [E, N], x_scale f32 [M], out_scale, then M, task_num, stream. Without ``QUANT`` out is
-    f32 [M, TOPK, I] and out_scale unused; with ``QUANT`` one workgroup covers all I of its block
-    (``W = I / (16 * G)``) and quantizes each (token, slot) row like ``quant_a8w4`` (amax over I
-    exchanged through LDS): out FP8 [M * TOPK, I], out_scale f32 [M * TOPK]. With ``SHARE`` and ``W > 1``
-    the waves of a workgroup load the block's activations once into LDS (ring of ``2 * SYNC`` 64-K steps,
-    step k + SYNC written during step k, one barrier every ``SYNC`` steps) instead of each wave reading all
-    of them. ``ACT_STEPS`` > 1 (only with ``SHARE``; an unshared tile ignores it): the block's rows are loaded
-    ``ACT_STEPS`` 64-K steps at a time, ``ACT_STEPS * BLOCK_M * 64 / (64 * W)`` bytes per lane and group within one
-    row's ``ACT_STEPS * 64`` bytes (one load of 4 / 8 / 16 bytes, or several 16-byte loads, load q of wave w
-    covering KiB ``q * W + w`` of the group), so that from 2 steps on a row's bytes of a group are whole 128-byte
-    cache lines (one 64-K step is half a line); ``SYNC`` becomes ``ACT_STEPS``, the loads run two groups ahead and
-    a group is written at the end of the group before it. ``LUT_LDS`` False computes each row's LUT pair with VALU
-    (``common_a8w4.fp8_lut``) instead of reading the 128-byte LDS table, which keeps blocks of 64 with 4 waves and a
-    ring of four 4-KiB slots at 16 KiB of LDS (4 workgroups per CU instead of 3). ``SWIGLU_LIMIT`` > 0 clamps gate
-    and up before SiLU (``common_a8w4.swiglu_clamp``).
-    """
+    """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
+    x_scale, out_scale, M, task_num, stream): per route SiLU(gate) * up (SWIGLU_LIMIT > 0 clamps gate, up) of x FP8
+    [M, K], K = H (% 64), N = 2I (gate rows first, I % (16 G W) == 0), BLOCK_M (16 / 32 / 64)-row sorted blocks,
+    w / w_delta in the common_a8w4 layout, w_scale f32 [E, N], x_scale f32 [M]. out f32 [M, TOPK, I]; QUANT
+    (W = I / (16 G)): out FP8 [M * TOPK, I], out_scale f32 [M * TOPK] as quant_a8w4. I_REAL: real I of zero-padded
+    weights (padded channels of out stored as 0). SHARE (W > 1): the block's activations go through an LDS
+    ring of 2 * SYNC 64-K steps."""
     I = N // 2
-    # Real and zero-padded (I_REAL) 16-row blocks of gate, and of up.
     NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
     PB = I // 16 - NB
     assert 0 <= PB <= NB, f"I_REAL={I_REAL} with I={I}"
@@ -561,11 +400,8 @@ def compile_a8w4_gateup_stream(
     KB, KQ = K // 64, a8w4.delta_dwords(K)
     W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
     UP = I // 16
-    # Several waves share the block's activations through LDS: each lane of the first LOADERS waves loads
-    # LOADER bytes per 64-K step (a power of two); with more waves the rest write a scratch slot that nobody reads.
     SHARE = SHARE and W > 1
     SLOT = BLOCK_M * 64
-    # ACT_STEPS groups the loads that fill the shared ring; an unshared tile loads its rows step by step.
     ACT_STEPS = ACT_STEPS if SHARE else 1
     if ACT_STEPS > 1:
         assert (
@@ -590,8 +426,6 @@ def compile_a8w4_gateup_stream(
     ACT_LDS = RING * SLOT + (64 * LOADER if LOADERS < W else 0) if SHARE else 0
 
     def silu_mul(S, block, acc, rbs, chan_off, expert, M, p_w_scale, p_x_scale):
-        """SiLU(gate) * up per [gate block j][sub-block s] (4 channels ``chan_off`` .. + 3 of one row per lane), as
-        ``gemm1_a8w4``."""
         ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
         xs_rsrc = _rsrc(_address(p_x_scale), M * 4)
         x_scale = [_f32(_load(xs_rsrc, t * 4, 0, 1)[0]) for t in block.token]
@@ -608,9 +442,6 @@ def compile_a8w4_gateup_stream(
                     g = gate[v] * gate_scale[v] * x_scale[s]
                     u = up[v] * up_scale[v] * x_scale[s]
                     g, u = a8w4.swiglu_clamp(g, u, SWIGLU_LIMIT)
-                    # Bare v_exp_f32 / v_rcp_f32 (raw rocdl): fx.math.exp2 and the f32 division lower to the
-                    # denormal-scaled exp and the correctly rounded divide, several VALU ops more per element; the
-                    # SiLU tolerance is met with the approximations (the arithmetic of gemm1_a8w4's epilogue).
                     t = rocdl.exp2(T.f32, _raw(g * _LOG2_EXP1))
                     row.append(fx.Float32((g * rocdl.rcp(T.f32, 1.0 + t)) * u))
                 per_sub.append(row)
@@ -630,14 +461,13 @@ def compile_a8w4_gateup_stream(
                     offset,
                 )
                 if PB:
-                    # The owner of real block NB - PB + i zeroes padded block NB + i (its row's channels + 16 PB).
+                    # The owner of real block NB - PB + i zeroes padded block NB + i (the Down reads them as 0).
                     pad = (rbs[j] >= NB - PB).select(offset + PB * 64, fx.Int32(_DROP))
                     _store(out_rsrc, [fx.Uint32(0)] * 4, pad)
 
     def store_fp8(
         S, block, rbs, channels, values, lane, wave, M, amax_lds, p_out, p_out_scale
     ):
-        """Row amax over this wave's channels -> LDS -> amax over the workgroup -> FP8 bytes + scale."""
         out_rsrc = _rsrc(_address(p_out), M * (TOPK * I))
         scale_rsrc = _rsrc(_address(p_out_scale), M * (TOPK * 4))
         row_lane = lane & 15
@@ -646,7 +476,6 @@ def compile_a8w4_gateup_stream(
                 _abs_bits_max([values[j][s][v] for j in range(G) for v in range(4)]),
                 (16, 32),
             )
-            # Raw llvm.store / llvm.load of the row maxima at LDS byte addresses (see _lds).
             llvm.store(
                 fx.Int32(peak).ir_value(),
                 _lds(amax_lds + ((s * 16 + row_lane) * W + wave) * 4),
@@ -677,7 +506,6 @@ def compile_a8w4_gateup_stream(
                 offset = live.select(route * I + channels[j], fx.Int32(_DROP))
                 _store(out_rsrc, [word], offset)
                 if PB:
-                    # Zeroes of padded block NB + i from the owner of real block NB - PB + i (as store_f32).
                     pad = (rbs[j] >= NB - PB).select(offset + PB * 16, fx.Int32(_DROP))
                     _store(out_rsrc, [fx.Uint32(0)], pad)
             first = live & (lane < 16) & (wave == 0)
@@ -711,10 +539,6 @@ def compile_a8w4_gateup_stream(
         x_rsrc = _rsrc(_address(p_x), M * K)
         base = (group * W + wave) * G
         rbs = [base + j for j in range(G)]
-        # Row pairs: lane 16b + i loads layout lanes 16b + 2(i & 7) and + 1 (rows 2(i & 7) and + 1, K group b) of
-        # gate block j (i < 8) or of the up block j + UP (i >= 8): one 16-byte load per lane and 64-K step covers a
-        # gate and an up block (each quad of lanes 64 contiguous bytes), and the rows' two delta dwords are adjacent
-        # (one 8-byte load every four steps).
         up_lane = (lane >> 3) & 1
         w_voff = (
             (lane >> 4) * 128
@@ -745,11 +569,7 @@ def compile_a8w4_gateup_stream(
             return w, d
 
         if SHARE and ACT_STEPS > 1:
-            # The same ring, filled ACT_STEPS steps at a time: of the block's rows of ACT_STEPS * 64 bytes, lane L
-            # loads bytes L * LOADER .. + LOADER - 1 (all in one row and one 64-K step) and writes them to that step.
             span_log2 = (ACT_STEPS * 64).bit_length() - 1
-            # Above 16 bytes per lane, LOADER / 16 loads of 16 bytes: load q of wave w covers KiB q * W + w of
-            # the group's [sub-block][row][ACT_STEPS * 64 B] bytes (wave-contiguous, like the single load).
             chunk = min(LOADER, 16)
             parts = []
             for q in range(max(LOADER // 16, 1)):
@@ -761,8 +581,6 @@ def compile_a8w4_gateup_stream(
                 token = block.token[0]
                 for s in range(1, S):
                     token = (ld_sub == s).select(block.token[s], token)
-                # Raw ds_bpermute (byte address = 4 * source lane): fx.gpu.shuffle_idx scales the lane and
-                # range-checks it on every call. Each loader lane fetches the token of the row it loads.
                 token = fx.Int32(
                     rocdl.ds_bpermute(T.i32, _raw(ld_row * 4), _raw(token))
                 )
@@ -793,9 +611,7 @@ def compile_a8w4_gateup_stream(
                 return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
 
         elif SHARE:
-            # The block's FP8 rows of one 64-K step, [sub-block][row][64 B] with the 16-byte chunks of row t
-            # XOR-swizzled by (t >> 1) & 3, staged in a ring of two LDS slots. Each lane of the workgroup
-            # loads LOADER bytes of it; lane 16b + t then reads its 16 bytes of row t.
+            # Ring slot [sub-block][row][64 B], row t's 16-byte chunks XOR-swizzled by (t >> 1) & 3 (writers, readers).
             within = (wave * (64 * LOADER) + lane * LOADER) & 1023
             ld_sub = (wave * (64 * LOADER)) >> 10
             ld_row = within >> 6
@@ -803,7 +619,6 @@ def compile_a8w4_gateup_stream(
             token = block.token[0]
             for s in range(1, S):
                 token = (ld_sub == s).select(block.token[s], token)
-            # Raw ds_bpermute: the loader lane's row token (see the ACT_STEPS branch above).
             token = fx.Int32(rocdl.ds_bpermute(T.i32, _raw(ld_row * 4), _raw(token)))
             ld_voff = (ld_sub < S).select(token * K + (within & 63), fx.Int32(_DROP))
             ld_lds = (
@@ -841,11 +656,9 @@ def compile_a8w4_gateup_stream(
             def read_a(kb):
                 return None
 
-        # 64-K steps in flight (fewer with more sub-blocks to bound VGPRs). Activations are issued
-        # first in each step so waiting for them never waits for later weights.
+        # Activations go first in each step: waiting for them never waits for later weights (vmcnt order).
         P = min(PREFETCH[0] if S == 1 else PREFETCH[1], KB)
         if ACT_STEPS > 1:
-            # Groups 0 and 1 of ACT_STEPS steps; group g + 2 is issued at the start of group g.
             acts = {
                 kb: load_a(kb) for kb in range(0, min(2 * ACT_STEPS, KB), ACT_STEPS)
             }
@@ -860,7 +673,6 @@ def compile_a8w4_gateup_stream(
         deltas = None
 
         def decode(kb, j, p):
-            """The two MFMA operands of row p of every lane's pair (dwords 2p, 2p + 1 of its load) in step kb."""
             w, d = stages[kb]
             lut_deltas = (d if d is not None else deltas)[j][p]
             if LUT_LDS:
@@ -869,9 +681,6 @@ def compile_a8w4_gateup_stream(
                 lut = a8w4.fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
             return _decode_row(w[j][2 * p : 2 * p + 2], lut)
 
-        # With four sub-blocks (16 MMAs per 64-K step for the 36 decode VALU of its two rows) step k + 1 is decoded
-        # during step k's MMAs, three VALU after each MFMA (VALU issued beside an MFMA 46% -> 70%); with fewer the
-        # step's decode VALU outnumber its MMAs three to one and decoding ahead only costs VGPRs.
         AHEAD = S == 4 and len(rbs) == 1
         ahead = None
         for kb in range(KB):
@@ -898,7 +707,6 @@ def compile_a8w4_gateup_stream(
             else:
                 b = [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in acts.pop(kb)]
             for j in range(len(rbs)):
-                # Chain p takes row p of every lane's pair.
                 for p in range(2):
                     row = ops[p] if AHEAD else decode(kb, j, p)
                     for s in range(S):
@@ -916,9 +724,7 @@ def compile_a8w4_gateup_stream(
                     rocdl.sched_group_barrier(0x002, 3, 0)
             rocdl.sched_barrier(0)
 
-        # MFMA row R of chain p is channel 2(R & 7) + p of the gate (R < 8) or up block: lane 16q + t holds 8 gate
-        # (q < 2) or up (q >= 2) channels 8(q & 1) .. + 7. Lanes l and l ^ 32 trade half of them, so that each holds
-        # gate and up of the 4 channels 8(q & 1) + 4(q >> 1) .. + 3 (``chan_off``).
+        # MFMA row R of chain p is channel 2(R & 7) + p of the gate (R < 8) or up block; lanes l, l ^ 32 swap halves.
         is_up = lane >= 32
         partner = (lane ^ 32) * 4
         gate_up = [[None] * S for _ in range(2 * G)]
@@ -930,7 +736,6 @@ def compile_a8w4_gateup_stream(
                 for k in range(4):
                     keep = is_up.select(vals[4 + k], vals[k])
                     send = is_up.select(vals[k], vals[4 + k])
-                    # Raw ds_bpermute with the fixed partner byte address (see the loaders above).
                     got = fx.Int32(
                         rocdl.ds_bpermute(
                             T.i32, _raw(partner), _raw(send.bitcast(fx.Int32))
@@ -985,7 +790,6 @@ def compile_a8w4_gateup_stream(
         blk = fx.Int32(gpu.block_id("y"))
         lut_bytes = _LUT_LDS if LUT_LDS else 0
         lds_bytes = lut_bytes + ACT_LDS + (BLOCK_M * W * 4 if QUANT else 0)
-        # No LDS at all for an unshared tile with the LUT by VALU.
         lds = _lds_base(lds_bytes) if lds_bytes else None
         lut_lds = lds
         if const_expr(LUT_LDS):
@@ -1054,21 +858,14 @@ def compile_a8w4_gateup_stream(
     return launch
 
 
-# Routes of one piece of a sorting workgroup's range (one per thread), routes histogrammed per round trip (four
-# 16-byte loads of ids per thread), and the most sorting workgroups of one ``compile_stream_prep`` launch: every
-# sorting workgroup histograms all routes, so beyond _PREP_SORT_WGS pieces the workgroups take several pieces each
-# instead of growing in number (the sorting work then grows with the routes, not with their square).
+# Sorting: 256 routes per piece, 4096 per histogram round, at most 64 sorting workgroups (more pieces each).
 _PREP_PIECE = 256
 _PREP_ROUND = 4096
 _PREP_SORT_WGS = 64
 
 
 def stream_prep_sizes(M, TOPK, E, BM):
-    """``(sorting workgroups, sorted-row capacity, block capacity)`` of ``compile_stream_prep`` for M tokens: one
-    workgroup per piece of ``_PREP_PIECE`` routes up to ``_PREP_SORT_WGS`` workgroups, beyond that as few workgroups
-    of equally many pieces (each workgroup's range follows from the count at launch); an expert with c routes takes
-    ceil(c / BM) <= (c + BM - 1) / BM blocks, over at most min(E, routes) experts.
-    """
+    """(sorting workgroups, sorted-row capacity, block capacity) of compile_stream_prep for M tokens."""
     routes = M * TOPK
     blocks = (routes + min(E, routes) * (BM - 1)) // BM
     pieces = -(-routes // _PREP_PIECE)
@@ -1077,7 +874,6 @@ def stream_prep_sizes(M, TOPK, E, BM):
 
 
 def _lds_word(address):
-    # Raw llvm.load / llvm.store / atomicrmw at LDS byte addresses (see _lds).
     return fx.Int32(llvm.load(fx.Int32.ir_type, _lds(address), alignment=4))
 
 
@@ -1086,9 +882,6 @@ def _lds_put(address, value):
 
 
 def _lds_inc(address):
-    """LDS ``atomicAdd(address, 1)``, returning the previous value."""
-    # Raw llvm.AtomicRMWOp at an LDS byte address (ds_add_rtn_u32; the typed fx.atomic_add takes an fx.Pointer,
-    # see _lds).
     return fx.Int32(
         llvm.AtomicRMWOp(
             llvm.AtomicBinOp.add,
@@ -1102,31 +895,13 @@ def _lds_inc(address):
 
 
 def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True):
-    """Build the streaming path's prep launcher: the moe_sorting of ``BM``-row blocks and the FP8 input rows (with
-    ``ZERO`` also a zeroed output) in one launch.
-
-    Launch arguments: topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H] (``H % 512 == 0``),
-    sorted_ids int32 [rows], sorted_weights f32 [rows], sorted_expert_ids int32 [rows / BM], num_valid int32 [2],
-    loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32 [M], out BF16 [M, H], then M, the sorting workgroups and rows
-    of ``stream_prep_sizes``, stream.
-
-    Sorting (workgroups ``[0, n)``), in aiter moe_sorting's format: sorted_ids ``token | slot << 24`` grouped by
-    expert in ascending order, each expert padded to whole blocks with rows of token M and weight 0;
-    sorted_expert_ids per block; num_valid ``[padded rows, M]``; loc_ids the sorted row of each route (-1 for an
-    expert id outside ``[0, E)``). The routes split into pieces of ``_PREP_PIECE`` and workgroup w takes pieces
-    ``[w * span, (w + 1) * span)``, span = ceil(pieces / n). Every sorting workgroup histograms all routes in LDS
-    (``_PREP_ROUND`` per round, the next round's ids in flight), and separately those before its own range, so it
-    knows every expert's offset and its own base without talking to the others; it places its routes with LDS atomics,
-    one piece per round with the next piece's ids and weights in flight (the order within an expert is not
-    deterministic), and writes the padding rows (16 bytes per store from a 4-row boundary on) and block experts of
-    experts ``e % n == workgroup``. Every route of a token is kept, repeated expert ids included. Quantization (the
-    other workgroups): one row per wave, the bytes of ``quant_a8w4`` (``scale = amax / 240``, IEEE quotient, RNE,
-    ``-0`` -> ``+0``) through one reciprocal per row and one FMA correction per value (``decode_a8w4._quant_fast``,
-    exact for BF16 rows within ``_fast_div_ok``), other rows (NaN, Inf, a tiny abs-max) dividing per value. With
-    ``ZERO`` the waves also zero their rows of out. With ``SHARED`` the last of the TOPK columns is a fused shared
-    expert's (``moe_op._SharedFold``): it is never sorted, whatever its id, and its loc_ids is -1. Without ``QUANT``
-    only the sorting workgroups run (x, xq, xs and out unread: rows quantized elsewhere, ``moe_op._TPHooks.x_scale``).
-    """
+    """Launcher of the stream / prefill front end (topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H],
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid int32 [2], loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32
+    [M], out BF16 [M, H], M, sorting workgroups, rows, stream; stream_prep_sizes): moe_sorting of BM-row blocks in
+    aiter's format (token | slot << 24; every route kept, repeated ids too; experts padded to whole blocks with token
+    M, weight 0; num_valid = [padded rows, M]; the order within an expert is not deterministic), x quantized per row
+    (H % 512 == 0), with ZERO out zeroed. SHARED: the last column is never sorted (loc -1).
+    QUANT False: sort only."""
     assert H % 512 == 0, f"H={H} must be a multiple of 512"
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
     assert QUANT or not ZERO
@@ -1134,15 +909,12 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
     LOG_BM = BM.bit_length() - 1
     EPT = -(-E // 256)  # consecutive experts per thread in the scan
     ES = 256 * EPT
-    # LDS words: counts, counts before this workgroup's range and cursors, each followed by one dummy slot per
-    # lane (routes that are masked off count there), then the four wave totals of the scan.
     CNT, BEF, CUR = 0, ES + 64, 2 * (ES + 64)
     WTOT = 3 * (ES + 64)
     ZERO_ROUNDS = -(-2 * (ES + 64) // 256)
     LDS_WORDS = max(WTOT + 4, 256 * ZERO_ROUNDS)
 
     def round_ids(base, tid, ids_rsrc):
-        """The ids of routes base + 4 (tid + 256 u) + v of one histogram round (past R: zeros)."""
         return [
             w
             for u in range(_PREP_ROUND // 1024)
@@ -1150,7 +922,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         ]
 
     def count(lds, base, tid, lane, R, start, words, before):
-        """Count one round's routes in CNT and, with ``before``, those before ``start`` in BEF."""
         for u in range(_PREP_ROUND // 1024):
             for v in range(4):
                 i = base + (tid + 256 * u) * 4 + v
@@ -1165,7 +936,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
                     )
 
     def histogram(lds, base, tid, lane, R, start, words):
-        """One round: rounds from ``start`` on hold no route before it and skip BEF (a wave-uniform branch)."""
         _if(
             base < start,
             lambda: count(lds, base, tid, lane, R, start, words, True),
@@ -1173,7 +943,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         )
 
     def scan(lds, tid, lane, wave):
-        """Per expert of this thread: (routes, padded rows, first sorted row); and all padded rows."""
         counts = [_lds_word(lds + (CNT + tid * EPT + k) * 4) for k in range(EPT)]
         padded = [((c + (BM - 1)) >> LOG_BM) << LOG_BM for c in counts]
         local = padded[0]
@@ -1181,7 +950,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             local = local + p
         incl = local
         for d in (1, 2, 4, 8, 16, 32):
-            # Raw ds_bpermute from lane - d (byte address 4 * lane; see the Gate/Up loaders): inclusive wave scan.
             other = fx.Int32(rocdl.ds_bpermute(T.i32, _raw((lane - d) * 4), _raw(incl)))
             incl = incl + (lane >= d).select(other, fx.Int32(0))
         _lds_put(lds + (lane == 63).select(WTOT + wave, CNT + ES + lane) * 4, incl)
@@ -1199,7 +967,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         return counts, padded, offsets, totals[0] + totals[1] + totals[2] + totals[3]
 
     def scatter(lds, lane, R, i, ids, weights, sid_rsrc, sw_rsrc, loc_rsrc):
-        """Route ``i`` (expert id ``ids``, weight bits ``weights``): its sorted row, id and weight, and its loc_ids."""
         e = fx.Int32(ids)
         ok = (i < R) & (e >= 0) & (e < E)
         if const_expr(SHARED):
@@ -1216,7 +983,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         )
 
     def quant(q, lane, wave, M, p_x, p_xq, p_xs, p_out):
-        """Rows 4q .. 4q+3 of the quantization, one per wave (lane l holds the 16-byte pieces l + 64 c of its row)."""
         row = q * 4 + wave
         live = row < M
         in_rsrc = _rsrc(_address(p_x), M * (H * 2))
@@ -1240,7 +1006,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             _fp8_word_q(*[_quant_fast(v, scale, inv, 1) for v in quad])
             for quad in quads
         ]
-        # rocdl.ballot: no typed wave vote (see _fp8_bytes); the abs-max, so the test, is the same on every lane.
         slow = fx.Int64(rocdl.ballot(T.i64, _raw(_fast_div_ok(amax)))) == fx.Int64(0)
         words = _uniform_if(
             slow,
@@ -1301,7 +1066,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             sw_rsrc = _rsrc(_address(p_sw), rows * 4)
             se_rsrc = _rsrc(_address(p_se), (rows >> LOG_BM) * 4)
             loc_rsrc = _rsrc(_address(p_loc), R * 4)
-            # The first piece's ids and weights, in flight during the histogram.
             first = [
                 _load(ids_rsrc, (start + tid) * 4, 0, 1)[0],
                 _load(w_rsrc, (start + tid) * 4, 0, 1)[0],
@@ -1309,7 +1073,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             for j in range_constexpr(ZERO_ROUNDS):
                 _lds_put(lds + (tid + 256 * j) * 4, 0)
             gpu.barrier()
-            # One round's ids in flight while the previous round counts.
             for base, ids in range(
                 fx.Int32(0), R, fx.Int32(_PREP_ROUND), init=round_ids(0, tid, ids_rsrc)
             ):
@@ -1335,8 +1098,6 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
                 b1 = b0 + owned.select(padded[k] >> LOG_BM, fx.Int32(0))
                 for b in range(b0, b1):
                     _store(se_rsrc, [fx.Uint32(expert)], b * 4)
-                # Padding rows one by one up to a 4-row boundary, then 4 per 16-byte store (p1: a multiple
-                # of BM >= 16).
                 p0 = offsets[k] + counts[k]
                 p1 = owned.select(offsets[k] + padded[k], p0)
                 p4 = (p0 + 3) & -4
@@ -1398,17 +1159,11 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
     return launch
 
 
-# Tiles (BLOCK_M, W, K) of the atomic Down that shares a block's rows that take the split layout when they hold the
-# rows in VGPRs (``_down_layout``): one more workgroup per CU, every route's bits unchanged (64 x 4 at K 320: 239 -> 156
-# VGPRs, 23680 -> 18816 B of LDS, 2 -> 3 workgroups per CU; Qwen3.8 TP2 M2048 0.90x the Down's time).
+# (BLOCK_M, W, K) of the atomic shared Down taking the split layout (_down_layout): one more workgroup per CU.
 _LAYOUTS = {(64, 4, 320)}
 
 
 def _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS):
-    """Whether a tile takes the split layout of ``_LAYOUTS``: all but the last sub-block's rows in LDS, read at every
-    64-K step (a block with all of them live holds the last one's rows in VGPRs), and the rows' table in LDS (each
-    row's output offset and factor instead of VGPRs, one per workgroup: the shared tile writes it before its barrier).
-    """
     return (
         bool(SHARE and W > 1 and ATOMIC and not LDS_ACTS)
         and (BLOCK_M, W, K) in _LAYOUTS
@@ -1416,19 +1171,11 @@ def _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS):
 
 
 def _down_row_bytes(K, K_REAL):
-    """Bytes of an activation row the streaming Down reads: K, or K - 32 when ``K_REAL`` (zero-padded K) leaves the
-    last 64-K step's second 32-K half all padding (``compile_a8w4_down_stream``'s tail step).
-    """
     return K - 32 if K_REAL is not None and K - K_REAL >= 32 else K
 
 
 def down_stream_lds(K, BLOCK_M, W=1, SHARE=True, R=16, ATOMIC=False, LDS_ACTS=False):
-    """LDS bytes of ``compile_a8w4_down_stream``: the FP8 LUT table (``_LUT_LDS``) and the channel factors of every
-    wave (1 KiB, or with ``SHARE`` and ``W > 1`` its ``R * 64`` bytes), then with ``SHARE`` and ``W > 1`` the block's
-    activation rows (stride ``K + 16``: a loader lane past the rows, or past the wave's factors, writes into the 16
-    unread bytes at the end of a row; with the split layout of ``_down_layout`` all but the last sub-block's rows and
-    the rows' offsets and factors, ``8 * BLOCK_M``).
-    """
+    """LDS bytes of compile_a8w4_down_stream with these arguments."""
     split = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
     if not (SHARE and W > 1):
         return _LUT_LDS + W * 1024
@@ -1454,50 +1201,13 @@ def compile_a8w4_down_stream(
     TP=None,
     K_REAL=None,
 ):
-    """Build the streaming A8W4 Down launcher.
-
-    ``N`` = hidden (``N % (16 * R * W) == 0``, ``R`` even and ``<= 16``), ``K`` = padded I (``K % 64 == 0``),
-    ``BLOCK_M`` the sorting block. Launch arguments: x FP8 [M, TOPK, K], w and w_delta (``common_a8w4``
-    layout, uint8), out BF16 [task_num * BLOCK_M, N] by sorted row (padding rows untouched), sorted_ids,
-    sorted_weights, sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], then
-    M, task_num, stream. The wave's ``R * 16`` channel factors are staged in LDS with one 16-byte load
-    per lane. The wave takes its 16-row blocks in pairs: one 16-byte load per lane and 64-K step reads two
-    adjacent rows of either block (lanes ``16b .. 16b+7`` the first, ``16b+8 .. 16b+15`` the second), MFMA chain p
-    takes row p of every lane's pair, and each sub-block accumulates the pair in four chains (row p x the two MMAs
-    of every 64-K step, the latter summed at the end as one block's two chains were; with ``ATOMIC``, whose sums are
-    not bit-reproducible anyway, in two: row p, the MMAs of a step one after the other). With
-    ``SHARE`` and ``W > 1`` the waves of a workgroup load the block's activation rows once into LDS; with
-    ``LDS_ACTS`` as well they stay there and each 64-K step reads them again (fewer VGPRs for many rows / long K).
-    Without ``ATOMIC`` lane ``16q + t`` then holds channels ``8q .. 8q+7`` of the pair for sorted row t, one
-    16-byte BF16 store. With ``ATOMIC`` out is BF16 [M, N], zeroed by the caller, and each route is added into its
-    token's row with agent-scope BF16x2 atomics: the MFMA takes the rows as A, so lane ``16b + j`` holds
-    channels ``2j`` and ``2j + 1`` of the pair (chains 0 and 1) of rows ``4b .. 4b+3``, and one atomic instruction
-    covers 64 contiguous bytes of four rows (unpredicated where the sub-block has no padding row). The atomic shared
-    tiles of ``_LAYOUTS`` take the split layout, one more workgroup per CU: the waves read all but the last
-    sub-block's rows from LDS at every step (as ``LDS_ACTS``), hold the last one's in VGPRs and read the rows' table
-    from LDS. Every route's MFMAs and epilogue are unchanged, and so are the bits.
-
-    The tensor-parallel options (``moe_op._TPHooks``; without them the kernel above):
-
-    ``PIPE``: with a single block pair of weights in flight and K > 256 the delta dwords of
-    pair u are loaded during pair u - 2, not u - 1: there the swap that resolves them waits for a load issued in the
-    same pair (and, the vector memory counter being in order, for every load before it).
-
-    ``K_REAL`` (zero-padded K, ``K - 64 < K_REAL``): when the last 64-K step's second 32-K half is all padding
-    (``K_REAL <= K - 32``), that step reads and multiplies only its first half (the tail step): lane ``16q + i``
-    takes K ``16(q & 1) + 8(q >> 1) .. + 7`` of it (dword ``q >> 1`` of K group ``q & 1``'s rows, with the delta
-    dwords of the first half), one MFMA per chain and sub-block in place of two, and the activation loads and
-    loaders skip the padded half.
-
-    ``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``W == 4``, ``TP.COPY == ATOMIC``, none of ``TP.PRO`` / ``LAS``
-    / ``WPE``): the streamed Down of ``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``TP.NSPLIT`` column blocks
-    one after the other (the ``16 * R * W``-column groups of a column block of one sorted block on consecutive
-    workgroups) and runs the cross-rank sum of the finished blocks in workgroups of the same launch inserted between
-    the compute workgroups (``down_tp`` module docstring). The route rows (without ``ATOMIC``) are stored written
-    through (``TP.ROUTE_AUX``). The launcher then takes, after ``task_num``, ``loc`` (int32 [M, TP.TOPK], the sorted
-    row of each route; a folded shared expert's column, the last, included), the result ``out`` BF16 [M, N],
-    ``ctr``, ``tab``, ``epoch``, ``err``, rank, tpq and limit (``down_tp.TPArgs``).
-    """
+    """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
+    w_scale, x_scale, M, task_num, stream): x FP8 [M, TOPK, K] (K = padded I, % 64), N = H (% 16 R W, R even <= 16),
+    w / w_delta common_a8w4, w_scale f32 [E, N], x_scale f32 [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted
+    row (padding rows untouched), or ATOMIC: added with BF16x2 atomics into out BF16 [M, N] (zeroed by the caller).
+    SHARE (W > 1): the block's rows loaded once into LDS (LDS_ACTS: read from there at every 64-K step). K_REAL: real
+    K of a zero-padded K. TP (a DownTP, W == 4): the Down_tp compute role; loc, out, ctr, tab, epoch, err, rank,
+    tpq, limit follow task_num."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
@@ -1506,60 +1216,41 @@ def compile_a8w4_down_stream(
     ), "one 16-byte load per lane stages at most 16 blocks of channel factors"
     assert R % 2 == 0, "the 16-byte weight loads cover pairs of 16-row blocks"
     KB, KQ = K // 64, a8w4.delta_dwords(K)
-    # The tail step (K_REAL): the last 64-K step over its first 32-K half; KL bytes of each activation row read.
     KL = _down_row_bytes(K, K_REAL)
     TAIL = KL < K
     assert not TAIL or K - K_REAL < 64, f"K={K} with K_REAL={K_REAL}"
     P = min(PREFETCH, R)
-    # Block pairs of the wave and pairs in flight (P blocks), never all of them at once: with R = 4 (two pairs) the
-    # second pair goes out block by block during the first instead of with it at the start, where each wave queued 16-18
-    # weight loads behind its activation loads (VMEM loads in flight per CU 71-74 -> 44-45, 0.91-0.93x the Down's time).
     PAIRS = R // 2
     PP = max(min(P // 2, PAIRS - 1), 1)
     W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
     SHARE = SHARE and W > 1
-    # The swap of the next pair's delta dwords across 16 lanes runs one pair ahead, which hides its latency, except in
-    # an unshared tile (its activation rows held in VGPRs) with three or more 256-K groups (K > 512): there its six or
-    # more swapped dwords, live across this pair's MMAs, cost a wave, and it runs after them instead (K 576 R16W1:
-    # 124 VGPRs and 4 waves per SIMD instead of 130 and 3; the delta loads still go out a pair ahead).
     LATE_SWAP = KQ >= 3 and not SHARE
-    # Channel factors of a wave in LDS: R * 16 f32 (with SHARE; else a whole 1 KiB, one 16-byte slot per lane).
     REGION = R * 64 if SHARE else 1024
     LDS_ACTS = LDS_ACTS and SHARE
     KP = K + 16  # LDS row stride: 16-byte reads of 16 rows hit distinct banks
     SUBS = BLOCK_M // 16
-    # The tile's split layout (``_LAYOUTS``: one more workgroup per CU): the last sub-block's rows in VGPRs, the rows'
-    # table in LDS.
     SPLIT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
-    # Pairs of delta dwords in flight: PP, with PIPE one more (a single pair of weights in flight).
     PIPE = PIPE and PP == 1 and PAIRS >= 2 and KQ > 1
     DA = PP + 1 if PIPE else PP
-    # Sub-blocks whose rows LDS holds: with SPLIT all but the last.
     ACT_SUBS = SUBS - 1 if SPLIT else SUBS
     ACT_LDS = ACT_SUBS * 16 * KP if SHARE else 0
-    # Rows whose unread ends take a loader lane's pad: a power of two within the rows in LDS.
     PAD_MASK = 16 * (1 << (ACT_SUBS.bit_length() - 1)) - 1
-    # Rows' output offsets, then their factors (one i32 / f32 per sorted row of the block).
     TABLE = SPLIT
     LDS = _LUT_LDS + W * REGION + ACT_LDS + (8 * BLOCK_M if TABLE else 0)
     assert LDS == down_stream_lds(K, BLOCK_M, W, SHARE, R, ATOMIC, LDS_ACTS)
     assert LDS <= a8w4.LDS_BYTES, f"Down needs {LDS} B of LDS (K={K})"
-    # SPLIT reads all but the last sub-block's rows from LDS at every 64-K step.
     LDS_ACTS = LDS_ACTS or SPLIT
     ROUTE_AUX = 0
     if TP is not None:
-        # Column groups (16 * R * W columns each) per column block of TP.
         GPB = N // TP.NSPLIT // (16 * R * W)
         assert W == 4, "the reduce / owner workgroups of TP run four waves"
         assert GPB * TP.NSPLIT * 16 * R * W == N, (N, TP.NSPLIT, R, W)
         assert TP.COPY == int(ATOMIC) and TP.H == N, TP
-        # loc's columns: the routed ones, then a folded shared expert's.
         assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
         assert not (TP.PRO or TP.LAS or TP.WPE), TP
         ROUTE_AUX = TP.ROUTE_AUX
 
     def _tail_act(x_rsrc, r, lane):
-        """The tail step's activation dwords of route row ``r`` (lane 16q + t: K 16(q & 1) + 8(q >> 1) .. + 7)."""
         x = _load(
             x_rsrc, r * K + ((lane >> 4) & 1) * 16 + (lane >> 5) * 8, (KB - 1) * 64, 2
         )
@@ -1593,23 +1284,15 @@ def compile_a8w4_down_stream(
         sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
         rb0 = (group * W + wave) * R
-        # Block pairs: pair u of the wave is its 16-row blocks 2u and 2u + 1. Lane 16b + i loads layout lanes
-        # 16b + 2(i & 7) and + 1 (rows 2(i & 7) and + 1, K group b) of block 2u (i < 8) or 2u + 1 (i >= 8): one 16-byte
-        # load per lane and 64-K block covers both blocks (each quad of lanes reads 64 contiguous bytes), and the rows'
-        # two delta dwords are adjacent (8-byte loads). MFMA row R of chain p (row p of every lane's pair) is channel
-        # 2(R & 7) + p of block 2u + (R >> 3), so the C layout puts channels 8q .. 8q + 7 of the pair in lane 16q + t.
         second = (lane >> 3) & 1
         w_voff = (
             (lane >> 4) * 128 + (lane & 7) * 16 + second * (KB * a8w4.W_BLOCK_BYTES)
         )
         d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + second * (KQ * a8w4.D_BLOCK_BYTES)
-        # Lanes 16b + i and 16(b ^ 1) + i need the same delta dwords, so one load serves two K groups:
-        # lanes with odd b fetch the odd group of each pair and the halves swap them across 16 lanes.
+        # Lanes 16b + i and 16(b ^ 1) + i share delta dwords: one load serves two K groups, swapped across 16 lanes.
         odd = (lane >> 4) & 1
         d_voff_pair = d_voff + odd * a8w4.D_BLOCK_BYTES
         if TAIL:
-            # Tail step: lanes 16q + i and 16(q ^ 2) + i load the same 16 bytes (K group q & 1 of the pair's rows)
-            # and take dword q >> 1 of each row.
             w_voff_tail = w_voff - (lane >> 5) * 256
             hi_half = lane >= 32
 
@@ -1635,7 +1318,6 @@ def compile_a8w4_down_stream(
             ]
 
         def resolve(loads):
-            """The delta dwords of the lane's two rows per 256-K group."""
             groups = []
             for i, words in enumerate(loads):
                 if 2 * i + 1 < KQ:
@@ -1654,7 +1336,6 @@ def compile_a8w4_down_stream(
                 else:
                     groups.append(list(words))
             if TAIL:
-                # The tail step's: the first 32-K half's dwords (lane l - 32's on lanes 32 .. 63).
                 last = groups[KQ - 1]
                 other = [
                     fx.Float32(word.bitcast(fx.Float32))
@@ -1668,11 +1349,8 @@ def compile_a8w4_down_stream(
         route = [t * TOPK + s for t, s in zip(block.token, block.slot)]
         region = scale_lds + wave * REGION
         if SHARE:
-            # The block's S * 16 rows of K bytes as 16-byte chunks spread over the workgroup's lanes; loads
-            # are issued before the weights so waiting for them never waits for weights. The tail step: the first
-            # KL bytes of each row.
+            # Activation rows go before the weights: waiting for them never waits for weights (vmcnt order).
             chunks = KL // 16
-            # Rows in LDS: sub-blocks 0 .. LS - 1 (SPLIT: the last one's in VGPRs, below).
             LS = min(S, ACT_SUBS)
             total = LS * 16 * chunks
             pending = []
@@ -1683,7 +1361,6 @@ def compile_a8w4_down_stream(
                 chunk = i - (i // chunks) * chunks
                 src = fx.Int32(0)
                 for s in range(LS):
-                    # Raw ds_bpermute (byte address = 4 * source lane, see the Gate/Up loaders): the loaded row's route.
                     other = fx.Int32(
                         rocdl.ds_bpermute(T.i32, _raw(row * 4), _raw(route[s]))
                     )
@@ -1702,7 +1379,6 @@ def compile_a8w4_down_stream(
                         words,
                     )
                 )
-        # Rows past those in LDS (SPLIT, all sub-blocks live): in VGPRs, as the unshared tile holds its rows.
         extra = []
         for r in route[ACT_SUBS:]:
             words = [
@@ -1717,8 +1393,6 @@ def compile_a8w4_down_stream(
             a_scale = _f32(_load(xs_rsrc, r * 4, 0, 1)[0])
             row_scale.append(a_scale * _f32(_load(sw_rsrc, p * 4, 0, 1)[0]))
         if TABLE:
-            # Each lane writes row lane & 15 of every sub-block: its output offset (token * 2N, -1 for a padding row)
-            # and factor; every wave writes the same values.
             table = act_lds + ACT_LDS
             for s, (token, scale) in enumerate(zip(block.token, row_scale)):
                 row = table + (s * 16 + (lane & 15)) * 4
@@ -1730,19 +1404,15 @@ def compile_a8w4_down_stream(
             0,
             4,
         )
-        # The first PP pairs in flight, pair u + PP issued during pair u, one 64-K block per 64-K block. DA pairs of
-        # delta dwords (with PIPE loaded first, one pair more), pair u + DA issued during pair u.
         delta_loads = {u: load_d(u) for u in range(DA)} if PIPE else {}
         weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
         if not PIPE:
             delta_loads = {u: load_d(u) for u in range(PP)}
         factor_slot = region + lane * 16
         if SHARE:
-            # Lanes past the wave's R * 16 factors write into the unread end of a row (see the loaders above).
             factor_slot = (lane * 16 < R * 64).select(
                 factor_slot, act_lds + ((wave * 64 + lane) & PAD_MASK) * KP + K
             )
-        # Raw llvm.store / llvm.load of the channel factors at LDS byte addresses (see _lds).
         llvm.store(
             Vec.from_elements(factors, fx.Uint32).bitcast(fx.Int32).ir_value(),
             _lds(factor_slot),
@@ -1755,7 +1425,6 @@ def compile_a8w4_down_stream(
             _lds_barrier()
             act_rd = act_lds + (lane & 15) * KP + (lane >> 4) * 16
             if TAIL:
-                # Lane 16q + t: K 16(q & 1) + 8(q >> 1) .. + 7 of the tail step, row t.
                 act_rd_tail = act_rd - (lane >> 5) * 24
 
             def read_act(s, kb):
@@ -1777,15 +1446,10 @@ def compile_a8w4_down_stream(
                 if TAIL:
                     acts[-1].append(_tail_act(x_rsrc, r, lane))
         if ATOMIC:
-            # Rows 4b .. 4b+3 of lane 16b + j (the MFMA's C layout with the rows as A): per row the byte offset in out
-            # of its token's row plus the lane's channel pair in the wave's first pair (below lane_bytes for a padding
-            # row) and its factor, read from the LDS table at each pair's epilogue (TABLE), else held in VGPRs.
-            # Raw ds_bpermute (byte address = 4 * source lane, see the Gate/Up loaders).
             src = [((lane >> 4) * 4 + v) * 4 for v in range(4)]
             lane_bytes = (rb0 * 16 + (lane & 15) * 2) * 2
 
             def rows_of(s):
-                """(offsets, factors) of rows 4b .. 4b + 3 of sub-block s from the table."""
                 at = table + (s * 16 + (lane >> 4) * 4) * 4
                 offs = _lds_load4(at)
                 facs = _lds_load4(at + BLOCK_M * 4)
@@ -1817,7 +1481,6 @@ def compile_a8w4_down_stream(
                         for v in range(4)
                     ]
                 )
-            # Raw readlane (see _block_head): whether row 15 of a sub-block, and so every row, is a real one.
             full = [
                 fx.Int32(
                     rocdl.readlane(
@@ -1836,12 +1499,10 @@ def compile_a8w4_down_stream(
             if ahead:
                 weights[u + PP] = []
             if u + 1 < PAIRS and not LATE_SWAP:
-                # One pair ahead: the swap's latency stays hidden.
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))
             w = weights.pop(u)
             d = deltas.pop(u)
-            # Chains [p][c]: row p of the lanes' pairs, MMA c of every 64-K block (summed at the end); with ATOMIC
-            # chains [p][0] only.
+            # Chains [p][c] (row p, MMA c of a 64-K block), summed at the end, keep the unpaired bits; ATOMIC: [p][0].
             acc = [
                 [[_zeros() for _ in range(S)] for _ in range(1 if ATOMIC else 2)]
                 for _ in range(2)
@@ -1857,7 +1518,6 @@ def compile_a8w4_down_stream(
                     else [acts[s][kb] for s in range(S)]
                 )
                 if TAIL and kb == KB - 1:
-                    # One MFMA per chain over the real 32-K half (dword q >> 1 of K group q & 1, see load_w).
                     for p in range(2):
                         lut = _lut_at(lut_lds, d[KQ][p], kb % 4)
                         op = _decode(hi_half.select(wk[2 * p + 1], wk[2 * p]), lut)
@@ -1868,7 +1528,6 @@ def compile_a8w4_down_stream(
                                 acc[p][0][s] = _mfma(op, b[s], acc[p][0][s])
                     continue
                 if ATOMIC:
-                    # Both rows decoded first: the two MMAs of a row run one after the other into its chain.
                     ops = [
                         _decode_row(
                             wk[2 * p : 2 * p + 2],
@@ -1888,11 +1547,8 @@ def compile_a8w4_down_stream(
                         for s in range(S):
                             acc[p][c][s] = _mfma(ops[c], b[s][c], acc[p][c][s])
             if u + 1 < PAIRS and LATE_SWAP:
-                # The next pair's swap after this pair's MMAs (see LATE_SWAP); the epilogue covers its latency.
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))
             if ATOMIC:
-                # Lane 16b + j holds channels 2j and 2j + 1 of the pair (chains 0 and 1) for rows 4b .. 4b + 3: one
-                # BF16x2 atomic per row adds a channel pair, 64 contiguous bytes of four rows per instruction.
                 ws = Vec(
                     llvm.load(
                         ir.VectorType.get([2], fx.Float32.ir_type),
@@ -1912,7 +1568,6 @@ def compile_a8w4_down_stream(
                         )
                         pair = pair * Vec.from_elements([facs[v], facs[v]], fx.Float32)
                         word = _bf16_pair(pair[0], pair[1])
-                        # The pair's channels: 64 bytes past the previous pair's.
                         address = out_base + fx.Int64(fx.Uint32(offs[v])) + u * 64
 
                         def add(address=address, word=word):
@@ -1931,8 +1586,6 @@ def compile_a8w4_down_stream(
                     )
                 rocdl.sched_barrier(0)
                 continue
-            # Lane 16q + t holds channels 8q .. 8q + 7 of the pair (chain p the ones of parity p) for row t: one
-            # 16-byte BF16 store per sub-block.
             ws = [
                 Vec(
                     llvm.load(
@@ -1963,7 +1616,6 @@ def compile_a8w4_down_stream(
             rocdl.sched_barrier(0)
 
     def run(subs, lut_lds, scale_lds, act_lds, block, lane, *rest):
-        """The block's ``subs`` live sub-blocks."""
         body(subs, lut_lds, scale_lds, act_lds, _first(block, subs), lane, *rest)
 
     @flyc.kernel(known_block_size=[64 * W, 1, 1])

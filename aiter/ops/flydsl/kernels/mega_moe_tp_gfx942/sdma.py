@@ -1,38 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Kernel-driven SDMA copies on gfx942: a user-mode SDMA queue whose packets a kernel writes and submits.
-
-Host (``acquire(device, engine)``: one ``SdmaQueues`` per device and engine, shared and refcounted): a user-mode SDMA
-queue created with the KFD ioctl ``AMDKFD_IOC_CREATE_QUEUE`` (type ``SDMA_BY_ENG_ID``) on ``engine`` (the pushes into
-a peer: KFD's recommended engine for them, ``push_engine``). Its ring and 4 KiB pointer page (write pointer at ``WPTR``,
-read pointer at ``RPTR``, the completion word at ``DONE``) come from ROCr's coarse-grained VRAM pool of the device;
-its doorbell is a word of the doorbell page ROCr's thunk already mapped from ``/dev/kfd`` for its own queues (so the
-device must have run a kernel first). The doorbell address works from the GPU as well. ``desc`` (int64 [DESC_ROWS, 4] on
-the device: ring, page, doorbell, 0 in row 0) is what kernels read; ``recreate`` rewrites it in place (CUDA graphs
-stay valid). No library beyond the HIP / HSA runtime torch already loaded.
-
-Device (FlyDSL helpers, one wave per queue, wave-uniform arguments): ``Ring(desc, lane)`` loads the queue;
-``place`` gives the ring offset of a submission (NOP padding up to the ring end when it would wrap, ``Ring.pad``);
-the wave stores the packets (``poll``, ``copy2d``, ``fence``, NOPs) with ``Ring.store``; ``Ring.commit`` publishes
-the write pointer and rings the doorbell. A copy gated by ``poll`` on a flag runs when another workgroup or rank
-stores the flag value: "copy these (src, dst, bytes) segments once that flag is set". The last packet of a
-submission is ``fence(ring.done_address, low 32 bits of the new write pointer)``: the queue is idle (``Ring.done``
-equals the write pointer) once the copies before it are complete in memory (a later kernel's loads see the data).
-
-Rules:
-
-1. One writer at a time: kernels using the queues of a device must not overlap in time (one stream: the workspaces
-   of ``MegaMoeTPGfx942`` share them). A sequence of submissions (one kernel's, or consecutive kernels' as the token
-   chunks of down_tp rule 12) starts on an idle queue, and its last kernel waits for the last fence before it
-   ends. The write pointer is a byte count that only grows; the ring offset is its low bits. A submission is a
-   multiple of 64 bytes, and a sequence's submissions together are at most ``RING_BYTES // 2`` (with the padding
-   they never fill the ring, whose full and empty states would look alike).
-2. Release to the engine: packet stores (system scope), ``s_waitcnt vmcnt(0)``, the write pointer store (system
-   scope), ``s_waitcnt vmcnt(0)``, the doorbell store (64-bit write pointer).
-3. The engine reads and writes through this process's GPU virtual memory: any address a kernel of this device may
-   access (local memory, peers' memory opened with hipIpc) is a valid copy source / destination / flag.
-"""
+"""Kernel-driven SDMA copies: a user-mode SDMA queue (KFD ioctl) whose packets a kernel writes and submits.
+Design: kernels.md, 3.5 E (token chunks + SDMA)."""
 
 import ctypes
 import fcntl
@@ -54,25 +24,16 @@ from .common_tp import (
 )
 from .common_tp import _store as _raw_store
 
-# Ring of each queue in bytes (power of two) and the pointer page's layout (bytes).
 RING_BYTES = 1 << 16
 PAGE_BYTES = 4096
 WPTR, RPTR, DONE = 0, 64, 128
 NOP = 0
-# The xGMI SDMA engines a queue can take (2 .. 7; even ones only: on MI308X the odd ids name fused-off engines and a
-# doorbell on them hangs, MORI anvil.cpp). The pushes (down_tp rule 12) take KFD's recommended one (push_engine).
-XGMI_ENGINES = (2, 4, 6)
-# Bytes of a queue's entry in ``desc``, and the rows of ``desc`` (``Ring``'s bound: one per xGMI engine; the queue's
-# entry is row 0, the other rows stay zero).
+XGMI_ENGINES = (2, 4, 6)  # odd ids are fused off on MI308X: their doorbell hangs
 DESC_BYTES = 32
 DESC_ROWS = len(XGMI_ENGINES)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Packets (SDMA 4.4, dwords). Addresses are fx.Int64 or ints; values fx.Int32 / ints.
-# ---------------------------------------------------------------------------------------------------------------
 def _i32(v):
-    """A Python int as a signed 32-bit int."""
     v &= 0xFFFFFFFF
     return v - (1 << 32) if v >> 31 else v
 
@@ -86,8 +47,7 @@ def _hi(a):
 
 
 def poll(addr, value, mask=0xFFFFFFFF):
-    """POLL_REGMEM on memory: wait until ``*addr & mask == value`` (function 3), polling every 4 16-clock units, no
-    retry limit. 6 dwords."""
+    """POLL_REGMEM: wait until *addr & mask == value, no retry limit; 6 dwords."""
     header = 8 | (3 << 28) | (1 << 31)
     return [
         _i32(header),
@@ -100,8 +60,7 @@ def poll(addr, value, mask=0xFFFFFFFF):
 
 
 def copy2d(src, dst, pitch, width, rows):
-    """COPY_LINEAR_SUBWIN_LARGE: ``rows`` (>= 1) rows of ``width`` bytes, ``pitch`` bytes apart in both ``src`` and
-    ``dst``. 20 dwords."""
+    """COPY_LINEAR_SUBWIN_LARGE: rows (>= 1) rows of width bytes, pitch bytes apart in src and dst; 20 dwords."""
     pm1 = fx.Int32(pitch) - 1
     return [
         1 | (36 << 8),
@@ -128,12 +87,11 @@ def copy2d(src, dst, pitch, width, rows):
 
 
 def fence(addr, value):
-    """FENCE: store ``value`` at ``addr`` once the previous packets are complete. 4 dwords."""
+    """FENCE: store value at addr once the previous packets are complete; 4 dwords."""
     return [5, _lo(addr), _hi(addr), value]
 
 
 def select(cond, words, other):
-    """Per-dword ``cond ? words : other`` (lists of equal length)."""
     assert len(words) == len(other)
     return [cond.select(fx.Int32(a), fx.Int32(b)) for a, b in zip(words, other)]
 
@@ -143,20 +101,14 @@ def nops(n):
 
 
 def place(wptr, nbytes):
-    """(ring offset, padding bytes, write pointer after) of a submission of ``nbytes`` (a multiple of 64, at most
-    ``RING_BYTES // 2``) after write pointer ``wptr``: it starts at the ring start, after NOPs up to the ring end,
-    when it would wrap."""
+    """(ring offset, NOP padding, new write pointer) of an nbytes submission (64-byte multiple, <= RING_BYTES // 2)."""
     start = fx.Int32(wptr) & (RING_BYTES - 1)
     wraps = (start + nbytes) > RING_BYTES
     pad = wraps.select(RING_BYTES - start, fx.Int32(0))
     return wraps.select(fx.Int32(0), start), pad, wptr + fx.Int64(pad + nbytes)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Device-side queue access
-# ---------------------------------------------------------------------------------------------------------------
 def _store(rsrc, words, voffset):
-    # The stores the engine reads (ring, write pointer, doorbell) are system scope (common_tp.SYS: sc0 | sc1).
     _raw_store(rsrc, [fx.Uint32(fx.Int32(w)) for w in words], voffset, SYS)
 
 
@@ -166,8 +118,7 @@ def _w64(v):
 
 
 class Ring:
-    """The queue of the descriptor table at ``desc`` (int64 address of ``SdmaQueues.desc``: its row 0) seen by one
-    wave; ``lane`` is the wave's lane id."""
+    """One wave's view of the queue whose SdmaQueues.desc row 0 is at desc."""
 
     def __init__(self, desc, lane):
         table = _rsrc(desc, DESC_ROWS * DESC_BYTES)
@@ -180,15 +131,12 @@ class Ring:
         self.lane = lane
 
     def wptr(self):
-        """The queue's write pointer (bytes, int64, wave-uniform)."""
         return _ld64(self.page, WPTR, SYS)
 
     def done(self):
-        """The value of the last completed fence at ``done_address`` (int32, wave-uniform)."""
         return fx.Int32(_uniform(_load(self.page, DONE, 0, 1, aux=SYS)[0]))
 
     def pad(self, wptr, pad):
-        """NOPs over the ``pad`` bytes after ``wptr`` (``place``)."""
         start = fx.Int32(wptr) & (RING_BYTES - 1)
         _loop(
             self.lane,
@@ -198,8 +146,6 @@ class Ring:
         )
 
     def store(self, offset, words, live=None):
-        """Store packet dwords (a multiple of 4) at ring byte ``offset`` (16-byte aligned) on the lanes where
-        ``live`` (all if None)."""
         assert len(words) % 4 == 0, len(words)
         for i in range(0, len(words), 4):
             at = offset + 4 * i
@@ -210,8 +156,8 @@ class Ring:
             )
 
     def commit(self, new_wptr):
-        """Publish the packets stored so far up to ``new_wptr`` and ring the doorbell (rule 2)."""
         first = self.lane == 0
+        # Release to the engine: packets, write pointer, doorbell, each after vmcnt(0), all system scope.
         rocdl.s_waitcnt(vmcnt=0)
         _store(self.page, _w64(new_wptr), first.select(fx.Int32(WPTR), fx.Int32(_DROP)))
         rocdl.s_waitcnt(vmcnt=0)
@@ -219,9 +165,6 @@ class Ring:
         rocdl.s_waitcnt(vmcnt=0)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Host: queue creation
-# ---------------------------------------------------------------------------------------------------------------
 _KFD_CREATE_QUEUE = (3 << 30) | (96 << 16) | (0x4B << 8) | 0x02
 _KFD_DESTROY_QUEUE = (3 << 30) | (8 << 16) | (0x4B << 8) | 0x03
 _CQ_FMT = "<QQQQIIIIIIQQQIIII"
@@ -236,7 +179,7 @@ _LIBS = {}
 
 
 def _runtime(name, sonames):
-    """The HIP / HSA runtime torch already loaded (a second copy would be another runtime)."""
+    # The runtime torch already loaded (RTLD_NOLOAD): a second copy would be another runtime.
     lib = _LIBS.get(name)
     if lib is None:
         for soname in sonames:
@@ -305,7 +248,6 @@ def _kfd_fd():
 
 
 def _bdf(index):
-    """(PCI domain, bus << 8 | device << 3 | function) of HIP device ``index``."""
     buf = ctypes.create_string_buffer(64)
     hip = _hip()
     hip.hipDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
@@ -317,7 +259,6 @@ def _bdf(index):
 
 
 def _kfd_node(key):
-    """(gpu_id, xGMI SDMA engines) of the KFD topology node of PCI location ``key``."""
     for n in os.listdir(_TOPOLOGY):
         try:
             with open(f"{_TOPOLOGY}/{n}/gpu_id") as f:
@@ -346,9 +287,6 @@ def _props(path):
 
 
 def recommended(gpu_id, peer_gpu_id):
-    """KFD's recommended engines for copies from KFD GPU ``gpu_id`` into ``peer_gpu_id``'s memory (the
-    ``recommended_sdma_engine_id_mask`` of the topology io_link between them), odd ids folded to the even ones (on
-    MI308X the odd ids name fused-off engines); empty if KFD names none."""
     nodes = {}
     for n in os.listdir(_TOPOLOGY):
         try:
@@ -372,21 +310,16 @@ def recommended(gpu_id, peer_gpu_id):
 
 
 def push_engine(gpu_id, peer_gpu_id):
-    """The engine of the queue of a rank's pushes into ``peer_gpu_id``'s memory: the first one of ``XGMI_ENGINES``
-    that KFD recommends for those copies (``recommended``), else ``XGMI_ENGINES[0]``. Pushing on another engine can
-    slow this GPU's kernels meanwhile at the same copy bandwidth (the whole TP2 layer 5 % slower at M 32768).
-    """
+    """Engine of the pushes into peer_gpu_id's memory: the first XGMI_ENGINES one KFD recommends, else the first."""
     rec = recommended(gpu_id, peer_gpu_id)
     return next((e for e in XGMI_ENGINES if e in rec), XGMI_ENGINES[0])
 
 
 def kfd_gpu_id(device):
-    """KFD's id of CUDA device ``device`` (torch.device with an index), for ``recommended`` / ``push_engine``."""
     return _kfd_node(_bdf(device.index))[0]
 
 
 def _agent_pool(key):
-    """(HSA agent, its coarse-grained VRAM pool) of PCI location ``key``."""
     hsa, agents, pools = _hsa(), [], []
 
     def visit_agent(agent, _data):
@@ -425,7 +358,6 @@ def _agent_pool(key):
 
 
 def _mapping_at(offset):
-    """Start address of this process's /dev/kfd mapping at file offset ``offset`` (0 if none)."""
     with open("/proc/self/maps") as f:
         for line in f:
             parts = line.split()
@@ -517,9 +449,9 @@ class _Queue:
 
 
 class SdmaQueues:
-    """The user-mode SDMA queue of the CUDA device ``device`` (torch.device with an index) on ``engine``; ``desc``:
-    int64 [DESC_ROWS, 4] on the device, row 0 the queue's (ring, pointer page, doorbell, 0). Not thread-safe;
-    ``recreate`` / ``close`` only while no kernel uses the queue."""
+    """User-mode SDMA queue of CUDA device device on engine; its doorbell page is ROCr's, so the device must have run a
+    kernel. desc int64 [DESC_ROWS, 4] on the device, row 0 = (ring, pointer page, doorbell, 0). One kernel at a time
+    writes it, each sequence from an idle queue; recreate / close only while unused."""
 
     def __init__(self, device, engine):
         self.device, self.engine = device, engine
@@ -545,8 +477,7 @@ class SdmaQueues:
         torch.cuda.synchronize(self.device)
 
     def recreate(self):
-        """A fresh queue (empty ring, write pointer 0) in ``desc``, e.g. after a launch that gave up waiting left
-        packets behind."""
+        """A fresh, empty queue rewritten into desc in place: captured CUDA graphs stay valid."""
         self.close()
         self._create()
 
@@ -560,7 +491,7 @@ _SHARED: dict = {}
 
 
 def acquire(device, engine):
-    """The ``SdmaQueues`` of CUDA device ``device`` on ``engine``, shared by the callers (``release``)."""
+    """The SdmaQueues of CUDA device device on engine, shared by the callers (release)."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     key = (index, engine)
     entry = _SHARED.get(key)
@@ -571,7 +502,7 @@ def acquire(device, engine):
 
 
 def release(queues):
-    """Drop one reference of ``acquire``; the last one destroys the queue (no kernel may use it any more)."""
+    """Drops a reference of acquire; the last one destroys the queue (no kernel may use it any more)."""
     for key, entry in list(_SHARED.items()):
         if entry[0] is queues:
             entry[1] -= 1

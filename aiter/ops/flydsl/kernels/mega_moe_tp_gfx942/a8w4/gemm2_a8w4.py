@@ -1,82 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx942 four-wave A8W4 Down for MoE prefill: FP8 activations x MXFP4 weights, one sorted block of BM routes by
-the hidden dimension (1/NSPLIT of it) per workgroup, 64 hidden columns at a time.
-
-Source: the default prefill Down kernel of ``gemm2.py`` with MXFP4 weights. The compute stage of a block, its
-priority and its MFMA / VALU / VMEM interleave follow ``gemm2_8x1`` (``priority``, ``schedule_pack``).
-
-Tile: the workgroup gathers its block's BM x K FP8 activation rows A (by sorted id) into LDS, in one pass, or in two
-of whole 64-K blocks for K > 512 when the tile exceeds 32 KiB (K = 576: 5 + 4 blocks, 20 KiB instead of 36, so that
-two workgroups fit per CU), and reads them into registers once (``frag_act``, the MMA's B operand, resident to the
-end); the LDS then holds the output double buffer C[2] (bm x 64 BF16 each). The workgroup walks its part of the
-hidden dimension in 64-column blocks n; wave w reads columns 16w .. 16w+15 of each block in the ``common_a8w4``
-layout into one of two register slots (per lane KB = K/64 weight dwordx2 W(n, kb), KQ delta dwords D(n, q), one
-dwordx4 of channel factors S(n)), decodes them to FP8 (``frag_w``, the A operand) and runs MFMA 16x16x32 FP8 into its
-C fragment acc(n) (bm/16 tiles of 4 f32 per lane; two fragments, ``fragC[n % 2]``). Epilogue of a block: x channel
-factor, x row scale (activation scale x routing weight, one VGPR per 16-row tile), rounding to BF16, through C[n % 2]
-to the block's rows by sorted position (``TP``'s reduce workgroups add a token's routes). Each workgroup also stores
-the sorted row of every valid route of its block into ``loc`` [M, LOC_TOPK] (the sort's own inverse output costs
-more). When row BM/2 of the block is padding the body runs on bm = BM/2 rows (a second specialization of the same
-schedule).
-Packed FP32 VALU ops are disabled (``-packed-fp32-ops``, as in ``gemm2_8x1``): a v_pk_* op never issues beside an
-MFMA (thread trace at K = 192: 0 of 169 140; with them the schedule below is 4% slower there), and the row scale takes
-one VGPR per tile instead of a C fragment.
-
-Schedule: NSPLIT > 1 splits the hidden dimension over NSPLIT workgroups per sorted block (each gathers the block's
-activations again), so few sorted blocks still fill the machine. XCD_CHUNK > 0: the sorted blocks in chunks of
-XCD_CHUNK consecutive ones dealt to the XCDs in turn, so that blocks of one expert share its weights in L2.
-
-K step: the compute stage of block n (weights in slot s = n % 2, s_setprio 3) is KB steps, each fenced by
-sched_barrier, plus a head and a tail; sched_group_barrier issues each MFMA of a step, then one of the step's loads
-(while any is left), late: in step WRITE_AT the LDS writes of the BF16 tile after the first MFMAs, then the MFMA's
-share of the step's VALU::
-
-    step   MFMA (bm/8)              VALU                                     VMEM -> slot 1 - s     LDS write
-    head   -                        decode W(n, 0)                           -                      -
-    k      acc(n) += W(n, k) A(k)   decode W(n, k+1); late: tiles EPI_AT[k]  LOAD_AT[k] of n+1      late, k = WRITE_AT:
-                                    of the epilogue of acc(n-1)                                     acc(n-1) -> C[1-s]
-    tail   -                        acc(n) x S(n)                            -                      -
-
-then (s_setprio 0) without late epilogue the epilogue of acc(n) -> C[s]; s_barrier; store stage: C -> routes of
-block n-1 (late) or n (ds_read_b128 + buffer_store_dwordx4 with the cache policy bits ``TP.ROUTE_AUX``).
-Prologue: gather A, all loads of block 0. Late epilogue (K >= 512, 10-12% faster there than right after the block):
-acc(n-1) lives one block longer (+15-21 VGPRs); at K = 256 that costs a wave per SIMD (4 -> 3), at K = 320 it measured
-1-1.5% slower and at K = 192 the same, so smaller K keep the epilogue right after the block.
-
-Naming: n = 64-column block of the hidden dimension (n0: the part's first), k / kb = 64-K step / block, s = slot;
-``load_g2r`` (global -> VGPR), ``write_r2s`` (VGPR -> C), ``store_s2g`` (C -> routes); LOAD_ORDER / LOAD_AT,
-EPI_AT and WRITE_AT are the trace-time tables of the loads, epilogue tiles and the BF16 tile's LDS write per step.
-
-``TP`` (a ``mega_moe_tp_gfx942.down_tp.DownTP``, ``down_tp.compile_down_tp``): the streamed Down_tp of
-``MegaMoeTPGfx942`` -- a 1-D grid that computes the ``NSPLIT`` column blocks one after the other (part-major) and runs
-the cross-rank sum of the finished blocks in workgroups of the same launch inserted between the compute workgroups
-(``down_tp`` docstring); its fields ``ROUTE_AUX``, ``PRO`` / ``PG`` / ``LAS`` / ``WPE``, ``CW`` (a run-time block
-loop bound) and ``XS`` (``DownTP`` docstring); the route rows are rounded to nearest, ties away (``RTA``).
-``CHUNKED``: the blocks of one token chunk.
-
-Pipeline rules, to keep when editing the kernel body:
-
-1. Prefetch distance one block: block n+1's loads go into slot 1 - s during block n's steps, in LOAD_ORDER (each
-   delta dword ahead of the weights it decodes, the channel factors last) spread over the KB steps, so the waits of
-   block n+1 retire loads issued 0.7-1 block of MFMAs earlier. Issuing them batched at the stage head (all waves at
-   once) brought the memory stalls back (thread trace at K = 576: 2.4% -> 12.8% of a wave's span).
-2. The sched_barrier of every step keeps LLVM from hoisting the next block's decode and MFMAs across the stage and
-   sinking its loads to the stage end (left free: waits 1-4 MFMAs after a load, VMEM stall 8.9%).
-3. C[2]: a block's BF16 tile is written before an s_barrier and read (store stage) after it; C[b] is written again
-   two blocks later, after the next s_barrier, when every wave has read it. The late write sits in step WRITE_AT (the
-   step after the last epilogue tile, at most the last) so that its LDS writes retire under the remaining MFMAs
-   instead of in the s_waitcnt lgkmcnt(0) ahead of the s_barrier (K >= 512: 2% faster than at the stage tail).
-4. The schedule orders instructions only: each accumulator's MFMA chain and the epilogue's operations (x S, x row
-   scale, RNE) keep their order by data dependence, so the output is bit-identical to any other order.
-5. decode W(n, 0) stays in the stage head: moved into block n-1's last step (under its MFMAs) it shortens the
-   distance of the loads it waits for by a step and measured 0.6-2.1% slower (K = 192 worst).
-6. vmcnt counts loads and stores in issue order: a wait for block n+1's loads also waits for every store issued
-   before them. With the late epilogue the store stage of block n-1 follows block n's compute stage (and its loads);
-   without it TP's LAS moves it there too (block n-1's tile in C[1 - s] is read before the s_barrier that precedes
-   its next write, rule 3), as the route stores of Down_tp are written through and slow to retire.
-"""
+"""Prefill Down kernel a8w4_down_prefill_bm64_tp[_rs] (the compute role of Down_tp): FP8 activations x MXFP4 weights.
+Design: ../kernels.md, 3.4 D (prefill Down) and 3.5 D (Down_tp)."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -91,7 +17,6 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
 from . import common_a8w4 as a8w4
 from .quant_a8w4 import _buffer_rsrc, _store
 
-# Larger K stages the activation tile in two passes when it exceeds 32 KiB (see compile_a8w4_gemm2).
 A_TWO_PASS_MIN_K = 512
 
 
@@ -108,24 +33,12 @@ def compile_a8w4_gemm2(
     TP,
     CHUNKED=False,
 ):
-    """Build the A8W4 Down launcher of the streamed Down_tp ``TP`` (module docstring; ``down_tp.compile_down_tp``).
-
-    ``N`` = hidden (``N % 256 == 0``), ``K`` = I (``K % 64 == 0``; pad I in the weights);
-    ``BLOCK_TILE_SIZE_M`` a multiple of 64, ``BLOCK_TILE_SIZE_M * K`` at most 64 KiB.
-    Launch arguments: x FP8 [M, TOPK, K], w and w_delta (``common_a8w4`` layout, uint8),
-    the routes BF16 [task_num * BLOCK_TILE_SIZE_M, N] by sorted row, sorted_ids, sorted_weights,
-    sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, LOC_TOPK]
-    (``LOC_TOPK`` = ``TP.TOPK``: a fused shared expert's column after the routed ones, which this kernel leaves
-    alone; receives the sorted row of each valid route; entries of routes the sort dropped keep their value), then
-    ``out``, ``ctr``, ``tab``, ``epoch``, ``err``, M, rank, tpq, limit, task_num, stream; the route and ``loc``
-    stores take ``TP.ROUTE_AUX``. ``TWO_PASS=False`` keeps the one-pass activation staging for any K.
-    ``XCD_CHUNK`` > 0: the sorted blocks in chunks of ``XCD_CHUNK`` consecutive ones dealt to the XCDs in turn, so
-    blocks of one expert share its weights in L2.
-    ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the
-    sorted-block positions are those of its block list (``common_a8w4.chunk_block``), task_num its bound
-    (``chunks_a8w4.chunk_bound``); the TP roles take the chunk's tokens (``TPArgs.t_lo`` / ``t_hi`` / ``chunk``).
-    Not cached here: ``down_tp.compile_down_tp`` caches the launcher.
-    """
+    """Prefill Down launcher of down_tp.compile_down_tp (TP: its DownTP). N = H (% 256), K = I (% 64, zero-padded
+    weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
+    w / w_delta (common_a8w4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
+    sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
+    of each valid route; other entries kept), out, ctr, tab, epoch, err, M, rank, tpq, limit, task_num, stream.
+    CHUNKED: num_valid_ids is a chunk descriptor row, task_num its chunk_bound."""
     BM = BLOCK_TILE_SIZE_M
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
@@ -140,9 +53,7 @@ def compile_a8w4_gemm2(
         BM * K % (256 * 16) == 0
     ), f"Down A gather needs BLOCK_TILE_SIZE_M * K={BM * K} % 4096 == 0"
     KB = K // 64
-    # The BM x K activation tile goes through LDS in one pass, or for K > A_TWO_PASS_MIN_K with BM * K above 32 KiB in
-    # two passes of whole 64-column blocks (K = 576: 5 + 4 blocks, 20 KiB of LDS instead of 36 KiB, two workgroups per
-    # CU instead of one); each pass's fragments are read before the next pass overwrites the LDS.
+    # Two passes (K > A_TWO_PASS_MIN_K, BM * K > 32 KiB): a pass's fragments are read before the next overwrites LDS.
     one_pass = not TWO_PASS or K <= A_TWO_PASS_MIN_K or BM * K <= 32 * 1024
     A_BLOCKS = [KB] if one_pass else [-(-KB // 2), KB // 2]
     A_COLS = [64 * b for b in A_BLOCKS]
@@ -156,19 +67,15 @@ def compile_a8w4_gemm2(
     D_BYTES = a8w4.delta_bytes(N, K)
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
-    # TP hooks (module docstring): DownTP.PRO (EARLY) / PG reorder the prologue's loads; the route rows are rounded
-    # to nearest, ties away (RTA); XS: without the row scales (the reduce workgroups apply them).
     EARLY = TP.PRO
     PG = TP.PG
     assert not (EARLY and PG), TP
     XS = TP.XS
-    # DownTP.LAS (K < 512, the epilogue right after the block): block n-1's store stage after block n's compute
-    # stage, so that the loads of block n+1 there go out before the route stores (written through) and the decode of
-    # block n+1 does not wait for them (vmcnt counts loads and stores in issue order).
+    # vmcnt counts loads and stores in issue order: LAS issues block n-1's route stores after block n+1's loads.
     LAS = TP.LAS
     STORE_AUX = TP.ROUTE_AUX
-    # Loads of a block in issue order (each delta dword ahead of the weights it decodes, the channel factors last),
-    # and the ones that step k of the previous block's compute stage issues.
+    # Block n+1's loads in issue order (each delta dword before the weights it decodes, channel factors last), spread
+    # over block n's steps.
     LOAD_ORDER = []
     for kb in range(KB):
         if kb % 4 == 0:
@@ -179,9 +86,7 @@ def compile_a8w4_gemm2(
         LOAD_ORDER[k * len(LOAD_ORDER) // KB : (k + 1) * len(LOAD_ORDER) // KB]
         for k in range(KB)
     ]
-    # Epilogue of block n-1 in the steps of block n from K = 512 on (see the module docstring), the 16-row tiles spread
-    # evenly: EPI_AT[bm][k] = the tiles that step k computes; WRITE_AT[bm]: the step after the last tile (or the last
-    # step), which writes the BF16 tile to C, so that its LDS writes retire before the stage's s_barrier.
+    # K >= 512: block n-1's epilogue tiles ride in block n's steps (EPI_AT), its BF16 tile's LDS write in step WRITE_AT.
     LATE_EPILOGUE = K >= 512
     EPI_AT = {
         bm: [
@@ -193,13 +98,11 @@ def compile_a8w4_gemm2(
         bm: min(KB - 1, 1 + max([k for k in range(KB) if at[k]], default=-1))
         for bm, at in EPI_AT.items()
     }
-    # VALU ops of one 64-K decode and of one epilogue tile (4 x row scale, 4 x 1 RTA rounding, 2 v_perm): the shares of
-    # the sched_group_barrier pattern (XS: no row scale).
+    # VALU ops of one 64-K decode / one epilogue tile (row scale, RTA, v_perm): the sched_group_barrier shares.
     DECODE_VALU = 20
     EPILOGUE_TILE_VALU = (0 if XS else 4) + 4 + 2
 
     def _chunk_tokens(p_desc):
-        """TP roles of a ``CHUNKED`` launch: the chunk's tokens ``[desc[1], desc[2])`` and its index ``desc[3]``."""
         desc = fxh.view_as_torch_tensor(p_desc, (4,), fx.Int32)
         return {
             "t_lo": fx.Int32(desc[1]),
@@ -261,8 +164,7 @@ def compile_a8w4_gemm2(
         else:
             max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
             active = e_idx * BM < max_valid_id
-        # Role 0: compute (down_tp.ROLE_COMPUTE).
-        active = (role == 0) & active
+        active = (role == 0) & active  # role 0: compute (down_tp.ROLE_COMPUTE)
 
         if active:
             arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
@@ -312,7 +214,6 @@ def compile_a8w4_gemm2(
                 return fx.group(x, 0, -1)
 
             def gather_A(part, k0):
-                """Columns [k0, k0 + width of ``part``) of the block's BM activation rows -> ``part``, then a barrier."""
                 cp_ldsA0 = flatten_A(part)
                 cp_rows = flatten_A(
                     fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
@@ -333,7 +234,6 @@ def compile_a8w4_gemm2(
                 fx.gpu.barrier()
 
             def gather_issue(part, k0):
-                """``gather_A``'s loads into registers (``PG``): [(LDS atom, registers)] for ``gather_store``."""
                 cp_ldsA0 = flatten_A(part)
                 cp_rows = flatten_A(
                     fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
@@ -357,14 +257,12 @@ def compile_a8w4_gemm2(
                 return staged
 
             def gather_store(staged):
-                """The LDS stores of ``gather_issue``'s loads, then a barrier."""
                 lds_atom = flyobj.get_universal_copy_atom(fp8, 128)
                 for dst, regs in staged:
                     fx.copy(lds_atom, regs, dst)
                 fx.gpu.barrier()
 
             if const_expr(PG):
-                # The sorted id of row BM/2 (the half-block branch below) and both gather passes load at once.
                 half_sid = arg_p_sorted_ids[BM // 2]
                 staged_A = [gather_issue(ldsA0, 0)] + [
                     gather_issue(lds_A(A_COLS[p]), A_K0[p])
@@ -375,17 +273,11 @@ def compile_a8w4_gemm2(
                 gather_A(ldsA0, 0)
 
             if const_expr(TP.CW):
-                # Column blocks of TP.CW widths (512 columns: 8 blocks of 64 rows); the block loop runs to a
-                # run-time bound.
                 nBN = TP._width_of(part) * (512 // BLOCK_N)
                 n0 = TP._col0(part) // BLOCK_N
             else:
                 nBN = N // BLOCK_N // NSPLIT
-                # First 64-row block of this workgroup's part of the hidden dimension.
                 n0 = part * nBN if NSPLIT > 1 else 0
-            # The second mode (tokens, the MMA's N) broadcasts the per-channel scale with stride 0 and spans
-            # one whole N tile (16): FlyDSL >= 0.5.1 rejects a fragment view whose extent is not a multiple
-            # of the tile.
             arg_w_scale = fx.flat_divide(
                 fx.make_view(
                     fxh._as_ptr(p_w_scale) + expert_id * N,
@@ -404,7 +296,6 @@ def compile_a8w4_gemm2(
             )
 
             def weight_state(ops, mm):
-                """Registers of two weight blocks (slot = block parity) and their loader ``load_g2r``."""
                 w_voff, d_voff = a8w4.lane_offsets(tid, K)
                 w_regs = [
                     [
@@ -423,8 +314,6 @@ def compile_a8w4_gemm2(
                 frag_pc_scales = [None, None]
 
                 def load_g2r(n, slot, loads):
-                    """VMEM loads of block n into ``slot``: ("d", q) delta dword q, ("w", kb) the weights of 64-K
-                    block kb, ("s", 0) the channel factors."""
                     rb = (n0 + n) * (BLOCK_N // 16)
                     for i in range_constexpr(len(loads)):
                         kind, j = loads[i]
@@ -462,9 +351,6 @@ def compile_a8w4_gemm2(
                 return w_regs, d_regs, frag_pc_scales, load_g2r
 
             if const_expr(EARLY):
-                # PRO: all loads of the first two weight blocks and loc's sorted row go out before the activations
-                # are gathered (they depend on the expert and the sorted ids only; live across the half-block
-                # branch, so block 1's loads cannot ride in block 0's steps).
                 mm_early = flyobj.create_thr_mma(fp8, (4, 1, 1))
                 early_w = weight_state(flyobj, mm_early)
                 early_w[3](0, 0, LOAD_ORDER)
@@ -473,7 +359,6 @@ def compile_a8w4_gemm2(
                 gather_A(ldsA0, 0)
 
             def body(bm, ops):
-                # Computes the first bm sorted rows; ops is a fresh builder cache per variant.
                 ldsA = fx.flat_divide(ldsA0, (bm, BLOCK_K))
                 layoutC = fx.make_composed_layout(
                     fx.static(swz), fx.make_ordered_layout((bm, BLOCK_N, 2), (1, 0, 2))
@@ -496,7 +381,6 @@ def compile_a8w4_gemm2(
                 fragC_bf16 = fx.make_fragment_like(fragC[0], fx.BFloat16)
 
                 def load_act():
-                    """The activation fragments (B operand), the second gather pass between the two reads."""
                     frag_act = [
                         ops.load_tiled_mma_fragB(
                             mm, ldsA, [None, None, 0, None], copy_atom_bits=128
@@ -521,8 +405,6 @@ def compile_a8w4_gemm2(
                     return frag_act
 
                 def load_row_scales():
-                    # One row scale (activation scale x routing weight) per 16-row MMA tile, as every value of a
-                    # lane's C fragment in tile t belongs to token 16 t + lane % 16.
                     lane = fx.Int32(tid) % 64
                     row_scale = []
                     for t in range_constexpr(bm // 16):
@@ -537,15 +419,12 @@ def compile_a8w4_gemm2(
 
                 row_scale = None
                 if const_expr(PG):
-                    # The row scales and block 0's loads go out before the activation fragments are read from LDS
-                    # (inside the branch: nothing live across it but the second gather pass).
                     pg_w = weight_state(ops, mm)
                     if const_expr(not XS):
                         row_scale = load_row_scales()
                     pg_w[3](0, 0, LOAD_ORDER)
                     frag_act = load_act()
                 elif const_expr(EARLY):
-                    # The row scales' loads go out before the activation fragments are read from LDS.
                     if const_expr(not XS):
                         row_scale = load_row_scales()
                     frag_act = load_act()
@@ -554,7 +433,6 @@ def compile_a8w4_gemm2(
                     if const_expr(not XS):
                         row_scale = load_row_scales()
 
-                # Decoded FP8 weight operand of one 64-row block: (8, 1, 2, KB).
                 w_fake = fx.make_view(
                     fx.get_iter(arg_p_input),
                     fx.make_layout((BLOCK_N, BLOCK_K, KB), (K, 1, BLOCK_K)),
@@ -565,7 +443,6 @@ def compile_a8w4_gemm2(
                 )
 
                 def decode(slot, kb):
-                    """FP4 -> FP8 of the weights of 64-K block kb in ``slot`` (DECODE_VALU ops)."""
                     lut = a8w4.fp8_lut(
                         d_regs[slot][kb // 4].load()[0],
                         fx.Uint32((kb % 4) * 0x01010101),
@@ -584,9 +461,6 @@ def compile_a8w4_gemm2(
                 thrv_ldsCt = ops.get_partition_D(tcopy, ldsCt)
 
                 def epilogue_tile(acc, t):
-                    """Row scale and BF16 of 16-row tile t of a C fragment (channel factor applied) into
-                    fragC_bf16 (EPILOGUE_TILE_VALU ops; RTA rounds ties away, XS keeps the row scale out).
-                    """
                     vals = acc[None, 0, t].load()
                     pack = _pack_bf16_rta
                     if const_expr(XS):
@@ -620,17 +494,12 @@ def compile_a8w4_gemm2(
                         cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n0 + n]
                     )
 
-                # MFMAs of one 64-K step: bm/16 tiles x two K halves.
                 num_mfma = bm // 8
                 epi_at = EPI_AT[bm]
 
-                # LDS writes of one wave's BF16 C tile.
                 num_c = bm // 32
 
                 def interleave(num_valu, num_vmem, write=False):
-                    """sched_group_barrier pattern of a 64-K step: each MFMA, one of its num_vmem loads while
-                    any is left, then its share of its num_valu VALU ops; ``write``: the C tile's LDS writes
-                    after the first MFMAs."""
                     for j in range_constexpr(num_mfma):
                         rocdl.sched_group_barrier(0x008, 1, 0)  # MFMA
                         if const_expr(j < num_vmem):
@@ -644,16 +513,14 @@ def compile_a8w4_gemm2(
                             rocdl.sched_group_barrier(0x002, share, 0)  # VALU
 
                 def compute_block(slot, load_n=None, prev=LATE_EPILOGUE):
-                    """Compute stage of the block in ``slot`` into fragC[slot] (the K step table of the module
-                    docstring): with ``load_n`` the loads of block load_n go into the other slot, with ``prev`` (late
-                    epilogue) the epilogue of fragC[1 - slot] (the previous block) rides in the steps and its BF16 tile
-                    goes to C[1 - slot] in step WRITE_AT."""
                     acc = fragC[slot]
                     rocdl.sched_barrier(0)
                     rocdl.s_setprio(3)
+                    # Stays in the stage head: in the previous block's last step it would wait for younger loads.
                     decode(slot, 0)
                     acc.fill(0)
                     for k in range_constexpr(KB):
+                        # Per-step sched_barrier: else LLVM hoists decodes / MFMAs and sinks the loads to the stage end.
                         rocdl.sched_barrier(0)
                         num_valu = 0
                         if const_expr(k + 1 < KB):
@@ -665,7 +532,6 @@ def compile_a8w4_gemm2(
                             num_valu += EPILOGUE_TILE_VALU * len(epi_at[k])
                         num_vmem = 0
                         if const_expr(load_n is not None):
-                            # VMEM of block load_n
                             load_g2r(load_n, 1 - slot, LOAD_AT[k])
                             num_vmem = len(LOAD_AT[k])
                         act = frag_act[A_PART[k]][
@@ -683,13 +549,12 @@ def compile_a8w4_gemm2(
                     rocdl.sched_barrier(0)
 
                 def epilogue(slot):
-                    """Epilogue of the block in ``slot`` right after it: BF16 of fragC[slot] -> C[slot]."""
                     for t in range_constexpr(bm // 16):
                         epilogue_tile(fragC[slot], t)
                     write_r2s(slot)
 
+                # C[slot] is written before an s_barrier and read by store_s2g after it; rewritten two blocks later.
                 def block(n, slot, load_n=None):
-                    """Block n >= 1 (weights in ``slot``) and the store stage of block n-1 (from C[1 - slot])."""
                     if const_expr(LATE_EPILOGUE):
                         compute_block(slot, load_n)
                         fx.gpu.barrier()
@@ -705,19 +570,15 @@ def compile_a8w4_gemm2(
                         epilogue(slot)
                         fx.gpu.barrier()
 
-                # ======== Prologue: all loads of block 0, its compute stage ========
                 if const_expr(not (EARLY or PG)):
-                    load_g2r(0, 0, LOAD_ORDER)  # VMEM of block 0
-                # PRO: block 1's loads went out with block 0's (before the gather).
+                    load_g2r(0, 0, LOAD_ORDER)
                 compute_block(0, None if EARLY else 1, prev=False)
                 if const_expr(not LATE_EPILOGUE):
                     epilogue(0)
                     fx.gpu.barrier()
-                # ======== Main loop: blocks 1 .. nBN - 2, two per iteration ========
                 for n, state in range(1, nBN - 1, 2, init=[]):
                     block(n, 1, n + 1)
                     block(n + 1, 0, n + 2)
-                # ======== Last block, then its store (late epilogue: its epilogue first) ========
                 block(nBN - 1, 1)
                 if const_expr(LATE_EPILOGUE):
                     rocdl.sched_barrier(0)
@@ -725,9 +586,7 @@ def compile_a8w4_gemm2(
                     fx.gpu.barrier()
                 store_s2g(nBN - 1, 1)
 
-            # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice. Raw
-            # readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only the
-            # shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
+            # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice.
             half_id = fx.Int32(
                 rocdl.readfirstlane(
                     T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
@@ -738,8 +597,8 @@ def compile_a8w4_gemm2(
             else:
                 body(BM, fxh.FlyObjCache())
 
-            # Sorted row of each valid route (padding rows store nothing). Stored after the main loop:
-            # at the start the store made the whole kernel ~30% slower (Qwen TP2).
+            # Sorted row of each valid route (padding rows store nothing), after the main loop: earlier, its store would
+            # delay every later wait for loads (vmcnt order).
             row = fx.Int32(tid) % BM
             sid = (loc_sid if EARLY else arg_p_sorted_ids[row]).bitcast(fx.Uint32)
             token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
@@ -811,8 +670,7 @@ def compile_a8w4_gemm2(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        # FlyDSL 0.5.3 has no typed per-kernel target-feature option: the raw #llvm.target_features attribute
-        # (plus the launcher's compile hint below) turns packed FP32 VALU ops off for this kernel only.
+        # Packed FP32 VALU off (v_pk_* never issues beside an MFMA): this attribute plus the launcher's compile hint.
         features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
         # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
         per = a8w4.XCDS * max(XCD_CHUNK, 1)

@@ -1,65 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Route sum and cross-rank sum in one kernel for the TP4 batches between the decode path and the fused Down
-(``MegaMoeTPGfx942``: on the op's streaming and prefill tiers, BF16 output below ``FUSED_MIN_BYTES`` or, ar, up to
-``ar.mid_max_m`` rows) whose op ends in a route sum (after the non-atomic streaming / prefill Down), gfx942.
-
-``compile_sum_tp`` replaces the op's route sum **and** the all-reduce after it (``DEST`` "dp": the reduce-scatter):
-every rank enters with the routes of its slice of the intermediate dimension and leaves with the sum over the ranks.
-On these sizes the custom all-reduce (aiter's Lamport kernels) beats ``tp_reduce`` / ``down_tp``, whose separate
-flags cost a cross-GPU trip of their own; this kernel keeps the Lamport protocol -- push only, the data its own flag,
-no fence, no barrier -- and adds the route sum in front of it, so the route sum and the all-reduce are one launch.
-
-Units: unit ``u = t * CB + c`` is the 512 columns ``c * 512 ..`` of token ``t`` (``CB = H / 512``). A wave takes one
-unit, a lane one 16-byte pack (8 BF16 columns); workgroup ``w`` (4 waves) takes units ``4 w .. 4 w + 3``.
-
-Partial: ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0), rounded to BF16.
-
-Destinations (``DEST``, compile time):
-
-* "ar" (all-reduce, two-shot): the unit's owner ``u % WORLD`` receives the peers' partials (reduce-scatter), adds the
-  ranks' partials, stores the BF16 sum into its ``out`` and every peer's landing (all-gather); a peer waits for it in
-  its landing and copies it into its ``out``.
-* "dp" (reduce-scatter, for a data-parallel caller whose rank r holds the tokens ``[r * M_r, (r + 1) * M_r)``,
-  ``M = WORLD * M_r``): the owner is the token's home rank ``t // M_r``, which stores the sum into row ``t - r * M_r``
-  of its ``out`` [M_r, H]; the other ranks only send. The kernel (``route_sum_name``, ``common_tp.tp_name``):
-  ``a8w4_route_sum_tp``, with "dp" ``a8w4_route_sum_tp_rs``.
-
-The sum adds the ranks' BF16 partials in f32 in rank order 0..WORLD-1 and rounds to BF16 once (the custom
-all-reduce's and ``tp_reduce``'s arithmetic).
-
-Buffers: inbox, symmetric (same layout on every rank) uncached int32 ``[2][WORLD][UNITS][256]``: the 16 bytes
-``[b][s][u][4 l .. 4 l + 3]`` hold rank s's partial of lane l's pack of unit u in buffer b; landing ("ar"), symmetric
-uncached int32 ``[2][UNITS][256]``: the owner's sum. Every half-word rests at the sentinel 0xFFFF (a BF16 NaN no
-kernel stores: a computed 0xFFFF is sent, and with "ar" stored, as 0x7FFF, also a NaN), so a pack has arrived when
-none of its 8 half-words is the sentinel (a pack may land in pieces: each half-word is checked).
-
-Schedule (one wave, one unit): scalar loads of the unit's buffer ``b = parity[u]``, ``err`` and the address table
-(under the partial's loads) -> partial -> sends (system scope, written through) -> wait: poll the expected packs of
-the own inbox / landing (all of them per poll, system scope) until none is the sentinel -> put the sentinels back ->
-sum, stores -> lane 0 flips ``parity[u]``.
-
-Naming: ``tab`` int64 [2, WORLD] (as int32): the ranks' inbox, then landing addresses; ``parity`` int32 [UNITS]
-(zeroed once, this rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in
-``LIMIT_TICKS`` timer ticks.
-
-Rules:
-
-1. No deadlock: a wave only waits for the waves of its own unit on the peers, which send before they wait ("ar": the
-   owner sends the sum once the peers' partials, sent before their waits, are in); workgroups are dispatched in index
-   order on each XCD, so the smallest unit anybody waits for belongs to running workgroups everywhere (decode_tp,
-   rule 1).
-2. Two buffers: a rank writes a pack of a peer's buffer b again two calls using the unit later. In the call in
-   between it received data from that peer (every rank receives from every peer in every call when every rank owns
-   a unit: "ar" ``M * CB >= WORLD``, "dp" ``M >= WORLD``), which the peer sent after
-   its kernel of the earlier call -- sentinel resets included -- completed. The parity of a unit flips once per call
-   that uses it, on every rank alike (every rank makes the same calls with the same M): no host state, so CUDA graph
-   replays advance it too.
-3. Bounded waits as ``tp_reduce`` rule 5. A timeout can leave the buffers dirty (a late peer's pack): later calls are
-   wrong until ``MegaMoeTPGfx942.reset`` refills them with 0xFF and zeroes the parities.
-4. Bitwise equal outputs ("ar"): only the owner sums, every rank stores its bits.
-"""
+"""Route sum and cross-rank sum in one kernel (a8w4_route_sum_tp[_rs]), data-as-flag protocol.
+Design: kernels.md, 3.5 B (route sum + cross-rank sum) and 2.4 (cross-rank sync)."""
 
 import functools
 
@@ -92,29 +35,24 @@ from .common_tp import (
     tp_name,
 )
 
-# Bit of ``err`` set by a wait of this kernel that gave up (common_tp's ERR_* bits).
 ERR_TIMEOUT = ERR_SUM
 SENTINEL = -1  # 0xFFFFFFFF: two sentinel half-words
-_UNIT_BYTES = 64 * 16  # one wave, a 16-byte pack per lane
+_UNIT_BYTES = 64 * 16
 
 
 def inbox_words(UNITS, WORLD):
-    """int32 words of the symmetric inbox of ``compile_sum_tp``."""
     return 2 * WORLD * UNITS * (_UNIT_BYTES // 4)
 
 
 def landing_words(UNITS):
-    """int32 words of the symmetric landing of ``compile_sum_tp`` (``DEST`` "ar")."""
     return 2 * UNITS * (_UNIT_BYTES // 4)
 
 
 def route_sum_name(DEST):
-    """``tp_name`` of ``compile_sum_tp``'s kernel for ``DEST``: ``a8w4_route_sum_tp[_rs]``."""
     return tp_name("a8w4_route_sum_tp", DEST)
 
 
 def _missing(words):
-    """Per lane: whether a half-word of ``words`` (Uint32) is the sentinel."""
     ones = fx.Uint32(0xFFFFFFFF)
     hit = None
     for w in words:
@@ -124,7 +62,6 @@ def _missing(words):
 
 
 def _canonical(words):
-    """``words`` (Uint32) with every sentinel half-word 0xFFFF turned into 0x7FFF."""
     out = []
     for w in words:
         w = ((w | fx.Uint32(0xFFFF0000)) == fx.Uint32(0xFFFFFFFF)).select(
@@ -139,12 +76,11 @@ def _canonical(words):
 
 @functools.cache
 def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
-    """Launcher ``(loc, src, out, tab, parity, err, M, rank, limit, nwg, stream)`` (module docstring).
-
-    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), buffers of ``UNITS`` units (``M * H / 512 <=
-    UNITS``). ``src`` = routes BF16 by sorted row, ``loc`` int32 [M, TOPK] (negative: no route). ``out`` BF16 [M, H]
-    ("dp": [M / WORLD, H]). Grid: ``nwg = ceil(M * H / 512 / 4)`` workgroups of 256 threads.
-    """
+    """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2 or 4)
+    ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once.
+    H % 512 == 0; out BF16 [M, H] ("dp": this rank's [M / WORLD, H]); tab int64 [2, WORLD] (as int32) inbox / landing
+    addresses; parity int32 [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048).
+    Each rank owns a unit per call (ar: M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
     assert WORLD in (2, 4), WORLD
     assert H % 512 == 0, H
     assert 0 < TOPK <= 64, TOPK
@@ -186,10 +122,9 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                     )
                 )
                 rows.append(_route_row(src_base, loc, None, col2, ROW))
-            # The scalar loads issued under the partial's loads (common_tp._keep).
             _keep(state)
             partial = _sum_bf16(rows)
-            # The partial as sent (and, for bitwise equal outputs, as added by every rank).
+            # Sentinel-free (0xFFFF -> 0x7FFF) as sent and as every rank adds it: no pack looks missing, sums match.
             sent = _canonical(partial)
             buf, err = state[0], state[1]
             bases = [
@@ -200,13 +135,9 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
             wait_limit = (err != fx.Int32(0)).select(fx.Int32(0), limit)
 
             def slot(s):
-                """Byte offset of this lane's pack [buf][s][u] in an inbox."""
                 return (buf * WORLD + s) * (UNITS * _UNIT_BYTES) + pack
 
             def receive():
-                """Wait for the peers' partials in the own inbox, put the sentinels back; the ranks' partials in
-                rank order (the own one from registers)."""
-
                 def poll():
                     words, miss = [], None
                     for s in range(WORLD):

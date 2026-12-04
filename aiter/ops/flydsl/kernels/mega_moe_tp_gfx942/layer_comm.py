@@ -1,49 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Host side of ``MegaMoeTPGfx942`` (``aiter.ops.flydsl.mega_moe_tp_gfx942``): its communicator (``Comm``: a gloo
-group and aiter's ``CustomAllreduce``), one per (``group``, ``cpu_group``, device) and shared by the layers of that key
-(``acquire`` / ``release``: reference counts, one registry ``_COMMS``). It runs the collectives that no kernel fuses:
-the ar mode's all-reduce of the BF16 partials (``Comm.all_reduce``) and the ag_rs mode's all-gather of the rows and
-their routing where the layer has no buffers for the fused one (``Comm.all_gather``), each on aiter's custom
-collective where it takes the tensors, else on RCCL (the all-reduce from ``AR_RCCL_MIN_BYTES``, the all-gather of x
-from ``AG_RCCL_MIN_BYTES`` bytes on). ``Comm`` reads the two thresholds from this module on every call. This module
-does not import the layer module.
-"""
+"""Communicator of MegaMoeTPGfx942 (Comm, shared per group, cpu_group and device): the collectives no kernel fuses,
+aiter's custom ones below AR_ / AG_RCCL_MIN_BYTES, else RCCL."""
 
 import math
 
 import torch
 import torch.distributed as dist
 
-# The all-reduce of the BF16 partials: aiter's custom all-reduce below AR_RCCL_MIN_BYTES[world_size] bytes (where its
-# should_custom_ar accepts the tensor), RCCL from there on, where the two take the same time (MI308X: TP2 6.25 MiB
-# 173 us each); other TP sizes take the custom all-reduce wherever it accepts.
 AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
-# ag_rs: the all-gather takes one custom_all_gatherv of x and the routing below AG_RCCL_MIN_BYTES[world_size] bytes of
-# x per rank, RCCL for x from there on (the routing still through the custom gather), where the two take the same time
-# (TP4 H5120 M_r 614: 184 / 183 us); other TP sizes take the custom all-gather wherever it accepts.
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
 
 
 def _align_ipc_pool_seq(cpu_group):
-    """Make the per-process ``IPCBufferPool`` sequence number equal on every rank of ``cpu_group`` (collective).
-
-    The custom all-reduce keys its store exchange on that counter, which only advances in the processes that
-    create a pool. A rank that already joined another group's pool (TP2 and TP4 layers in one process) would
-    otherwise wait on other keys than its peers and hang.
-    """
     from aiter.dist.device_communicators.custom_all_reduce import IPCBufferPool
 
+    # CustomAllreduce keys its store exchange on this counter: ranks with different values hang (TP2 + TP4 layers).
     seq = torch.tensor([IPCBufferPool._pool_seq], dtype=torch.int64)
     dist.all_reduce(seq, op=dist.ReduceOp.MAX, group=cpu_group)
     IPCBufferPool._pool_seq = int(seq.item())
 
 
 class Comm:
-    """A TP group's communicator (``acquire``): ``group`` (RCCL), the gloo group ``cpu_group`` of its ranks (passed,
-    or created and owned: collective over the default group) and aiter's ``CustomAllreduce`` ``ca`` (None where aiter
-    disables it). ``refs``: the layers that hold it; ``last`` / ``last_ag``: the collective the latest ``all_reduce`` /
-    ``all_gather`` took."""
+    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca); last / last_ag: latest ops."""
 
     def __init__(self, group, cpu_group, device):
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
@@ -54,7 +33,6 @@ class Comm:
                 if group is not None
                 else list(range(dist.get_world_size()))
             )
-            # Collective over the default group, as torch.distributed.new_group (every rank of the job enters).
             cpu_group = self._own_cpu_group = dist.new_group(
                 ranks=ranks, backend="gloo"
             )
@@ -68,7 +46,6 @@ class Comm:
         self.last = self.last_ag = None
 
     def uses_custom(self, y):
-        """Whether ``all_reduce(y)`` takes the custom all-reduce (see AR_RCCL_MIN_BYTES), else RCCL."""
         nbytes = y.numel() * y.element_size()
         return (
             self.ca is not None
@@ -77,8 +54,7 @@ class Comm:
         )
 
     def all_reduce(self, y):
-        """Sum of ``y`` over the group: a new tensor (custom all-reduce) or ``y`` itself (RCCL, in place), whichever
-        ``uses_custom`` picks. ``last`` names the one used."""
+        """Sum of y over the group: a new tensor (custom all-reduce) or y itself (RCCL, in place); sets last."""
         if self.uses_custom(y):
             self.last = "custom_all_reduce"
             return self.ca.custom_all_reduce(y)
@@ -87,15 +63,13 @@ class Comm:
         return y
 
     def all_gather(self, x, topk_ids, topk_weights):
-        """Every rank's rows of x [m, H] BF16, topk_ids [m, K] int32 and topk_weights [m, K] float32 (contiguous, the
-        same m on every rank) -> three new tensors [world * m, ...], rank r's rows at r * m (see AG_RCCL_MIN_BYTES).
-        ``last_ag`` names the collective that gathered x ("custom_all_gather" / "rccl_all_gather").
-        """
+        """x BF16 [m, H], topk_ids int32 / topk_weights f32 [m, K] (contiguous, the same m on every rank) of every
+        rank -> new tensors [world * m, ...], rank r's rows at r * m; sets last_ag."""
         world, m = self.world, x.shape[0]
         if self.ca is not None and x.numel() * x.element_size() < AG_RCCL_MIN_BYTES.get(
             world, math.inf
         ):
-            # None (on every rank alike) where one launch cannot take them
+            # None on every rank alike where one launch cannot take them (no rank goes to RCCL alone).
             got = self.ca.custom_all_gatherv([x, topk_ids, topk_weights])
             if got is not None:
                 self.last_ag = "custom_all_gather"
@@ -120,8 +94,8 @@ class Comm:
         return (xs, *got)
 
     def close(self):
-        """Collective: no peer may still read this rank's buffers when they are freed."""
         if self.ca is not None:
+            # Collective: no peer may still read this rank's buffers when they are freed.
             torch.cuda.synchronize(self.device)
             dist.barrier(group=self.cpu_group)
             self.ca.close()
@@ -135,8 +109,7 @@ _COMMS: dict = {}
 
 
 def acquire(group, cpu_group, device):
-    """(key, the ``Comm`` of (``group``, ``cpu_group``, ``device``)) with one more reference (``release``); if there
-    is none, creates it (collective)."""
+    """(key, the shared Comm of (group, cpu_group, device)), one more reference; created if needed (collective)."""
     key = (id(group), id(cpu_group), device.index)
     comm = _COMMS.get(key)
     if comm is None:
@@ -146,8 +119,7 @@ def acquire(group, cpu_group, device):
 
 
 def release(key):
-    """Drops a reference of ``acquire``; the last one closes the communicator (collective) and drops it from the
-    registry."""
+    """Drops a reference of acquire; the last one closes the Comm (collective)."""
     comm = _COMMS.get(key)
     if comm is None:
         return

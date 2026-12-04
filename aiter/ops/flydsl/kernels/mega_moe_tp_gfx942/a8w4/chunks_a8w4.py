@@ -1,23 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sorted-block lists of the token chunks of the chunked A8W4 prefill (``moe_op._TPHooks.prefill_chunks``).
-
-A chunk descriptor row (int32, ``desc_row_words(grid)`` words, one row per chunk) is passed to the ``CHUNKED``
-Gate/Up and Down in place of ``num_valid_ids``: ``[0]`` the valid count, ``[1]`` / ``[2]`` the chunk's tokens
-``[t_lo, t_hi)``, ``[3]`` its index, ``[4]`` the number of its sorted blocks, ``[DESC_WORDS + i]`` its i-th sorted
-block (in sorted order). The host fills words 1-3; ``compile_chunk_blocks`` the rest after the sort. A CHUNKED kernel
-launches an upper bound of the chunk's blocks (``chunk_bound``) and maps position ``p < desc[4]`` to block
-``desc[DESC_WORDS + p]`` (``common_a8w4.chunk_block``): the grid holds few idle workgroups, against all the sorted
-blocks of the call when every chunk ran the full grid.
-
-A block belongs to the chunk holding the token of its first route. Within an expert the sort keeps the token order,
-so after the chunks up to c every route of the tokens below chunk c's end is computed.
-
-``compile_chunk_blocks``: one workgroup of 16 waves; wave w takes sorted blocks ``[64 K w, 64 K (w + 1))``, 64 at a
-time (``K`` per lane). Per chunk, a ballot over 64 blocks ranks a block among its wave's blocks of the chunk; the
-waves' counts (LDS) give each wave's offset in the list.
-"""
+"""Sorted-block lists of the token chunks of the chunked prefill (#14): kernel a8w4_chunk_blocks.
+Design: ../kernels.md, 3.1 C (#14 order-preserving sort and chunks)."""
 
 import functools
 
@@ -35,30 +20,24 @@ from .stream_a8w4 import _DROP, _address, _load, _rsrc, _store, _uniform
 
 DESC_WORDS = 8
 WAVES = 16
-# Room past a chunk's block bound: positions of the XCD remap of the launched grid (multiples of 8 * XCD_CHUNK) and
-# the reduce / owner workgroups' positions in the Down stay inside the row.
+# Room for the launched positions past a chunk's block bound (XCD remap, the Down's reduce / owner workgroups).
 SLACK = 1024
 
 
 def desc_row_words(grid):
-    """Words of a chunk descriptor row for a call of ``grid`` sorted blocks."""
     return DESC_WORDS + grid + SLACK
 
 
 def chunk_bound(tokens, topk, block_m, experts, grid):
-    """Upper bound of the sorted blocks of a chunk of ``tokens`` tokens: an expert with ``k`` of the chunk's routes
-    starts at most ``ceil(k / block_m)`` blocks in it."""
+    """Upper bound of a chunk's sorted blocks: an expert with k of its routes starts at most ceil(k / block_m)."""
     return min(grid, tokens * topk // block_m + min(experts, tokens * topk) + 1)
 
 
 def _ballot(pred):
-    # rocdl.ballot: FlyDSL 0.5.3 has no typed wave vote (fx.gpu offers only the shuffle family); the 64-lane mask
-    # stays scalar for the rank / count arithmetic.
     return fx.Int64(rocdl.ballot(T.i64, _raw(pred)))
 
 
 def _popcount(mask):
-    # fx.math.ctpop (typed math op; _raw only unwraps the Int32) of the wave-uniform ballot halves: s_bcnt1_i32_b32.
     halves = Vec.from_elements([mask], fx.Int64).bitcast(fx.Int32)
     return fx.Int32(fx.math.ctpop(_raw(fx.Int32(halves[0])))) + fx.Int32(
         fx.math.ctpop(_raw(fx.Int32(halves[1])))
@@ -67,9 +46,10 @@ def _popcount(mask):
 
 @functools.cache
 def compile_chunk_blocks(*, CHUNKS, K, BM, ROW):
-    """Launcher ``(sorted_ids, num_valid_ids, desc, stream)``: the block lists of ``CHUNKS`` chunks (module docstring)
-    for up to ``64 * WAVES * K`` sorted blocks of ``BM`` rows; ``desc`` int32 [CHUNKS, ROW] (``desc_row_words``).
-    """
+    """Launcher (sorted_ids, num_valid_ids, desc, stream) for up to 64 * WAVES * K sorted blocks of BM rows:
+    fills each chunk's row of desc int32 [CHUNKS, ROW] (desc_row_words): [0] the valid row count, [4] the chunk's block
+    count, [DESC_WORDS + i] its i-th sorted block (a block belongs to the chunk of its first route's token). The host
+    writes [1], [2] = tokens [t_lo, t_hi), [3] = index. The sort keeps token order."""
     assert 1 <= CHUNKS <= 4 and K >= 1, (CHUNKS, K)
 
     @fx.struct

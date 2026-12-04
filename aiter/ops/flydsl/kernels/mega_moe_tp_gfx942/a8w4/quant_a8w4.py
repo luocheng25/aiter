@@ -1,21 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Per-row FP8 E4M3FNUZ quantization for the A8W4 MoE: ``scale = amax / 240``, ``q = RNE(x / scale)``.
-
-Matches ``torch`` exactly (IEEE quotient, round-to-nearest-even conversion, ``-0 -> +0``), so the
-activation quantization points agree bit for bit with the fp32 reference of
-``op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py``.
-
-A row is split into 16-byte chunks shared by ``L`` lanes: lane ``l`` takes chunks ``l, l + L, ...``
-(at least 4 when the row allows), so every load / store instruction covers contiguous memory. The quotient
-``x / scale`` uses ``y = 1 / scale`` (IEEE, once per row) and two FMA corrections
-``q += (x - q * scale) * y``: the first makes ``q`` faithful, the second then yields the correctly
-rounded quotient (Markstein). Rows with ``scale < 2**-64``, where the residual could underflow,
-divide per element instead. No clamp to +-240 is needed: ``|x| <= amax`` and ``scale = RN(amax / 240)``
-bound the quotient by ``240 * (1 + 2**-23)``, which FP8 rounds to 240. Inputs must be finite (the
-row maximum ignores NaN).
-"""
+"""Per-row FP8 quantization kernel (row_quant_fp8, labelled a8w4_row_quant_fp8): BF16 / f32 rows -> FP8 + scale.
+Design: ../kernels.md, 2.3 (row quantization) and 3.3."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -49,10 +36,6 @@ def _buffer_rsrc(ptr, nbytes):
 
 
 def _store(rsrc, value, offset, aux=0):
-    """Raw buffer store (``aux``: cache policy bits); bytes past the buffer end are dropped."""
-    # Raw buffer store: the typed fx.copy store takes its offset from a view layout; callers
-    # compute byte offsets and send the lanes that must not write past the buffer end, where
-    # the hardware range check drops the store (no branch).
     rocdl_dialect.RawPtrBufferStoreOp(
         _raw(value),
         rsrc,
@@ -63,22 +46,17 @@ def _store(rsrc, value, offset, aux=0):
 
 
 def _pack_fp8x4(q):
-    """4 f32 (|q| < 248) -> one dword of FP8 E4M3FNUZ (RNE); 0x80 (-0, NaN in FNUZ) becomes 0."""
-    # FlyDSL 0.5.3 cannot lower the typed `.to(fx.Float8E4M3FNUZ)` (arith.truncf to FP8
-    # has no LLVM translation); the rocdl op is v_cvt_pk_fp8_f32, two values per op.
     packed = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], packed, True))
     low = packed & fx.Uint32(0x7F7F7F7F)
-    # Bit 7 of each byte of low + 0x7F is set iff its low 7 bits are not all zero (no carries between bytes).
+    # 0x80 (-0, NaN in FNUZ) -> 0: bit 7 of low + 0x7F is set iff the byte's low 7 bits are not all zero.
     return ((low + fx.Uint32(0x7F7F7F7F)) & packed) | low
 
 
 def compile_row_quant_fp8(cols, in_dtype):
-    """Launcher ``(x, q, scale, rows, stream)``: x ``in_dtype`` [rows, cols] -> q FP8 [rows, cols], scale f32 [rows].
-
-    ``in_dtype`` is ``"bf16"`` or ``"f32"``; ``cols % 64 == 0``. All-zero rows get scale 1.
-    Not cached here: ``moe_op`` caches the launcher per device.
-    """
+    """Launcher (x, q, scale, rows, stream): x in_dtype ("bf16" or "f32") [rows, cols], finite -> q FP8 E4M3FNUZ
+    [rows, cols] and scale f32 [rows] = amax / 240 (1 for an all-zero row), q bitwise torch's RNE(x / scale);
+    cols % 64 == 0."""
     assert cols % 64 == 0, f"cols={cols} must be a multiple of 64"
     esize = _ESIZE[in_dtype]
     per_chunk = 16 // esize
@@ -104,8 +82,6 @@ def compile_row_quant_fp8(cols, in_dtype):
         in_base = row * (cols * esize) + sub * 16
         values = []
         for c in range_constexpr(steps):
-            # Raw 16-byte buffer load at a per-lane byte offset (see _store); rows past ``rows``
-            # read zeros from the range check.
             raw = Vec(
                 rocdl_dialect.RawPtrBufferLoadOp(
                     ir.VectorType.get([4], fx.Int32.ir_type),

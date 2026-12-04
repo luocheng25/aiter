@@ -1,46 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Entry all-gather of the ag_rs mode fused with the op's input quantization (``MegaMoeTPGfx942``), gfx942.
-
-``compile_quant_ag_tp`` replaces the all-gather of x and the routing **and** the per-row FP8 quantization of the
-gathered rows that the op runs first: every rank quantizes only its own M_r rows, stores them with their routing into
-its own outputs and into every peer's inbox over hipIpc symmetric memory, then copies the peers' rows from its inbox
-into its outputs. The bytes are ``stream_a8w4.compile_stream_prep``'s (``scale = amax / 240``, 1 for a zero row;
-``q = RNE(clamp(x / scale, +-240))``, -0 -> +0: the bytes of every input quantization of ``moe_op``; the quotient
-comes from a corrected reciprocal product, ``_fp8_words``), so the op on the gathered FP8 rows
-(``moe_op._TPHooks.x_scale``) gives bitwise the output of the all-gather followed by the op.
-
-Tile: a row quad, rows ``4 q .. 4 q + 3`` of a rank's M_r. Workgroup ``w`` (4 waves) takes the quads ``w, w + nwg,
-..`` (``nwg = grid(M_r)``, the same on every rank); wave ``i`` takes row ``4 q + i``. A row is read in 1024-column
-chunks, 16 columns per lane: two 16-byte loads of BF16, one 16-byte store of FP8.
-
-Schedule (one workgroup): push loop over its quads: x and routing loads -> wave max of |x| -> quantize -> stores
-into the own outputs (plain stores) and into every peer's inbox (system scope, written through); then ``s_waitcnt
-vmcnt(0)``, workgroup barrier, ``F[w][rank] = epoch & _EPOCH_BITS`` (the epoch's low 30 bits, rule 1) on every peer
--> wait for ``F[w][s]`` of every peer s in the own flags -> copy loop over the same quads of every peer: inbox loads
-(system scope) of all peers' rows, then their (plain) stores into the outputs -> ``epoch[w]`` stored back.
-
-Naming: ``m`` = M_r, ``M = WORLD * m``; rank r's row i is global row ``g = r * m + i``. Inputs x BF16 [m, H], ids
-int32 [m, WIDTH], tw f32 [m, WIDTH] (contiguous); outputs (plain device memory) xq FP8 [M, H], xs f32 [M], ido int32
-[M, WIDTH], two f32 [M, WIDTH]. ``tab`` int64 [2, WORLD] (as int32): per rank the address of its ``inbox`` (row g at
-``g * REC``, ``REC = H + META`` bytes: the FP8 row, then the scale, the WIDTH ids and the WIDTH weights, a word each)
-and its ``flags`` (int32 ``[NWG_MAX * WORLD]``: ``F[w][s]`` at ``w * WORLD + s``); ``epoch`` int32 [NWG_MAX] (this
-rank's, plain device memory); ``err`` int32 [1]; ``limit`` the wait bound in ``common_tp.LIMIT_TICKS`` timer ticks.
-
-Rules (``tp_reduce``'s protocol):
-
-1. Epochs live on the device (``tp_reduce`` rule 1): workgroup w's epoch is ``epoch[w] + 1``, stored back once it is
-   done (every rank makes the same calls with the same ``nwg``); flags hold the last epoch's low 30 bits.
-2. Release / acquire as ``tp_reduce`` rule 2: payload stores, ``s_waitcnt vmcnt(0)``, barrier, flag stores; wave 0
-   polls the flags, barrier, then the inbox loads (all system scope).
-3. Reuse across calls: a rank writes a peer's inbox again only in its next call's kernel, which follows the layer's
-   reduce-scatter of this call (fused or not) on its stream. That needs data every peer sends after its own kernel of
-   this call, copies included, ended (every rank has M_r >= 1 home tokens, so every exit hears from every peer).
-4. No deadlock (``tp_reduce`` rule 4): the pushes never wait, and workgroup w only waits for workgroup w of the peers.
-5. Bounded waits as ``tp_reduce`` rule 5 (``ERR_TIMEOUT`` here); a wait that gave up copies what the inbox holds.
-   ``MegaMoeTPGfx942.reset`` zeroes the flags and epochs.
-"""
+"""DP entry kernel a8w4_quant_ag_tp: per-row FP8 quantization of this rank's rows fused with their all-gather.
+Design: kernels.md, 3.1 A (DP entry) and 2.4 (cross-rank sync)."""
 
 import functools
 
@@ -75,56 +37,37 @@ from .common_tp import (
     tp_name,
 )
 
-# Bit of ``err`` set by a wait of this kernel that gave up (common_tp's ERR_* bits).
 ERR_TIMEOUT = ERR_ENTRY
-# The kernel's symbol and label (``common_tp.tp_name``; every rank gets the gathered rows).
 NAME = tp_name("a8w4_quant_ag_tp", "ar")
-# Most workgroups of a launch (flags and epochs per rank).
 NWG_MAX = 256
-# Bytes of an inbox row after its FP8 row: the scale, the ids and the weights, a word each.
-META = 128
+META = 128  # inbox row: the FP8 row, then the scale, ids and weights (a word each)
 WIDTH_MAX = (META // 4 - 1) // 2
 
 
 def inbox_bytes(H, rows):
-    """Bytes of the symmetric inbox of ``rows`` gathered rows (the batch bound) of hidden size ``H``."""
     return rows * (H + META)
 
 
 def flag_words(WORLD):
-    """int32 words of the symmetric flags."""
     return NWG_MAX * WORLD
 
 
 def grid(m):
-    """Workgroups of a launch for ``m`` rows per rank."""
     return min(NWG_MAX, -(-m // 4))
 
 
-# Row scales below this quantize with IEEE divisions (``_fp8_words``): from it up, every intermediate of the corrected
-# quotient that can still decide a non-zero FP8 byte is a normal number, whatever the denormal mode.
+# From this row scale up the one-correction quotient is exact (checked exhaustively); below it IEEE divisions.
 SCALE_MIN = 2.0**-60
 
 
 def _scale_odd(scale):
-    """Wave-uniform: some lane's row scale is below ``SCALE_MIN``, above 3e38 or NaN (``_fp8_words``' IEEE path)."""
-    # scale != scale: the NaN test of the device value (an fx.Float32 comparison, not a Python self-comparison).
     return _ballot_any(
         (scale < SCALE_MIN) | (scale > 3.0e38) | (scale != scale)  # noqa: PLR0124
     )
 
 
+# Bitwise stream_a8w4._fp8_bytes (correctly rounded quotient, clamp +-240, RNE, -0 -> +0): DP equals AR bit for bit.
 def _fp8_words(values, scale, recip, odd):
-    """FP8 words (4 bytes each, byte i of a word at bits 8 i) of ``values / scale``, bitwise ``stream_a8w4._fp8_bytes``:
-    the correctly rounded quotient, clamp +-240, RNE to FP8 E4M3FNUZ, -0 -> +0.
-
-    ``recip`` is ``1 / scale`` correctly rounded (one IEEE division per row). ``q = v * recip`` and one Markstein
-    correction ``fma(fma(-q, scale, v), recip, q)`` give the correctly rounded quotient: checked exhaustively on gfx942
-    for every BF16 row peak whose scale is at least ``SCALE_MIN`` and every BF16 value up to it. Unlike
-    ``_fp8_bytes``' bracket, no value needs the IEEE divisions (a wave redid them for all its values, several
-    microseconds per row, whenever a row's values sat on FP8 rounding ties); ``odd`` (``_scale_odd``) takes them for
-    the whole wave.
-    """
     fast = []
     for i in range(0, len(values), 4):
         q = []
@@ -132,8 +75,6 @@ def _fp8_words(values, scale, recip, odd):
             q0 = v * recip
             residual = fx.Float32(fx.fma(-q0, scale, v))
             q.append(_clamp240(fx.Float32(fx.fma(residual, recip, q0))))
-        # v_cvt_pk_fp8_f32 (FlyDSL 0.5.3 has no typed FP8 conversion, see stream_a8w4._fp8_raw): bytes 0 and 1, then
-        # bytes 2 and 3 into the high half of the same word.
         low = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False))
         word = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
         mag = word & fx.Uint32(0x7F7F7F7F)
@@ -152,17 +93,18 @@ def _fp8_words(values, scale, recip, odd):
 
 @functools.cache
 def compile_quant_ag_tp(*, WORLD, H, WIDTH):
-    """Launcher ``(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream)`` (module docstring).
-
-    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 1024 == 0``), ``WIDTH`` routing columns (at most
-    ``WIDTH_MAX``); ``M * (H + META) < 2**31``. Grid: ``nwg = grid(m)`` workgroups of 256 threads. Kernel ``NAME``.
-    """
+    """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
+    x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
+    [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2 or 4, H % 1024 == 0,
+    WORLD * m * (H + META) < 2**31; tab int64 [2, WORLD] (as int32) inbox / flags, epoch int32 [NWG_MAX],
+    nwg = grid(m). Reusing the inbox in the next call relies on this call's reduce-scatter exit hearing from every
+    peer (m >= 1)."""
     assert WORLD in (2, 4), WORLD
     assert H % 1024 == 0, H
     assert 1 <= WIDTH <= WIDTH_MAX, WIDTH
     REC = H + META
     CHUNKS = H // 1024
-    MW = 1 + 2 * WIDTH  # meta words of a row
+    MW = 1 + 2 * WIDTH
 
     def body(
         p_x,
@@ -189,7 +131,6 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
         rec_bytes = M * REC
         flag_bytes = flag_words(WORLD) * 4
-        # Peers in the order rank + 1, rank + 2, ..: every rank starts on another link.
         peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
         peer_inbox = [_rsrc(_entry(tab, WORLD, 0, p), rec_bytes) for p in peers]
         peer_flags = [_rsrc(_entry(tab, WORLD, 1, p), flag_bytes) for p in peers]
@@ -208,14 +149,12 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         want = epoch & _EPOCH_BITS
 
         def columns(ok):
-            """(first column, liveness) of this lane's 16 columns in each chunk of a row (``ok``: the row is live)."""
             cols = []
             for c in range(CHUNKS):
                 cols.append((c * 1024 + lane * 16, ok))
             return cols
 
         def store_meta(g, ok, word):
-            """Lane 0: the scale into xs; lanes 1 .. WIDTH: the ids; then the weights (``word``: this lane's)."""
             _store(xs_rsrc, [word], (ok & (lane == 0)).select(g * 4, fx.Int32(_DROP)))
             _store(
                 ido_rsrc,
@@ -294,7 +233,6 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
                 )
 
         def wait():
-            """Wave 0 polls the peers' flags of this workgroup (bounded, rule 5), then a workgroup barrier."""
             peer = (lane < WORLD) & (lane != rank)
 
             def pending():
@@ -309,7 +247,6 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
                 )
                 return _ballot_any(peer & (seen != want))
 
-            # gave_up=False: wave 0's scf.if yields a constant 0 (the result is unused).
             _wave0_wait(
                 pending, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT, gave_up=False
             )

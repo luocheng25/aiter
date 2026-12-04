@@ -1,131 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""A8W4 Gate/Up prefill kernel: the prefill_1x4 kernel of ``gemm1.py`` with MXFP4 weights.
-
-FP8 activations are gathered by sorted id into double-buffered LDS exactly as in
-``gemm1.py``; the weight operand is read from the ``common_a8w4`` layout 16 bytes per lane (two
-adjacent rows of a 16-row block per load), decoded to FP8 in registers and fed to MFMA 16x16x32
-FP8. The per-channel factor and the per-token activation scale are applied in the epilogue (then the
-SwiGLU limit, if any), then SiLU(gate) * up is written as BF16 by (token, slot) (round to nearest even,
-``torch``'s ``.to(torch.bfloat16)`` bits, NaN as 0x7FC0; 8-byte stores).
-
-Tile: BM 64, BN 128, TILE_K 128. A CTA (4 waves) owns one sorted block: its valid rows lead the block, so it
-computes the first TILE_M rows only (the valid rows rounded up to 16), still loading ``A`` in whole copy passes (32
-rows at TILE_K 128). It owns BN/2 gate + BN/2 up channels; wave w owns 16-row gate and up blocks w + 4m. MFMA M =
-channels (operand ``W``, decoded weights), N = rows (operand ``A``, activations from LDS),
-accumulators ``c_even`` / ``c_odd`` in VGPRs.
-
-Weight lanes: lane (g, i) reads rows 2 * (i % 8) and + 1 of the wave's gate (i < 8) or up
-(i >= 8) block, so lanes 0..7 / 8..15 of a lane group read 128 contiguous bytes each and one
-16-byte load replaces a gate and an up 8-byte load. MFMA p takes row p of every lane's pair: its
-row R is channel 2 * (R % 8) + p of the gate (R < 8) or up (R >= 8) block. The epilogue trades
-accumulators between lanes l and l ^ 32 so each lane holds gate and up of 4 consecutive channels.
-
-Occupancy: BN 128 / TILE_K 128 pins ``rocdl.waves_per_eu`` = 4 (128 VGPRs, a few spilled); left
-alone the register allocator settles at 132 VGPRs and 3 waves per SIMD, which is slower.
-
-K step (tile k of TILE_K = 64 * k_iters, ``buf = k % 2``; weights in VGPR slot ``k % 2``, staged
-A in slot ``k % A_AHEAD``):
-
-    region  MFMA            LDS -> VGPR   global -> VGPR    decode      VGPR -> LDS
-    0       C += W A(k,0)   A(k,0..1)     A(k+A_AHEAD)      W(k,1)
-    i       C += W A(k,i)   A(k,i+1)                        W(k,i+1)
-    last    C += W A(k,l)                 W(k+2)            W(k+1,0)    A(k+1) -> buf^1
-
-Pipeline rules:
-1. ``W(k+2)`` reuses tile k's slot, so it is issued in the last region, after ``W(k,l)`` is
-   decoded; the decode of ``W(k+1,0)`` then waits on loads issued a whole stage earlier.
-2. ``A_AHEAD`` = 2 for K <= 2560 (at 4 waves per SIMD larger K spill and run 2-5% slower with the
-   second slot): ``A(k+2)`` is issued first in stage k into A slot k % 2 (``A(k)`` left it for LDS
-   at the end of stage k-1) and written to LDS at the end of stage k+1; otherwise one slot
-   (``A(k+1)`` issued first and written at the end of the same stage). ``vmcnt`` leaves the younger
-   loads in flight; the closing barrier orders that write before the next stage's reads of
-   ``buf^1`` and this stage's reads of ``buf`` before their refill.
-3. The prologue loads ``A(0)``, ``W(0)``, waits, then issues ``W(1)`` (and ``A(1)``); the last
-   ``A_AHEAD`` stages issue no A, the last one writes none and the one before it no ``W(k+2)``.
-4. With TILE_K 128 tiles 2j and 2j+1 share one 256-K delta dwordx2 (the lane's two rows): only
-   even tiles load it, and issuing ``W(2j+1)`` (a stage after ``W(2j)``, before slot 0 is
-   refilled) copies it from slot 0.
-
-PERSIST (``PERSIST=1``; K % 512 == 0, K >= 2560): the persistent 8-wave ping-pong
-Gate/Up (persistent: with one CTA per CU a ping-pong loses its gains to the prologues and tails). One
-512-thread workgroup per CU (``PT_WGS``: the device's CUs rounded down to a multiple of the XCDs) of two 4-wave
-groups, each running its own stream of items, group 1 one stage behind: one group's
-MFMA stage runs under the other group's memory stage. Bit-identical to the 4-wave kernel (the same channels per
-wave, MFMA order and epilogue operations). 2 waves per SIMD (about 190 VGPRs, no spill), LDS 32 KiB (per group an A
-ping and pong).
-
-Tile: an item is the 64 rows of one sorted block (padding rows included: no TILE_M variants) by one N tile of 64
-gate + 64 up channels; wave w of a group owns the 16-row gate and up blocks w, as gemm_1x4 at BN 128. The item's
-accumulators ``c_even`` / ``c_odd`` (32 VGPRs) become ``c_prev`` when the next item starts, whose first stages run
-their epilogue.
-
-Schedule: the items of an XCD are its sorted blocks (chunks of ``PT_CHUNK`` consecutive blocks dealt to the XCDs in
-turn: an expert's neighbouring blocks share an L2) times the N tiles, block-major; group stream
-q = 2 * (wg // XCDS) + group of XCD wg % XCDS takes items q, q + PT_SPX, ... (PT_SPX = 2 * PT_WGS / XCDS streams
-per XCD) of the blocks num_valid covers; a stream without items exits. An item takes K / TILE_K steps: PT_HEAD = 16
-head steps H00-H15 (the previous item's epilogue, this item's metadata), body loop iterations of PT_UNROLL = 4 steps
-B0-B3, and PT_UNROLL tail steps T0-T3 (the next item's descriptors and tiles 0 and 1, this item's channel factors).
-
-K step k (two stages, each closed by an s_barrier; ``PT_AHEAD`` = 2):
-
-    stage    s_setprio  LDS -> VGPR  global -> VGPR (SGPR soffset)        VGPR -> LDS  MFMA / VALU
-    memory   0          A(k)         A(k+2), W(k+2) [metadata, stores]    A(k+1)       -
-    compute  3          -            -                                    -            C += W(k) A(k); decode W(k,1),
-                                                                                       W(k+1,0) [epilogue, metadata]
-
-Item transitions: T2 / T3 load tiles 0 / 1 of the next item (``it["next"]``; 0-byte views after the stream's last
-item). The head stages of the next item run the previous item's epilogue, row block n: send selects in compute stage
-3n, the ds_bpermute swap in memory stage 3n + 1, pick and dequant in compute stages 3n + 1 .. 3n + 2, SiLU in
-3n + 2 .. 3n + 3 (each value's RNE to BF16 and the pair's v_perm in the same unit), the 8-byte store in memory
-stage 3n + 5 (``PT_EPI_*``). The last item's epilogue follows the item loop.
-
-Naming: ``group`` / ``gtid`` the 4-wave group and the thread in it; ``q`` / ``xcd`` the group stream and its XCD;
-``lb`` a local block of the XCD (``_pt_block``: sorted block ``b``), ``n`` an N tile; ``it`` the item's buffers and
-offsets, ``it["next"]`` the next item's; ``a_stage`` staged A (VGPR), ``w_regs`` / ``d_regs`` raw weight / delta
-slots, ``w_frags`` decoded weights per set; ``c_prev`` / ``ep`` the previous item's accumulators / epilogue values,
-``meta`` this item's metadata (ids, x_scale, expert ids, gather offsets).
-
-Pipeline rules (PERSIST):
-PT1. Memory stages issue no VALU: the gather (per item, computed in a compute stage), weight, delta and store
-     voffsets and the LDS addresses are loop-invariant VGPRs; K tile, N tile, block and expert go in SGPR soffsets
-     and buffer descriptors (SALU), and item coordinates advance without a division (``_pt_next``).
-PT2. A / W of tile k + PT_AHEAD are issued in memory stage k into staged slot (k + PT_AHEAD) % 2 (its A went to LDS a
-     stage earlier) and raw slot (k + PT_AHEAD) % 4; stage k waits ``vmcnt`` (``_pt_vmcnt``, one event per VMEM
-     instruction) for A(k+1) and W(k+1) only (about 32 loads in flight per CU).
-PT3. A group's A(k) is in its LDS buffer k % 2, written in memory stage k - 1 and read in memory stage k (two barriers
-     apart); compute stages wait lgkmcnt(writes) for the reads and lgkmcnt(0) before the closing barrier.
-PT4. Tiles 2j and 2j+1 share one delta dwordx2, loaded with W(2j) into its (even) slot.
-PT5. Compute stages issue the 32 MFMAs with each accumulator's in gemm_1x4's order (64-K blocks, then K halves;
-     across accumulators K halves outermost at K 2560, rows outermost otherwise: about 1% faster each) and the VALU
-     units (FP4 decode, epilogue, metadata) between them in source order, evenly by VALU count (``_pt_slots``: 2-3
-     VALU per MFMA; sched_group_barrier hints of VALU or TRANS with v_exp / v_rcp counted, else the SiLU stages
-     clump), packed FP32 off (v_pk_* does not co-issue); W(k,1) is decoded into set 0 before block 1 reads it,
-     W(k+1,0) into set (k+1) % 2. The stage end pins (``_pin``) the accumulators and the next stage's decoded
-     weights: SelectionDAG otherwise sinks MFMA chains and decodes past the barriers (TP2: 6x the time, spills).
-     MFMAs accumulate in place where the register allocator lets them: keeping each srcC alive past its MFMA (no
-     VALU reuse of it, no hazard s_nop) makes every MFMA write a new register and is 4-5% slower.
-PT6. The previous item's epilogue VALU stays in compute stages (in memory stages it contends with the other group's
-     MFMA stage: 1.02-1.03x the time) and its stores follow the tile loads of memory stages.
-PT7. Barriers: one in the prologue (+1 stagger in group 1), two per K step, +1 in group 0 after the item loop. The
-     two streams of a workgroup may differ by an item: s_barrier then pairs other stages (each group's waves still
-     meet each other) and an exited group's waves no longer count.
-PT8. Metadata: at most two extra VMEM per memory stage, after the stage's tile loads (``PT_META_LATE``); one ids and
-     one x_scale load per item (lane l: row l), broadcast to the epilogue rows lane % 16 + 16 n by ds_bpermute in
-     tail memory stages (``PT_META_PRE``), their VALU in compute stages (``PT_META_COMP``). Extra VMEM events change
-     the waits of the next two stages only: the body repeats every PT_UNROLL tiles (asserted).
-PT9. Weight lanes as gemm_1x4 (lanes 0..7 / 8..15 of a lane group read 128 contiguous bytes of the gate / up block):
-     lanes holding a channel's gate and up without the swap read two 64-byte segments per lane quad (1.05x).
-PT10. The next item's buffers and N offsets are built in tail memory stage T0 through ``_sgpr_pin`` (LLVM would
-     hoist them to the item start).
-PT11. ``CHUNKED`` (``moe_op._prefill_chunks``): the item positions are those of the token chunk's block list
-     (``chunks_a8w4``; dealt to the XCDs and N tiles as the sorted blocks are, bounded by its length ``desc[4]``).
-     The prologue looks up the sorted blocks of items 0 and 1; an item looks up the one two items ahead with one
-     more metadata load in head memory stage 0 (``PT_META_LATE``) and reads it into an SGPR in compute stage 2: memory
-     stage 2 already waited for tiles issued after that load (rule PT2), so neither costs a wait, and the expert id
-     load of memory stage 3 takes the block.
-"""
+"""Prefill Gate/Up kernels (label a8w4_gateup_prefill_bm64_bn128_tk128): the 4-wave tile and the persistent
+8-wave ping-pong. Design: ../kernels.md, 3.2 C-D (prefill Gate/Up)."""
 
 import functools
 
@@ -145,12 +22,8 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import make_gemm_h
 from . import common_a8w4 as a8w4
 from .chunks_a8w4 import DESC_WORDS
 
-# Prefetch distance of the persistent Gate/Up in K tiles (rule PT2): A and W of tile k + PT_AHEAD are issued in
-# memory stage k. 2 keeps a CU at about 32 loads in flight (3 doubles them and the load latency, 0.5% slower).
-PT_AHEAD = 2
-# Sorted blocks per XCD chunk of the persistent Gate/Up (a power of 2; chunks of 4 against 1: DeepSeek-V4.1 TP4 M32768
-# 0.99x the Gate/Up's time).
-PT_CHUNK = 4
+PT_AHEAD = 2  # K tiles a load is issued ahead (about 32 loads in flight per CU)
+PT_CHUNK = 4  # sorted blocks per XCD chunk (a power of 2)
 
 
 def _stage_end():
@@ -160,10 +33,7 @@ def _stage_end():
 
 
 def _sgpr_pin(value):
-    """``value`` (a wave-uniform i32) through an empty inline asm with side effects: no instruction, but what is
-    computed from it stays after this point (the next item's buffers and N offsets, rule PT10).
-    """
-    # Raw llvm.inline_asm: FlyDSL 0.5.3 has no typed optimization barrier.
+    # Empty asm with side effects: no instruction, but what is computed from the value stays after this point.
     return fx.Int32(
         llvm.inline_asm(
             ir.IntegerType.get_signless(32),
@@ -176,19 +46,13 @@ def _sgpr_pin(value):
 
 
 def _pin(value):
-    """A VGPR value (scalar or vector of 32-bit elements) through an empty inline asm with side effects: no
-    instruction, but what produces it stays before this point and what reads it after (rule PT5: SelectionDAG
-    otherwise sinks MFMA chains, FP4 decodes and per-item offsets past the stage barriers).
-    """
-    # Raw llvm.inline_asm: FlyDSL 0.5.3 has no typed optimization barrier.
+    # Empty asm: producers stay before this point, readers after (else LLVM sinks MFMA chains / decodes past barriers).
     raw = _raw(value)
     out = llvm.inline_asm(raw.type, [raw], "", "=v,0", has_side_effects=True)
     return Vec(out) if isinstance(value, Vec) else type(value)(out)
 
 
 def _pt_slots(counts, n_mfma):
-    """MFMA slot after which each VALU unit (``counts`` VALU each, in order) is emitted (rule PT5): as early as the
-    running VALU count stays within the even share of the block + 2."""
     total = sum(counts)
     slot, done, j = [], 0, 0
     for cnt in counts:
@@ -206,36 +70,22 @@ def _priority(value):
 
 
 def _bf16_rne_bits(value):
-    """f32 -> a 32-bit word whose high half is ``value.to(torch.bfloat16)``: round to nearest even by the rounding
-    bias (finite values and infinities), NaN as torch's 0x7FC0 (4 VALU: v_bfe, v_add3, v_cmp, v_cndmask).
-    """
-    # gfx942 has no f32 -> BF16 conversion instruction.
+    # torch's .to(bfloat16) bits: RNE by the rounding bias, NaN as 0x7FC0 (gfx942 has no f32 -> BF16 instruction).
     bits = value.bitcast(fx.Uint32)
     rounded = bits + ((bits >> 16) & fx.Uint32(1)) + fx.Uint32(0x7FFF)
     return fx.isnan(value).select(fx.Uint32(0x7FC00000), rounded)
 
 
 def _bf16_pair(hi_bits, lo_bits):
-    """Two ``_bf16_rne_bits`` words -> one word of BF16 (lo, hi) in memory order (one v_perm)."""
     return a8w4._perm(hi_bits, lo_bits, 0x07060302)
 
 
 def _pt_w_loads(tile):
-    # Weight loads of one K tile per lane: two 16-byte halves, plus the delta dwordx2 on even tiles (tiles 2j and
-    # 2j+1 share one 256-K delta dword pair, rule PT4).
     return 2 + int(tile % 2 == 0)
 
 
 def _pt_vmcnt(num_tiles, a_loads, mid_events, post_events, ahead):
-    """vmcnt of memory stage k of an item of the persistent Gate/Up (rule PT2): the same for every item.
-
-    Events, one per VMEM instruction of a lane in issue order: memory stage k (after its wait) issues
-    A(k+ahead) then W(k+ahead) (tiles past the item are the next item's first ones), stage k before them
-    ``mid_events[k]`` and after them ``post_events[k]`` other events (the last stage's two channel factor
-    loads; the metadata loads and the previous item's stores); the prologue issues tiles 0 .. ahead-2, the
-    factors, tile ahead-1, as the tail of a previous item would. Memory stage k waits for A(k+1) and W(k+1), so
-    the extra events of stage s change the waits of stages s + 1 .. s + ahead - 1 only.
-    """
+    # Must match the VMEM instructions each memory stage issues (one event each): stage k waits for A(k+1), W(k+1).
     events, last = 0, {}
 
     def issue(tile):
@@ -270,25 +120,13 @@ def compile_a8w4_gemm1(
     PERSIST=0,
     CHUNKED=False,
 ):
-    """Build the A8W4 Gate/Up launcher (tile BM 64 x BN 128, TILE_K 128).
-
-    ``N`` = 2 * I (weight rows ``[0, I)`` gate, ``[I, 2I)`` up; ``I % 64 == 0``), ``K`` = hidden (``K % 256 == 0``).
-    The sorting block must be BM (64) rows. Launch arguments: x FP8 [M, K], w and w_delta (``common_a8w4`` layout,
-    uint8), out BF16 [M, TOPK, I] (``M * TOPK * I * 2 < 2**31``; the f32 values rounded to nearest even, the bits of
-    ``torch``'s ``.to(torch.bfloat16)``, NaN as 0x7FC0), sorted_ids, sorted_weights (unused),
-    sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M], then M, task_num, stream.
-    ``SWIGLU_LIMIT`` > 0 clamps the dequantized gate and up before SiLU (``common_a8w4.swiglu_clamp``).
-    ``XCD_CHUNK`` > 0: a 1-D grid whose workgroup ``L`` (dispatched to XCD ``L % XCDS``) takes the next
-    (sorted block, N tile) of chunks of ``XCD_CHUNK`` consecutive blocks dealt to the XCDs in turn, so the N tiles
-    of a block (same activation rows) and neighbouring blocks of an expert (same weights) share an L2.
-    ``PERSIST`` = 1: the persistent 8-wave ping-pong (module docstring; K % 512 == 0, K >= 2560), one workgroup per
-    CU of the current device dealing chunks of ``PT_CHUNK`` sorted blocks to the XCDs; ``XCD_CHUNK`` does not apply
-    to it.
-    ``CHUNKED``: ``num_valid_ids`` is a token chunk's descriptor row (``chunks_a8w4``) and the (sorted block, N tile)
-    positions are those of its block list (``common_a8w4.chunk_block``; with ``PERSIST`` rule PT11), task_num its
-    bound (``chunks_a8w4.chunk_bound``).
-    Not cached here: ``moe_op`` caches the launcher per device.
-    """
+    """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
+    (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
+    64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (common_a8w4), out (M * TOPK * I * 2 <
+    2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
+    [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
+    ping-pong (K % 512 == 0, K >= 2560); CHUNKED: num_valid_ids is a chunk descriptor,
+    task_num its chunk_bound."""
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -302,8 +140,8 @@ def compile_a8w4_gemm1(
     KB = K // 64
     KQ = a8w4.delta_dwords(K)
     KB_PER_TILE = TILE_K // 64
-    A_AHEAD = 2 if K <= 2560 else 1  # rule 2
-    WAVES_PER_EU = 4  # occupancy (module docstring)
+    A_AHEAD = 2 if K <= 2560 else 1  # two A slots up to K 2560 (larger K spills)
+    WAVES_PER_EU = 4  # pinned occupancy: 128 VGPRs
     W_BYTES = a8w4.weight_bytes(N, K)
     D_BYTES = a8w4.delta_bytes(N, K)
     fp8 = fx.Float8E4M3FNUZ
@@ -323,14 +161,11 @@ def compile_a8w4_gemm1(
     TensorWithIndex, _read_sorted_index, _ = make_gemm_helpers(K, fp8, BM, TOPK)
 
     def _chan_base(lane):
-        # First of the 4 channels (of the wave's 16) lane group G = 0, 1, 2, 3 holds after _unpair.
         return ((lane // 16) % 2) * 8 + (lane // 32) * 4
 
     def _store_silu_bf16(
         gate_frag, up_frag, tid, blk_n, contiguous_n, asc_idx, M, p_output
     ):
-        # Lane holds channels _chan_base + v of token lane % 16 for each (m, n) MMA tile; it stores them as BF16
-        # (8 bytes).
         log2_exp1 = -1.4426950408889634
         I = N // 2
         lane = tid % 64
@@ -356,9 +191,6 @@ def compile_a8w4_gemm1(
                 up = up_frag[None, m, n].load()
                 acc = []
                 for j in range_constexpr(gate.numel):
-                    # Bare v_exp_f32 / v_rcp_f32 (raw rocdl): fx.math.exp2 and the f32 division lower
-                    # to the denormal-scaled exp and the correctly rounded divide, several VALU ops more
-                    # per element; the SiLU tolerance is met with the approximations.
                     tmp = rocdl.exp2(T.f32, _raw(gate[j] * log2_exp1))
                     acc.append((gate[j] * rocdl.rcp(T.f32, 1.0 + tmp)) * up[j])
                 offset = row_bytes + (channel + m * 64) * 2
@@ -375,9 +207,7 @@ def compile_a8w4_gemm1(
                 a8w4.store_vector(out, vec, offset, fx.Int32(0))
 
     def _unpair(c_even, c_odd, tid):
-        # Row 4G + v of MFMA p is channel 8 * (G % 2) + 2v + p of the wave's gate (G < 2) or up
-        # (G >= 2) block: lanes l and l ^ 32 trade raw accumulators so that the low lane holds gate
-        # and up of channels 0..3 of those 8 and the high lane 4..7 (_chan_base).
+        # Row 4G + v of MFMA p = channel 8 (G % 2) + 2v + p of the gate (G < 2) or up block; l, l ^ 32 swap halves.
         lane = tid % 64
         is_up = lane >= 32
         partner = (lane ^ 32) * 4
@@ -392,8 +222,6 @@ def compile_a8w4_gemm1(
                 for k in range_constexpr(4):
                     keep = is_up.select(vals[4 + k], vals[k])
                     send = is_up.select(vals[k], vals[4 + k])
-                    # Raw ds_bpermute with the fixed partner byte address: fx.gpu.shuffle_idx scales the
-                    # lane and range-checks it on every call.
                     got = rocdl.ds_bpermute(
                         T.i32, _raw(partner), _raw(send.bitcast(fx.Int32))
                     )
@@ -425,7 +253,6 @@ def compile_a8w4_gemm1(
         _val_per_thr = 16
         _thrs_k = TILE_K // _val_per_thr
         _thrs_m = 256 // _thrs_k
-        # Rows of A loaded and stored to LDS: whole copy passes covering the TILE_M computed rows.
         TILE_M_LD = -(-TILE_M // _thrs_m) * _thrs_m
         a_size_buf = fx.rocdl.make_buffer_tensor(
             fx.make_view(
@@ -486,9 +313,7 @@ def compile_a8w4_gemm1(
         ]
         a_cp_frag_retile = [a_r2s.get_slice(tid).retile(frag) for frag in a_cp_frag]
 
-        # MMA reads see K permuted within each 128-K step so that lane group g reads 32-K
-        # group g of the step in both 64-K halves h (one FP8 LUT per lane and step):
-        # MMA-side K 64*h + 16*g + 8*c + v -> stored K 32*g + 16*h + 8*c + v.
+        # K permuted per 128-K step (a LUT per lane and step): MMA K 64h + 16g + 8c + v sits at 32g + 16h + 8c + v.
         k_shape = (8, 2, 4, 2, TILE_K // 128)
         k_stride = (1, 8, 32, 16, 128)
 
@@ -518,7 +343,6 @@ def compile_a8w4_gemm1(
             fx.get_iter(arg_p_input),
             fx.make_layout((contiguous_n, TILE_K), (TILE_K, 1)),
         )
-        # Decoded FP8 weight operands of the current tile per MFMA p, each (8, m_reps, (2, k_iters)).
         w_frag = [tiled_mma.make_fragment_A(w_fake), tiled_mma.make_fragment_A(w_fake)]
 
         c_fake_buf = fx.rocdl.make_buffer_tensor(
@@ -541,9 +365,6 @@ def compile_a8w4_gemm1(
         _n_reps = fx.size(fx.get_shape(c_even)[2]).to_py_value()
         k_iters = KB_PER_TILE
 
-        # Lane (g, i) of wave w: 64-K block g // 2 of the step, layout lane group 2 * (g % 2) + h for
-        # half h (+128 B), rows 2 * (i % 8) and + 1 of the gate (i < 8) or up (i >= 8) block; delta
-        # half g % 2 and byte 2 * (step % 2) + g // 2 of each row's dword.
         lane = tid % 64
         lane_group = lane // 16
         wave = tid // 64
@@ -562,7 +383,6 @@ def compile_a8w4_gemm1(
             + wave * (KQ * a8w4.D_BLOCK_BYTES)
         )
         lut_sel = [fx.Uint32((lane_group // 2 + 2 * v) * 0x01010101) for v in range(2)]
-        # FP8 LUT of the latest decoded step per [row p][m] (reused by its second half).
         lut_regs = [
             [
                 fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32)
@@ -570,8 +390,6 @@ def compile_a8w4_gemm1(
             ]
             for _ in range(2)
         ]
-        # Raw FP4 dwords (row 2j: 0..1, row 2j+1: 2..3) per [slot][m][ki] and the two rows' delta
-        # dwords per [slot][m]; slot = tile parity.
         w_regs = [
             [
                 [
@@ -606,7 +424,6 @@ def compile_a8w4_gemm1(
             for m in range_constexpr(_m_reps):
                 rb = row_block16(m)
                 for ki in range_constexpr(k_iters):
-                    # Half ki % 2 of the 128-K step starting at 64-K block kb0 + ki - ki % 2.
                     w_regs[slot][m][ki].store(
                         load16(
                             w_buf,
@@ -629,8 +446,6 @@ def compile_a8w4_gemm1(
                     )
 
         def decode_weights(slot, parity, ki):
-            # parity = tile index % 2 (static: ping tiles are even); the first half of a
-            # 128-K step builds the LUTs, the second half reuses them. Row p feeds MFMA p.
             step_parity = ((parity * KB_PER_TILE + ki) // 2) % 2
             for m in range_constexpr(_m_reps):
                 if const_expr(ki % 2 == 0):
@@ -658,21 +473,15 @@ def compile_a8w4_gemm1(
         dsrd_per_ki = TILE_M // 16
 
         def valu_for(ki):
-            # Region ki decodes block ki + 1 (or the next tile's block 0); first halves add the LUT.
             return 2 * _m_reps * (20 if (ki + 1) % 2 == 0 else 16)
 
         a_vmem_cnt = TILE_M_LD * TILE_K // (256 * 16)
-        # Per weight slot (rule 4: with TILE_K 128 slot 1 loads no deltas).
         w_vmem_cnt = [
             _m_reps * (k_iters + 1),
             _m_reps * (k_iters + int(KB_PER_TILE != 2)),
         ]
 
         def hot_loop_scheduler(issue_a, has_next, n_w):
-            # Next-tile A loads go out with the first MFMAs, the weight loads of the tile after it
-            # with the first MFMAs of the last block; the next 64-K block's LDS reads and FP4
-            # decode hide under the current block's MFMAs (the last block decodes the next tile's
-            # first block); LDS writes close the stage.
             valu = 0x002
             n_a = a_vmem_cnt * int(issue_a)
             n_dswr = a_vmem_cnt * int(has_next)
@@ -696,10 +505,7 @@ def compile_a8w4_gemm1(
                         rocdl.sched_dswr(1)
 
         def pipeline_stage(read_i, k_cur, k_next, has_next, ahead=None):
-            # ahead: tile k_cur + 2, whose weights reuse this tile's slot once its last block is
-            # decoded, a whole stage before the end of the next stage decodes their first block
-            # (with A_AHEAD 2 its A also goes to this tile's A slot, freed when A(k_cur) went to
-            # LDS).
+            # W(k + 2) reuses this tile's weight slot: issued once its last block is decoded.
             write_i = read_i ^ 1
             issue_a = (ahead is not None) if A_AHEAD == 2 else has_next
             if const_expr(issue_a):
@@ -794,7 +600,6 @@ def compile_a8w4_gemm1(
             fx.make_layout(contiguous_n, 1),
         )
         cp_atom_scale = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Float32)
-        # Thread (t, G, w) loads channels 16w + _chan_base + v of each 64-channel group.
         scale_copy = fx.make_tiled_copy(
             cp_atom_scale,
             fx.make_layout(((16, (2, 2), 4), 4), ((0, (8, 4), 16), 1)),
@@ -834,23 +639,15 @@ def compile_a8w4_gemm1(
                 c_gate_frag[None, m, n].store(Vec.from_elements(cg_items, fx.Float32))
                 c_up_frag[None, m, n].store(Vec.from_elements(cu_items, fx.Float32))
 
-    # ==================== PERSIST: persistent 8-wave ping-pong, two 4-wave group streams per CU ====================
-    # Staged A tiles (slot = tile parity), raw weight tiles (slot = tile % 4, rule PT2), K tiles per loop iteration
-    # (every static slot / buffer index repeats).
+    # Persistent ping-pong (PERSIST). Stage comments: LR = LDS -> VGPR, DMA = global -> VGPR, r->s = VGPR -> LDS.
     PT_A_SLOTS, PT_W_SLOTS, PT_UNROLL = 2, 4, 4
-    # Leading K tiles of an item whose stages carry the previous item's epilogue and the metadata (rule PT6).
-    PT_HEAD = 16
+    PT_HEAD = 16  # leading K tiles carrying the previous item's epilogue and metadata
     PT_CUS = fxh.get_cu_num() if PERSIST else a8w4.XCDS
-    PT_WGS = (
-        PT_CUS - PT_CUS % a8w4.XCDS
-    )  # persistent workgroups: one per CU, a multiple of the XCDs
+    PT_WGS = PT_CUS - PT_CUS % a8w4.XCDS
     PT_SPX = 2 * PT_WGS // a8w4.XCDS  # group streams per XCD
-    pt_chunk = PT_CHUNK  # sorted blocks per XCD chunk
+    pt_chunk = PT_CHUNK
     NT = NUM_N_BLOCKS
     pt_ahead = PT_AHEAD
-    # Head plan (rule PT6): row block n of the previous item: send selects in compute stage 3n, the ds_bpermute swap
-    # in memory stage 3n + 1, pick + dequant in compute stages 3n + 1 .. 3n + 2, SiLU in 3n + 2 .. 3n + 3, the
-    # 16-byte store in memory stage 3n + 5.
     PT_EPI_COMP = {}
     for _n in range(4):
         for _s, _ops in (
@@ -864,10 +661,7 @@ def compile_a8w4_gemm1(
             )
     PT_EPI_SWAP = {3 * n + 1: n for n in range(4)}
     PT_EPI_STORE = {3 * n + 5: n for n in range(4)}
-    # Metadata (rule PT8), at most two extra VMEM per memory stage, by step (tail steps T0 .. T3 are -4 .. -1):
-    # loads after the stage's tile loads ("late": the next item's gather ids, the expert two items ahead, this item's
-    # ids and x_scale), LDS broadcasts before the stage's reads ("pre"), VALU in the compute stage ("comp", with its
-    # VALU count: x_scale offsets, the next item's gather offsets, the epilogue rows' store offsets).
+    # Metadata units by step (tail T0-T3: -4..-1): VMEM after the tile loads (late), LDS before the reads (pre), VALU.
     PT_META_LATE = {2: ["ids_nxt"], 3: ["e2"], 6: ["ids_all"], 9: ["asc_all"]}
     PT_META_PRE = {-4: ["bcast_ids"], -3: ["bcast_asc"]}
     PT_META_COMP = {
@@ -878,7 +672,6 @@ def compile_a8w4_gemm1(
     }
     PT_META_LOADS = {"e2": 1, "ids_nxt": 2, "ids_all": 1, "asc_all": 1}
     if CHUNKED:
-        # Rule PT11: the block list entry of the item two ahead, read into an SGPR before the expert id load ("e2").
         PT_META_LATE = {0: ["blk2"], **PT_META_LATE}
         PT_META_COMP = {2: [("b2", 1)], **PT_META_COMP}
         PT_META_LOADS = {**PT_META_LOADS, "blk2": 1}
@@ -888,7 +681,6 @@ def compile_a8w4_gemm1(
     ), "PT_CHUNK must be a power of 2"
 
     def _pt_block(lb, xcd):
-        # Local block lb of XCD xcd -> sorted block: blocks in chunks of pt_chunk dealt to the XCDs in turn.
         return (
             (lb >> (pt_chunk.bit_length() - 1)) * (a8w4.XCDS * pt_chunk)
             + xcd * pt_chunk
@@ -896,8 +688,6 @@ def compile_a8w4_gemm1(
         )
 
     def _pt_next(lb, n):
-        # (local block, N tile) of local item t -> of item t + PT_SPX (an XCD's items block-major), without a
-        # division: PT_SPX // NT blocks and PT_SPX % NT N tiles further, carrying one block on N tile overflow.
         n2 = n + PT_SPX % NT
         wrap = n2 >= NT
         return (
@@ -925,9 +715,6 @@ def compile_a8w4_gemm1(
         p_sorted_expert_ids,
         p_desc,
     ):
-        # One group stream: items q, q + PT_SPX, ... of its XCD, each a sorted block's 64 rows by one N tile.
-        # a_base: LDS pointer of the group's A ping buffer (pong follows). CHUNKED: p_desc the chunk's descriptor
-        # row, and the items' blocks are positions of its block list (rule PT11).
         TILE_M = BM
         contiguous_n = BN // 2
         I = N // 2
@@ -958,8 +745,6 @@ def compile_a8w4_gemm1(
             fx.make_fragment_like(a_mem_thr[None, None, None, 0])
             for _ in range(PT_A_SLOTS)
         ]
-        # The g2r layout: thread t loads row t // 8 + 32 j (pass j), K bytes 16 (t % 8) of a tile. Loop-invariant
-        # VGPR parts; the item's rows come with its ids, the K tile goes in the SGPR soffset (rule PT1).
         a_lane_row = gtid // _thrs_k
         a_lane_k = (gtid % _thrs_k) * _val_per_thr
         a_packet = fxh.BufferTensor(
@@ -968,7 +753,6 @@ def compile_a8w4_gemm1(
         lane = gtid % 64
         lane_group = lane // 16
         wave = gtid // 64
-        # Sorted ids and expert ids of every block (task_num blocks): an item's at its block's SGPR offset.
         ids_buf = fx.rocdl.make_buffer_tensor(
             fx.make_view(
                 fx.recast_iter(fx.Int32, fxh._as_ptr(p_sorted_ids)),
@@ -986,7 +770,6 @@ def compile_a8w4_gemm1(
             num_records_bytes=fx.Int64(task_num) * 4,
         )
         if const_expr(CHUNKED):
-            # The chunk's block list (rule PT11; task_num: the call's sorted blocks, which bound its entries).
             desc_buf = fx.rocdl.make_buffer_tensor(
                 fx.make_view(
                     fx.recast_iter(fx.Int32, fxh._as_ptr(p_desc)), fx.make_layout(1, 1)
@@ -997,9 +780,6 @@ def compile_a8w4_gemm1(
         gather_ids_voff = [
             fx.Int32((a_lane_row + _thrs_m * j) * 4) for j in range(A_PASSES)
         ]
-        # Rows lane % 16 + 16 n of the epilogue (the MFMA output column of each 16-row block).
-        # Lane l loads the id of row l (one load per item), and reads row lane % 16 + 16 n's from lane
-        # lane % 16 + 16 n (ds_bpermute byte address) for its epilogue rows (rule PT8).
         all_ids_voff = [fx.Int32(lane * 4)]
         bcast_addr = [fx.Int32((lane % 16 + 16 * n) * 4) for n in range(BM // 16)]
         zero_voff = fx.Int32(0)
@@ -1049,8 +829,7 @@ def compile_a8w4_gemm1(
             fx.get_iter(arg_p_input),
             fx.make_layout((contiguous_n, TILE_K), (TILE_K, 1)),
         )
-        # Decoded weights per [set][p]: the 64-K block 0 of tile k in set k % 2 (decoded a stage ahead while block 0
-        # of tile k - 1 still reads the other set), block 1 in set 0 (rule PT5).
+        # Decoded weights per [set][p]: tile k's block 0 in set k % 2 (decoded a stage ahead), block 1 in set 0.
         w_frags = [
             [tiled_mma.make_fragment_A(w_fake), tiled_mma.make_fragment_A(w_fake)]
             for _ in range(2)
@@ -1076,8 +855,6 @@ def compile_a8w4_gemm1(
         k_iters = KB_PER_TILE
         assert _m_reps == 1, "PERSIST: one 16-row gate / up block per wave (BN 128)"
 
-        # Weight lanes as in gemm_1x4 (wave = the wave within the group): lanes 0..7 / 8..15 of a lane group read
-        # 128 contiguous bytes of the gate / up block (rule PT9).
         row_pair = lane % 8
         up_lane = (lane % 16) // 8
         w_voff = fx.Int32(
@@ -1100,7 +877,6 @@ def compile_a8w4_gemm1(
         lut_regs = [
             fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32) for _ in range(2)
         ]
-        # Raw FP4 dwords per [slot][ki]; delta dwords per [slot] on even slots (rule PT4).
         w_regs = [
             [
                 fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Uint32)
@@ -1122,15 +898,12 @@ def compile_a8w4_gemm1(
             )
 
         def load_a_g2r(slot, k_off, voff, packet):
-            # k_off: the K tile's byte offset (SGPR).
             for j in range_constexpr(A_PASSES):
                 a_stage[slot][None, j, 0].store(
                     packet.load(voffset_bytes=voff[j], soffset_bytes=k_off)
                 )
 
         def load_w_g2r(slot, w_base, d_base, k_tile, wb, db):
-            # w_base / d_base: the item's N tile offset in the weight / delta (SGPR, rule PT10); k_tile static or
-            # dynamic.
             kb0 = k_tile * KB_PER_TILE
             for ki in range_constexpr(k_iters):
                 w_regs[slot][ki].store(
@@ -1150,7 +923,6 @@ def compile_a8w4_gemm1(
                 )
 
         def decode_w(slot, ki):
-            # W(k, ki) of the tile in raw slot ``slot`` (the prologue's W(0, 0), set 0): as gemm_1x4's decode_weights.
             if const_expr(ki % 2 == 0):
                 deltas = d_regs[slot - slot % 2].load()
                 luts = [a8w4.fp8_lut(deltas[p], lut_sel[slot % 2]) for p in range(2)]
@@ -1169,8 +941,6 @@ def compile_a8w4_gemm1(
                     )
 
         def decode_units(slot, ki, wset):
-            # W(k, ki) as VALU units of 4 (rule PT5): the LUT of each row p (even ki), then each FP4 dword's even /
-            # odd FP8 dword (common_a8w4.fp4x8_to_fp8 in two halves: the same operations).
             units = []
             sign = fx.Uint32(0x80808080)
             mag = fx.Uint32(0x07070707)
@@ -1207,15 +977,9 @@ def compile_a8w4_gemm1(
                     units += [(even, 4), (odd, 4)]
             return units
 
-        # MFMA order of a compute stage (rule PT5): each accumulator's MFMAs keep gemm_1x4's order either way; the
-        # K halves outermost (an accumulator's two MFMAs of a 64-K block 8 apart) when the item has no body loop.
         k_outer = num_tiles == PT_HEAD + PT_UNROLL
 
         def emit_stage(wset, units, n_first):
-            # The stage's 32 MFMAs (gemm_1x4's per-accumulator order: block 0 from set ``wset``, block 1 from set 0)
-            # with ``units`` placed between them in source order, evenly by VALU count; the first ``n_first`` units
-            # (the decode of block 1) land before block 1. Returns the even VALU pattern for the sched_group_barrier
-            # hints (rule PT5).
             if const_expr(k_outer):
                 mm = [
                     (ki, n, k)
@@ -1274,8 +1038,6 @@ def compile_a8w4_gemm1(
             for k in range(PT_HEAD, num_tiles - PT_UNROLL)
         ), "loop-body vmcnt budgets must repeat every PT_UNROLL tiles"
 
-        # ---- Epilogue of an item (rule PT6): dequant, SwiGLU limit, SiLU(gate) * up, store; as _apply_dequant /
-        # _store_silu_bf16 element by element (same operations, same order). ----
         oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
         log2_exp1 = -1.4426950408889634
         as_buf = fx.rocdl.make_buffer_tensor(
@@ -1284,7 +1046,6 @@ def compile_a8w4_gemm1(
             ),
             max_size=False,
         )
-        # Per-channel factors of the item being finished (gate, up), loaded at its last step.
         sc_regs = [
             fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32) for _ in range(2)
         ]
@@ -1307,16 +1068,15 @@ def compile_a8w4_gemm1(
                     voffset_bytes=voff,
                     soffset_bytes=fx.Int32(n_tile * (contiguous_n * 4)),
                 )
-            )  # VMEM s_gate(n)
+            )
             sc_regs[1].store(
                 packet.load(
                     voffset_bytes=voff,
                     soffset_bytes=fx.Int32((I + n_tile * contiguous_n) * 4),
                 )
-            )  # VMEM s_up(n)
+            )
 
         def load_ids(block, voffs):
-            # Sorted ids of rows voffs / 4 of ``block`` (SGPR block offset, rule PT8).
             soff = fx.Int32(block * (BM * 4))
             return [
                 fx.Int32(a8w4.load_dword(ids_buf, voffs[i], soff)[0])
@@ -1327,7 +1087,6 @@ def compile_a8w4_gemm1(
             return fx.Int32(a8w4.load_dword(eid_buf, zero_voff, fx.Int32(block * 4))[0])
 
         def load_block(pos):
-            # CHUNKED: the sorted block at position pos of the chunk's block list (rule PT11).
             word = fx.Int32((pos + DESC_WORDS) * 4)
             return fx.Int32(a8w4.load_dword(desc_buf, zero_voff, word)[0])
 
@@ -1341,7 +1100,6 @@ def compile_a8w4_gemm1(
             ]
 
         def epi_row(sid):
-            # Store offset of one epilogue row.
             token = sid & 0xFFFFFF
             slot = (sid >> 24) & 0xFF
             row = (token * TOPK + slot) * (I * 2) + chan_lane * 2
@@ -1349,7 +1107,6 @@ def compile_a8w4_gemm1(
             return fx.Int32((token < M).select(row, oob))
 
         def epi_swap(ep, n):
-            # LDS (memory stage): raw ds_bpermute with the fixed partner byte address (as _unpair), row block n.
             for kk in range_constexpr(4):
                 ep[("got", n, kk)] = fx.Int32(
                     rocdl.ds_bpermute(
@@ -1365,7 +1122,6 @@ def compile_a8w4_gemm1(
                 if const_expr(op == "send"):
 
                     def send(n=n):
-                        # Lanes l and l ^ 32 keep half of row block n's raw accumulators and send the other half.
                         ev = c_prev[0][None, 0, n].load()
                         od = c_prev[1][None, 0, n].load()
                         vals = [ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3]]
@@ -1377,7 +1133,6 @@ def compile_a8w4_gemm1(
                 elif const_expr(op == "pick"):
 
                     def pick(n=n):
-                        # Gate / up of 4 channels per lane (_chan_base).
                         for kk in range_constexpr(4):
                             kp, g = ep[("keep", n, kk)], ep[("got", n, kk)]
                             ep[("g0", n, kk)] = is_up.select(g, kp)
@@ -1400,11 +1155,9 @@ def compile_a8w4_gemm1(
                 else:
 
                     def silu(n=n, ch=ch):
-                        # Bare v_exp_f32 / v_rcp_f32 (raw rocdl) as _store_silu_bf16.
                         g, u = ep[("g", n, ch)], ep[("u", n, ch)]
                         tmp = rocdl.exp2(T.f32, _raw(g * log2_exp1))
                         ep[("o", n, ch)] = (g * rocdl.rcp(T.f32, 1.0 + tmp)) * u
-                        # RNE to BF16; the second value of a pair packs it (silu of a pair runs in one stage).
                         ep[("b", n, ch)] = _bf16_rne_bits(ep[("o", n, ch)])
                         if const_expr(ch % 2 == 1):
                             ep[("w", n, ch // 2)] = _bf16_pair(
@@ -1416,7 +1169,6 @@ def compile_a8w4_gemm1(
             return units
 
         def epi_store(ep, out_buf, n_tile, n):
-            # The 8-byte store of row block n; the N tile's channel offset in the soffset.
             vec = Vec.from_elements([ep[("w", n, i)] for i in range(2)], fx.Uint32)
             a8w4.store_vector(
                 out_buf,
@@ -1426,21 +1178,18 @@ def compile_a8w4_gemm1(
             )
 
         def step(t, kt, k, it, comp_units=(), mid=None, post=None, pre=None, late=None):
-            # K tile k of the item (kt its SGPR byte offset in A, t = k % PT_UNROLL static): memory stage, then
-            # compute stage. Tiles k + 2 past the item are tiles 0 .. 1 of the next item, loaded through it["next"]
-            # (0-byte views after the stream's last item).
             buf, nbuf = t % 2, (t + 1) % 2
-            # ======== Memory stage (priority 0): LDS reads, VMEM, LDS writes; no VALU ========
+            # Memory stage (priority 0): no VALU, it runs beside the other group's MFMAs.
             _priority(0)
             if const_expr(pre is not None):
-                pre()  # LDS: the previous item's accumulator swap or the metadata broadcasts (rule PT8)
+                pre()  # LDS: the previous item's accumulator swap or the metadata broadcasts
             for ki in range_constexpr(k_iters):
                 fx.copy(
                     uni_cp_atom,
                     a_lds_r[buf][None, None, ki],
                     a_frag_retile[None, None, ki],
                 )  # LR A(k)
-            rocdl.s_waitcnt(vmcnt=vmcnt[k])  # A(k+1), W(k+1) landed (rule PT2)
+            rocdl.s_waitcnt(vmcnt=vmcnt[k])  # A(k+1), W(k+1) landed
             fx.copy(uni_cp_atom, a_stage_r2s[nbuf], a_lds_w[nbuf])  # A(k+1) -> LDS
             if const_expr(mid is not None):
                 mid()  # VMEM: the item's channel factors (last tile)
@@ -1473,11 +1222,10 @@ def compile_a8w4_gemm1(
                     nx["d_buf"],
                 )  # DMA W(next, k3)
             if const_expr(late is not None):
-                late()  # VMEM: metadata after the tile loads (rule PT8)
+                late()  # VMEM: metadata after the tile loads
             if const_expr(post is not None):
                 post()  # VMEM: the previous item's stores
             _stage_end()
-            # ======== Compute stage (priority 3): MFMA + FP4 decode (+ epilogue) VALU, interleaved ========
             _priority(3)
             rocdl.s_waitcnt(lgkmcnt=n_dswr)  # LR A(k) (and the swap) landed
             dec1 = decode_units(t % PT_W_SLOTS, 1, 0)  # W(k,1), read by block 1
@@ -1506,20 +1254,16 @@ def compile_a8w4_gemm1(
                     w_frags[(t + 1) % 2][p][None, 0, (c, 0)].store(
                         _pin(w_next).bitcast(fp8)
                     )
-            rocdl.s_waitcnt(
-                lgkmcnt=0
-            )  # the A(k+1) write lands before the barrier (rule PT3)
+            rocdl.s_waitcnt(lgkmcnt=0)  # the A(k+1) LDS write lands before the barrier
             _priority(0)
             _stage_end()
 
         def n_offsets(n_tile):
-            # SGPR offsets of N tile n_tile's first 16-row weight / delta block (rule PT10).
             rb = n_tile * (contiguous_n // 16)
             return fx.Int32(rb * KB * a8w4.W_BLOCK_BYTES), fx.Int32(
                 rb * KQ * a8w4.D_BLOCK_BYTES
             )
 
-        # ======== Prologue: items 0, 1; item 0's ids; A(0), W(0); A(0) -> LDS; factors, A(1), W(1); W(0,0) ========
         lb0 = q // NT
         n0 = q - lb0 * NT
         b0 = _pt_block(lb0, xcd)
@@ -1553,8 +1297,6 @@ def compile_a8w4_gemm1(
             _stage_end()
 
         def item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2):
-            # The metadata units of an item by name (rule PT8); ``meta`` / ``ids_epi`` collect their results.
-            # CHUNKED: b_nxt2 is the block list position of the item two ahead, its sorted block meta["b_nxt2"].
             def rows(h):
                 for n in range_constexpr(2 * h, 2 * h + 2):
                     meta[("st", n)] = _pin(epi_row(ids_epi[n]))
@@ -1617,7 +1359,6 @@ def compile_a8w4_gemm1(
             }
 
         def hooks(fns, names):
-            # A stage hook running the units ``names`` of ``fns`` in order (None without any).
             if const_expr(not names):
                 return None
 
@@ -1628,8 +1369,7 @@ def compile_a8w4_gemm1(
             return run
 
         def build_next(it, meta, has_next, e_nxt, n_nxt):
-            # The next item's buffers and offsets, in the tail's first memory stage (pinned there: LLVM would
-            # otherwise compute them at the item start, rule PT10).
+            # Pinned to the tail's first memory stage: LLVM would compute the next item's buffers at the item start.
             e_n = _sgpr_pin(has_next.select(e_nxt, fx.Int32(-1)))
             nw_base, nd_base = n_offsets(_sgpr_pin(n_nxt))
             it["next"] = {
@@ -1655,7 +1395,6 @@ def compile_a8w4_gemm1(
                 "d_buf": a8w4.expert_bytes(p_w_delta, e_n, D_BYTES, masked=True),
             }
 
-        # ======== Item loop: the previous item's accumulators and epilogue rows ride along ========
         n_body = (num_tiles - PT_HEAD - PT_UNROLL) // PT_UNROLL
         init = [c_even.load(), c_odd.load()] + a_voff0
         init += [fx.Int32(oob) for _ in range(_n_reps)]
@@ -1705,7 +1444,6 @@ def compile_a8w4_gemm1(
                 "w_buf": a8w4.expert_bytes(p_weight, e_cur, W_BYTES),
                 "d_buf": a8w4.expert_bytes(p_w_delta, e_cur, D_BYTES),
             }
-            # ---- Head: the previous item's epilogue and this item's metadata under the first PT_HEAD stages ----
             for k in range_constexpr(PT_HEAD):
                 comp = epi_units(ep, PT_EPI_COMP.get(k, []))
                 comp += [(meta_fn[name], cnt) for name, cnt in PT_META_COMP.get(k, [])]
@@ -1731,7 +1469,6 @@ def compile_a8w4_gemm1(
                     pre=pre,
                     late=late,
                 )
-            # ---- Body: PT_UNROLL K tiles per iteration ----
             if const_expr(n_body > 0):
                 kstate0 = [c_even.load(), c_odd.load()]
                 kres = kstate0
@@ -1744,7 +1481,6 @@ def compile_a8w4_gemm1(
                     kres = yield [c_even.load(), c_odd.load()]
                 c_even.store(kres[0])
                 c_odd.store(kres[1])
-            # ---- Tail: the last PT_UNROLL K tiles prefetch the next item (and load this item's factors) ----
             next_t0 = functools.partial(build_next, it, meta, has_next, e_nxt, n_nxt)
             for t in range_constexpr(PT_UNROLL):
                 k = num_tiles - PT_UNROLL + t
@@ -1854,12 +1590,9 @@ def compile_a8w4_gemm1(
             fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids)), fx.make_layout(1, 1)
         )
         num_valid = fx.Int32(rocdl.readfirstlane(T.i32, _raw(num_valid_buf[0])))
-        # Items of this XCD: its blocks (chunks of pt_chunk dealt to the XCDs in turn) times the N tiles.
         n_blocks = (num_valid + (BM - 1)) // BM
         blocks = task_num
         if const_expr(CHUNKED):
-            # Rule PT11: the positions of the chunk's block list (its length desc[4]); the call's sorted blocks
-            # (desc[0]: the whole call's valid count) bound the list's entries.
             blocks = n_blocks
             desc = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids))
             n_blocks = fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(desc[4]))))
@@ -2013,7 +1746,6 @@ def compile_a8w4_gemm1(
             )
 
             def run(tile_m):
-                # c_even / c_odd of the main loop become gate / up in _unpair.
                 c_gate_frag, c_up_frag = gemm_1x4(
                     tile_m, BN, blk_n, arg_p_input, w_buf, d_buf, lds
                 )
@@ -2044,8 +1776,6 @@ def compile_a8w4_gemm1(
             ids = fx.make_view(lds.sorted_lds.ptr, fx.make_layout(BM, 1))
 
             def padding(row):
-                # Raw readfirstlane: FlyDSL 0.5.3 has no typed wave-uniform broadcast (fx.gpu offers only
-                # the shuffle family, whose result is a VGPR); a scalar condition keeps the branch uniform.
                 return (fx.Int32(rocdl.readfirstlane(T.i32, ids[row])) & 0xFFFFFF) >= M
 
             # Valid rows lead a sorted block: compute only the rows up to the first padding row.

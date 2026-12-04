@@ -1,69 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Cross-rank reduction fused into the last kernel of ``moe_op._flydsl_moe_a8w4_ptpc_tp`` (``MegaMoeTPGfx942``,
-M > 32), gfx942.
-
-``compile_tp_reduce`` replaces the route sum of one rank's A8W4 MoE (or nothing after the atomic
-streaming Down) **and** the all-reduce after it: every rank enters with the partial output of its slice of the
-intermediate dimension and leaves with the sum over the ranks, bitwise equal on every rank. Any M (a masked last
-tile); the output is not symmetric memory, so an owner pushes the sums into every peer's ``landing`` and every rank
-copies them into its output; route row bases are 64-bit (a prefill's routes can exceed 2 GiB).
-
-Kernel name (``reduce_name``, ``common_tp.tp_name``): ``a8w4_route_sum_tile_tp`` (SUM mode) or ``a8w4_sum_tile_tp``
-(COPY mode), ``_rs`` with ``OWN_HOME``.
-
-Tile: ``TT`` tokens; tile ``i`` covers tokens ``i * TT ..`` (the last one masked at M) and is owned by rank
-``i % WORLD`` (tiles in flight together use every link). A workgroup of 4 waves takes the tiles ``w, w + nwg,
-..``; a wave takes the (token, 512-column chunk) items ``wave, wave + 4, ..`` of a tile, 8 columns per lane.
-
-Owners (``OWNER``): ``OWN_TILE`` (the all-reduce layer) as above; ``OWN_HOME`` (data parallelism) as in ``down_tp``
-(its Owners: tile ``r + WORLD * i`` holds rank r's tokens ``r * M_r + i * TT ..``, inbox row ``i * TT + t``,
-``rps = tpr * TT``): with ``AG`` = 0 the owner stores the sums into its own ``out`` only (BF16 [M_r, H]) and still
-publishes the AG flags (rule 3), which the second loop waits for, copying nothing.
-
-* partial: SUM mode (``TOPK > 0``): ``sum_k routes[loc[t, k]]`` in f32 in slot order (missing routes add +0),
-  rounded to BF16; COPY mode (``TOPK == 0``): the BF16 row of ``src`` (the
-  atomic Down's output, possibly ``out`` itself).
-* reduce-scatter (non-owner): the partial goes to the owner's inbox, region ``(rank - owner - 1) % WORLD``, row
-  ``(i // WORLD) * TT + t - i * TT``; then ``RS[i][rank] = epoch`` on the owner.
-* sum + all-gather (owner): waits for the ``WORLD - 1`` RS flags, adds the BF16 partials of ranks 0 .. WORLD-1 in
-  f32 in that order (its own one at its rank's place), rounds to BF16 once, stores the row into its ``out`` and
-  every peer's ``landing``, then ``AG[i] = epoch`` on every peer (``POISON`` set if the RS wait gave up, rule 5).
-* copy (second loop, the tiles this rank does not own): waits for ``AG[i]``, copies ``landing`` rows into ``out``.
-
-Schedule (one workgroup, per tile of the first loop): items' partials (all ``TOPK`` row loads of an item in flight
-together, ``sched_barrier`` between items) -> owner: wait RS, ``WORLD`` inbox loads per item (its own rank's masked
-off: that partial is in registers), sum, stores -> ``s_waitcnt vmcnt(0)``, barrier, flags; non-owner: inbox stores
--> ``s_waitcnt vmcnt(0)``, barrier, RS flag. Then
-the second loop over the same tiles: wait AG, load all items, store all items.
-
-Naming (int32 index unless noted): ``tab`` int64 [3, WORLD]: per rank the address of ``landing`` (BF16 [M_max,
-H]), ``inbox`` (BF16 [(WORLD - 1) * rps, H], ``rps = ceil(tiles / WORLD) * TT``) and ``flags`` (int32
-``[slots * (WORLD + 1)]``: ``RS[i][s]`` at ``i * WORLD + s``, ``AG[i]`` at ``slots * WORLD + i``); ``epoch``
-int32 [slots] (this rank's, plain device memory); ``err`` int32 [1].
-
-Rules:
-
-1. Epochs live on the device: a tile's epoch is ``epoch[i] + 1``, stored back by the workgroup that took the tile
-   once it is done with it. Every rank makes the same calls, so the epochs agree without a host counter (CUDA
-   graph replays advance them). Flags hold the last epoch, so they are never cleared between calls.
-2. Release: payload stores (system scope, written through), ``s_waitcnt vmcnt(0)``, workgroup barrier, then the
-   flag store (system scope). Acquire: wave 0 polls the flag with system-scope loads, workgroup barrier, then
-   the payload loads (system scope: past the caches).
-3. Reuse across calls: a non-owner overwrites the owner's inbox tile only in a later call, whose RS needs the
-   AG of this call, i.e. the owner's inbox loads of this call. The owner overwrites a peer's landing tile only
-   after that peer's RS of the later call, i.e. after the peer's kernel of this call (copies included) ended.
-4. No deadlock: workgroup ``w`` only waits for workgroup ``w`` of the peers, which takes the same tiles in the same
-   order; workgroups are dispatched in order on every XCD, so the lowest unfinished one is always resident.
-5. Bounded waits: a wait gives up after ``limit * 1024`` ticks of the 100 MHz timer (``limit`` is a launch
-   argument), ORs ``ERR_TIMEOUT`` into ``err`` and goes on: wrong output, never a hang. A wait that finds ``err``
-   already set gives up after its first poll (one dead peer costs one timeout, not one per tile). An owner whose
-   RS wait gave up still publishes the tile's AG flags, with ``POISON`` set; a copy that finds it ORs
-   ``ERR_TIMEOUT`` too, so a rank that comes late (after the others gave up) does not take an incomplete sum
-   silently: every rank with a wrong output has the bit. AG flags compare the epoch's low 30 bits.
-6. Bitwise equal outputs: only the owner sums a row; every rank stores the owner's BF16 bits.
-"""
+"""Cross-rank reduction after the Down (a8w4_route_sum_tile_tp / a8w4_sum_tile_tp[_rs]), epoch-flag protocol.
+Design: kernels.md, 3.5 C (separate reduction after Down) and 2.4 (cross-rank sync)."""
 
 import functools
 
@@ -72,7 +11,6 @@ import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
-# The constants are common_tp's; LIMIT_TICKS is only re-exported (the layer reads tp_reduce.LIMIT_TICKS).
 from .common_tp import (
     _DROP,
     _EPOCH_BITS,
@@ -99,29 +37,21 @@ from .common_tp import (
     tp_name,
 )
 
-# Bit of ``err`` set by a wait of this kernel that gave up, or by a copy of a poisoned tile (down_tp's too).
 ERR_TIMEOUT = ERR_REDUCE
 
 
 def reduce_name(TOPK, DEST):
-    """``tp_name`` of ``compile_tp_reduce``'s kernel: ``a8w4_route_sum_tile_tp`` (SUM mode, ``TOPK > 0``) or
-    ``a8w4_sum_tile_tp`` (COPY mode) for ``DEST`` ("dp": ``OWN_HOME``)."""
     return tp_name("a8w4_route_sum_tile_tp" if TOPK else "a8w4_sum_tile_tp", DEST)
 
 
 @functools.cache
 def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
-    """Launcher ``(loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream)`` (module docstring).
-
-    ``WORLD`` ranks (2 or 4), hidden size ``H`` (``% 512 == 0``), ``TT`` tokens per tile (1, 2 or 4).
-    ``TOPK > 0``: ``src`` = routes BF16 by sorted row, ``loc`` int32 [M, TOPK] (negative: no route);
-    ``TOPK == 0``: ``src`` = the partial BF16 [M, H] (may be ``out``), ``loc`` unused (any int32 tensor).
-    ``tab``: int64 [3, WORLD] as int32; ``epoch`` int32 [slots] with ``tiles <= slots`` (``ceil(M / TT)``;
-    ``OWN_HOME``: ``WORLD * ceil(M / WORLD / TT)``); ``err`` int32 [1]. ``OWNER``: the owner map; the owners send
-    the sums to every rank (``AG``) with ``OWN_TILE`` (module docstring, Owners; ``OWN_HOME``: ``out`` BF16 [M / WORLD,
-    H], not ``src``). ``limit``: wait bound in units of ``LIMIT_TICKS`` timer ticks. Grid: ``nwg`` workgroups of
-    256 threads. Kernel name: ``reduce_name``.
-    """
+    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = the sum over WORLD (2 or 4)
+    ranks of their BF16 partials, rounded once, bitwise equal on every rank. TOPK > 0: partial = sum_k src[loc[t, k]]
+    (BF16 routes by sorted row, loc int32 [M, TOPK], < 0: none); TOPK == 0: partial = src BF16 [M, H] (may be out).
+    H % 512 == 0, TT tokens per tile (1, 2 or 4); tab int64 [3, WORLD] (as int32) landing / inbox / flags; epoch
+    int32 [slots], slots >= tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads.
+    OWN_HOME ("dp"): out is this rank's [M / WORLD, H]; the owners do not broadcast."""
     assert WORLD in (2, 4), WORLD
     assert H % 512 == 0, H
     assert TT in (1, 2, 4), TT
@@ -167,15 +97,11 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
             src_rsrc = _rsrc(src_base, out_bytes)
 
         def place(tile):
-            """``OWN_HOME``: owner, first token and end of the tokens (exclusive) of ``tile`` (module docstring,
-            Owners)."""
             owner = _uniform(tile % WORLD)
             t0 = owner * home + (tile // WORLD) * TT
             return owner, t0, owner * home + home
 
         def item(t0, j, end):
-            """Token, byte offset in a row-major [M, H] BF16 buffer and liveness of this wave's item ``j`` (tokens
-            before ``end``)."""
             idx = wave + 4 * j
             token = t0 + idx // CH
             col = (idx % CH) * 512 + lane * 8
@@ -185,7 +111,6 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
             return token, col * 2, ok
 
         def wait(poll):
-            """Wave 0 polls (bounded, rule 5), then a workgroup barrier; nonzero in wave 0 if it gave up."""
             return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT)
 
         def epoch_of(tile):
@@ -196,7 +121,6 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                 t0 = tile * TT
                 owner = _uniform(tile % WORLD)
                 end = M
-                # Inbox row of token t of this tile within a source region.
                 base = (tile // WORLD) * TT - t0
             else:
                 owner, t0, end = place(tile)
@@ -250,7 +174,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                     )
                     return _ballot_any(peer & (seen != epoch))
 
-                # Thread 0 (wave 0) poisons the AG flags if a peer's partial is missing (rule 5).
+                # Only wave 0 knows whether the wait gave up: then thread 0 poisons the AG flags.
                 poison = (wait(pending) != 0).select(fx.Int32(POISON), fx.Int32(0))
                 for partial, token, col2, ok in items:
                     parts = []
@@ -270,7 +194,6 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                             [(rank == s).select(w, g) for w, g in zip(partial, got)]
                         )
                     total = _sum_bf16(parts)
-                    # AG = 0: out holds this rank's tokens only (from t0 - its first tile's offset).
                     row_out = token if AG else token - owner * home
                     _store(
                         out_rsrc,
