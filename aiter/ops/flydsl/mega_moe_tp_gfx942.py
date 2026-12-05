@@ -43,7 +43,6 @@ _TIMER_HZ = 100e6  # s_memrealtime on gfx942
 # Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of SUPPORTED only.
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
 DECODE_TP_PREQUANT_MIN_M = 3
-DECODE_TP_DEFER_MIN_M = 2
 DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
 STREAM_ROUTES_MIN_I = 512
 STREAM_MAX_ROWS = 44
@@ -64,7 +63,6 @@ XCD_MIN_ROUTES_H5120 = 16384
 GATEUP_PERSIST_MIN_ROUTES = 65536
 GATEUP_FEW_WAVES_MIN_E = 256
 GATEUP_FEW_WAVES_MIN_ROUTES = 98304
-DOWN_TWO_PASS_MIN_WGS = 80
 GATHER_ITEMS = 4
 GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
@@ -93,25 +91,20 @@ class ArTune:
 @dataclasses.dataclass(frozen=True)
 class DpTune:
     prefill_fields: dict = dataclasses.field(default_factory=dict)
-    prefill_tune: object = None
 
 
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
     decode_max_m: int  # at most decode.MAX_M
     stream_max_rows: int = STREAM_MAX_ROWS
-    stream_pipe: bool = False
     stream_slim: bool = False
     ar: ArTune = dataclasses.field(default_factory=ArTune)
     dp: DpTune = dataclasses.field(default_factory=DpTune)
 
 
-_DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
-_DOWN_TUNE_TP4_WIDE = {"NSPLIT": 4, "CW": (2, 1, 1, 1)}
 _STREAM_TIER_TP = DownSpec(5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
 _STREAM_TIER_H5120 = DownSpec(5, 16, 8, 8, {"NXT": 128, "NYT": 64})
 _HOME_OWNERS = {"OWNER": common.OWN_HOME}
-_DOWN_TUNE_DP4 = {"NSPLIT": 4, "CW": (4, 3, 2, 1)}
 # The folded shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing.
 SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256)),)}
 # TUNE[(world size, hidden size)]: a field given as pairs (largest batch or None, value) takes the first one M fits.
@@ -121,7 +114,6 @@ TUNE = {
         stream_slim=True,
         ar=ArTune(
             prefill=DownSpec(5, 32, 16, 8, {"UX": 1, "XS": 1}),
-            prefill_tune={"LAS": 1, "WPE": 3},
             stream=_STREAM_TIER_TP,
         ),
     ),
@@ -131,36 +123,22 @@ TUNE = {
         ar=ArTune(
             prefill=DownSpec(5, 64, 32, 8, {"UX": 1, "XS": 1}),
             prefill_tune=(
-                (8192, _DOWN_TUNE_TP4),
-                (
-                    None,
-                    {
-                        **_DOWN_TUNE_TP4,
-                        "ROUTE_AUX": down_tp.SYS_NT,
-                        **_DOWN_TUNE_TP4_WIDE,
-                    },
-                ),
+                (8192, None),
+                (None, {"ROUTE_AUX": down_tp.SYS_NT, "NSPLIT": 4, "CW": (2, 1, 1, 1)}),
             ),
             stream=((384, None), (None, _STREAM_TIER_TP)),
         ),
     ),
     (4, 5120): LayerTune(
         decode_max_m=6,
-        stream_pipe=True,
         stream_slim=True,
         ar=ArTune(
             prefill=DownSpec(5, 32, 16, 4, {"GX": 8, "GY": 4}),
-            prefill_tune={"PG": 1, "CW": (3, 3, 2, 1, 1)},
+            prefill_tune={"CW": (3, 3, 2, 1, 1)},
             stream=_STREAM_TIER_H5120,
             mid_max_m=1024,
         ),
-        dp=DpTune(
-            prefill_fields={"XS": 1},
-            prefill_tune=(
-                (8192, {**_DOWN_TUNE_DP4, "PG": 1}),
-                (None, {**_DOWN_TUNE_DP4, "PG": 0}),
-            ),
-        ),
+        dp=DpTune(prefill_fields={"XS": 1, "NSPLIT": 4, "CW": (4, 3, 2, 1)}),
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -346,7 +324,7 @@ def _stream_block_m(tokens, topk, experts):
 
 @functools.cache
 def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=None):
-    W = 8 if block_m > 16 and (N // 2) % 128 == 0 else 4
+    W = 4
     steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
     wide = block_m == 64 and K % 128 == 0
     tile = {"W": W, "ACT_STEPS": max(steps, 2) if wide else steps, "LUT_LDS": not wide}
@@ -371,9 +349,7 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=
 
 
 @functools.cache
-def _stream_down_kernel(
-    N, K, topk, block_m, experts, atomic, device, pipe, slim, k_real
-):
+def _stream_down_kernel(N, K, topk, block_m, experts, atomic, device, slim, k_real):
     shared, eight, options = _stream_down_params(N, K, block_m, slim)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
     return stream.compile_a8w4_down_stream(
@@ -385,14 +361,8 @@ def _stream_down_kernel(
         ATOMIC=atomic,
         **options,
         **tile,
-        **({"PIPE": True} if pipe else {}),
         **({} if k_real is None else {"K_REAL": k_real}),
     )
-
-
-def _prefill_two_pass(tokens, topk, experts, block_m, nsplit):
-    blocks = min(tokens * topk, experts * -(-tokens * topk // (experts * block_m)))
-    return blocks * nsplit > DOWN_TWO_PASS_MIN_WGS
 
 
 def _xcd_chunk(chunk, hidden, routes):
@@ -942,7 +912,6 @@ class MegaMoeTPGfx942:
                 E=w.experts,
                 WORLD=cfg.world_size,
                 DEST=dest,
-                DEFER=dest == "ar" and M >= DECODE_TP_DEFER_MIN_M,
             )
             name = decode.mixed_name(dest)
             self._launch(name, down, mid, ids, tw, *w2, *shared2, *tail)
@@ -1058,7 +1027,6 @@ class MegaMoeTPGfx942:
                 LDS_ACTS=t.stream_slim and shared and block_m == 32,
                 W_AUX=options["W_AUX"],
                 tp=spec,
-                PIPE=t.stream_pipe,
                 K_REAL=unpad,
             )
             sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
@@ -1074,7 +1042,6 @@ class MegaMoeTPGfx942:
             E,
             atomic,
             dev.index,
-            t.stream_pipe,
             t.stream_slim,
             unpad,
         )
@@ -1159,7 +1126,6 @@ class MegaMoeTPGfx942:
             TOPK=topk,
             BLOCK_TILE_SIZE_M=64,
             E=E,
-            TWO_PASS=_prefill_two_pass(M, topk, E, 64, spec.NSPLIT),
             XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
             tp=spec,
         )
@@ -1175,7 +1141,6 @@ class MegaMoeTPGfx942:
         over = {}
         if home is not None:
             over = {**_HOME_OWNERS, **t.dp.prefill_fields}
-            over.update(_by_batch(t.dp.prefill_tune, M) or {})
         return _down_tp(
             cfg.world_size,
             cfg.model_dim,

@@ -64,8 +64,7 @@ class DownTP:
     column blocks (CW: their widths in 512 columns); NX / NY (NXT / NYT in the last block) X / Y workgroups per block,
     GX / GY tiles per flag group, UX units per X step; ROUTE_AUX: the route stores' cache policy; COPY: the atomic
     Down summed the routes into routes [M, H]; OWNER: OWN_TILE or OWN_HOME (no all-gather); XS: X applies the row
-    scales (C rounds route rows RTA). Prefill compute schedule: PRO / PG (prologue loads), LAS (stores after the next
-    block), WPE (waves_per_eu)."""
+    scales (C rounds route rows RTA)."""
 
     WORLD: int
     H: int
@@ -81,10 +80,6 @@ class DownTP:
     UX: int = 0
     ROUTE_AUX: int = SYS
     COPY: int = 0
-    WPE: int = 0
-    PRO: int = 0
-    LAS: int = 0
-    PG: int = 0
     CW: tuple = ()
     OWNER: int = OWN_TILE
     XS: int = 0
@@ -626,7 +621,7 @@ class TPArgs:
 
 
 @functools.cache
-def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp):
+def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, XCD_CHUNK, tp):
     """Prefill Down launcher with tp's streamed sum (prefill.compile_a8w4_gemm2; loc has
     tp.TOPK columns): the prefill Down's arguments up to loc, then out, ctr, tab, epoch, err, M, rank, tpq, limit,
     task_num, stream."""
@@ -637,7 +632,6 @@ def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp
         BLOCK_TILE_SIZE_M=BLOCK_TILE_SIZE_M,
         E=E,
         NSPLIT=tp.NSPLIT,
-        TWO_PASS=TWO_PASS,
         XCD_CHUNK=XCD_CHUNK,
         TP=tp,
     )
@@ -656,7 +650,6 @@ def compile_down_stream_tp(
     LDS_ACTS,
     W_AUX,
     tp,
-    PIPE=False,
     K_REAL=None,
 ):
     """Streaming Down launcher with tp's streamed sum (compile_a8w4_down_stream, 4 waves of 8 row blocks): the streaming
@@ -676,7 +669,6 @@ def compile_down_stream_tp(
         ATOMIC=bool(tp.COPY),
         LDS_ACTS=LDS_ACTS,
         W_AUX=W_AUX,
-        PIPE=PIPE,
         TP=tp,
         K_REAL=K_REAL,
     )

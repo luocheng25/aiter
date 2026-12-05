@@ -1807,7 +1807,6 @@ def compile_a8w4_gemm2(
     BLOCK_TILE_SIZE_M=64,
     E,
     NSPLIT=1,
-    TWO_PASS=True,
     XCD_CHUNK=0,
     TP,
 ):
@@ -1832,7 +1831,7 @@ def compile_a8w4_gemm2(
     ), f"Down A gather needs BLOCK_TILE_SIZE_M * K={BM * K} % 4096 == 0"
     KB = K // 64
     # Two passes (K > A_TWO_PASS_MIN_K, BM * K > 32 KiB): a pass's fragments are read before the next overwrites LDS.
-    one_pass = not TWO_PASS or K <= A_TWO_PASS_MIN_K or BM * K <= 32 * 1024
+    one_pass = K <= A_TWO_PASS_MIN_K or BM * K <= 32 * 1024
     A_BLOCKS = [KB] if one_pass else [-(-KB // 2), KB // 2]
     A_COLS = [64 * b for b in A_BLOCKS]
     A_K0 = [64 * sum(A_BLOCKS[:p]) for p in range(len(A_BLOCKS))]
@@ -1845,12 +1844,7 @@ def compile_a8w4_gemm2(
     D_BYTES = delta_bytes(N, K)
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
-    EARLY = TP.PRO
-    PG = TP.PG
-    assert not (EARLY and PG), TP
     XS = TP.XS
-    # vmcnt counts loads and stores in issue order: LAS issues block n-1's route stores after block n+1's loads.
-    LAS = TP.LAS
     STORE_AUX = TP.ROUTE_AUX
     # Block n+1's loads in issue order (each delta dword before the weights it decodes, channel factors last), spread
     # over block n's steps.
@@ -1998,44 +1992,7 @@ def compile_a8w4_gemm2(
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
-            def gather_issue(part, k0):
-                cp_ldsA0 = flatten_A(part)
-                cp_rows = flatten_A(
-                    fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
-                )
-                cp_cols = flatten_A(
-                    fxh.make_1d_coord_tensor(part, 1, fx.make_int_tuple(k0))
-                )
-                staged = []
-                for dst, row, col in fxh.all_copy_atoms(
-                    cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
-                ):
-                    sorted_id = row[0].bitcast(fx.Uint32)
-                    atom_A = fxh.atom_tensor(
-                        arg_p_input,
-                        (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
-                        128,
-                    )
-                    regs = fx.make_fragment_like(dst)
-                    fx.copy(cp_atom, atom_A, regs)
-                    staged.append((dst, regs))
-                return staged
-
-            def gather_store(staged):
-                lds_atom = flyobj.get_universal_copy_atom(fp8, 128)
-                for dst, regs in staged:
-                    fx.copy(lds_atom, regs, dst)
-                fx.gpu.barrier()
-
-            if const_expr(PG):
-                half_sid = arg_p_sorted_ids[BM // 2]
-                staged_A = [gather_issue(ldsA0, 0)] + [
-                    gather_issue(lds_A(A_COLS[p]), A_K0[p])
-                    for p in range(1, len(A_COLS))
-                ]
-                gather_store(staged_A[0])
-            elif const_expr(not EARLY):
-                gather_A(ldsA0, 0)
+            gather_A(ldsA0, 0)
 
             if const_expr(TP.CW):
                 nBN = TP._width_of(part) * (512 // BLOCK_N)
@@ -2115,14 +2072,6 @@ def compile_a8w4_gemm2(
 
                 return w_regs, d_regs, frag_pc_scales, load_g2r
 
-            if const_expr(EARLY):
-                mm_early = flyobj.create_thr_mma(fp8, (4, 1, 1))
-                early_w = weight_state(flyobj, mm_early)
-                early_w[3](0, 0, LOAD_ORDER)
-                early_w[3](1, 1, LOAD_ORDER)
-                loc_sid = arg_p_sorted_ids[fx.Int32(tid) % BM]
-                gather_A(ldsA0, 0)
-
             def body(bm, ops):
                 ldsA = fx.flat_divide(ldsA0, (bm, BLOCK_K))
                 layoutC = fx.make_composed_layout(
@@ -2133,7 +2082,7 @@ def compile_a8w4_gemm2(
                 )
                 ldsC = lds.C.peek().view(layoutC)
                 ldsCt = lds.C.peek().view(layoutCt)
-                mm = mm_early if EARLY else ops.create_thr_mma(fp8, (4, 1, 1))
+                mm = ops.create_thr_mma(fp8, (4, 1, 1))
 
                 c_fake_tensor = fx.make_view(
                     fx.get_iter(arg_p_input),
@@ -2154,10 +2103,7 @@ def compile_a8w4_gemm2(
                     for p in range_constexpr(1, len(A_COLS)):
                         fx.gpu.barrier()  # Every wave has read the previous part before it is overwritten.
                         part = lds_A(A_COLS[p])
-                        if const_expr(PG):
-                            gather_store(staged_A[p])
-                        else:
-                            gather_A(part, A_K0[p])
+                        gather_A(part, A_K0[p])
                         frag_act.append(
                             ops.load_tiled_mma_fragB(
                                 mm,
@@ -2183,29 +2129,16 @@ def compile_a8w4_gemm2(
                     return row_scale
 
                 row_scale = None
-                if const_expr(PG):
-                    pg_w = weight_state(ops, mm)
-                    if const_expr(not XS):
-                        row_scale = load_row_scales()
-                    pg_w[3](0, 0, LOAD_ORDER)
-                    frag_act = load_act()
-                elif const_expr(EARLY):
-                    if const_expr(not XS):
-                        row_scale = load_row_scales()
-                    frag_act = load_act()
-                else:
-                    frag_act = load_act()
-                    if const_expr(not XS):
-                        row_scale = load_row_scales()
+                frag_act = load_act()
+                if const_expr(not XS):
+                    row_scale = load_row_scales()
 
                 w_fake = fx.make_view(
                     fx.get_iter(arg_p_input),
                     fx.make_layout((BLOCK_N, BLOCK_K, KB), (K, 1, BLOCK_K)),
                 )
                 frag_w = mm.make_fragment_A(w_fake)
-                w_regs, d_regs, frag_pc_scales, load_g2r = (
-                    early_w if EARLY else (pg_w if PG else weight_state(ops, mm))
-                )
+                w_regs, d_regs, frag_pc_scales, load_g2r = weight_state(ops, mm)
 
                 def decode(slot, kb):
                     lut = fp8_lut(
@@ -2324,20 +2257,14 @@ def compile_a8w4_gemm2(
                         compute_block(slot, load_n)
                         fx.gpu.barrier()
                         store_s2g(n - 1, 1 - slot)
-                    elif const_expr(LAS):
-                        compute_block(slot, load_n)
-                        store_s2g(n - 1, 1 - slot)
-                        epilogue(slot)
-                        fx.gpu.barrier()
                     else:
                         store_s2g(n - 1, 1 - slot)
                         compute_block(slot, load_n)
                         epilogue(slot)
                         fx.gpu.barrier()
 
-                if const_expr(not (EARLY or PG)):
-                    load_g2r(0, 0, LOAD_ORDER)
-                compute_block(0, None if EARLY else 1, prev=False)
+                load_g2r(0, 0, LOAD_ORDER)
+                compute_block(0, 1, prev=False)
                 if const_expr(not LATE_EPILOGUE):
                     epilogue(0)
                     fx.gpu.barrier()
@@ -2352,11 +2279,7 @@ def compile_a8w4_gemm2(
                 store_s2g(nBN - 1, 1)
 
             # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice.
-            half_id = fx.Int32(
-                rocdl.readfirstlane(
-                    T.i32, half_sid if PG else arg_p_sorted_ids[BM // 2]
-                )
-            )
+            half_id = fx.Int32(rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 2]))
             if (half_id & 0xFFFFFF) >= M:
                 body(BM // 2, fxh.FlyObjCache())
             else:
@@ -2365,7 +2288,7 @@ def compile_a8w4_gemm2(
             # Sorted row of each valid route (padding rows store nothing), after the main loop: earlier, its store would
             # delay every later wait for loads (vmcnt order).
             row = fx.Int32(tid) % BM
-            sid = (loc_sid if EARLY else arg_p_sorted_ids[row]).bitcast(fx.Uint32)
+            sid = arg_p_sorted_ids[row].bitcast(fx.Uint32)
             token = fx.Int32(sid & fx.Uint32(0xFFFFFF))
             route = (token * LOC_TOPK + fx.Int32(sid >> 24)) * 4
             past = fx.Int32(0x7FFF0000)
@@ -2465,6 +2388,4 @@ def compile_a8w4_gemm2(
         ).launch(grid=(TP.grid(task_pad), 1, 1), block=(256, 1, 1), stream=stream)
 
     launch_tp.compile_hints["target_features"] = "-packed-fp32-ops"
-    if TP.WPE:
-        launch_tp.compile_hints["waves_per_eu"] = TP.WPE
     return launch_tp

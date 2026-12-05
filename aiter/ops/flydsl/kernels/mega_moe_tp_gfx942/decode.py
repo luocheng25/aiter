@@ -1470,101 +1470,6 @@ def _exchange_state(blk, WORLD, p_tab, p_parity, p_err):
     return words
 
 
-def _exchange_send(
-    partial,
-    lane,
-    jj,
-    token,
-    M,
-    p_tab,
-    p_parity,
-    p_err,
-    rank,
-    NB,
-    BLKS,
-    WORLD,
-    DEST,
-    OWN=False,
-):
-    blk = token * NB + jj
-    state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
-    y = None if partial is None else partial()
-    _keep(state)
-    buf, err = state[0], state[1]
-    bases = [
-        _pack64(fx.Uint32(state[2 + 2 * s]), fx.Uint32(state[3 + 2 * s]))
-        for s in range(WORLD)
-    ]
-    src = lane // 16
-    c = lane % 16
-    peer = (src < WORLD) & (src != rank)
-    if DEST == "ar":
-        send, recv, writes = peer, peer, lane < 16
-    else:
-        home = _home(token, M, WORLD)
-        send = peer & (src == home)
-        recv = peer & (rank == home)
-        writes = (lane < 16) & (rank == home)
-    if OWN:
-        send = send | (src == rank)
-    slot_rank = (src < WORLD).select(src, rank)
-
-    def word(base, s):
-        return base + fx.Int64((((buf * WORLD + s) * BLKS + blk) * 16 + c) * 4)
-
-    if y is not None:
-        bits = y.bitcast(fx.Int32)
-        # A computed sentinel is sent as 0x7FFFFFFF (also NaN): the data is its own flag.
-        bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
-        _when(
-            send,
-            lambda: store_i32_global_system_monotonic(
-                word(_pick(bases, slot_rank), rank), bits
-            ),
-        )
-    return blk, y, buf, err, bases, src, c, recv, writes, slot_rank, word
-
-
-def _exchange_recv(
-    sent, lane, jj, token, p_out, p_parity, p_err, rank, limit, N, WORLD, OWN=False
-):
-    blk, y, buf, err, bases, src, c, recv, writes, slot_rank, word = sent
-    if OWN:
-        recv = recv | (src == rank)
-    own = word(_pick(bases, rank), slot_rank)
-
-    def poll():
-        seen = fx.Int32(load_i32_global_system(own))
-        return _ballot_any(recv & (seen == fx.Int32(SENTINEL))), [seen]
-
-    late, (seen,) = _spin(
-        poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=1
-    )
-    _when(recv, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
-
-    total = None
-    for s in range(WORLD):
-        v = fx.Int32(gpu.shuffle_idx(seen, fx.Int32(16 * s) + c, 64)).bitcast(
-            fx.Float32
-        )
-        if not OWN:
-            v = (rank == fx.Int32(s)).select(y, v)
-        total = v if total is None else total + v
-
-    def store_out():
-        out = fx.make_view(
-            fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N, fx.make_layout(N, 1)
-        )
-        out[jj * 16 + c] = fxh._f32_to_bf16(total)
-
-    def flip():
-        fx.recast_iter(fx.Int32, fxh._as_ptr(p_parity))[blk] = buf ^ fx.Int32(1)
-
-    _when(writes, store_out)
-    _when(lane == 0, flip)
-    _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
-
-
 def _exchange(
     partial,
     lane,
@@ -1583,10 +1488,70 @@ def _exchange(
     WORLD,
     DEST,
 ):
-    sent = _exchange_send(
-        partial, lane, jj, token, M, p_tab, p_parity, p_err, rank, NB, BLKS, WORLD, DEST
+    blk = token * NB + jj
+    state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
+    y = partial()
+    _keep(state)
+    buf, err = state[0], state[1]
+    bases = [
+        _pack64(fx.Uint32(state[2 + 2 * s]), fx.Uint32(state[3 + 2 * s]))
+        for s in range(WORLD)
+    ]
+    src = lane // 16
+    c = lane % 16
+    peer = (src < WORLD) & (src != rank)
+    if DEST == "ar":
+        send, recv, writes = peer, peer, lane < 16
+    else:
+        home = _home(token, M, WORLD)
+        send = peer & (src == home)
+        recv = peer & (rank == home)
+        writes = (lane < 16) & (rank == home)
+    slot_rank = (src < WORLD).select(src, rank)
+
+    def word(base, s):
+        return base + fx.Int64((((buf * WORLD + s) * BLKS + blk) * 16 + c) * 4)
+
+    bits = y.bitcast(fx.Int32)
+    # A computed sentinel is sent as 0x7FFFFFFF (also NaN): the data is its own flag.
+    bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
+    _when(
+        send,
+        lambda: store_i32_global_system_monotonic(
+            word(_pick(bases, slot_rank), rank), bits
+        ),
     )
-    _exchange_recv(sent, lane, jj, token, p_out, p_parity, p_err, rank, limit, N, WORLD)
+    own = word(_pick(bases, rank), slot_rank)
+
+    def poll():
+        seen = fx.Int32(load_i32_global_system(own))
+        return _ballot_any(recv & (seen == fx.Int32(SENTINEL))), [seen]
+
+    late, (seen,) = _spin(
+        poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=1
+    )
+    _when(recv, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
+
+    total = None
+    for s in range(WORLD):
+        v = fx.Int32(gpu.shuffle_idx(seen, fx.Int32(16 * s) + c, 64)).bitcast(
+            fx.Float32
+        )
+        v = (rank == fx.Int32(s)).select(y, v)
+        total = v if total is None else total + v
+
+    def store_out():
+        out = fx.make_view(
+            fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * N, fx.make_layout(N, 1)
+        )
+        out[jj * 16 + c] = fxh._f32_to_bf16(total)
+
+    def flip():
+        fx.recast_iter(fx.Int32, fxh._as_ptr(p_parity))[blk] = buf ^ fx.Int32(1)
+
+    _when(writes, store_out)
+    _when(lane == 0, flip)
+    _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
 
 def _exchange_pair(partial, tid, j, token, *args):
@@ -1596,44 +1561,6 @@ def _exchange_pair(partial, tid, j, token, *args):
         _exchange(
             lambda: partial(sub * 16 + lane % 16), lane, 2 * j + sub, token, *args
         )
-
-    _when(tid < 128, wave)
-
-
-def _exchange_pair_deferred(partial, tid, j, token, M, *args):
-    p_out, p_tab, p_parity, p_err, rank, limit, N, NB, BLKS, WORLD, DEST = args
-    assert DEST == "ar", DEST
-    send_args = (p_tab, p_parity, p_err, rank, NB, BLKS, WORLD, DEST)
-    recv_args = (p_out, p_parity, p_err, rank, limit, N, WORLD)
-
-    def wave():
-        sub = _wave_index(tid)
-        lane = tid % 64
-        jj = 2 * j + sub
-
-        def part():
-            return partial(sub * 16 + lane % 16)
-
-        odd = (token % 2) == fx.Int32(1)
-        even = (token % 2) == fx.Int32(0)
-        paired = (token + 1) < M
-
-        def lead():
-            _exchange_send(part, lane, jj, token, M, *send_args, OWN=True)
-
-        def finish():
-            mine = _exchange_send(part, lane, jj, token, M, *send_args)
-            prev = _exchange_send(None, lane, jj, token - 1, M, *send_args)
-            # Flips token - 1's parity only once its lead's word arrived: the lead read the same parity (same buffer).
-            _exchange_recv(prev, lane, jj, token - 1, *recv_args, OWN=True)
-            _exchange_recv(mine, lane, jj, token, *recv_args)
-
-        def alone():
-            _exchange(part, lane, jj, token, M, *args)
-
-        _when(even & paired, lead)
-        _when(odd, finish)
-        _when(even & (token + 1 >= M), alone)
 
     _when(tid < 128, wave)
 
@@ -1884,13 +1811,12 @@ def compile_down_decode_tp(
 
 
 @functools.cache
-def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=False):
+def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
     """Launcher (mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream): the mixed decode Down (shared FP8 expert = last TOPK column) with compile_down_decode_tp's
-    exchange. DEFER ("ar"): even tokens only send; the next token receives both."""
+    exchange."""
     assert WORLD in (2, 4), WORLD
     assert DEST in DESTS, DEST
-    assert not DEFER or (DEST == "ar" and TOPK >= 2), (DEST, TOPK)
     assert (
         N % 32 == 0 and KP % 64 == 0 and KP >= K and down_decode_mixed_fits(K, TOPK)
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
@@ -1899,7 +1825,6 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=F
     _, WAVES = _down_mixed_waves(K, TOPK, True)
     PREFETCH = down_decode_mixed_prefetch(K, True)
     Storage = down_decode_mixed_storage(K, TOPK, True)
-    exchange = _exchange_pair_deferred if DEFER else _exchange_pair
 
     @flyc.kernel(name=mixed_name(DEST))
     def a8w4_down_decode_mixed_tp(
@@ -1938,7 +1863,7 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", DEFER=F
             p_shared_scale,
         )
         gpu.barrier()
-        exchange(
+        _exchange_pair(
             lambda c: down_decode_mixed_sum(TOPK, part_base, c),
             tid,
             j,

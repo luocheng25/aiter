@@ -921,7 +921,6 @@ def compile_a8w4_down_stream(
     ATOMIC=False,
     LDS_ACTS=False,
     W_AUX=0,
-    PIPE=False,
     TP=None,
     K_REAL=None,
 ):
@@ -954,8 +953,6 @@ def compile_a8w4_down_stream(
     KP = K + 16  # LDS row stride: 16-byte reads of 16 rows hit distinct banks
     SUBS = BLOCK_M // 16
     SPLIT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
-    PIPE = PIPE and PP == 1 and PAIRS >= 2 and KQ > 1
-    DA = PP + 1 if PIPE else PP
     ACT_SUBS = SUBS - 1 if SPLIT else SUBS
     ACT_LDS = ACT_SUBS * 16 * KP if SHARE else 0
     PAD_MASK = 16 * (1 << (ACT_SUBS.bit_length() - 1)) - 1
@@ -971,7 +968,6 @@ def compile_a8w4_down_stream(
         assert GPB * TP.NSPLIT * 16 * R * W == N, (N, TP.NSPLIT, R, W)
         assert TP.COPY == int(ATOMIC) and TP.H == N, TP
         assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
-        assert not (TP.PRO or TP.LAS or TP.WPE), TP
         ROUTE_AUX = TP.ROUTE_AUX
 
     def _tail_act(x_rsrc, r, lane):
@@ -1126,10 +1122,8 @@ def compile_a8w4_down_stream(
             0,
             4,
         )
-        delta_loads = {u: load_d(u) for u in range(DA)} if PIPE else {}
         weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
-        if not PIPE:
-            delta_loads = {u: load_d(u) for u in range(PP)}
+        delta_loads = {u: load_d(u) for u in range(PP)}
         factor_slot = region + lane * 16
         if SHARE:
             factor_slot = (lane * 16 < R * 64).select(
@@ -1216,9 +1210,8 @@ def compile_a8w4_down_stream(
         deltas = {0: resolve(delta_loads.pop(0))}
         for u in range(PAIRS):
             ahead = u + PP < PAIRS
-            if u + DA < PAIRS:
-                delta_loads[u + DA] = load_d(u + DA)
             if ahead:
+                delta_loads[u + PP] = load_d(u + PP)
                 weights[u + PP] = []
             if u + 1 < PAIRS and not LATE_SWAP:
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))

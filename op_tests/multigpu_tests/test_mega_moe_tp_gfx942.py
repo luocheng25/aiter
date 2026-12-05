@@ -470,11 +470,11 @@ def _rows(results, shape):
 
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
 # PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
-# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the deferred
-# exchange). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row runs twice on
-# masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off).
-# Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's streaming
-# Down: BF16 atomics, tolerance), the padding token 0, out returned.
+# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the mixed Down's
+# workgroups take two rounds). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row
+# runs twice on masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
+# bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's
+# streaming Down: BF16 atomics, tolerance), the padding token 0, out returned.
 PARTS = {
     "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
