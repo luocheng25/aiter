@@ -77,7 +77,6 @@ DOWN_TWO_PASS_MIN_WGS = 80
 GATHER_ITEMS = 4
 GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
-SHARED_DOWN_MIN_M = 1024
 SHARED_MID_WAVE_ROW_MAX_M = 512
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
 _MAX_BYTES = 1 << 31
@@ -495,64 +494,6 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None):
     flydsl_preshuffle_gemm_a8(xq, wq, x_scale, w_scale, out, tile_m, tile_n, tile_k)
 
 
-def _shared_down_config(M, N, K):
-    # (PAIRS, OUT_AUX[, WAVES]) of shared_a8w4.compile_shared_down, or None: the preshuffle GEMM.
-    if M < SHARED_DOWN_MIN_M:
-        return None
-    cus = _cu_count(torch.cuda.current_device())
-    if M < 8192:
-        best = None
-        for config, cols, cost in (
-            ((4, 2), 1024, 4),
-            ((10, 2), 1280, 4),
-            ((4, 2, 4), 512, 5),
-        ):
-            blocks = -(-M // 64) * (N // cols)
-            slots = -(-blocks // cus) * cus
-            if best is None or slots * cols * cost < best[1] * best[2] * best[3]:
-                best = (config, slots, cols, cost, blocks)
-        return None if best[4] * 4 * 8 < best[1] * best[3] * 5 else best[0]
-    if shared_a8w4.shared_down_pp_supported(N, K):
-        tiles = -(-M // 256) * (N // 1024)
-        wgs = min(tiles, cus - cus % (N // 1024))
-        if tiles >= 2 * cus and tiles * 8 >= -(-tiles // wgs) * wgs * 7:
-            return 0, 2
-    return (10 if M <= 16384 else 20), 2
-
-
-def _shared_down(mq, wq, m_scale, w_scale, out, inter):
-    # The shared Down GEMM over the useful K (inter) in chunks; the same bits as the preshuffle GEMM.
-    from aiter.ops.flydsl.gemm_kernels import PRESHUFFLE_M_MAX
-
-    M, KP = mq.shape
-    N = wq.shape[0]
-    if M > PRESHUFFLE_M_MAX:
-        for r in range(0, M, PRESHUFFLE_M_MAX):
-            c = slice(r, min(r + PRESHUFFLE_M_MAX, M))
-            _shared_down(mq[c], wq, m_scale[c], w_scale, out[c], inter)
-        return
-    config = _shared_down_config(M, N, inter)
-    if config is None:
-        _shared_gemm(mq, wq, m_scale, w_scale, out)
-        return
-    pairs, aux, *waves = config
-    if not waves:
-        waves = [8 if inter > 384 and pairs == 4 and N % 1024 == 0 else 4]
-    wide = {"WAVES": 8, "LDS_ACTS": True} if waves[0] == 8 else {}
-    kernel = _kernel(
-        shared_a8w4.compile_shared_down,
-        mq.device.index,
-        N=N,
-        K=inter,
-        KP=KP,
-        PAIRS=pairs,
-        OUT_AUX=aux,
-        **wide,
-    )
-    args = (mq, m_scale, wq, w_scale, out)
-    _run_compiled(kernel, *map(_arg, args), M, current_stream_arg(mq.device))
-
-
 class _SharedFold:
     # The shared expert as one more route of the routed experts' last reduction (kernels.md 3.6): its Gate/Up GEMM,
     # shared_fold_mid and Down GEMM write M rows of the routes buffer from the routed path's FP8 input. With a side
@@ -594,8 +535,7 @@ class _SharedFold:
         layer._launch(
             "shared_fold_mid", mid, gate_up, self.ids, self.tw, mq, ms, loc, M, base
         )
-        down = (mq, w.shared_w2, ms, w.shared_w2_scale, out)
-        _shared_down(*down, w.shared_w1.shape[0] // 2)
+        _shared_gemm(mq, w.shared_w2, ms, w.shared_w2_scale, out)
         layer._path.append("shared_fold_gemm_down")
 
     def start(self, xq, xs, out, loc, base):
