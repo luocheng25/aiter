@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-05 05:50）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 5 个里程碑（含本提交 M8） · 最佳累计 1.002× · 下一步：写报告
+> 由 mf 生成（12-05 07:19）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 6 个里程碑（含本提交 M9） · 累计 0.994×（最佳 1.002×） · 下一步：M10 拍平 a8w4 目录：kernel 模块按档合并到上层（ISA 不变）
 
 <!-- /mf:summary -->
 
@@ -268,7 +268,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | stream 档 #4–#10：all-reduce、sum_tp、tp_reduce、流式 Down_tp，块 16 / 32 / 64 | tp2_m7、m410、m560、m1306；tp4_m205；ds_layer_tp4_m7、m769、m1025；mtp_layer_tp4_m1195；ds_dp4_m2、m26、m193；mtp_dp4_m299 | 过 |
 | prefill 档 #11、#12：prefill Down_tp（bf16 mid）；空批不发 kernel | tp2_m2053；ds_layer_tp4_m1537；ds_dp4_m385；空批 tp4_m0、ds_dp4_m0 | 过 |
 
-- 每例调两次（带 −1 掩码与 padding 行；第二次用 int64 / bf16 的非连续路由视图、NaN 预填的 out），核路径、错误位、判据、AR 各卡逐位、两次逐位、padding 行为 0。
+- 每例调两次：都带 −1 掩码与 padding 行；第二次用 int64 / bf16 的非连续路由视图，写进 NaN 预填的 out（AR 另偏 2 字节）。
+- 每例核：路径、错误位、判据、AR 各卡逐位、两次逐位（Qwen 流式按容差）、padding 行为 0、out 原样返回（AR 偏移时拷回）。
 
 | 性能：同一文件 `python <文件>`（`commands.bench`，100 case，每次计时都过判据与逐位检查） | case | 结果 |
 |---|---|---|
@@ -315,9 +316,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M5 ✅ 已推送 · 维护 · 去掉自写 shared Down 与乒乓版，shared 的 Down 统一走… · 0.997× 对 M4a · [提交](https://github.com/luocheng25/aiter/commit/dbbb8172aa0880bbd30cee44a7f780192a4eb018)
 - M6 ✖ 放弃 · 维护 · 去掉 tp_reduce（#5、#8），改走探测选定的替代路径
 - M7 ✖ 放弃 · 维护 · 去掉持久化乒乓 Gate/Up（prefill 统一走 4 wave 版）
-- M8 ✅ 本提交 · 维护 · 去掉分段 + SDMA（Qwen TP2 M≥8192 改走不分段的 pref… · 0.997× 对 M5
+- M8 ✅ 已推送 · 维护 · 去掉分段 + SDMA（Qwen TP2 M≥8192 改走不分段的 pref… · 0.997× 对 M5 · [提交](https://github.com/luocheng25/aiter/commit/360d6f0f0f1f658233f8c9aa90ad7f5810adb11e)
 - M4a ✅ 已推送 · 维护 · 去掉 #10 stream Gate/Up 收尾量化版（改走普通 Gate/U… · 1.000× 对 M2 · [提交](https://github.com/luocheng25/aiter/commit/6b4f5f7ebc8bcfac9752c3ef24d5d9910f5650a9)
+- M9 ✅ 本提交 · 维护 · 用例文件的用例区按 shape 合并压缩（覆盖不减，bench 区不动）
+- M10 ⏳ 承诺 · 维护 · 拍平 a8w4 目录：kernel 模块按档合并到上层（ISA 不变）
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M10 拍平 a8w4 目录：kernel 模块按档合并到上层（ISA 不变）
 
 <!-- /mf:roadmap -->

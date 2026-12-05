@@ -58,10 +58,6 @@ def parse_case(name):
     return shape, int(m)
 
 
-def case_id(c):
-    return f"{c[0]}_m{c[1]}"
-
-
 def weight_seed(shape, rank, variant=0):
     index = SHAPE_INDEX[WEIGHTS_OF.get(shape, shape)]
     return SEED * 1000 + 100 * index + rank + 50 * variant
@@ -452,14 +448,16 @@ def _batch(state, shape, M, g, masked=False):
     return full, mine if dp else full
 
 
-def _verify(state, shape, raw, shared, full, y, mid):
-    """(check of this rank's output y of the batch ``full``, ar: with whether y is the same on every rank; the rows)."""
-    s, m = SHAPES[shape], y.shape[0]
-    ref = group_reference(state, shape, raw, shared, full, mid)
-    if s.mode == "ag_rs":
-        ref = ref[state.rank * m : (state.rank + 1) * m]
+def _verify(state, shape, M, full, y):
+    """(Row of y, this rank's output of the batch ``full`` of PATHS row (shape, M): acceptance against the row's
+    reference (ag_rs: this rank's rows), ar: y the same on every rank, the layer's path and error bits; the
+    reference). Collective."""
+    (layer, raw, shared), s = _layer(state, shape), SHAPES[shape]
+    ref = group_reference(state, shape, raw, shared, full, PATH_OF[shape, M][1])
+    ref = ref[state.rank * M : (state.rank + 1) * M] if s.mode == "ag_rs" else ref
     same = identical(y, state.tp[s.world][0]) if s.mode == "ar" else True
-    return {**check(y, ref), "identical": same}, ref
+    path, err = ">".join(layer.last_path), layer.poll_errors()
+    return {**check(y, ref), "identical": same, "path": path, "err": err}, ref
 
 
 def _rows(results, shape):
@@ -471,17 +469,12 @@ def _rows(results, shape):
 
 
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
-# A path: layer.last_path joined by ">", the kernels in launch order (the cross-rank sum fused into the last ones,
-# "tp" in their names, ag_rs "_rs" after the entry a8w4_quant_ag_tp; or an all-reduce). PATHS (README 3.1): shape,
-# M (ag_rs: M_r per rank), the reference's intermediate quantization ("bf16": the prefill Gate/Up writes BF16), path
-# ({NAME}: PARTS[NAME], "-": none), every path of the supported shapes at the first batch of its range (but ds 2: the
-# deferred exchange, mtp 6: the mixed decode's last, tp2 9999: the persistent Gate/Up, 4-item gathers; tp4 560 / 1306:
-# TP4's own block 32 / 64 kernels on TP2's paths; tp4 2611: the last batch under TP4's own stream cap of 56 routes per
-# expert, 2612 goes prefill). Basic: the first row of each path; the other rows (the MTP layer's, TP4's, tp2 9999) run
-# with the other tests. Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). Each row
-# runs twice on masked routing: plain, then with int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
-# bytes off, output_copy). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, the second call bitwise
-# the first (Qwen3.8's streaming Down: BF16 atomics, tolerance), padding token 0, out.
+# PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
+# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the deferred
+# exchange). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row runs twice on
+# masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off).
+# Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's streaming
+# Down: BF16 atomics, tolerance), the padding token 0, out returned.
 PARTS = {
     "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
@@ -531,37 +524,36 @@ BASIC = [line.split() for line in PATHS.strip().splitlines()]
 BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]
 PATH_OF = {(s, m): (p, q) for s, m, p, q in BASIC}
 FIRST = {(p, SHAPES[s].mode): (s, m) for s, m, p, _ in reversed(BASIC)}.values()
-ROWS = [(*r, [pytest.mark.basic] * (r[:2] in FIRST)) for r in BASIC]
+ROWS = [(r, f"{r[0]}_m{r[1]}", [pytest.mark.basic] * (r[:2] in FIRST)) for r in BASIC]
 
 
-def _job_basic(state, shape, M, mid):
+def _job_basic(state, shape, M):
     if not state.member(shape):
         return None
-    layer, raw, shared = _layer(state, shape)
-    s, ar = SHAPES[shape], SHAPES[shape].mode == "ar"
+    layer, s, ar = _layer(state, shape)[0], SHAPES[shape], SHAPES[shape].mode == "ar"
     full, (x, tw, ids) = _batch(state, shape, M, 0, masked=True)
     y = layer.forward(x, tw, ids).clone()
+    row, ref = _verify(state, shape, M, full, y) if M else ({}, None)
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
     ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
     buf = x.new_full((n * s.H + 1,), float("nan"))
     out = buf[int(ar) : int(ar) + n * s.H].view(n, s.H)
     y2 = layer.forward(x, tw2[:, :w], ids2[:, :w], out=out)
-    row = {"path": path, "err": layer.poll_errors(), "returned": y2 is out}
+    row |= {"path": path, "err": layer.poll_errors(), "returned": y2 is out}
     row["copied"] = not ar or n == 0 or "output_copy" in layer.last_path
     if M == 0:
         return {**row, "ok": y.shape == (0, s.H), "identical": 1, "same": 1, "pad": 1}
-    res, ref = _verify(state, shape, raw, shared, full, y, mid)
     atomic = not s.ds and "a8w4_down_stream" in path
     same = check(y2, ref)["ok"] if atomic else torch.equal(y, y2)
     padding = full[2].shape[0] >= 3 and (ar or state.rank == s.world - 1)
-    return {**row, **res, "same": same, "pad": not padding or (y[-1] == 0).all().item()}
+    return {**row, "same": same, "pad": not padding or (y[-1] == 0).all().item()}
 
 
 @pytest.mark.parametrize(
-    "shape,M,path,mid", [pytest.param(*r[:4], id=case_id(r), marks=r[4]) for r in ROWS]
+    "shape,M,path", [pytest.param(*r[:3], id=i, marks=k) for r, i, k in ROWS]
 )
-def test_basic(pool, shape, M, path, mid):
-    for r in _rows(pool.run("basic", shape=shape, M=M, mid=mid), shape):
+def test_basic(pool, shape, M, path):
+    for r in _rows(pool.run("basic", shape=shape, M=M), shape):
         assert r["err"] == 0, f"a wait on a peer gave up, outputs invalid: {r}"
         assert r["path"] == path, f"rank {r['rank']}: {r['path']}\nwant {path}"
         assert r["ok"] and r["identical"] and r["same"] and r["pad"], r
@@ -569,12 +561,14 @@ def test_basic(pool, shape, M, path, mid):
 
 
 # ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
-# --- 2.1 rejected configurations and arguments ------------------------------------------------------------------
-# Why: shapes and the benchmark pass valid arguments only. Rank 0 alone builds and calls layers with one wrong argument
-# each (config, a layer outside SUPPORTED: Qwen3.8 TP2 / TP4 in ag_rs, DeepSeek-V4.1 TP2, other experts; weights,
-# set_weights adding / dropping the shared expert, forward in both modes): each raises with its text before any
-# collective (else its peers would hang); then the layers' forwards are still right.
+# The other PATHS rows, checked as above (basic takes a path's first row; the bench checks no path, call 2, padding):
+# the MTP layer's, mtp 6 (the mixed decode's last), tp4 560 / 1306 (TP4's own block 32 / 64 kernels), tp4 2611 (the
+# last batch under TP4's stream cap, 56 routes per expert; 2612 prefill), tp2 9999 (persistent Gate/Up, 4-item gathers).
+# --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
+# Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
+    from functools import partial
+
     from aiter import ActivationType
 
     names = ("tp4", "ds_layer_tp4", "ds_dp4")
@@ -590,15 +584,12 @@ def _job_errors(state):
     big = [t[:1].expand(MAX_TOKENS + 1, -1).contiguous() for t in (x, tw, ids)]
     V, TE = ValueError, TypeError
 
-    def tp(**kw):  # the TP4 layer with these weights / config fields
-        cfg = {k: v for k, v in kw.items() if k not in w}
-        return new_layer(state, "tp4", {**w, **{k: kw[k] for k in w if k in kw}}, **cfg)
-
-    def sh(**kw):  # the DeepSeek-V4.1 layer with these shared weights / config fields
-        weights = {**wd, **shared_kwargs(shared)}
+    def new(shape, weights, **kw):  # the shape's layer; kw: weights replaced, config
         cfg = {k: kw.pop(k) for k in list(kw) if k not in weights}
-        return new_layer(state, "ds_layer_tp4", {**weights, **kw}, **cfg)
+        return new_layer(state, shape, {**weights, **kw}, **cfg)
 
+    ws = {**wd, **shared_kwargs(shared)}
+    tp, sh = partial(new, "tp4", w), partial(new, "ds_layer_tp4", ws)
     cases = [  # exception type, text of its message, call
         (V, "comm_mode", lambda: tp(comm_mode="a2a")),
         (V, "unsupported layer", lambda: tp(experts=512)),
@@ -632,11 +623,9 @@ def _job_errors(state):
         try:
             call()
             failures.append(f"case {i} ({text}): no error")
-        except exc as e:
-            if text not in str(e):
-                failures.append(f"case {i}: {str(e)!r} does not mention {text!r}")
         except Exception as e:  # noqa: BLE001
-            failures.append(f"case {i} ({text}): {type(e).__name__}: {e}")
+            if not isinstance(e, exc) or text not in str(e):
+                failures.append(f"case {i} ({text}): {e!r}")
     return failures
 
 
@@ -644,24 +633,20 @@ def test_rejected_arguments(pool):
     failures = pool.run("errors")[0]
     assert not failures, "\n".join(failures)
     for shape, M in (("tp4", 205), ("ds_layer_tp4", 4)):
-        test_basic(pool, shape, M, *PATH_OF[shape, M])
+        test_basic(pool, shape, M, PATH_OF[shape, M][0])
 
 
-# --- 2.2 CUDA graph capture and replay --------------------------------------------------------------------------
-# Why: shapes and the benchmark run eagerly; serving captures decode batches in CUDA graphs. After prepare() (compiles)
-# forward is captured into static buffers and replayed on two other input groups, one batch per fused exit (decode_tp,
-# the mixed decode deferred / paired, sum_tp, custom all-reduce, streamed / prefill Down_tp, the ag_rs entry with the
-# decode and prefill exits); the path is the table's.
+# --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
+# One batch per fused exit, captured after prepare() and replayed on two other input groups.
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 7)]
-GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537)]
-GRAPH += [("ds_dp4", 1), ("mtp_dp4", 1), ("ds_dp4", 385)]
+GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537), ("ds_dp4", 1)]
+GRAPH += [("mtp_dp4", 1), ("ds_dp4", 385)]
 
 
-def _job_graph(state, shape, M, mid):
+def _job_graph(state, shape, M):
     if not state.member(shape):
         return None
-    layer, raw, shared = _layer(state, shape)
-    s, dev = SHAPES[shape], state.device
+    layer, s, dev = _layer(state, shape)[0], SHAPES[shape], state.device
     layer.prepare([-(-M // s.world) if s.mode == "ar" else M])
     static = [t.clone() for t in _batch(state, shape, M, 0)[1]]
     out = torch.empty_like(static[0])
@@ -670,66 +655,59 @@ def _job_graph(state, shape, M, mid):
     with torch.cuda.stream(side):
         layer.forward(*static, out=out)
     torch.cuda.current_stream(dev).wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
+    graph, rows = torch.cuda.CUDAGraph(), []
     with torch.cuda.graph(graph):
         layer.forward(*static, out=out)
-    path, rows = ">".join(layer.last_path), []
     for g in (1, 2):
         full, args = _batch(state, shape, M, g)
         for t, v in zip(static, args):
             t.copy_(v)
         graph.replay()
-        res = _verify(state, shape, raw, shared, full, out, mid)[0]
-        rows.append({**res, "path": path, "err": layer.poll_errors()})
+        rows.append(_verify(state, shape, M, full, out)[0])
     graph.reset()
     return rows
 
 
-@pytest.mark.parametrize("shape,M", GRAPH, ids=[case_id(c) for c in GRAPH])
+@pytest.mark.parametrize("shape,M", GRAPH, ids=[f"{s}_m{m}" for s, m in GRAPH])
 def test_cuda_graph(pool, shape, M):
-    path, mid = PATH_OF[shape, M]
-    for r in _rows(pool.run("graph", shape=shape, M=M, mid=mid), shape):
+    path = PATH_OF[shape, M][0]
+    for r in _rows(pool.run("graph", shape=shape, M=M), shape):
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
 
 
-# --- 2.3 waits on peers: a late rank, a rank that skips a call --------------------------------------------------
-# Why: shapes and the benchmark start every rank together and never time out. Per fused exit (decode_tp, sum_tp,
-# tp_reduce, prefill Down_tp, the ag_rs entry) the last rank starts 0.5 s late (right sums, no error bits); then, the
-# wait bound cut to 50 ms (WAIT_S, FIRST_WAIT_S), it skips a call: the others give up in time with error bits
-# (tp_reduce 1, decode_tp 2, sum_tp 4, quant_ag_tp 8: PEER's need, may), check_errors() raises and clears them, the last
-# rank's own call then returns, and reset() restores right sums.
-PEER = [("tp2", 3, 2, 2), ("ds_layer_tp4", 7, 4, 4), ("tp4", 205, 1, 1)]
-PEER += [("tp2", 2053, 1, 1), ("ds_dp4", 1, 8, 10)]
+# --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
+# Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
+# call: the others give up in time with PEER's error bits (need, may; 1 tp_reduce / Down_tp, 2 decode, 4 sum_tp, 8 the
+# ag_rs entry) and check_errors() raises; its own call then returns; reset() restores right sums.
+PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 7): (4, 4), ("tp4", 205): (1, 1)}
+PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 
 
-def _job_peer(state, shape, M, mid):
+def _job_peer(state, shape, M):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
     if not state.member(shape):
         return None
-    layer, raw, shared = _layer(state, shape)
-    s, dev = SHAPES[shape], state.device
-    cpu, last = state.tp[s.world][1], state.rank == s.world - 1
+    layer, world, dev = _layer(state, shape)[0], SHAPES[shape].world, state.device
+    last, saved = state.rank == world - 1, (mod.WAIT_S, mod.FIRST_WAIT_S)
 
     def sync():
         torch.cuda.synchronize(dev)
-        dist.barrier(group=cpu)
+        dist.barrier(group=state.tp[world][1])
 
     def checked(g, delay=0.0):  # every rank starts together, the last ``delay`` s later
         full, args = _batch(state, shape, M, g)
         sync()
         time.sleep(delay if last else 0.0)
-        y = layer.forward(*args)
-        res = _verify(state, shape, raw, shared, full, y, mid)[0]
-        return {**res, "path": ">".join(layer.last_path), "err": layer.poll_errors()}
+        return _verify(state, shape, M, full, layer.forward(*args))[0]
 
-    res = {"warm": checked(0), "late": checked(1, 0.5)}
-    args, saved = _batch(state, shape, M, 2)[1], (mod.WAIT_S, mod.FIRST_WAIT_S)
+    res = {"warm": checked(0), "late": checked(1, 0.5), "raised": ""}
+    args = _batch(state, shape, M, 2)[1]
     mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
     try:
         sync()
         began = time.perf_counter()
-        if not last:
+        if not last:  # the last rank skips this call
             layer.forward(*args)
             torch.cuda.synchronize(dev)
         res["took"], res["bits"] = time.perf_counter() - began, layer.poll_errors()
@@ -749,25 +727,22 @@ def _job_peer(state, shape, M, mid):
     return {**res, "reset": checked(3)}
 
 
-@pytest.mark.parametrize("shape,M,need,may", PEER, ids=[case_id(p) for p in PEER])
-def test_peer_waits_and_timeouts(pool, shape, M, need, may):
-    path, mid = PATH_OF[shape, M]
-    world = SHAPES[shape].world
-    for rank, r in enumerate(pool.run("peer", shape=shape, M=M, mid=mid)[:world]):
+@pytest.mark.parametrize("shape,M", PEER, ids=[f"{s}_m{m}" for s, m in PEER])
+def test_peer_waits_and_timeouts(pool, shape, M):
+    (need, may), path, world = PEER[shape, M], PATH_OF[shape, M][0], SHAPES[shape].world
+    for r in _rows(pool.run("peer", shape=shape, M=M), shape):
         for v in (r["warm"], r["late"], r["reset"]):
-            assert v["err"] == 0 and v["path"] == path, (rank, r)
-            assert v["ok"] and v["identical"], (rank, r)
-        if rank == world - 1:  # skipped the call
-            assert r["bits"] == 0 and "raised" not in r, (rank, r)
+            assert v["err"] == 0 and v["path"] == path and v["ok"] and v["identical"], r
+        if r["rank"] == world - 1:  # it skipped the call
+            assert r["bits"] == 0 and not r["raised"], r
         else:
-            assert r["bits"] & need == need and not r["bits"] & ~may, (rank, r)
-            assert "gave up" in r.get("raised", "") and r["took"] < 5.0, (rank, r)
+            assert r["bits"] & need == need and not r["bits"] & ~may, r
+            assert "gave up" in r["raised"] and r["took"] < 5.0, r
 
 
-# --- 2.4 the precision of the BF16 intermediate (SPEC: the precision guard) ---------------------------------------
-# Why: the prefill references round the intermediate to BF16 as the kernels do, so the tolerance cannot show what that
-# loses. References only, Qwen3.8 TP2 M 4096 (the benchmark's first prefill case): the relative L2 error against no
-# quantization ("none") of "bf16" is <= 1.05 x that of "row", and the two references differ.
+# --- 2.4 the BF16 intermediate's precision: the prefill references round it as the kernels do (the tolerance can't) --
+# References only, Qwen3.8 TP2 M 4096 (the bench's first prefill case): the relative L2 error to no quantization
+# ("none") of "bf16" is <= 1.05 x that of "row", and the two references differ.
 def _job_guard(state, shape, M):
     if not state.member(shape):
         return None
@@ -786,20 +761,18 @@ def test_mid_precision_guard(pool):
     assert r["differs"] and r["bf16"] <= 1.05 * r["row"], r
 
 
-# --- 2.5 the ag_rs entry's quantization and sum order, bitwise ----------------------------------------------------
-# Why: the tolerance passes another quantization of the gathered rows and another sum order. The rule: the entry
-# (a8w4_quant_ag_tp) quantizes every row as the ar front end does; every token's home rank adds the ranks' partials in
-# f32 in rank order 0..3, rounded to BF16 once. ds_dp4 has ds_layer_tp4's weights, so on the decode, sum_tp and
-# tp_reduce paths (M_r 1, 4, 32) its rows are bitwise ds_layer_tp4's, for M_r > 1 on _hard_rows (0, -0, a BF16
-# subnormal, peaks around 240 * 2^-60 -- the entry's IEEE division -- and at FP8 ties, inf / NaN / 3e38: non-finite
-# outputs left out). On the prefill path (M_r 385, the home ranks' column-block sums) each rank's partials are the
-# layer's output with only its weights live (the others zero, set_weights): the output is their f32 sum, rounded once.
-DP_SAME = {1: 1, 4: 2, 32: 26}  # M_r: the PATHS row of its path
-DP_HOME = 385
+# --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
+# ds_dp4 has ds_layer_tp4's weights: on the decode, sum_tp and tp_reduce paths (DP_SAME) its rows are bitwise
+# ds_layer_tp4's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill path (DP_HOME, the home ranks sum
+# column blocks) the output is the f32 sum in rank order 0..3 of the ranks' partials (the layer with only that rank's
+# weights live, the others zero), rounded to BF16 once.
+DP_SAME, DP_HOME = {1: 1, 4: 2, 32: 26}, 385  # M_r: the PATHS row (M) of its path
 
 
 def _hard_rows(x):
-    """x scaled per row by e^(3 N(0, 1)) with special rows (row 7 i; the same on every rank)."""
+    """x scaled per row by e^(3 N(0, 1)), the same on every rank; row 7 i: 0, -0, +-3e38, 1e-38 (BF16 subnormal),
+    +-inf, NaN, then peaks 2e-16 / 2.1e-16 (240 * 2^-60: the entry's IEEE division) and 15 / 3
+    (FP8 ties)."""
     gen = torch.Generator().manual_seed(SEED + x.shape[0])
     scale = torch.exp(torch.randn(x.shape[0], 1, generator=gen) * 3)
     y = x.float() * scale.to(x.device)
@@ -812,11 +785,11 @@ def _hard_rows(x):
     return y.to(torch.bfloat16)
 
 
-def _job_dp_rule(state):
-    dp, raw, shared = _layer(state, "ds_dp4")
-    ar, world, rows = _layer(state, "ds_layer_tp4")[0], SHAPES["ds_dp4"].world, []
+def _job_dp_rule(state, shape):
+    (dp, raw, shared), ar = _layer(state, shape), _layer(state, WEIGHTS_OF[shape])[0]
+    world, rows = SHAPES[shape].world, []
     for m in DP_SAME:
-        x, tw, ids = state.inputs("ds_dp4", world * m, 1)
+        x, tw, ids = state.inputs(shape, world * m, 1)
         full = (_hard_rows(x) if m > 1 else x, tw, ids)
         mine = slice(state.rank * m, (state.rank + 1) * m)
         y = dp.forward(*(t[mine] for t in full)).clone()
@@ -824,13 +797,12 @@ def _job_dp_rule(state):
         keep = torch.isfinite(want).all(1)
         same = torch.equal(y[keep], want[keep])
         rows.append({"M": m, "path": path, "kept": int(keep.sum()), "same": same})
-    args = _batch(state, "ds_dp4", DP_HOME, 2)[1]
+    args = _batch(state, shape, DP_HOME, 2)[1]
     y, path = dp.forward(*args).clone(), ">".join(dp.last_path)
     real = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
-    # zero MXFP4 / FP8 codes (whatever scale), unit per-row scales
     zero = {k: t.view(torch.uint8).mul(0).view(t.dtype) for k, t in real.items()}
     zero |= {k: torch.ones_like(t) for k, t in real.items() if t.dtype == torch.float32}
-    parts = []
+    parts = []  # zero: MXFP4 / FP8 codes 0 (whatever scale), unit per-row scales
     try:
         for live in range(world):
             dp.set_weights(**(real if live == state.rank else zero))
@@ -843,7 +815,7 @@ def _job_dp_rule(state):
 
 
 def test_dp_entry_and_sum_order(pool):
-    rows = _rows(pool.run("dp_rule"), "ds_dp4")
+    rows = _rows(pool.run("dp_rule", shape="ds_dp4"), "ds_dp4")
     want = {m: PATH_OF["ds_dp4", n][0] for m, n in [*DP_SAME.items(), (DP_HOME,) * 2]}
     for r in rows:
         assert r["err"] == 0 and r["path"] == want[r["M"]] and r["same"], r
