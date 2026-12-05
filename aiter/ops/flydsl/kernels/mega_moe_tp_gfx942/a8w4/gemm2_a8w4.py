@@ -31,14 +31,13 @@ def compile_a8w4_gemm2(
     TWO_PASS=True,
     XCD_CHUNK=0,
     TP,
-    CHUNKED=False,
 ):
     """Prefill Down launcher of down_tp.compile_down_tp (TP: its DownTP). N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
     w / w_delta (common_a8w4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
-    of each valid route; other entries kept), out, ctr, tab, epoch, err, M, rank, tpq, limit, task_num, stream.
-    CHUNKED: num_valid_ids is a chunk descriptor row, task_num its chunk_bound."""
+    of each valid route; other entries kept), out, ctr, tab, epoch, err, M, rank, tpq, limit, task_num,
+    stream."""
     BM = BLOCK_TILE_SIZE_M
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
@@ -102,14 +101,6 @@ def compile_a8w4_gemm2(
     DECODE_VALU = 20
     EPILOGUE_TILE_VALU = (0 if XS else 4) + 4 + 2
 
-    def _chunk_tokens(p_desc):
-        desc = fxh.view_as_torch_tensor(p_desc, (4,), fx.Int32)
-        return {
-            "t_lo": fx.Int32(desc[1]),
-            "t_hi": fx.Int32(desc[2]),
-            "chunk": fx.Int32(desc[3]),
-        }
-
     def _pack_bf16_rta(values):
         # Finite f32 -> BF16 round to nearest, ties away from zero (RTA): one add per value.
         words = [
@@ -157,13 +148,8 @@ def compile_a8w4_gemm2(
             ) * XCD_CHUNK + step % XCD_CHUNK
         else:
             e_idx = idx
-        if const_expr(CHUNKED):
-            # The reduce / owner workgroups read position 0 (their idx may pass the chunk's bound).
-            pos = (role == 0).select(e_idx, fx.Int32(0))
-            active, e_idx = a8w4.chunk_block(p_num_valid_ids, pos)
-        else:
-            max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
-            active = e_idx * BM < max_valid_id
+        max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
+        active = e_idx * BM < max_valid_id
         active = (role == 0) & active  # role 0: compute (down_tp.ROLE_COMPUTE)
 
         if active:
@@ -631,7 +617,6 @@ def compile_a8w4_gemm2(
                 tpq=tpq,
                 limit=limit,
                 task_pad=task_pad,
-                **(_chunk_tokens(p_num_valid_ids) if CHUNKED else {}),
                 **(
                     {
                         "p_a_scale": p_a_scale,

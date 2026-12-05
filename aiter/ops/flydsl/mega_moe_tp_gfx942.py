@@ -24,13 +24,12 @@ from .kernels.mega_moe_tp_gfx942 import (
     sum_tp,
     tp_reduce,
 )
+from .kernels.mega_moe_tp_gfx942.a8w4 import common_a8w4 as layout
 from .kernels.mega_moe_tp_gfx942.a8w4 import (
-    chunks_a8w4,
     decode_a8w4,
     shared_a8w4,
     stream_a8w4,
 )
-from .kernels.mega_moe_tp_gfx942.a8w4 import common_a8w4 as layout
 from .kernels.mega_moe_tp_gfx942.a8w4.gemm1_a8w4 import compile_a8w4_gemm1
 from .kernels.mega_moe_tp_gfx942.a8w4.quant_a8w4 import compile_row_quant_fp8
 from .kernels.mega_moe_tp_gfx942.a8w4.weights import (
@@ -92,18 +91,10 @@ class DownSpec:
 
 
 @dataclasses.dataclass(frozen=True)
-class ChunkSpec:
-    min_m: int
-    fracs: tuple
-    fields: dict = dataclasses.field(default_factory=dict)
-
-
-@dataclasses.dataclass(frozen=True)
 class ArTune:
     prefill: object = None
     prefill_tune: object = None
     stream: object = None
-    chunks: ChunkSpec | None = None
     mid_max_m: int = 0
 
 
@@ -140,7 +131,6 @@ TUNE = {
             prefill=DownSpec(5, 32, 16, 8, {"UX": 1, "XS": 1}),
             prefill_tune={"LAS": 1, "WPE": 3},
             stream=_STREAM_TIER_TP,
-            chunks=ChunkSpec(8192, (0.78,), {"NX": 96}),
         ),
     ),
     (4, 2560): LayerTune(
@@ -299,15 +289,6 @@ def _down_tp(world, H, topk, M, spec, tune=None, **over):
     return down_tp.DownTP(
         WORLD=world, H=H, TOPK=topk, TT=s.TT, NX=s.NX, NY=s.NY, **fields
     )
-
-
-def _chunk_starts(M, unit, fracs):
-    starts = [0]
-    for f in fracs:
-        first = round(M * f / unit) * unit
-        if starts[-1] < first < M:
-            starts.append(first)
-    return tuple(starts)
 
 
 def _wait_limit(seconds):
@@ -657,9 +638,8 @@ class MegaMoeTPGfx942:
             raise
         # Sticky watchdog bits of this instance's fused launches (error_flag).
         self._err = torch.zeros(1, dtype=torch.int32, device=device)
-        # Batch sizes (token chunks: (M, starts)) this instance ran fused: they wait WAIT_S, else FIRST_WAIT_S.
+        # Batch sizes this instance ran fused: they wait WAIT_S, else FIRST_WAIT_S.
         self._seen: set = set()
-        self._chunk_descs: dict = {}
 
     def set_weights(
         self,
@@ -863,9 +843,9 @@ class MegaMoeTPGfx942:
             cfg.comm_mode == "ag_rs" or M > self._tune().ar.mid_max_m
         )
 
-    def _limit_of(self, key):
-        # The `limit` launch argument of a batch's waits (key: M; token chunks: (M, starts)).
-        return _wait_limit(WAIT_S if key in self._seen else FIRST_WAIT_S)
+    def _limit_of(self, M):
+        # The `limit` launch argument of an M-row batch's waits.
+        return _wait_limit(WAIT_S if M in self._seen else FIRST_WAIT_S)
 
     def _launch(self, name, kernel, *args):
         args = (_arg(a) if isinstance(a, torch.Tensor) else a for a in args)
@@ -891,12 +871,10 @@ class MegaMoeTPGfx942:
         self._prefill(x, tw, ids, out, home, xs, fold)
         return True
 
-    def _quantize(self, x, rows, cols, dtype=None, out=None):
+    def _quantize(self, x, rows, cols, dtype=None):
         # Per-row FP8 of x [rows, cols]; dtype None: the decode tier's kernel of the f32 intermediate (same bits).
-        q, s = out or (
-            torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=self.device),
-            torch.empty((rows,), dtype=torch.float32, device=self.device),
-        )
+        q = torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=self.device)
+        s = torch.empty((rows,), dtype=torch.float32, device=self.device)
         dev = self.device.index
         if dtype is None:
             kernel = _kernel(decode_a8w4.compile_a8w4_row_quant, dev, COLS=cols)
@@ -1148,29 +1126,10 @@ class MegaMoeTPGfx942:
     def _prefill(self, x, tw, ids, out, home, xs, fold):
         cfg, w, ws = self.cfg, self._weights, self._ws
         M, H = x.shape
-        cols, topk, E, I, dev = (
-            ids.shape[1],
-            cfg.topk,
-            w.experts,
-            w.inter_padded,
-            self.device,
-        )
+        topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
         spec = self._prefill_spec(M, home)
-        starts = ()
-        if home is None:
-            starts, spec = self._chunks(M, spec)
-        key = (M, starts) if starts else M
-        limit = self._limit_of(key)
-        if starts:
-            # Token chunks: aiter's moe_sorting keeps the token order within an expert, which their block lists need.
-            from aiter.fused_moe import moe_sorting
-
-            sort = moe_sorting(ids, tw, E, H, torch.bfloat16, 64, accumulate=False)[:4]
-            self._path.append("moe_sorting_opus")
-            loc_ids = torch.full((M, cols), -1, dtype=torch.int32, device=dev)
-            xq, xs = self._quantize(x, M, H, "bf16")
-        else:
-            sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs)
+        limit = self._limit_of(M)
+        sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs)
         grid = sort[2].numel()
         rows = grid * 64
         routes = torch.empty(
@@ -1179,67 +1138,44 @@ class MegaMoeTPGfx942:
         if fold:
             fold.start(xq, xs, routes[rows:], loc_ids, rows)
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
-        mq = torch.empty((M * topk, I), dtype=torch.float8_e4m3fnuz, device=dev)
-        ms = torch.empty((M * topk,), dtype=torch.float32, device=dev)
-        if starts:
-            desc = self._chunk_desc(M, starts, grid)
-            build = chunks_a8w4.compile_chunk_blocks(
-                CHUNKS=len(starts),
-                K=-(-grid // (64 * chunks_a8w4.WAVES)),
-                BM=64,
-                ROW=desc.shape[1],
-            )
-            self._launch("a8w4_chunk_blocks", build, sort[0], sort[3], desc)
+        persist = _gateup_persist(H, I, E, M * topk)
+        gateup = _kernel(
+            compile_a8w4_gemm1,
+            dev.index,
+            N=2 * I,
+            K=H,
+            TOPK=topk,
+            E=E,
+            SWIGLU_LIMIT=self._limit,
+            XCD_CHUNK=(
+                0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
+            ),
+            PERSIST=int(persist),
+        )
+        name = "a8w4_gateup_prefill_bm64_bn128_tk128"
+        self._launch(
+            name, gateup, xq, w.w1, w.w1_delta, mid, *sort, w.w1_scale, xs, M, grid
+        )
+        if fold:
+            fold.fork()
+        mq, ms = self._quantize(mid, M * topk, I, "bf16")
+        if fold:
+            fold.join()
+        launch = down_tp.compile_down_tp(
+            N=H,
+            K=I,
+            TOPK=topk,
+            BLOCK_TILE_SIZE_M=64,
+            E=E,
+            TWO_PASS=_prefill_two_pass(M, topk, E, 64, spec.NSPLIT),
+            XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
+            tp=spec,
+        )
         dst = out if home is None else home
-        sync = (dst, ws.ctr, ws.tab3 if starts else ws.tab2, ws.epoch2, self._err, M)
-        sync += (cfg.rank, ws.tpq, limit)
-        # Per chunk (one without chunks): its Gate/Up, the quantization of its routes onwards, its Down.
-        for c, (first, end) in enumerate(zip(starts or (0,), (*starts[1:], M))):
-            if starts:
-                bound = chunks_a8w4.chunk_bound(end - first, topk, 64, E, grid)
-                part = (*sort[:3], desc[c])
-            else:
-                bound, part = grid, sort
-            persist = _gateup_persist(H, I, E, (end - first) * topk)
-            gateup = _kernel(
-                compile_a8w4_gemm1,
-                dev.index,
-                N=2 * I,
-                K=H,
-                TOPK=topk,
-                E=E,
-                SWIGLU_LIMIT=self._limit,
-                XCD_CHUNK=(
-                    0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
-                ),
-                PERSIST=int(persist),
-                **({"CHUNKED": True} if starts else {}),
-            )
-            name = "a8w4_gateup_prefill_bm64_bn128_tk128"
-            self._launch(
-                name, gateup, xq, w.w1, w.w1_delta, mid, *part, w.w1_scale, xs, M, bound
-            )
-            if fold:
-                fold.fork()
-            r0 = first * topk
-            self._quantize(mid[r0:], M * topk - r0, I, "bf16", out=(mq[r0:], ms[r0:]))
-            if fold:
-                fold.join()
-            launch = down_tp.compile_down_tp(
-                N=H,
-                K=I,
-                TOPK=topk,
-                BLOCK_TILE_SIZE_M=64,
-                E=E,
-                TWO_PASS=_prefill_two_pass(M, topk, E, 64, spec.NSPLIT),
-                XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
-                tp=spec,
-            )
-            args = (mq, w.w2, w.w2_delta, routes, *part, w.w2_scale, ms, loc_ids)
-            self._launch(spec.down_name("prefill", 64), launch, *args, *sync, bound)
-        self._gather(M, spec, dst, limit, starts)
-        if starts:
-            self._seen.add(key)
+        args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids)
+        sync = (dst, ws.ctr, ws.tab2, ws.epoch2, self._err, M, cfg.rank, ws.tpq, limit)
+        self._launch(spec.down_name("prefill", 64), launch, *args, *sync, grid)
+        self._gather(M, spec, dst, limit)
 
     def _prefill_spec(self, M, home):
         # The prefill Down_tp (ar.prefill / prefill_tune; ag_rs: the home owners and dp's fields over them).
@@ -1258,32 +1194,8 @@ class MegaMoeTPGfx942:
             **over,
         )
 
-    def _chunks(self, M, spec):
-        # ar.chunks: (the chunks' first tokens, the one-shot spec), or ((), spec) without them (or an SDMA queue).
-        entry = self._tune().ar.chunks
-        if entry is None or M < entry.min_m or self._ws.sdma_table() is None:
-            return (), spec
-        starts = _chunk_starts(M, self.cfg.world_size * spec.TT, entry.fracs)
-        return starts, dataclasses.replace(spec, NY=0, NYT=0, OS=1, **entry.fields)
-
-    def _chunk_desc(self, M, starts, grid):
-        # The chunks' descriptors (chunks_a8w4.py): the host sets their tokens and index, the sort the rest.
-        desc = self._chunk_descs.get((M, starts, grid))
-        if desc is None:
-            words = chunks_a8w4.desc_row_words(grid)
-            desc = torch.zeros(
-                (len(starts), words), dtype=torch.int32, device=self.device
-            )
-            for c, (lo, hi) in enumerate(zip(starts, (*starts[1:], M))):
-                desc[c, 1].fill_(lo)
-                desc[c, 2].fill_(hi)
-                desc[c, 3].fill_(c)
-            self._chunk_descs[(M, starts, grid)] = desc
-        return desc
-
-    def _gather(self, M, spec, out, limit, starts=()):
-        # After a streamed Down_tp: copy the rows the other ranks summed (OWN_HOME: wait for the owners only);
-        # after the one-shot Downs of token chunks (spec.OS): add the peer's pushed partials to this rank's.
+    def _gather(self, M, spec, out, limit):
+        # After a streamed Down_tp: copy the rows the other ranks summed (OWN_HOME: wait for the owners only).
         cfg, ws = self.cfg, self._ws
         if spec.OWNER == down_tp.OWN_HOME:
             tiles = cfg.world_size * -(-(M // cfg.world_size) // spec.TT)
@@ -1291,13 +1203,6 @@ class MegaMoeTPGfx942:
             tiles = -(-M // spec.TT)
         items = spec.NSPLIT * tiles
         per_wg = GATHER_ITEMS if items >= GATHER_FROM else 1
-        one_shot, extra = {}, ()
-        if spec.OS:
-            # The first tile of every later chunk (unused ones past the last tile), then the chunks.
-            firsts = [s // spec.TT for s in starts[1:]]
-            one_shot = {"OS": 1}
-            unused = [tiles] * (down_tp.MAX_CHUNKS - 1 - len(firsts))
-            extra = (*firsts, *unused, len(starts))
         gather = down_tp.compile_tp_gather(
             WORLD=cfg.world_size,
             H=cfg.model_dim,
@@ -1306,12 +1211,10 @@ class MegaMoeTPGfx942:
             G=per_wg,
             OWNER=spec.OWNER,
             CW=spec.CW,
-            **one_shot,
         )
-        tab = ws.tab3 if spec.OS else ws.tab2
         sync = (ws.epoch2, ws.ctr, self._err, M, cfg.rank, ws.tpq, limit)
         grid = -(-items // per_wg)
-        self._launch(spec.gather_name(), gather, out, tab, *sync, grid, *extra)
+        self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
     def _quant_gather(self, M, x_local, ids, tw):
         # quant_ag_tp: every rank's rows quantized as the tiers quantize x, with their routing, on every rank.

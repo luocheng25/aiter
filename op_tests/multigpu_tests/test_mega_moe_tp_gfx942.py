@@ -475,13 +475,13 @@ def _rows(results, shape):
 # "tp" in their names, ag_rs "_rs" after the entry a8w4_quant_ag_tp; or an all-reduce). PATHS (README 3.1): shape,
 # M (ag_rs: M_r per rank), the reference's intermediate quantization ("bf16": the prefill Gate/Up writes BF16), path
 # ({NAME}: PARTS[NAME], "-": none), every path of the supported shapes at the first batch of its range (but ds 2: the
-# deferred exchange, mtp 6: the mixed decode's last, tp2 9999: token chunks; tp4 560 / 1306: TP4's own block 32 / 64
-# kernels on TP2's paths; tp4 2611: the last batch under TP4's own stream cap of 56 routes per expert, 2612 goes
-# prefill). Basic: the first row of each path; the other rows (the MTP layer's, TP4's) run with the other tests. Rows
-# alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). Each row runs twice on masked
-# routing: plain, then with int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off,
-# output_copy). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, the second call bitwise the
-# first (Qwen3.8's streaming Down: BF16 atomics, tolerance), padding token 0, out.
+# deferred exchange, mtp 6: the mixed decode's last, tp2 9999: the persistent Gate/Up, 4-item gathers; tp4 560 / 1306:
+# TP4's own block 32 / 64 kernels on TP2's paths; tp4 2611: the last batch under TP4's own stream cap of 56 routes per
+# expert, 2612 goes prefill). Basic: the first row of each path; the other rows (the MTP layer's, TP4's, tp2 9999) run
+# with the other tests. Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). Each row
+# runs twice on masked routing: plain, then with int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
+# bytes off, output_copy). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, the second call bitwise
+# the first (Qwen3.8's streaming Down: BF16 atomics, tolerance), padding token 0, out.
 PARTS = {
     "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
@@ -523,7 +523,7 @@ tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
 tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
 ds_layer_tp4   1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
 mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
-tp2            9999  bf16  moe_sorting_opus>a8w4_row_quant_fp8>a8w4_chunk_blocks>{PF}>{PF}>a8w4_down_tp_pair_sum
+tp2            9999  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
 tp4            0     row   -
 ds_dp4         0     row   -
 """
@@ -648,12 +648,12 @@ def test_rejected_arguments(pool):
 
 
 # --- 2.2 CUDA graph capture and replay --------------------------------------------------------------------------
-# Why: shapes and the benchmark run eagerly; serving captures decode batches in CUDA graphs. After prepare() (compiles,
-# acquires TP2's SDMA queues) forward is captured into static buffers and replayed on two other input groups, one batch
-# per fused exit (decode_tp, the mixed decode deferred / paired, sum_tp, custom all-reduce, streamed / prefill Down_tp,
-# TP2's chunks with the SDMA push, the ag_rs entry with the decode and prefill exits); the path is the table's.
+# Why: shapes and the benchmark run eagerly; serving captures decode batches in CUDA graphs. After prepare() (compiles)
+# forward is captured into static buffers and replayed on two other input groups, one batch per fused exit (decode_tp,
+# the mixed decode deferred / paired, sum_tp, custom all-reduce, streamed / prefill Down_tp, the ag_rs entry with the
+# decode and prefill exits); the path is the table's.
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 7)]
-GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537), ("tp2", 9999)]
+GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537)]
 GRAPH += [("ds_dp4", 1), ("mtp_dp4", 1), ("ds_dp4", 385)]
 
 
@@ -694,12 +694,12 @@ def test_cuda_graph(pool, shape, M):
 
 # --- 2.3 waits on peers: a late rank, a rank that skips a call --------------------------------------------------
 # Why: shapes and the benchmark start every rank together and never time out. Per fused exit (decode_tp, sum_tp,
-# tp_reduce, prefill Down_tp, TP2's chunks with the SDMA push, the ag_rs entry) the last rank starts 0.5 s late (right
-# sums, no error bits); then, the wait bound cut to 50 ms (WAIT_S, FIRST_WAIT_S), it skips a call: the others give up in
-# time with error bits (tp_reduce 1, decode_tp 2, sum_tp 4, quant_ag_tp 8: PEER's need, may), check_errors() raises and
-# clears them, the last rank's own call then returns, and reset() restores right sums.
+# tp_reduce, prefill Down_tp, the ag_rs entry) the last rank starts 0.5 s late (right sums, no error bits); then, the
+# wait bound cut to 50 ms (WAIT_S, FIRST_WAIT_S), it skips a call: the others give up in time with error bits
+# (tp_reduce 1, decode_tp 2, sum_tp 4, quant_ag_tp 8: PEER's need, may), check_errors() raises and clears them, the last
+# rank's own call then returns, and reset() restores right sums.
 PEER = [("tp2", 3, 2, 2), ("ds_layer_tp4", 7, 4, 4), ("tp4", 205, 1, 1)]
-PEER += [("tp2", 2053, 1, 1), ("tp2", 9999, 1, 1), ("ds_dp4", 1, 8, 10)]
+PEER += [("tp2", 2053, 1, 1), ("ds_dp4", 1, 8, 10)]
 
 
 def _job_peer(state, shape, M, mid):

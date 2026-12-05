@@ -106,12 +106,6 @@ def store_vector(buffer, vector, voffset_bytes, soffset_bytes):
     )
 
 
-def chunk_block(p_desc, pos):
-    desc = fx.recast_iter(fx.Int32, fxh._as_ptr(p_desc))
-    block = fx.Int32(desc[fx.Int32(pos) + 8])
-    return fx.Int32(pos) < fx.Int32(desc[4]), block
-
-
 def swiglu_clamp(gate, up, limit):
     if limit <= 0:
         return gate, up

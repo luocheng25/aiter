@@ -3,8 +3,6 @@
 """Symmetric workspace of MegaMoeTPGfx942's fused cross-rank sums (Workspace), shared per communicator, H and m_max.
 Design: kernels.md, 2.4 (cross-rank sync)."""
 
-import warnings
-
 import torch
 import torch.distributed as dist
 
@@ -20,8 +18,8 @@ def tile_tokens(m, H):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of tp_reduce, down_tp, decode_tp, sum_tp (batches of up to mid_m rows) and
-    quant_ag_tp (add_entry) for one communicator, H and m_max. Creation, add_entry, reset, close and the first
-    sdma_table are collective over the communicator's gloo group."""
+    quant_ag_tp (add_entry) for one communicator, H and m_max. Creation, add_entry, reset and close are collective
+    over the communicator's gloo group."""
 
     def __init__(self, comm, rank, world, H, m_max, *, mid_m):
         from ...communication_ops_host_utils import IpcSymmetricHeap
@@ -59,7 +57,7 @@ class Workspace:
                 (self.slots * (world + 1),), torch.int32
             )
             self.flags2 = self.heap.create_tensor(
-                (down_tp.flag_words(self.slots2, world),), torch.int32
+                (self.slots2 * (world + 1),), torch.int32
             )
             self.dinbox = self.heap.create_tensor(
                 (decode_tp.inbox_words(H, world),), torch.int32
@@ -82,14 +80,14 @@ class Workspace:
             [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags)]
         ).view(torch.int32)
         self.epoch = torch.zeros(self.slots, dtype=torch.int32, device=comm.device)
-        self._tab2 = torch.stack(
+        self.tab2 = torch.stack(
             [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags2)]
-        )
-        self.tab2 = self._tab2.view(torch.int32)
+        ).view(torch.int32)
         self.epoch2 = torch.zeros(self.slots2, dtype=torch.int32, device=comm.device)
-        self.ctr = torch.zeros(down_tp.CTR_WORDS, dtype=torch.int32, device=comm.device)
+        self.ctr = torch.zeros(
+            down_tp.NSPLIT_MAX, dtype=torch.int32, device=comm.device
+        )
         self.rank, self.world = rank, world
-        self.sdma, self.tab3, self._sdma_tried = None, None, False
         self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
         self.parity = torch.zeros(
             decode_tp.MAX_M * (H // 16), dtype=torch.int32, device=comm.device
@@ -130,27 +128,11 @@ class Workspace:
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
-    def sdma_table(self):
-        """tab2 plus this device's SDMA queue descriptor row (pushes to rank + 1) if every rank has its queue, else
-        None; the first call acquires them (collective, not while capturing a graph)."""
-        if not self._sdma_tried and not torch.cuda.is_current_stream_capturing():
-            self._sdma_tried = True
-            self.sdma = _acquire_sdma(self.comm, self.rank, self.world)
-            if self.sdma is not None:
-                row = torch.zeros(
-                    self.world, dtype=torch.int64, device=self.comm.device
-                )
-                row[0] = self.sdma.desc.data_ptr()
-                self.tab3 = torch.cat([self._tab2, row[None]]).view(torch.int32)
-        return self.tab3
-
     def reset(self):
-        """Collective: back to the initial flags, epochs, counters, parities and sentinels (and a fresh SDMA queue),
-        between two barriers so that no kernel of any rank runs meanwhile."""
+        """Collective: back to the initial flags, epochs, counters, parities and sentinels, between two barriers so
+        that no kernel of any rank runs meanwhile."""
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
-        if self.sdma is not None:
-            self.sdma.recreate()
         self.flags.zero_()
         self.epoch.zero_()
         self.flags2.zero_()
@@ -169,48 +151,14 @@ class Workspace:
 
     def close(self):
         """Collective."""
-        if self.sdma is not None:
-            from . import sdma
-
-            torch.cuda.synchronize(self.comm.device)
-            sdma.release(self.sdma)
-            self.sdma = None
         self.heap.close()
         if self.qheap is not None:
             self.qheap.close()
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.landing = self.inbox = self.flags = self.tab = self.epoch = None
-        self.flags2 = self._tab2 = self.tab2 = self.tab3 = self.epoch2 = self.ctr = None
+        self.flags2 = self.tab2 = self.epoch2 = self.ctr = None
         self.dinbox = self.dtab = self.parity = None
         self.minbox = self.mland = self.mtab = self.mparity = None
-
-
-def _acquire_sdma(comm, rank, world):
-    from . import sdma
-
-    try:
-        gpu_id = sdma.kfd_gpu_id(comm.device)
-    except Exception:  # noqa: BLE001
-        gpu_id = 0
-    ids = [None] * world
-    dist.all_gather_object(ids, gpu_id, group=comm.cpu_group)
-    queues, error = None, None
-    try:
-        engine = sdma.push_engine(gpu_id, ids[(rank + 1) % world])
-        queues = sdma.acquire(comm.device, engine)
-    except Exception as exc:  # noqa: BLE001
-        error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * world
-    dist.all_gather_object(errors, error, group=comm.cpu_group)
-    failed = [e for e in errors if e is not None]
-    if not failed:
-        return queues
-    if queues is not None:
-        sdma.release(queues)
-    warnings.warn(
-        f"MegaMoeTPGfx942: no SDMA queues ({failed[0]}): the batches take the path without token chunks"
-    )
-    return None
 
 
 _WORKSPACES: dict = {}

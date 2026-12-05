@@ -20,7 +20,6 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import common as fxh
 from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
 
 from . import common_a8w4 as a8w4
-from .chunks_a8w4 import DESC_WORDS
 
 PT_AHEAD = 2  # K tiles a load is issued ahead (about 32 loads in flight per CU)
 PT_CHUNK = 4  # sorted blocks per XCD chunk (a power of 2)
@@ -118,15 +117,13 @@ def compile_a8w4_gemm1(
     SWIGLU_LIMIT=0.0,
     XCD_CHUNK=0,
     PERSIST=0,
-    CHUNKED=False,
 ):
     """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
     (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
     64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (common_a8w4), out (M * TOPK * I * 2 <
     2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
     [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
-    ping-pong (K % 512 == 0, K >= 2560); CHUNKED: num_valid_ids is a chunk descriptor,
-    task_num its chunk_bound."""
+    ping-pong (K % 512 == 0, K >= 2560)."""
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -671,10 +668,6 @@ def compile_a8w4_gemm1(
         -3: [("rows23", 16)],
     }
     PT_META_LOADS = {"e2": 1, "ids_nxt": 2, "ids_all": 1, "asc_all": 1}
-    if CHUNKED:
-        PT_META_LATE = {0: ["blk2"], **PT_META_LATE}
-        PT_META_COMP = {2: [("b2", 1)], **PT_META_COMP}
-        PT_META_LOADS = {**PT_META_LOADS, "blk2": 1}
 
     assert (
         pt_chunk > 0 and pt_chunk & (pt_chunk - 1) == 0
@@ -713,7 +706,6 @@ def compile_a8w4_gemm1(
         p_w_delta,
         p_sorted_ids,
         p_sorted_expert_ids,
-        p_desc,
     ):
         TILE_M = BM
         contiguous_n = BN // 2
@@ -769,14 +761,6 @@ def compile_a8w4_gemm1(
             max_size=False,
             num_records_bytes=fx.Int64(task_num) * 4,
         )
-        if const_expr(CHUNKED):
-            desc_buf = fx.rocdl.make_buffer_tensor(
-                fx.make_view(
-                    fx.recast_iter(fx.Int32, fxh._as_ptr(p_desc)), fx.make_layout(1, 1)
-                ),
-                max_size=False,
-                num_records_bytes=fx.Int64(task_num + DESC_WORDS) * 4,
-            )
         gather_ids_voff = [
             fx.Int32((a_lane_row + _thrs_m * j) * 4) for j in range(A_PASSES)
         ]
@@ -1086,10 +1070,6 @@ def compile_a8w4_gemm1(
         def load_expert(block):
             return fx.Int32(a8w4.load_dword(eid_buf, zero_voff, fx.Int32(block * 4))[0])
 
-        def load_block(pos):
-            word = fx.Int32((pos + DESC_WORDS) * 4)
-            return fx.Int32(a8w4.load_dword(desc_buf, zero_voff, word)[0])
-
         def uniform(value):
             return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(value))))
 
@@ -1271,9 +1251,6 @@ def compile_a8w4_gemm1(
         lb1, n1 = _pt_next(lb0, n0)
         lb1, n1 = has1.select(lb1, lb0), has1.select(n1, n0)
         b1 = _pt_block(lb1, xcd)
-        if const_expr(CHUNKED):
-            b0 = uniform(load_block(b0))
-            b1 = uniform(load_block(b1))
         e0 = uniform(load_expert(b0))
         e1 = uniform(load_expert(b1))
         a_voff0 = gather_voff(load_ids(b0, gather_ids_voff))
@@ -1301,17 +1278,8 @@ def compile_a8w4_gemm1(
                 for n in range_constexpr(2 * h, 2 * h + 2):
                     meta[("st", n)] = _pin(epi_row(ids_epi[n]))
 
-            def blk2():
-                meta["b_raw2"] = load_block(b_nxt2)
-
-            def b2():
-                meta["b_nxt2"] = uniform(meta["b_raw2"])
-
             def e2():
-                if const_expr(CHUNKED):
-                    meta["e_raw2"] = load_expert(meta["b_nxt2"])
-                else:
-                    meta["e_raw2"] = load_expert(b_nxt2)
+                meta["e_raw2"] = load_expert(b_nxt2)
 
             def ids_nxt():
                 meta["ids_nxt"] = load_ids(b_nxt, gather_ids_voff)
@@ -1354,8 +1322,6 @@ def compile_a8w4_gemm1(
                 "gather": gather,
                 "rows01": functools.partial(rows, 0),
                 "rows23": functools.partial(rows, 1),
-                "blk2": blk2,
-                "b2": b2,
             }
 
         def hooks(fns, names):
@@ -1510,8 +1476,6 @@ def compile_a8w4_gemm1(
             nstate = [c_even.load(), c_odd.load()] + meta["a_voff_nxt"]
             nstate += [meta[("st", n)] for n in range(_n_reps)]
             nstate += [meta[("asc", n)] for n in range(_n_reps)]
-            if const_expr(CHUNKED):
-                b_nxt2 = meta["b_nxt2"]
             nstate += [
                 e_nxt,
                 uniform(meta["e_raw2"]),
@@ -1591,11 +1555,6 @@ def compile_a8w4_gemm1(
         )
         num_valid = fx.Int32(rocdl.readfirstlane(T.i32, _raw(num_valid_buf[0])))
         n_blocks = (num_valid + (BM - 1)) // BM
-        blocks = task_num
-        if const_expr(CHUNKED):
-            blocks = n_blocks
-            desc = fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids))
-            n_blocks = fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(desc[4]))))
         n_blocks = (n_blocks < task_num).select(n_blocks, task_num)
         per = pt_chunk * a8w4.XCDS
         full = n_blocks // per
@@ -1622,7 +1581,7 @@ def compile_a8w4_gemm1(
                 arg_p_input,
                 a_base,
                 M,
-                blocks,
+                task_num,
                 p_output,
                 p_w_scale,
                 p_a_scale,
@@ -1630,7 +1589,6 @@ def compile_a8w4_gemm1(
                 p_w_delta,
                 p_sorted_ids,
                 p_sorted_expert_ids,
-                p_num_valid_ids,
             )
 
     @flyc.jit
@@ -1704,11 +1662,8 @@ def compile_a8w4_gemm1(
         num_valid_buf = fx.make_view(
             fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids)), fx.make_layout(1, 1)
         )
-        if const_expr(CHUNKED):
-            live, e_idx = a8w4.chunk_block(p_num_valid_ids, e_idx)
-        else:
-            max_valid_id = num_valid_buf[0]
-            live = e_idx * BM < max_valid_id
+        max_valid_id = num_valid_buf[0]
+        live = e_idx * BM < max_valid_id
         if live:
             lds = fx.SharedAllocator().allocate(SharedStorage)
             lds.sorted_lds = lds.sorted_lds.peek()
