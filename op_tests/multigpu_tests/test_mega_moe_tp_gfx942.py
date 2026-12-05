@@ -1,0 +1,1191 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Tests and benchmark of MegaMoeTPGfx942 (aiter/ops/flydsl/mega_moe_tp_gfx942.py) on gfx942, on its supported shapes.
+
+Region 1, basic tests (``pytest <file> -m basic``): every path of the layer, one row each (PATHS). Region 2, other tests
+(``-m "not basic"``): the other rows of PATHS (the MTP layer's, TP4's), then what no shape covers. Region 3, the
+benchmark (``python <file>``): 100 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the
+same inputs and its own weight slice; the reference is independent FP32 torch summed over the group; 4 pool processes
+run it (rank r: GPU r).
+"""
+
+import argparse
+import collections
+import importlib
+import importlib.abc
+import importlib.util
+import multiprocessing
+import os
+import queue
+import re
+import socket
+import statistics
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+
+SEED = int(os.environ.get("MF_SEED", "0"))
+# world, hidden, routed experts, topk, per-rank inter_dim, comm_mode (ag_rs: every rank passes its own M_r tokens);
+# Qwen3.8-Flash-Next TP2 / TP4: expert 512, its fused shared one, in every last slot; ds: DeepSeek-V4.1-Flash TP4 and
+# its MTP layer: + an FP8 shared expert E in a last column, SwiGLU limit; blocks: its scales E8M0 per 32x32 block.
+Shape = collections.namedtuple("Shape", "world H E topk I mode ds blocks", defaults=[0])
+SHAPES = {
+    "tp2": Shape(2, 2560, 513, 11, 320, "ar", False),
+    "tp4": Shape(4, 2560, 513, 11, 160, "ar", False),
+    "ds_layer_tp4": Shape(4, 5120, 384, 6, 576, "ar", True),
+    "mtp_layer_tp4": Shape(4, 5120, 128, 3, 576, "ar", True, True),
+    "ds_dp4": Shape(4, 5120, 384, 6, 576, "ag_rs", True),
+    "mtp_dp4": Shape(4, 5120, 128, 3, 576, "ag_rs", True, True),
+}
+SHAPE_INDEX = {name: i for i, name in enumerate(SHAPES)}
+WEIGHTS_OF = {"ds_dp4": "ds_layer_tp4", "mtp_dp4": "mtp_layer_tp4"}  # the ar layer's
+LIMIT, ROUTED_SCALING = 10.0, 1.5
+MAX_TOKENS, POOL_WORLD = 1 << 15, 4
+FP8_MAX, FP8_OCP_MAX = 240.0, 448.0
+CALC_DIFF_MAX, MAX_ERR_RATIO = 1e-3, 0.045
+E2M1 = [s * v for s in (1.0, -1.0) for v in (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)]
+START_TIMEOUT, JOB_TIMEOUT, GRACE = 300, 900, 30
+
+
+def parse_case(name):
+    shape, m = name.rsplit("_m", 1)
+    assert shape in SHAPES, f"unknown shape in case {name!r}"
+    return shape, int(m)
+
+
+def weight_seed(shape, rank, variant=0):
+    index = SHAPE_INDEX[WEIGHTS_OF.get(shape, shape)]
+    return SEED * 1000 + 100 * index + rank + 50 * variant
+
+
+def input_seed(shape, M, g):
+    return SEED * 1000 + 500 + 37 * SHAPE_INDEX[shape] + 4 * M + g
+
+
+# ==== Weights, inputs and the independent FP32 reference (torch only, no kernel under test) ==========================
+def make_weights(experts, hidden, inter, *, seed, device):
+    """Random BF16 weights (std 1/sqrt(K)) quantized per expert to standard MXFP4; w1's rows: gate, then up."""
+    import aiter
+
+    gen = torch.Generator(device=device).manual_seed(seed)
+    mx = aiter.get_torch_quant(aiter.QuantType.per_1x32)
+    parts = collections.defaultdict(list)
+    for _ in range(experts):
+        for name, (n, k) in (("w1", (2 * inter, hidden)), ("w2", (hidden, inter))):
+            v = torch.randn((n, k), generator=gen, device=device) * k**-0.5
+            q, s = mx(v.to(torch.bfloat16), quant_dtype=torch.float4_e2m1fn_x2)
+            parts[name].append(q.view(torch.uint8))
+            parts[name + "_scale"].append(s.view(torch.uint8).reshape(n, k // 32))
+    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
+    out = {n: torch.stack(t) for n, t in parts.items()}
+    return {n: t.view(e8m0 if "scale" in n else fp4) for n, t in out.items()}
+
+
+def to_megamoe_layout(w):
+    """Standard MXFP4 -> the MegaMoeTP layout (shuffle_weight(16, 16), e8m0_shuffle)."""
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    out = {n: shuffle_weight(w[n], layout=(16, 16)) for n in ("w1", "w2")}
+    out.update({n: e8m0_shuffle(w[n].flatten(0, 1)) for n in ("w1_scale", "w2_scale")})
+    return out
+
+
+def _fp8(v, blocks):
+    """f32 [N, K] -> E4M3FN (RNE), scales: f32 amax / 448 per row (1 for 0), ``blocks``: E8M0 per 32x32 block."""
+    if not blocks:
+        amax = v.abs().amax(dim=1, keepdim=True)
+        scale = amax / torch.full_like(amax, FP8_OCP_MAX)
+        scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+        return (v / scale).to(torch.float8_e4m3fn), scale
+    n, k = v.shape
+    b = v.reshape(n // 32, 32, k // 32, 32)
+    mant, e = torch.frexp(b.abs().amax(dim=(1, 3), keepdim=True) / FP8_OCP_MAX)
+    e = e - (mant == 0.5).to(e.dtype)
+    q = (b / torch.exp2(e.float())).to(torch.float8_e4m3fn).reshape(n, k)
+    codes = (e + 127).to(torch.uint8).reshape(n // 32, k // 32)
+    return q, codes.view(torch.float8_e8m0fnu)
+
+
+def make_shared_weights(hidden, inter, *, seed, device, blocks=False):
+    """A rank's slice of a random FP8 shared expert (_fp8 of BF16, std 1/sqrt(K)): w1 [2I, H], scales, w2, scales."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    dims = ((2 * inter, hidden), (hidden, inter))
+    v = [torch.randn(d, generator=gen, device=device) * d[1] ** -0.5 for d in dims]
+    return tuple(t for x in v for t in _fp8(x.bfloat16().float(), blocks))
+
+
+def shared_kwargs(shared):
+    names = ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale")
+    return {} if shared is None else dict(zip(names, shared))
+
+
+def make_inputs(shape, tokens, *, seed, device):
+    """(x BF16 [M, H] ~ N(0, 1), topk_weight, topk_ids). Qwen3.8: [M, topk], expert E - 1 in every last slot weighted
+    sigmoid(randn), the others distinct uniform in [0, E - 1) weighted by the softmax of random logits. DeepSeek-V4.1:
+    [M, topk + 1], that softmax times ROUTED_SCALING, then expert E weighted 1."""
+    s = SHAPES[shape]
+    gen = torch.Generator(device=device).manual_seed(seed)
+    x = torch.randn((tokens, s.H), generator=gen, device=device).to(torch.bfloat16)
+    k, n = (s.topk, s.E) if s.ds else (s.topk - 1, s.E - 1)
+    ids = torch.rand((tokens, n), generator=gen, device=device).topk(k, dim=-1).indices
+    logits = torch.randn((tokens, k), generator=gen, device=device)
+    weights = torch.softmax(logits, dim=-1)
+    if s.ds:
+        last, weights = torch.ones_like(weights[:, :1]), weights * ROUTED_SCALING
+    else:
+        last = torch.sigmoid(torch.randn((tokens, 1), generator=gen, device=device))
+    ids = torch.cat([ids, torch.full_like(ids[:, :1], n)], dim=1).to(torch.int32)
+    return x, torch.cat([weights, last], dim=1).float().contiguous(), ids.contiguous()
+
+
+def dequant_mxfp4(q, scale):
+    """Standard MXFP4 [..., N, K/2] + E8M0 [..., N, K/32] -> exact float32 [..., N, K]."""
+    b = q.view(torch.uint8)
+    nib = torch.stack([b & 0xF, b >> 4], dim=-1).flatten(-2).long()
+    value = torch.tensor(E2M1, dtype=torch.float32, device=b.device)[nib]
+    factor = torch.exp2(scale.view(torch.uint8).to(torch.float64) - 127).float()
+    return value * factor.repeat_interleave(32, dim=-1)
+
+
+def dequant_fp8(w, scale):
+    """FP8 [N, K] with float32 per-row or E8M0 32x32 block scales -> exact float32."""
+    if scale.dtype == torch.float32:
+        return w.float() * scale.reshape(-1, 1)
+    factor = torch.exp2(scale.view(torch.uint8).double() - 127).float()
+    return w.float() * factor.repeat_interleave(32, 0).repeat_interleave(32, 1)
+
+
+def quant_rows_fp8(t):
+    """Rows to FP8 E4M3FNUZ and back: scale = amax / 240 (1 for 0), RNE(x / scale), IEEE divisions."""
+    t = t.float()
+    amax = t.abs().amax(dim=-1, keepdim=True)
+    scale = amax / torch.full_like(amax, FP8_MAX)
+    scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+    return (t / scale).to(torch.float8_e4m3fnuz).float() * scale
+
+
+def _swiglu(h, limit):
+    """SiLU(gate) * up of [rows, 2I]; a SwiGLU limit L > 0 clamps gate <= L, |up| <= L first."""
+    gate, up = h.chunk(2, dim=-1)
+    if limit > 0:
+        gate, up = gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
+
+
+def reference(x, w1, s1, w2, s2, topk_weight, topk_ids, limit=0.0, mid="row"):
+    """Independent FP32 MoE of one rank's routed experts -> float32 [M, H]: FP8 per-token input, _swiglu quantized to
+    FP8 per (token, slot) row from its f32 values ("row"), its BF16 rounding ("bf16") or not ("none"), the routing
+    weights after Down, summed per token in expert order. Id -1 masks a route."""
+    xa, rows = quant_rows_fp8(x), {}
+    act = x.new_zeros((*topk_ids.shape, w1.shape[1] // 2), dtype=torch.float32)
+    for e in topk_ids[topk_ids >= 0].unique().tolist():
+        t, s = rows[e] = (topk_ids == e).nonzero(as_tuple=True)
+        act[t, s] = _swiglu(xa[t] @ dequant_mxfp4(w1[e], s1[e]).T, limit)
+    if mid != "none":
+        act = quant_rows_fp8(act.bfloat16().float() if mid == "bf16" else act)
+    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+    for e, (t, s) in rows.items():
+        y = act[t, s] @ dequant_mxfp4(w2[e], s2[e]).T
+        out.index_add_(0, t, y * topk_weight[t, s].float().unsqueeze(-1))
+    return out
+
+
+def reference_rank(shape, raw, shared, x, topk_weight, topk_ids, mid="row"):
+    """This rank's FP32 share of the output: ``reference`` of its routed experts plus its shared expert slice, weighted
+    by ATOM's rule: the last column's weight where ids[0] >= 0 and ids[-1] is E."""
+    s = SHAPES[shape]
+    k, limit = s.topk, LIMIT if s.ds else 0.0
+    w = (raw["w1"], raw["w1_scale"], raw["w2"], raw["w2_scale"])
+    out = reference(x, *w, topk_weight[:, :k], topk_ids[:, :k], limit, mid)
+    if shared is not None:
+        h = quant_rows_fp8(x) @ dequant_fp8(*shared[:2]).T
+        y = quant_rows_fp8(_swiglu(h, limit)) @ dequant_fp8(*shared[2:]).T
+        live = (topk_ids[:, 0] >= 0) & (topk_ids[:, -1] == s.E)
+        out += y * torch.where(live, topk_weight[:, -1].float(), 0.0).unsqueeze(-1)
+    return out
+
+
+def check(out, ref):
+    """Acceptance: finite, calc_diff <= CALC_DIFF_MAX (float64), max|out - ref| <= MAX_ERR_RATIO max|ref|."""
+    o, r = out.double(), ref.double()
+    if not bool(torch.isfinite(o).all()):
+        return {"ok": False, "calc_diff": float("inf"), "err_ratio": float("inf")}
+    den = (o * o + r * r).sum()
+    diff = 0.0 if den == 0 else (1 - 2 * (o * r).sum() / den).item()
+    err = (o - r).abs().max().item() if o.numel() else 0.0
+    top = r.abs().max().item() if r.numel() else 0.0
+    ratio = err / top if top else (0.0 if err == 0 else float("inf"))
+    ok = diff <= CALC_DIFF_MAX and ratio <= MAX_ERR_RATIO
+    return {"ok": ok, "calc_diff": diff, "err_ratio": ratio}
+
+
+def new_layer(state, shape, weights, comm=None, **cfg):
+    """This rank's MegaMoeTPGfx942 of a shape (comm: (group, cpu_group), default its TP groups; cfg: config fields)."""
+    from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPConfig, MegaMoeTPGfx942
+
+    s, limit = SHAPES[shape], LIMIT if SHAPES[shape].ds else None
+    args = {"rank": state.rank, "world_size": s.world, "model_dim": s.H, "topk": s.topk}
+    args |= {"inter_dim": s.I, "experts": s.E, "comm_mode": s.mode}
+    args |= {"swiglu_limit": limit, "max_local_tokens": MAX_TOKENS // s.world, **cfg}
+    group, cpu = comm or state.tp[s.world]
+    kw = {"group": group, "device": state.device, "cpu_group": cpu}
+    return MegaMoeTPGfx942(MegaMoeTPConfig(**args), **weights, **kw)
+
+
+# ==== Worker pool: POOL_WORLD processes, rank r on GPU r, kept for the session =======================================
+class Pool:
+    """``run(job, **kw)``: ``_job_<job>(state, **kw)`` on every rank, the per-rank results. A failed job (exception,
+    dead or silent rank) kills the pool and raises with the ranks' tracebacks."""
+
+    def __init__(self, world=POOL_WORLD):
+        self.world, self.procs, self.seq = world, [], 0
+
+    def start(self):
+        if not self.procs:
+            ctx = multiprocessing.get_context("spawn")
+            self.tasks = [ctx.Queue() for _ in range(self.world)]
+            self.results = ctx.Queue()
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            for r in range(self.world):
+                args = (r, self.world, port, self.tasks[r], self.results, os.getpid())
+                self.procs.append(ctx.Process(target=_worker_main, args=args))
+                self.procs[-1].start()
+            self.gfx = self._collect("ready", START_TIMEOUT)[0]
+        return self.gfx
+
+    def run(self, job, timeout=JOB_TIMEOUT, **kw):
+        self.start()
+        self.seq += 1
+        for q in self.tasks:
+            q.put((self.seq, job, kw))
+        return self._collect(self.seq, timeout)
+
+    def _collect(self, seq, timeout):
+        got, errors, deadline = {}, {}, time.monotonic() + timeout
+        while len(got) + len(errors) < self.world and time.monotonic() < deadline:
+            try:
+                s, rank, ok, payload = self.results.get(timeout=1.0)
+            except queue.Empty:
+                if any(not p.is_alive() for p in self.procs):
+                    deadline = min(deadline, time.monotonic() + GRACE)
+                continue
+            if s == seq:
+                (got if ok else errors)[rank] = payload
+            if errors:  # the others may wait on the failed rank in a collective
+                deadline = min(deadline, time.monotonic() + GRACE)
+        if errors or len(got) < self.world:
+            silent = sorted(set(range(self.world)) - set(got) - set(errors))
+            self.kill()
+            lines = [f"pool job {seq!r} failed; no answer from ranks {silent}"]
+            lines += [f"--- rank {r} ---\n{tb}" for r, tb in sorted(errors.items())]
+            raise RuntimeError("\n".join(lines))
+        return [got[r] for r in range(self.world)]
+
+    def kill(self):
+        for p in self.procs:
+            p.kill()
+            p.join(10)
+        self.procs = []
+
+    def close(self):
+        for q in self.tasks if self.procs else ():
+            q.put(None)
+        for p in self.procs:
+            p.join(120)
+        self.kill()
+
+
+def _worker_main(rank, world, port, tasks, results, ppid):
+    try:
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+        cache = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
+        if cache:  # one cache per rank: the ranks compile the same kernels concurrently
+            os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = os.path.join(cache, f"rank{rank}")
+            os.makedirs(os.environ["FLYDSL_RUNTIME_CACHE_DIR"], exist_ok=True)
+        torch.cuda.set_device(rank)
+        # No device_id: with an eagerly initialized default group, torch makes the non-members of every new
+        # sub-group (gloo ones too) enter an NCCL split that the members of a gloo group never join (hang).
+        dist.init_process_group("nccl", rank=rank, world_size=world)
+        state = Rank(rank, world, torch.device("cuda", rank))
+        results.put(("ready", rank, True, state.gfx))
+    except BaseException:  # noqa: BLE001 (reported to the parent)
+        results.put(("ready", rank, False, traceback.format_exc()))
+        return
+    while True:
+        try:
+            item = tasks.get(timeout=10)
+        except queue.Empty:
+            if os.getppid() != ppid:  # orphaned
+                return
+            continue
+        if item is None:
+            break
+        seq, job, kw = item
+        try:
+            results.put((seq, rank, True, globals()[f"_job_{job}"](state, **kw)))
+        except BaseException:  # noqa: BLE001 (reported to the parent)
+            results.put((seq, rank, False, traceback.format_exc()))
+    state.release()
+    dist.destroy_process_group()
+
+
+class Rank:
+    """Per-process state: the TP groups, the layers (with their reference weights) by shape, benchmark state."""
+
+    def __init__(self, rank, world, device):
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        self.rank, self.world, self.device = rank, world, device
+        self.gfx = get_gfx_runtime()
+        # size -> (RCCL group, gloo group) of ranks [0, size); created by every rank in the same order (collective)
+        self.tp = {}
+        for size in sorted({2, world}):
+            ranks = list(range(size))
+            group = None if size == world else dist.new_group(ranks)
+            self.tp[size] = (group, dist.new_group(ranks, backend="gloo"))
+        self.layers, self.bench = {}, None
+
+    def member(self, shape):
+        return self.rank < SHAPES[shape].world
+
+    def weights(self, shape, variant=0):
+        """This rank's slice of the shape's weights: (routed standard MXFP4, shared or None)."""
+        s, seed = SHAPES[shape], weight_seed(shape, self.rank, variant)
+        raw = make_weights(s.E, s.H, s.I, seed=seed, device=self.device)
+        if not s.ds:
+            return raw, None
+        kw = {"seed": seed + 7, "device": self.device, "blocks": s.blocks}
+        return raw, make_shared_weights(s.H, s.I, **kw)
+
+    def build(self, shape):
+        """(layer, routed weights, shared weights or None) of this rank (collective)."""
+        raw, shared = self.weights(shape)
+        weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
+        return new_layer(self, shape, weights), raw, shared
+
+    def inputs(self, shape, M, g, share=True):
+        """Input group g of M rows of a shape; ``share``: rank 0's on every rank of the group (collective)."""
+        seed = input_seed(shape, M, g)
+        x, tw, ids = make_inputs(shape, M, seed=seed, device=self.device)
+        for t in (x, tw, ids) if share else ():
+            dist.broadcast(t, src=0, group=self.tp[SHAPES[shape].world][0])
+        return x, tw, ids
+
+    def release(self):
+        """Collective over each group this rank uses: free the benchmark state and every layer."""
+        if self.bench is not None:
+            self.bench.pop("comm").close()
+            self.bench = None
+        for shape in sorted(self.layers):
+            self.layers.pop(shape)[0].close()
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+
+
+def identical(t, group):
+    """Whether t is bitwise the same on every rank of the group (collective)."""
+    t0 = t.contiguous().clone()
+    dist.broadcast(t0, src=0, group=group)
+    same = torch.tensor([int(torch.equal(t0, t))], dtype=torch.int32, device=t.device)
+    dist.all_reduce(same, op=dist.ReduceOp.MIN, group=group)
+    return bool(same.item())
+
+
+def group_reference(state, shape, raw, shared, inputs, mid="row"):
+    """The FP32 reference of a whole batch: ``reference_rank`` summed over the group (collective)."""
+    ref = reference_rank(shape, raw, shared, *inputs, mid=mid)
+    dist.all_reduce(ref, group=state.tp[SHAPES[shape].world][0])
+    return ref
+
+
+@pytest.fixture(scope="session")
+def pool():
+    if torch.cuda.device_count() < POOL_WORLD:
+        pytest.skip(f"needs {POOL_WORLD} GPUs, found {torch.cuda.device_count()}")
+    p = Pool()
+    try:
+        if p.start() != "gfx942":
+            pytest.skip(f"MegaMoeTPGfx942 runs on gfx942 only (found {p.gfx})")
+        yield p
+    finally:
+        p.close()
+
+
+def _layer(state, shape):
+    """This rank's (layer, routed weights, shared weights) of a shape, built once (collective). mtp_layer_tp4: on the
+    default groups (None), with other weights, then set_weights."""
+    if shape not in state.layers and shape != "mtp_layer_tp4":
+        state.layers[shape] = state.build(shape)
+    elif shape not in state.layers:
+        raw, shared = state.weights(shape, variant=1)
+        weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
+        layer = new_layer(state, shape, weights, comm=(None, None))
+        raw, shared = state.weights(shape)
+        layer.set_weights(**to_megamoe_layout(raw), **shared_kwargs(shared))
+        state.layers[shape] = (layer, raw, shared)
+    return state.layers[shape]
+
+
+def _batch(state, shape, M, g, masked=False):
+    """Input group g of case (shape, M) with BF16-exact routing weights: (the whole batch -- ag_rs world * M_r rows --,
+    the layer's arguments: ag_rs this rank's rows). ``masked`` (from 3 rows on): ids -1 for the last token (padding),
+    the first token's first route and a middle token's last column."""
+    s, dp = SHAPES[shape], SHAPES[shape].mode == "ag_rs"
+    x, tw, ids = state.inputs(shape, s.world * M if dp else M, g)
+    if masked and ids.shape[0] >= 3:
+        ids = ids.clone()
+        ids[-1], ids[0, 0], ids[ids.shape[0] // 2, -1] = -1, -1, -1
+    full = (x, tw.bfloat16().float(), ids)
+    mine = tuple(t[state.rank * M : (state.rank + 1) * M] for t in full)
+    return full, mine if dp else full
+
+
+def _verify(state, shape, M, full, y):
+    """(Row of y, this rank's output of the batch ``full`` of PATHS row (shape, M): acceptance against the row's
+    reference (ag_rs: this rank's rows), ar: y the same on every rank, the layer's path and error bits; the
+    reference). Collective."""
+    (layer, raw, shared), s = _layer(state, shape), SHAPES[shape]
+    ref = group_reference(state, shape, raw, shared, full, PATH_OF[shape, M][1])
+    ref = ref[state.rank * M : (state.rank + 1) * M] if s.mode == "ag_rs" else ref
+    same = identical(y, state.tp[s.world][0]) if s.mode == "ar" else True
+    path, err = ">".join(layer.last_path), layer.poll_errors()
+    return {**check(y, ref), "identical": same, "path": path, "err": err}, ref
+
+
+def _rows(results, shape):
+    """A job's per-rank results (dicts or lists of them) of the shape's group, each row with its rank."""
+    world = SHAPES[shape].world
+    assert all(r is None for r in results[world:]), "a rank outside the group answered"
+    parts = [p if isinstance(p, list) else [p] for p in results[:world]]
+    return [{**r, "rank": rank} for rank, part in enumerate(parts) for r in part]
+
+
+# ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
+# PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
+# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the mixed Down's
+# workgroups take two rounds). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row
+# runs twice on masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
+# bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's
+# streaming Down: BF16 atomics, tolerance), the padding token 0, out returned.
+PARTS = {
+    "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
+    "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
+    "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
+    "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_tp",
+}
+PATHS = """
+tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_tp
+ds_layer_tp4   2     row   a8w4_gateup_decode>a8w4_down_decode_mixed_tp>shared_mixed
+mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_tp>shared_mixed
+ds_dp4         1     row   a8w4_quant_ag_tp>a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_tp_rs>shared_mixed
+mtp_dp4        1     row   a8w4_quant_ag_tp>a8w4_gateup_decode>a8w4_down_decode_mixed_tp_rs>shared_mixed
+tp2            3     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_tp
+ds_layer_tp4   4     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_tp>shared_mixed
+tp2            7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>custom_all_reduce
+ds_layer_tp4   7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp
+mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp
+ds_dp4         2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp_rs
+mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp_rs
+tp4            205   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>a8w4_sum_tile_tp
+ds_dp4         26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tile_tp_rs
+mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tile_tp_rs
+tp2            410   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16_tp>a8w4_down_tp_gather
+ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
+mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
+mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_route_sum_tile_tp_rs
+tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
+tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
+ds_layer_tp4   769   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
+mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
+ds_layer_tp4   1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
+mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
+mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
+tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
+tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
+ds_dp4         385   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
+mtp_dp4        342   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
+tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
+tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
+ds_layer_tp4   1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
+mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
+tp2            9999  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
+tp4            0     row   -
+ds_dp4         0     row   -
+"""
+BASIC = [line.split() for line in PATHS.strip().splitlines()]
+BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]
+PATH_OF = {(s, m): (p, q) for s, m, p, q in BASIC}
+FIRST = {(p, SHAPES[s].mode): (s, m) for s, m, p, _ in reversed(BASIC)}.values()
+ROWS = [(r, f"{r[0]}_m{r[1]}", [pytest.mark.basic] * (r[:2] in FIRST)) for r in BASIC]
+
+
+def _job_basic(state, shape, M):
+    if not state.member(shape):
+        return None
+    layer, s, ar = _layer(state, shape)[0], SHAPES[shape], SHAPES[shape].mode == "ar"
+    full, (x, tw, ids) = _batch(state, shape, M, 0, masked=True)
+    y = layer.forward(x, tw, ids).clone()
+    row, ref = _verify(state, shape, M, full, y) if M else ({}, None)
+    path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
+    ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
+    buf = x.new_full((n * s.H + 1,), float("nan"))
+    out = buf[int(ar) : int(ar) + n * s.H].view(n, s.H)
+    y2 = layer.forward(x, tw2[:, :w], ids2[:, :w], out=out)
+    row |= {"path": path, "err": layer.poll_errors(), "returned": y2 is out}
+    row["copied"] = not ar or n == 0 or "output_copy" in layer.last_path
+    if M == 0:
+        return {**row, "ok": y.shape == (0, s.H), "identical": 1, "same": 1, "pad": 1}
+    atomic = not s.ds and "a8w4_down_stream" in path
+    same = check(y2, ref)["ok"] if atomic else torch.equal(y, y2)
+    padding = full[2].shape[0] >= 3 and (ar or state.rank == s.world - 1)
+    return {**row, "same": same, "pad": not padding or (y[-1] == 0).all().item()}
+
+
+@pytest.mark.parametrize(
+    "shape,M,path", [pytest.param(*r[:3], id=i, marks=k) for r, i, k in ROWS]
+)
+def test_basic(pool, shape, M, path):
+    for r in _rows(pool.run("basic", shape=shape, M=M), shape):
+        assert r["err"] == 0, f"a wait on a peer gave up, outputs invalid: {r}"
+        assert r["path"] == path, f"rank {r['rank']}: {r['path']}\nwant {path}"
+        assert r["ok"] and r["identical"] and r["same"] and r["pad"], r
+        assert r["returned"] and r["copied"], r
+
+
+# ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
+# The other PATHS rows, checked as above (basic takes a path's first row; the bench checks no path, call 2, padding):
+# the MTP layer's, mtp 6 (the mixed decode's last), tp4 560 / 1306 (TP4's own block 32 / 64 kernels), tp4 2611 (the
+# last batch under TP4's stream cap, 56 routes per expert; 2612 prefill), tp2 9999 (persistent Gate/Up, 4-item gathers).
+# --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
+# Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
+def _job_errors(state):
+    from functools import partial
+
+    from aiter import ActivationType
+
+    names = ("tp4", "ds_layer_tp4", "ds_dp4")
+    (T, tr, _), (D, dr, shared), (P, _, _) = (_layer(state, s) for s in names)
+    if state.rank != 0:
+        return []
+    w, wd = to_megamoe_layout(tr), to_megamoe_layout(dr)
+    (x, tw, ids), (xd, twd, idsd) = (state.inputs(s, 8, 0, False) for s in names[::2])
+    nan_w1, nan_codes = shared[0].clone(), w["w1_scale"].clone()
+    nan_w1.view(torch.uint8)[0, 0], nan_codes.view(torch.uint8)[:] = 0x7F, 255
+    blocks = torch.full((160, 18), 127, dtype=torch.uint8, device=state.device)
+    extra = make_shared_weights(2560, 160, seed=SEED, device=state.device)
+    big = [t[:1].expand(MAX_TOKENS + 1, -1).contiguous() for t in (x, tw, ids)]
+    V, TE = ValueError, TypeError
+
+    def new(shape, weights, **kw):  # the shape's layer; kw: weights replaced, config
+        cfg = {k: kw.pop(k) for k in list(kw) if k not in weights}
+        return new_layer(state, shape, {**weights, **kw}, **cfg)
+
+    ws = {**wd, **shared_kwargs(shared)}
+    tp, sh = partial(new, "tp4", w), partial(new, "ds_layer_tp4", ws)
+    cases = [  # exception type, text of its message, call
+        (V, "comm_mode", lambda: tp(comm_mode="a2a")),
+        (V, "unsupported layer", lambda: tp(experts=512)),
+        (V, "unsupported layer", lambda: tp(comm_mode="ag_rs")),
+        (V, "unsupported layer", lambda: new_layer(state, "tp2", w, comm_mode="ag_rs")),
+        (V, "6, 576, True) -> ar / ag_rs", lambda: sh(world_size=2, inter_dim=1152)),
+        (V, "activation", lambda: tp(activation=ActivationType.Gelu)),
+        (V, "gfx950", lambda: tp(act_dtype="fp8")),
+        (V, "swiglu_limit", lambda: tp(swiglu_limit=-1.0)),
+        (V, "rank", lambda: tp(rank=1)),
+        (V, "w1", lambda: tp(w1=w["w1"][:, :-16])),
+        (TE, "w2", lambda: tp(w2=w["w2"].view(torch.int8))),
+        (V, "255", lambda: tp(w1_scale=nan_codes)),
+        (V, "needs all of", lambda: sh(shared_w2_scale=None)),
+        (V, "one format", lambda: sh(shared_w2_scale=blocks)),
+        (V, "NaN elements", lambda: sh(shared_w1=nan_w1)),
+        (V, "keep that", lambda: T.set_weights(**w, **shared_kwargs(extra))),
+        (V, "keep that", lambda: D.set_weights(**wd)),
+        (V, "x must be", lambda: T.forward(x.float(), tw, ids)),
+        (V, "contiguous", lambda: T.forward(x.t().contiguous().t(), tw, ids)),
+        (V, "x is on", lambda: T.forward(x.cpu(), tw, ids)),
+        (V, "topk", lambda: D.forward(xd, twd[:, :-1], idsd[:, :-1])),
+        (V, "max_local_tokens", lambda: T.forward(*big)),
+        (V, "out", lambda: T.forward(x, tw, ids, out=x.float())),
+        (V, "tail", lambda: T.forward(x, tw, ids, tail=object())),
+        (TE, "topk_ids", lambda: P.forward(xd, twd, idsd.float())),
+        (V, "out", lambda: P.forward(xd, twd, idsd, out=xd.new_empty((32, 5120)))),
+    ]
+    failures = []
+    for i, (exc, text, call) in enumerate(cases):
+        try:
+            call()
+            failures.append(f"case {i} ({text}): no error")
+        except Exception as e:  # noqa: BLE001
+            if not isinstance(e, exc) or text not in str(e):
+                failures.append(f"case {i} ({text}): {e!r}")
+    return failures
+
+
+def test_rejected_arguments(pool):
+    failures = pool.run("errors")[0]
+    assert not failures, "\n".join(failures)
+    for shape, M in (("tp4", 205), ("ds_layer_tp4", 4)):
+        test_basic(pool, shape, M, PATH_OF[shape, M][0])
+
+
+# --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
+# One batch per fused exit, captured after prepare() and replayed on two other input groups.
+GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 7)]
+GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537), ("ds_dp4", 1)]
+GRAPH += [("mtp_dp4", 1), ("ds_dp4", 385)]
+
+
+def _job_graph(state, shape, M):
+    if not state.member(shape):
+        return None
+    layer, s, dev = _layer(state, shape)[0], SHAPES[shape], state.device
+    layer.prepare([-(-M // s.world) if s.mode == "ar" else M])
+    static = [t.clone() for t in _batch(state, shape, M, 0)[1]]
+    out = torch.empty_like(static[0])
+    side = torch.cuda.Stream(device=dev)  # a warm-up on a side stream, as capture wants
+    side.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(side):
+        layer.forward(*static, out=out)
+    torch.cuda.current_stream(dev).wait_stream(side)
+    graph, rows = torch.cuda.CUDAGraph(), []
+    with torch.cuda.graph(graph):
+        layer.forward(*static, out=out)
+    for g in (1, 2):
+        full, args = _batch(state, shape, M, g)
+        for t, v in zip(static, args):
+            t.copy_(v)
+        graph.replay()
+        rows.append(_verify(state, shape, M, full, out)[0])
+    graph.reset()
+    return rows
+
+
+@pytest.mark.parametrize("shape,M", GRAPH, ids=[f"{s}_m{m}" for s, m in GRAPH])
+def test_cuda_graph(pool, shape, M):
+    path = PATH_OF[shape, M][0]
+    for r in _rows(pool.run("graph", shape=shape, M=M), shape):
+        assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
+
+
+# --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
+# Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
+# call: the others give up in time with PEER's error bits (need, may; 1 tp_reduce / Down_tp, 2 decode, 4 sum_tp, 8 the
+# ag_rs entry) and check_errors() raises; its own call then returns; reset() restores right sums.
+PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 7): (4, 4), ("tp4", 205): (1, 1)}
+PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
+
+
+def _job_peer(state, shape, M):
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    if not state.member(shape):
+        return None
+    layer, world, dev = _layer(state, shape)[0], SHAPES[shape].world, state.device
+    last, saved = state.rank == world - 1, (mod.WAIT_S, mod.FIRST_WAIT_S)
+
+    def sync():
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=state.tp[world][1])
+
+    def checked(g, delay=0.0):  # every rank starts together, the last ``delay`` s later
+        full, args = _batch(state, shape, M, g)
+        sync()
+        time.sleep(delay if last else 0.0)
+        return _verify(state, shape, M, full, layer.forward(*args))[0]
+
+    res = {"warm": checked(0), "late": checked(1, 0.5), "raised": ""}
+    args = _batch(state, shape, M, 2)[1]
+    mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
+    try:
+        sync()
+        began = time.perf_counter()
+        if not last:  # the last rank skips this call
+            layer.forward(*args)
+            torch.cuda.synchronize(dev)
+        res["took"], res["bits"] = time.perf_counter() - began, layer.poll_errors()
+        try:
+            layer.check_errors()
+        except RuntimeError as e:
+            res["raised"] = str(e)
+        sync()
+        if last:  # its own call after the others gave up
+            layer.forward(*args)
+            torch.cuda.synchronize(dev)
+            layer.clear_errors()
+        sync()
+    finally:
+        mod.WAIT_S, mod.FIRST_WAIT_S = saved
+    layer.reset()
+    return {**res, "reset": checked(3)}
+
+
+@pytest.mark.parametrize("shape,M", PEER, ids=[f"{s}_m{m}" for s, m in PEER])
+def test_peer_waits_and_timeouts(pool, shape, M):
+    (need, may), path, world = PEER[shape, M], PATH_OF[shape, M][0], SHAPES[shape].world
+    for r in _rows(pool.run("peer", shape=shape, M=M), shape):
+        for v in (r["warm"], r["late"], r["reset"]):
+            assert v["err"] == 0 and v["path"] == path and v["ok"] and v["identical"], r
+        if r["rank"] == world - 1:  # it skipped the call
+            assert r["bits"] == 0 and not r["raised"], r
+        else:
+            assert r["bits"] & need == need and not r["bits"] & ~may, r
+            assert "gave up" in r["raised"] and r["took"] < 5.0, r
+
+
+# --- 2.4 the BF16 intermediate's precision: the prefill references round it as the kernels do (the tolerance can't) --
+# References only, Qwen3.8 TP2 M 4096 (the bench's first prefill case): the relative L2 error to no quantization
+# ("none") of "bf16" is <= 1.05 x that of "row", and the two references differ.
+def _job_guard(state, shape, M):
+    if not state.member(shape):
+        return None
+    _, raw, shared = _layer(state, shape)
+    full, refs = state.inputs(shape, M, 0), {}
+    for q in ("none", "row", "bf16"):
+        refs[q] = group_reference(state, shape, raw, shared, full, q).double()
+    none = refs["none"]
+    rel = {q: ((refs[q] - none).norm() / none.norm()).item() for q in refs}
+    return {**rel, "differs": not torch.equal(refs["row"], refs["bf16"])}
+
+
+def test_mid_precision_guard(pool):
+    r = pool.run("guard", shape="tp2", M=4096)[0]
+    print(f"tp2_m4096 relative L2 to 'none': row {r['row']:.4%}, bf16 {r['bf16']:.4%}")
+    assert r["differs"] and r["bf16"] <= 1.05 * r["row"], r
+
+
+# --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
+# ds_dp4 has ds_layer_tp4's weights: on the decode, sum_tp and tp_reduce paths (DP_SAME) its rows are bitwise
+# ds_layer_tp4's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill path (DP_HOME, the home ranks sum
+# column blocks) the output is the f32 sum in rank order 0..3 of the ranks' partials (the layer with only that rank's
+# weights live, the others zero), rounded to BF16 once.
+DP_SAME, DP_HOME = {1: 1, 4: 2, 32: 26}, 385  # M_r: the PATHS row (M) of its path
+
+
+def _hard_rows(x):
+    """x scaled per row by e^(3 N(0, 1)), the same on every rank; row 7 i: 0, -0, +-3e38, 1e-38 (BF16 subnormal),
+    +-inf, NaN, then peaks 2e-16 / 2.1e-16 (240 * 2^-60: the entry's IEEE division) and 15 / 3
+    (FP8 ties)."""
+    gen = torch.Generator().manual_seed(SEED + x.shape[0])
+    scale = torch.exp(torch.randn(x.shape[0], 1, generator=gen) * 3)
+    y = x.float() * scale.to(x.device)
+    peaks = (0.0, -0.0, 3e38, 1e-38, float("inf"), float("nan"))
+    for i, v in enumerate(peaks + (2.0e-16, 2.1e-16, 15.0, 3.0)):
+        r = (i * 7) % x.shape[0]
+        y[r] = y[r] / y[r].abs().max() * v if i >= len(peaks) else v
+        if i < len(peaks) and v > 1:
+            y[r, ::3] = -v
+    return y.to(torch.bfloat16)
+
+
+def _job_dp_rule(state, shape):
+    (dp, raw, shared), ar = _layer(state, shape), _layer(state, WEIGHTS_OF[shape])[0]
+    world, rows = SHAPES[shape].world, []
+    for m in DP_SAME:
+        x, tw, ids = state.inputs(shape, world * m, 1)
+        full = (_hard_rows(x) if m > 1 else x, tw, ids)
+        mine = slice(state.rank * m, (state.rank + 1) * m)
+        y = dp.forward(*(t[mine] for t in full)).clone()
+        path, want = ">".join(dp.last_path), ar.forward(*full)[mine]
+        keep = torch.isfinite(want).all(1)
+        same = torch.equal(y[keep], want[keep])
+        rows.append({"M": m, "path": path, "kept": int(keep.sum()), "same": same})
+    args = _batch(state, shape, DP_HOME, 2)[1]
+    y, path = dp.forward(*args).clone(), ">".join(dp.last_path)
+    real = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
+    zero = {k: t.view(torch.uint8).mul(0).view(t.dtype) for k, t in real.items()}
+    zero |= {k: torch.ones_like(t) for k, t in real.items() if t.dtype == torch.float32}
+    parts = []  # zero: MXFP4 / FP8 codes 0 (whatever scale), unit per-row scales
+    try:
+        for live in range(world):
+            dp.set_weights(**(real if live == state.rank else zero))
+            parts.append(dp.forward(*args).float())
+    finally:
+        dp.set_weights(**real)
+    same = torch.equal(y, sum(parts[1:], parts[0]).bfloat16())
+    rows.append({"M": DP_HOME, "path": path, "kept": DP_HOME, "same": same})
+    return [{**r, "err": dp.poll_errors() | ar.poll_errors()} for r in rows]
+
+
+def test_dp_entry_and_sum_order(pool):
+    rows = _rows(pool.run("dp_rule", shape="ds_dp4"), "ds_dp4")
+    want = {m: PATH_OF["ds_dp4", n][0] for m, n in [*DP_SAME.items(), (DP_HOME,) * 2]}
+    for r in rows:
+        assert r["err"] == 0 and r["path"] == want[r["M"]] and r["same"], r
+    for m in DP_SAME:  # the inf / NaN / 3e38 rows aside
+        assert sum(r["kept"] for r in rows if r["M"] == m) >= 4 * m - 3, rows
+
+
+# ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================
+# Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M6 (14e8de3085) plus this benchmark, frozen by the
+# commit that adds this benchmark; the layer is called as
+# MegaMoeTPGfx942.forward. Reference (MF_REF impl a8w4_ptpc, every case): moe-a8w4-roofline M32's (f495a13d7)
+# single-GPU flydsl_moe_a8w4_ptpc from $MEGA_TP_REF_SRC (an aiter tree at that commit, TreeLoader) with frozen
+# collectives (RefComm): ar the op, then an all-reduce; ag_rs an all-gather, the op on every rank's rows, then a
+# reduce-scatter. Cases: {tp2, tp4, ds_layer_tp4} x M in {1, 2, 4, ..., 32768, 48} (ar), ds_dp4 x M_r in {1, 2, 4, ...,
+# 8192, 12} (ag_rs) -- the 66 SPEC cases --, then ds_layer_tp4 M 1280 (its streamed Down_tp tier, M 1025-1536, between
+# the powers of 2), mtp_layer_tp4 x M in {1, 2, 4, ..., 32768} and mtp_dp4 x M_r in {1, 2, 4, ..., 8192}, then the MTP
+# tiers between the powers of 2: mtp_layer_tp4 M 1152 (streamed blocks of 32 with Down_tp, M 1025-1194) and 1280 (blocks
+# of 64 with Down_tp, M 1195-1365), mtp_dp4 M_r 320 (eight-wave streamed blocks of 64, M_r 299-341): 100 cases, run in
+# this order (a setup per run of one shape's cases). Cold-cache protocol: before every timed call a 512 MiB flush, an
+# idle gap longer than any implementation's host issue time and a 128-byte custom all-reduce aligning the ranks; one
+# call = forward with its cross-rank sum; per call the slowest rank; median of ITERS calls over GROUPS input groups; the
+# implementations alternate call by call. Every timed output of every rank must pass the acceptance against the FP32
+# reference ("row"), ar bitwise the same on every rank, ag_rs a second call bitwise the first (the reference's streaming
+# Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1 with a shared expert) * I;
+# bytes: the weights of the experts the batch selects and of the shared expert (the op's layout), x read and y written.
+OURS, REF = "mega_moe_tp_gfx942", "a8w4_ptpc"
+BENCH_SHAPES = ("tp2", "tp4", "ds_layer_tp4", "ds_dp4")
+TOKENS = {s: sorted({1 << i for i in range(16)} | {48}) for s in BENCH_SHAPES[:3]}
+TOKENS["ds_dp4"] = sorted({1 << i for i in range(14)} | {12})
+CASES = [f"{s}_m{m}" for s in BENCH_SHAPES for m in TOKENS[s]]
+CASES += ["ds_layer_tp4_m1280", *(f"mtp_layer_tp4_m{1 << i}" for i in range(16))]
+CASES += [f"mtp_dp4_m{1 << i}" for i in range(14)]
+CASES += ["mtp_layer_tp4_m1152", "mtp_layer_tp4_m1280", "mtp_dp4_m320"]
+WARMUP, ITERS, GROUPS = 3, 30, 4
+FLUSH_BYTES, IDLE_US = 512 << 20, 200
+# a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
+# RCCL from there on; the all-gather one custom_all_gatherv of x and the routing below REF_AG_RCCL_MIN_BYTES of x (where
+# it takes them), else RCCL for x and the custom gather (RCCL where it declines) for the routing; the reduce-scatter
+# custom below REF_RS_RCCL_MIN_BYTES (where should_custom_rs takes the partials), RCCL from there on.
+REF_AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
+REF_AG_RCCL_MIN_BYTES = {4: 6 << 20}
+REF_RS_RCCL_MIN_BYTES = {4: 26 << 20}
+REF_ENV, REF_PACKAGE = "MEGA_TP_REF_SRC", "_mega_tp_ref"
+# the reference's own modules (aiter.ops.flydsl.<name>), always the reference tree's: the op and its A8W4 kernels
+REF_OWN = re.compile(r"moe_a8w4|kernels\.moe_gemm_2stage\.gfx9_fp8\.\w+_a8w4")
+REF_LOADED = []
+
+
+class TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Imports ``<package>.<name>`` (src: another aiter tree's aiter/ops/flydsl): REF_OWN's modules, packages and
+    modules differing from this tree's from src's file (``aiter.ops.flydsl.`` in it -> ``package``), the others
+    as aliases of this tree's byte-identical modules (sharing their state)."""
+
+    def __init__(self, package, src, tree):
+        self.package, self.src, self.tree = package, Path(src), Path(tree)
+        self.aliases, self.specs = {}, {}
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.package and not fullname.startswith(self.package + "."):
+            return None
+        rel = fullname[len(self.package) + 1 :]
+        base = self.src.joinpath(*rel.split(".")) if rel else self.src
+        spec = importlib.util.spec_from_file_location
+        if (base / "__init__.py").is_file():
+            init, places = base / "__init__.py", [str(base)]
+            return spec(fullname, init, loader=self, submodule_search_locations=places)
+        file = base.with_suffix(".py")
+        if not file.is_file():
+            return None
+        tree = self.tree.joinpath(*rel.split(".")).with_suffix(".py")
+        same = tree.is_file() and tree.read_bytes() == file.read_bytes()
+        if same and not REF_OWN.fullmatch(rel):
+            self.aliases[fullname] = "aiter.ops.flydsl." + rel
+        return spec(fullname, file, loader=self)
+
+    def create_module(self, spec):
+        if spec.name not in self.aliases:
+            return None
+        module = importlib.import_module(self.aliases[spec.name])
+        self.specs[spec.name] = module.__spec__
+        return module
+
+    def exec_module(self, module):
+        name = module.__spec__.name
+        if name in self.aliases:  # the import system replaced the tree module's spec
+            module.__spec__ = self.specs[name]
+        elif name != self.package:
+            file = module.__spec__.origin
+            text = Path(file).read_text(encoding="utf-8")
+            src = re.sub(r"\baiter\.ops\.flydsl\.", self.package + ".", text)
+            exec(compile(src, file, "exec"), module.__dict__)  # noqa: S102 (src's file)
+
+
+def load_ref():
+    """(moe_a8w4 of $MEGA_TP_REF_SRC, imported once per process; its own modules, each that tree's file)."""
+    if not REF_LOADED:
+        import aiter.ops.flydsl as tree
+
+        src = Path(os.environ[REF_ENV]) / "aiter" / "ops" / "flydsl"
+        loader = TreeLoader(REF_PACKAGE, src, Path(tree.__file__).parent)
+        sys.meta_path.insert(0, loader)
+        mod, own = importlib.import_module(f"{REF_PACKAGE}.moe_a8w4"), []
+        for full in sorted(n for n in sys.modules if n.startswith(REF_PACKAGE + ".")):
+            rel = full[len(REF_PACKAGE) + 1 :]
+            if REF_OWN.fullmatch(rel):
+                origin = Path(sys.modules[full].__file__).resolve()
+                assert origin.is_relative_to(src.resolve()), (full, origin)
+                own.append(rel.rsplit(".", 1)[-1])
+        assert "moe_a8w4" in own and len(own) > 1, own
+        REF_LOADED.append((mod, f"{mod.__file__} own={','.join(own)}"))
+    return REF_LOADED[0]
+
+
+class RefComm:
+    """a8w4_ptpc's collectives (REF_*_RCCL_MIN_BYTES) on aiter's CustomAllreduce of the TP group, whose 128-byte
+    all-reduce aligns the ranks before a timed call. ``path``: the last call's."""
+
+    def __init__(self, group, cpu_group, device, world):
+        from aiter.dist.device_communicators import custom_all_reduce as car
+
+        self.group, self.cpu_group, self.world = group, cpu_group, world
+        # The pool's store keys use a per-process counter; align it, as the ranks made different pools before.
+        seq = torch.tensor([car.IPCBufferPool._pool_seq], dtype=torch.int64)
+        dist.all_reduce(seq, op=dist.ReduceOp.MAX, group=cpu_group)
+        car.IPCBufferPool._pool_seq = int(seq.item())
+        self.ca = car.CustomAllreduce(group=cpu_group, device=device)
+        assert not self.ca.disabled, "custom all-reduce disabled"
+        self.tiny = torch.ones(64, dtype=torch.bfloat16, device=device)
+        self.path, self.device = [[], []], device
+
+    def all_reduce(self, y):
+        small = y.numel() * y.element_size() < REF_AR_RCCL_MIN_BYTES[self.world]
+        if small and self.ca.should_custom_ar(y):
+            self.path[1] = ["custom_all_reduce"]
+            return self.ca.custom_all_reduce(y)
+        self.path[1] = ["rccl_all_reduce"]
+        dist.all_reduce(y, group=self.group)
+        return y
+
+    def all_gather(self, x, tw, ids):
+        m, world = x.shape[0], self.world
+        if x.numel() * x.element_size() < REF_AG_RCCL_MIN_BYTES[world]:
+            got = self.ca.custom_all_gatherv([x, ids, tw])
+            if got is not None:
+                self.path[0] = ["custom_all_gather"]
+                return got[0], got[2], got[1]
+        xs = x.new_empty((world * m, x.shape[1]))
+        dist.all_gather_into_tensor(xs, x, group=self.group)
+        got = self.ca.custom_all_gatherv([ids, tw])
+        if got is None:
+            k = ids.shape[1]
+            every = ids.new_empty((world * m, 2 * k))
+            packed = torch.cat([ids, tw.view(torch.int32)], dim=1)
+            dist.all_gather_into_tensor(every, packed, group=self.group)
+            got = every[:, :k].contiguous(), every[:, k:].contiguous().view(tw.dtype)
+        self.path[0] = ["rccl_all_gather"]
+        return xs, got[1], got[0]
+
+    def reduce_scatter(self, part, out):
+        small = part.numel() * part.element_size() < REF_RS_RCCL_MIN_BYTES[self.world]
+        if small and self.ca.should_custom_rs(part, 0):
+            self.ca.custom_reduce_scatter(part, out, 0)
+            self.path[1] = ["custom_reduce_scatter"]
+        else:
+            dist.reduce_scatter_tensor(out, part, group=self.group)
+            self.path[1] = ["rccl_reduce_scatter"]
+        return out
+
+    def barrier(self):
+        self.ca.custom_all_reduce(self.tiny)
+
+    def close(self):
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.cpu_group)
+        self.ca.close()
+
+
+def host_us(fn, cycles):
+    """Median host time to issue one call, with the GPU idle long enough that the queue never pushes back."""
+    times = []
+    for i in range(5):
+        torch.cuda._sleep(int(20_000 * cycles))
+        began = time.perf_counter()
+        fn(i % GROUPS)
+        times.append((time.perf_counter() - began) * 1e6)
+        torch.cuda.synchronize()
+    return statistics.median(times)
+
+
+def _job_bench_setup(state, shape):
+    state.release()
+    if not state.member(shape):
+        return None
+    ref_op, ref_info = load_ref()
+    began, s = time.time(), SHAPES[shape]
+    state.layers[shape] = state.build(shape)
+    _, raw, shared = state.layers[shape]
+    w = (raw["w1"], raw["w1_scale"], raw["w2"], raw["w2_scale"])
+    bench = {"shape": shape, "comm": RefComm(*state.tp[s.world], state.device, s.world)}
+    bench["ref"] = ref_op.prepare_moe_a8w4_ptpc_weight(*w, **shared_kwargs(shared))
+    bench["flush"] = torch.empty(FLUSH_BYTES // 4, device=state.device)
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    torch.cuda._sleep(1000)
+    start.record()
+    torch.cuda._sleep(1_000_000)
+    end.record()
+    torch.cuda.synchronize(state.device)
+    state.bench = bench | {"cycles": 1_000_000 / (start.elapsed_time(end) * 1e3)}
+    took, cycles = round(time.time() - began, 1), round(state.bench["cycles"], 1)
+    return {"took": took, "ref": ref_info, "cycles_per_us": cycles}
+
+
+def _job_bench(state, case, warmup, iters):
+    shape, M = parse_case(case)
+    if not state.member(shape):
+        return None
+    bench, ref_op = state.bench, load_ref()[0]
+    assert bench is not None and bench["shape"] == shape, "bench_setup has not run"
+    s, dev = SHAPES[shape], state.device
+    layer, raw, shared = state.layers[shape]
+    group, cpu = state.tp[s.world]
+    comm, dp, limit = bench["comm"], s.mode == "ag_rs", LIMIT if s.ds else 0.0
+    rows = s.world * M if dp else M
+    mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(0, M)
+    fulls = [state.inputs(shape, rows, g) for g in range(GROUPS)]
+    args = [tuple(t[mine] for t in full) for full in fulls]
+    parts = [torch.empty((rows, s.H), dtype=torch.bfloat16, device=dev) for _ in fulls]
+    outs = [torch.empty((M, s.H), dtype=torch.bfloat16, device=dev) for _ in fulls]
+
+    def ref(g):
+        x, tw, ids = comm.all_gather(*args[g]) if dp else fulls[g]
+        kw = {"output": parts[g], "swiglu_limit": limit}
+        ref_op.flydsl_moe_a8w4_ptpc(x, bench["ref"], tw, ids, **kw)
+        if dp:
+            return comm.reduce_scatter(parts[g], outs[g])
+        return comm.all_reduce(parts[g])
+
+    impls = {OURS: lambda g: layer.forward(*args[g]), REF: ref}
+    last, paths = {n: [None] * GROUPS for n in impls}, {}
+
+    def aligned(impl, g):  # one call after the ranks' alignment, its output kept
+        comm.barrier()
+        last[impl][g] = impls[impl](g)
+
+    dist.barrier(group=cpu)
+    for i in range(warmup):
+        for impl in impls:
+            aligned(impl, i % GROUPS)
+            path = [*comm.path[0], *ref_op.last_path, *comm.path[1]]
+            paths.setdefault(impl, ">".join(path if impl == REF else layer.last_path))
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=cpu)
+    host = {n: host_us(lambda g, n=n: aligned(n, g), bench["cycles"]) for n in impls}
+    idle = torch.tensor([max(IDLE_US, 2 * max(host.values()))], dtype=torch.float64)
+    dist.all_reduce(idle, op=dist.ReduceOp.MAX, group=cpu)
+    idle_us = float(idle.item())
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=cpu)
+    events = {impl: [] for impl in impls}
+    for i in range(iters):
+        for impl, fn in impls.items():
+            start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+            bench["flush"].zero_()
+            torch.cuda._sleep(int(idle_us * bench["cycles"]))
+            comm.barrier()
+            start.record()
+            last[impl][i % GROUPS] = fn(i % GROUPS)
+            end.record()
+            events[impl].append((start, end))
+    torch.cuda.synchronize(dev)
+    # every timed output: against the FP32 reference; ar: bitwise the same on every rank; ag_rs: a second call's bits
+    flags = {impl: [0.0] * 5 for impl in impls}  # failed, not same, diff, ratio, bits
+    for g, full in enumerate(fulls):
+        want = group_reference(state, shape, raw, shared, full)[mine]
+        for impl, fn in impls.items():
+            y = last[impl][g].clone()
+            r = check(y, want)
+            same = torch.equal(fn(g), y) if dp else identical(y, group)
+            new = (not r["ok"], not same, r["calc_diff"], r["err_ratio"], 0)
+            flags[impl] = [max(a, float(b)) for a, b in zip(flags[impl], new)]
+    flags[OURS][4] = max(layer.error_flag().abs().max().item(), layer.poll_errors())
+    res = {}
+    for impl, pairs in events.items():
+        us = [a.elapsed_time(b) * 1e3 for a, b in pairs]
+        local = torch.tensor(us, dtype=torch.float64, device=dev)
+        every = [torch.empty_like(local) for _ in range(s.world)]
+        dist.all_gather(every, local, group=group)
+        worst = torch.stack(every).max(0).values.tolist()
+        worse = torch.tensor(flags[impl], dtype=torch.float64, device=dev)
+        dist.all_reduce(worse, op=dist.ReduceOp.MAX, group=group)  # the worst rank's
+        bad, differs, diff, ratio, bits = worse.tolist()
+        st = res[impl] = {"us": statistics.median(worst), "path": paths[impl]}
+        q = statistics.quantiles(worst, n=10, method="inclusive")
+        st |= {"p10": q[0], "p90": q[-1], "ok": not bad, "same": not differs}
+        st |= {"calc_diff": diff, "err_ratio": ratio, "error_flag": int(bits)}
+        st["host_us"] = host[impl]
+    sizes = {n: t.nbytes for n, t in vars(bench["ref"]).items() if torch.is_tensor(t)}
+    shared_bytes = sum(b for n, b in sizes.items() if n.startswith("shared_"))
+    per_expert = (sum(sizes.values()) - shared_bytes) / bench["ref"].experts
+    picked = [full[2][:, : s.topk].unique().numel() for full in fulls]
+    io = M * s.H * 4  # x read, y written (BF16)
+    nbytes = statistics.mean(n * per_expert + shared_bytes + io for n in picked)
+    flops = 6 * rows * s.H * (s.topk + int(s.ds)) * s.I
+    return {"flops": flops, "bytes": nbytes, "idle_us": idle_us, "impls": res}
+
+
+def report(case, r, failures):
+    ours, ref = r["impls"][OURS], r["impls"][REF]
+    tail = f"unit=us flops={r['flops']} bytes={r['bytes']:.0f}"
+    if ours["ok"] and ours["same"] and not ours["error_flag"]:
+        print(f"MF_METRIC case={case} value={ours['us']:.2f} {tail}", flush=True)
+    else:
+        failures.append(case)
+        print(f"FAIL case={case} impl={OURS} {ours}", flush=True)
+    # ag_rs: the reference's streaming Down adds atomically, its second call may differ
+    ok = ref["ok"] and (ref["same"] or SHAPES[parse_case(case)[0]].mode == "ag_rs")
+    if not ok:
+        failures.append(f"{case}:{REF}")
+        print(f"FAIL case={case} impl={REF} {ref}", flush=True)
+    ratio = f"ratio={ours['us'] / ref['us']:.3f}" + ("" if ok else " ok=0")
+    print(f"MF_REF case={case} impl={REF} value={ref['us']:.2f} {tail} {ratio}")
+    times = " ".join(
+        f"{n}={st['us']:.2f}us(p10={st['p10']:.2f},p90={st['p90']:.2f},host={st['host_us']:.0f})"
+        for n, st in r["impls"].items()
+    )
+    print(
+        f"INFO case={case} path={ours['path']} {times} calc_diff={ours['calc_diff']:.2e} "
+        f"err_ratio={ours['err_ratio']:.2%} idle_us={r['idle_us']:.0f} path_{REF}={ref['path']}",
+        flush=True,
+    )
+
+
+def bench_main(argv=None):
+    parser = argparse.ArgumentParser(description="MegaMoeTPGfx942 benchmark, Region 3")
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--iters", type=int, default=ITERS)
+    parser.add_argument("--warmup", type=int, default=WARMUP)
+    args = parser.parse_args(argv)
+    if not os.environ.get(REF_ENV):
+        parser.error(f"{REF_ENV} must name an aiter tree at moe-a8w4-roofline M32")
+    began, failures = time.time(), []
+    rules = (REF_AR_RCCL_MIN_BYTES, REF_AG_RCCL_MIN_BYTES, REF_RS_RCCL_MIN_BYTES)
+    print(
+        f"INFO seed={SEED} warmup={args.warmup} iters={args.iters} groups={GROUPS} "
+        f"ref_src={os.environ[REF_ENV]} ref_rccl_min_bytes(ar,ag,rs)={rules} "
+        f"cases={len(args.cases)}",
+        flush=True,
+    )
+    p = Pool()
+    try:
+        if p.start() != "gfx942":
+            raise SystemExit(f"MegaMoeTPGfx942 runs on gfx942 only (found {p.gfx})")
+        shape = None
+        # in CASES order, a setup per run of one shape's cases
+        for case in sorted(args.cases, key=CASES.index):
+            if parse_case(case)[0] != shape:
+                shape = parse_case(case)[0]
+                setup = p.run("bench_setup", shape=shape)[0]
+                print(f"INFO setup shape={shape} {setup}", flush=True)
+            t0 = time.time()
+            r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
+            report(case, r, failures)
+            print(f"INFO case={case} took={time.time() - t0:.0f}s", flush=True)
+        p.close()
+    finally:
+        p.kill()
+    print(f"INFO done in {time.time() - began:.0f}s failures={failures}", flush=True)
+    if failures:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    bench_main()
