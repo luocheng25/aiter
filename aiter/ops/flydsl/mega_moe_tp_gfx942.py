@@ -56,11 +56,9 @@ DECODE_TP_DEFER_MIN_M = 2
 DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
 STREAM_ROUTES_MIN_I = 512
 STREAM_MAX_ROWS = 44
-STREAM_MAX_ROWS_FUSED_QUANT = 56
 STREAM_BM32_ROWS = 28
 STREAM_MAX_ROWS_H5120 = 24
 STREAM_H5120_MIN_ROUTES = 4096
-STREAM_UNPAD_QUANT_MIN_BM = 64
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
 STREAM_DOWN_W_AUX = 0
@@ -119,6 +117,7 @@ class DpTune:
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
     decode_max_m: int  # at most decode_tp.MAX_M
+    stream_max_rows: int = STREAM_MAX_ROWS
     stream_pipe: bool = False
     stream_slim: bool = False
     ar: ArTune = dataclasses.field(default_factory=ArTune)
@@ -147,6 +146,7 @@ TUNE = {
     ),
     (4, 2560): LayerTune(
         decode_max_m=10,
+        stream_max_rows=56,  # the stream -> prefill crossover (routes per expert) of Qwen TP4
         ar=ArTune(
             prefill=DownSpec(5, 64, 32, 8, {"UX": 1, "XS": 1}),
             prefill_tune=(
@@ -336,16 +336,6 @@ def _unpad_inter(w):
     return w.inter if w.inter < w.inter_padded else None
 
 
-def _stream_fused_quant(inter, block_m, hidden):
-    return block_m > 16 and hidden < 4096 and 8 * (inter // 64) * (block_m // 16) <= 96
-
-
-def _stream_quant(inter, block_m, hidden, real=None):
-    if real is not None and real < inter and block_m < STREAM_UNPAD_QUANT_MIN_BM:
-        return False
-    return _stream_fused_quant(inter, block_m, hidden)
-
-
 def _stream_down_shared(N, K, block_m):
     return (
         block_m >= 32
@@ -366,13 +356,9 @@ def _stream_down_params(N, K, block_m, slim):
     return shared, eight, {"PREFETCH": prefetch, "W_AUX": w_aux, "LDS_ACTS": lds_acts}
 
 
-def _stream_max_rows(hidden, inter, routes):
+def _stream_max_rows(hidden, inter, routes, rows):
     if hidden >= 5120 and routes >= STREAM_H5120_MIN_ROUTES:
         rows = STREAM_MAX_ROWS_H5120
-    elif _stream_fused_quant(inter, 64, hidden):
-        rows = STREAM_MAX_ROWS_FUSED_QUANT
-    else:
-        rows = STREAM_MAX_ROWS
     if inter >= 512:
         shared = _stream_down_shared(hidden, inter, 64)
         return min(rows, STREAM_MAX_ROWS if shared else STREAM_BM32_ROWS)
@@ -386,44 +372,26 @@ def _stream_block_m(tokens, topk, experts):
     return 32 if rows <= STREAM_BM32_ROWS else 64
 
 
-def _stream_gateup_unpad(tile, inter):
-    # The light waves over the real 16-row blocks only: the fewest waves from the padded W on that divide them.
-    if tile.get("QUANT") or tile["ACT_STEPS"] > 1:
-        return None
-    blocks = -(-inter // 16)
-    for w in range(tile["W"], 2 * tile["W"] + 1):
-        if blocks % w == 0:
-            return dict(tile, W=w, I_REAL=inter)
-    return None
-
-
 @functools.cache
 def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=None):
+    W = 8 if block_m > 16 and (N // 2) % 128 == 0 else 4
+    steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
     wide = block_m == 64 and K % 128 == 0
-    if _stream_quant(N // 2, block_m, K, inter):
-        G = N // 2 // 64
-        tile = dict(G=G, PREFETCH=(4, 3), QUANT=True, SHARE=G <= 4)  # noqa: C408
-        if wide and G <= 4:
-            tile.update(ACT_STEPS=2, LUT_LDS=False)
-    else:
-        W = 8 if block_m > 16 and (N // 2) % 128 == 0 else 4
-        steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
-        tile = dict(  # noqa: C408
-            G=1,
-            W=W,
-            PREFETCH=(STREAM_GATEUP_PREFETCH, STREAM_GATEUP_PREFETCH),
-            SYNC=STREAM_GATEUP_SYNC,
-            ACT_STEPS=max(steps, 2) if wide else steps,
-            LUT_LDS=not wide,
-        )
-    if inter is not None and inter < N // 2:
-        tile = _stream_gateup_unpad(tile, inter) or tile
+    tile = {"W": W, "ACT_STEPS": max(steps, 2) if wide else steps, "LUT_LDS": not wide}
+    if inter is not None and inter < N // 2 and tile["ACT_STEPS"] == 1:
+        # Waves over the real 16-row blocks only: the fewest from the padded W on that divide them.
+        blocks = -(-inter // 16)
+        w = next((w for w in range(W, 2 * W + 1) if blocks % w == 0), None)
+        if w is not None:
+            tile.update(W=w, I_REAL=inter)
     return stream_a8w4.compile_a8w4_gateup_stream(
         N=N,
         K=K,
         TOPK=topk,
         BLOCK_M=block_m,
         E=experts,
+        PREFETCH=STREAM_GATEUP_PREFETCH,
+        SYNC=STREAM_GATEUP_SYNC,
         W_AUX=STREAM_GATEUP_W_AUX,
         SWIGLU_LIMIT=limit,
         **tile,
@@ -967,14 +935,13 @@ class MegaMoeTPGfx942:
     def _run(self, x, tw, ids, out, home=None, xs=None):
         # This rank's MoE of x (FP8 rows with their scales xs: ag_rs) into out, with the ranks' sum fused into the
         # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier); False: not summed.
-        w, M = self._weights, x.shape[0]
-        if M <= self._tune().decode_max_m:
+        w, M, t = self._weights, x.shape[0], self._tune()
+        if M <= t.decode_max_m:
             self._decode(x, tw, ids, out, home, xs)
             return True
         routes = M * self.cfg.topk
-        stream = (
-            routes <= _stream_max_rows(x.shape[1], w.inter_padded, routes) * w.experts
-        )
+        rows = _stream_max_rows(x.shape[1], w.inter_padded, routes, t.stream_max_rows)
+        stream = routes <= rows * w.experts
         fold = None
         if self._shared:
             side = _side_stream(self.device) if stream else None
@@ -1152,20 +1119,12 @@ class MegaMoeTPGfx942:
             dev.index,
             **({} if unpad is None else {"inter": unpad}),
         )
-        w1 = (w.w1, w.w1_delta)
-        blocks = (sort[0], sort[2], sort[3], w.w1_scale, xs)
-        if _stream_quant(I, block_m, H, unpad):
-            mq = torch.empty((M * topk, I), dtype=torch.float8_e4m3fnuz, device=dev)
-            ms = torch.empty((M * topk,), dtype=torch.float32, device=dev)
-            name = f"a8w4_gateup_quant_stream_bm{block_m}"
-            self._launch(name, gateup, xq, *w1, mq, *blocks, ms, M, task_num)
-        else:
-            mid = torch.empty((M, topk, I), dtype=torch.float32, device=dev)
-            name = f"a8w4_gateup_stream_bm{block_m}"
-            self._launch(name, gateup, xq, *w1, mid, *blocks, xs, M, task_num)
-            if fold:
-                fold.fork()
-            mq, ms = self._quantize(mid, M * topk, I, "f32")
+        mid = torch.empty((M, topk, I), dtype=torch.float32, device=dev)
+        args = (xq, w.w1, w.w1_delta, mid, sort[0], sort[2], sort[3], w.w1_scale, xs)
+        self._launch(f"a8w4_gateup_stream_bm{block_m}", gateup, *args, M, task_num)
+        if fold:
+            fold.fork()
+        mq, ms = self._quantize(mid, M * topk, I, "f32")
         limit, fuses = self._limit_of(M), self._fuses(M)
         down = (mq, w.w2, w.w2_delta, out if atomic else routes, *sort, w.w2_scale)
         spec = None

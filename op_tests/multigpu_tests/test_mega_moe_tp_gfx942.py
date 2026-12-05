@@ -3,9 +3,10 @@
 """Tests and benchmark of MegaMoeTPGfx942 (aiter/ops/flydsl/mega_moe_tp_gfx942.py) on gfx942, on its supported shapes.
 
 Region 1, basic tests (``pytest <file> -m basic``): every path of the layer, one row each (PATHS). Region 2, other tests
-(``-m "not basic"``): the MTP layer's other rows of PATHS, then what no shape covers. Region 3, the benchmark (``python
-<file>``): 100 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the same inputs and its own
-weight slice; the reference is independent FP32 torch summed over the group; 4 pool processes run it (rank r: GPU r).
+(``-m "not basic"``): the other rows of PATHS (the MTP layer's, TP4's), then what no shape covers. Region 3, the
+benchmark (``python <file>``): 100 cases (the 66 SPEC ones first) against a8w4_ptpc. Every rank of a group gets the
+same inputs and its own weight slice; the reference is independent FP32 torch summed over the group; 4 pool processes
+run it (rank r: GPU r).
 """
 
 import argparse
@@ -474,11 +475,13 @@ def _rows(results, shape):
 # "tp" in their names, ag_rs "_rs" after the entry a8w4_quant_ag_tp; or an all-reduce). PATHS (README 3.1): shape,
 # M (ag_rs: M_r per rank), the reference's intermediate quantization ("bf16": the prefill Gate/Up writes BF16), path
 # ({NAME}: PARTS[NAME], "-": none), every path of the supported shapes at the first batch of its range (but ds 2: the
-# deferred exchange, mtp 6: the mixed decode's last, tp2 9999: token chunks). Basic: the first row of each path; the
-# MTP layer's other rows run with the other tests. Rows alternate between shapes (tier jumps; an ar and an ag_rs layer
-# share a group). Each row runs twice on masked routing: plain, then with int64 ids and BF16 weights as column views
-# into a NaN-filled out (ar: 2 bytes off, output_copy). Checks: path, no wait gave up, the reference, ar ranks bitwise
-# equal, the second call bitwise the first (Qwen3.8's streaming Down: BF16 atomics, tolerance), padding token 0, out.
+# deferred exchange, mtp 6: the mixed decode's last, tp2 9999: token chunks; tp4 560 / 1306: TP4's own block 32 / 64
+# kernels on TP2's paths; tp4 2611: the last batch under TP4's own stream cap of 56 routes per expert, 2612 goes
+# prefill). Basic: the first row of each path; the other rows (the MTP layer's, TP4's) run with the other tests. Rows
+# alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). Each row runs twice on masked
+# routing: plain, then with int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off,
+# output_copy). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, the second call bitwise the
+# first (Qwen3.8's streaming Down: BF16 atomics, tolerance), padding token 0, out.
 PARTS = {
     "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
@@ -505,7 +508,7 @@ tp2            410   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_qua
 ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
 mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
 mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_route_sum_tile_tp_rs
-tp2            560   row   a8w4_stream_prep>a8w4_gateup_quant_stream_bm32>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
+tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
 tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
 ds_layer_tp4   769   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
 mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
@@ -513,10 +516,11 @@ ds_layer_tp4   1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>share
 mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
 mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
-tp4            1306  row   a8w4_stream_prep>a8w4_gateup_quant_stream_bm64>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
+tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
 ds_dp4         385   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
 mtp_dp4        342   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
+tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
 ds_layer_tp4   1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
 mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
 tp2            9999  bf16  moe_sorting_opus>a8w4_row_quant_fp8>a8w4_chunk_blocks>{PF}>{PF}>a8w4_down_tp_pair_sum
@@ -564,7 +568,7 @@ def test_basic(pool, shape, M, path, mid):
         assert r["returned"] and r["copied"], r
 
 
-# ==== Region 2: other tests (-m "not basic"): the MTP layer's other rows of PATHS (above) and what no shape covers ====
+# ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
 # --- 2.1 rejected configurations and arguments ------------------------------------------------------------------
 # Why: shapes and the benchmark pass valid arguments only. Rank 0 alone builds and calls layers with one wrong argument
 # each (config, a layer outside SUPPORTED: Qwen3.8 TP2 / TP4 in ag_rs, DeepSeek-V4.1 TP2, other experts; weights,

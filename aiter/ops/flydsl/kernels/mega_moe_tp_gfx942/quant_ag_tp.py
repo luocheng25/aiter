@@ -66,7 +66,7 @@ def _scale_odd(scale):
     )
 
 
-# Bitwise stream_a8w4._fp8_bytes (correctly rounded quotient, clamp +-240, RNE, -0 -> +0): DP equals AR bit for bit.
+# Bitwise compile_stream_prep's quantization (correctly rounded quotient, clamp +-240, RNE, -0 -> +0): DP equals AR.
 def _fp8_words(values, scale, recip, odd):
     fast = []
     for i in range(0, len(values), 4):
