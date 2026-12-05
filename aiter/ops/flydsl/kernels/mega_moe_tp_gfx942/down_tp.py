@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Down_tp: the cross-rank sum streamed out of the prefill / streaming Down and its gather kernel.
 Design: kernels.md, 3.5 D (Down_tp) and 2.4."""
@@ -14,9 +14,7 @@ from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
 from ..communication_ops_utils import atomic_add_global_at
-from .a8w4.gemm2_a8w4 import compile_a8w4_gemm2
-from .a8w4.stream_a8w4 import compile_a8w4_down_stream
-from .common_tp import (
+from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_REDUCE,
@@ -42,8 +40,9 @@ from .common_tp import (
     _when,
     tp_name,
 )
+from .prefill import compile_a8w4_gemm2
+from .stream import compile_a8w4_down_stream
 
-ERR_TIMEOUT = ERR_REDUCE
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
 SYS_NT = SYS | 2  # SYS + non-temporal: the route stores of large batches
 NSPLIT_MAX = 16  # fixed: calls with another NSPLIT find the same flag / epoch slots
@@ -55,7 +54,7 @@ def _wait(p_err, limit, poll):
     lane = tid & 63
     wave = _uniform(tid >> 6)
     err_rsrc = _rsrc(_address(p_err), 4)
-    return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_TIMEOUT)
+    return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_REDUCE)
 
 
 @dataclass(frozen=True)
@@ -628,7 +627,7 @@ class TPArgs:
 
 @functools.cache
 def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, TWO_PASS, XCD_CHUNK, tp):
-    """Prefill Down launcher with tp's streamed sum (gemm2_a8w4.compile_a8w4_gemm2; loc has
+    """Prefill Down launcher with tp's streamed sum (prefill.compile_a8w4_gemm2; loc has
     tp.TOPK columns): the prefill Down's arguments up to loc, then out, ctr, tab, epoch, err, M, rank, tpq, limit,
     task_num, stream."""
     return compile_a8w4_gemm2(
@@ -750,7 +749,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
                 def pending():
                     seen = fx.Int32(_load(own_flags, (ag0 + v) * 4, 0, 1, aux=SYS)[0])
                     _report_timeout(
-                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_TIMEOUT
+                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_REDUCE
                     )
                     return _ballot_any((seen & _EPOCH_BITS) != want)
 
@@ -797,7 +796,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
                 seen = fx.Int32(
                     _load(own_flags, live.select((ag0 + v) * 4, drop), 0, 1, aux=SYS)[0]
                 )
-                _report_timeout(live & (seen == (want | POISON)), p_err, ERR_TIMEOUT)
+                _report_timeout(live & (seen == (want | POISON)), p_err, ERR_REDUCE)
                 return _ballot_any(live & ((seen & _EPOCH_BITS) != want))
 
             _wait(p_err, limit, pending)

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
 """Weights of ``MegaMoeTPGfx942``: standard MXFP4 experts and an optional FP8 shared expert, converted once into the
-A8W4 layout of ``common_a8w4.py`` (kernels.md 2.1 and 3.6)."""
+A8W4 layout of ``common.py`` (kernels.md 2.1 and 3.6)."""
 
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 
-from . import common_a8w4 as layout
+from .common import MAX_DELTA, delta_dwords
 
 _PAD_I = 64
 _E8M0_DTYPES = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
@@ -47,19 +48,17 @@ def _to_fd2_layout(q: torch.Tensor, codes: torch.Tensor):
     n, half_k = q.shape
     k = half_k * 2
     kb = k // 64
-    kq = layout.delta_dwords(k)
+    kq = delta_dwords(k)
     codes = codes.to(torch.int32)
     cmax = codes.amax(dim=-1)
     diff = cmax[:, None] - codes
     nib = torch.stack([q & 0xF, q >> 4], dim=-1).view(n, k // 32, 32)
     # -0 is stored as +0; groups more than MAX_DELTA codes below the row maximum flush to 0.
-    nib = nib.masked_fill(nib == 8, 0).masked_fill(
-        (diff > layout.MAX_DELTA)[..., None], 0
-    )
+    nib = nib.masked_fill(nib == 8, 0).masked_fill((diff > MAX_DELTA)[..., None], 0)
     nib = nib.view(n, k // 8, 8)
     out_q = (nib[..., :4] | (nib[..., 4:] << 4)).view(n // 16, 16, kb, 4, 8)
     out_q = out_q.permute(0, 2, 3, 1, 4).reshape(-1)
-    delta = (diff.clamp(max=layout.MAX_DELTA) * 8).to(torch.uint8).view(n, kb, 2)
+    delta = (diff.clamp(max=MAX_DELTA) * 8).to(torch.uint8).view(n, kb, 2)
     delta = F.pad(delta, (0, 0, 0, kq * 4 - kb))
     out_d = delta.view(n // 16, 16, kq, 4, 2).permute(0, 2, 4, 1, 3).reshape(-1)
     scale = torch.ldexp(torch.ones_like(cmax, dtype=torch.float64), cmax - 132)
@@ -238,7 +237,7 @@ def prepare_moe_a8w4_ptpc_weight(
     [E, bytes], ``w1_scale`` / ``w2_scale`` float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a
     multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
     padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
-    code; groups more than ``common_a8w4.MAX_DELTA`` codes below it become zero.
+    code; groups more than ``common.MAX_DELTA`` codes below it become zero.
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.

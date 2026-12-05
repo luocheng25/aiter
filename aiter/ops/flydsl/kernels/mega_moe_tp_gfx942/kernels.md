@@ -18,7 +18,7 @@
 | prefill（#11、#12） | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_tp`](#d-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
 
 - **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.38 TB/s（占峰值 26%）。
-- **stream**：瓶颈是读一遍权重的带宽；最好 2.72 TB/s（51%）。
+- **stream**：瓶颈是读一遍权重的带宽；最好 2.71 TB/s（51%）。
 - **prefill**：瓶颈是 MFMA 吞吐；最好 298 TFLOPS（49%）。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；只有 #4 在 Down 后另做 all-reduce；shared 见 [3.6](#36-shared-expert)。
 
@@ -46,20 +46,21 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 
 | 档 | 瓶颈 | 最好（占峰值） | 差距主要在哪 |
 |---|---|---|---|
-| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.38 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.34 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
-| stream #4–#10 | 读权重的带宽 | 2.72 TB/s（51%，DS M128，`sum_tp`）；`Down_tp` 的 #9、#10 1.93（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
+| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.38 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.37 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
+| stream #4–#10 | 读权重的带宽 | 2.71 TB/s（51%，DS M128，`sum_tp`）；`Down_tp` 的 #9、#10 1.92（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
 | prefill #11、#12 | MFMA 吞吐 | 298 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 232（38%）、TP4 178（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 
 ```text
 TP 层（mega_moe_tp_gfx942.py）
-  · 建层：查 SUPPORTED；权重反 shuffle 后由 a8w4/weights.py 转成私有布局（2.1）；按「通信器 + H + 批上限」共享
+  · 建层：查 SUPPORTED；权重反 shuffle 后由 weights.py 转成私有布局（2.1）；按「通信器 + H + 批上限」共享
     hipIpc 对称工作区（inbox / landing / 旗 / epoch / 奇偶位）；拥有分档表 TUNE、等待超时的错误位与集体重置
   · 每次调用：校验参数（两种模式同一份）→ DP 先发入口 kernel（3.1 A）→ 按 M 与 R 选档、依次发本档的 kernel
     （无 host 同步，可被 CUDA graph 捕获）；折叠的 shared 在 stream 档放侧流（3.6）
   · 各档末步直接发带跨卡求和的 kernel（3.5）
-kernel：本卡（a8w4/）+ 跨卡（本目录）；带求和的 Down 复用本卡 Down 的计算体；跨卡状态全在设备上，各卡同序调用即自动对齐
+kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求和（down_tp.py、cross_rank.py）+ 共用原语（common.py）
+  · 带求和的 Down 复用本卡 Down 的计算体；跨卡状态全在设备上，各卡同序调用即自动对齐
 ```
 
 </details>

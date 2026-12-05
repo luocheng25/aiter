@@ -16,23 +16,15 @@ from aiter import ActivationType
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .kernels.mega_moe_tp_gfx942 import (
-    decode_tp,
+    common,
+    cross_rank,
+    decode,
     down_tp,
-    layer_comm,
-    layer_workspace,
-    quant_ag_tp,
-    sum_tp,
-    tp_reduce,
+    host,
+    stream,
 )
-from .kernels.mega_moe_tp_gfx942.a8w4 import common_a8w4 as layout
-from .kernels.mega_moe_tp_gfx942.a8w4 import (
-    decode_a8w4,
-    shared_a8w4,
-    stream_a8w4,
-)
-from .kernels.mega_moe_tp_gfx942.a8w4.gemm1_a8w4 import compile_a8w4_gemm1
-from .kernels.mega_moe_tp_gfx942.a8w4.quant_a8w4 import compile_row_quant_fp8
-from .kernels.mega_moe_tp_gfx942.a8w4.weights import (
+from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1
+from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
     prepare_moe_a8w4_ptpc_weight,
 )
@@ -106,7 +98,7 @@ class DpTune:
 
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
-    decode_max_m: int  # at most decode_tp.MAX_M
+    decode_max_m: int  # at most decode.MAX_M
     stream_max_rows: int = STREAM_MAX_ROWS
     stream_pipe: bool = False
     stream_slim: bool = False
@@ -118,7 +110,7 @@ _DOWN_TUNE_TP4 = {"PRO": 1, "LAS": 1, "WPE": 4}
 _DOWN_TUNE_TP4_WIDE = {"NSPLIT": 4, "CW": (2, 1, 1, 1)}
 _STREAM_TIER_TP = DownSpec(5, 16, 8, 8, {"UX": 1, "NXT": 128, "NYT": 64})
 _STREAM_TIER_H5120 = DownSpec(5, 16, 8, 8, {"NXT": 128, "NYT": 64})
-_HOME_OWNERS = {"OWNER": down_tp.OWN_HOME}
+_HOME_OWNERS = {"OWNER": common.OWN_HOME}
 _DOWN_TUNE_DP4 = {"NSPLIT": 4, "CW": (4, 3, 2, 1)}
 # The folded shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing.
 SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256)),)}
@@ -292,7 +284,7 @@ def _down_tp(world, H, topk, M, spec, tune=None, **over):
 
 
 def _wait_limit(seconds):
-    return max(1, math.ceil(seconds * _TIMER_HZ / tp_reduce.LIMIT_TICKS))
+    return max(1, math.ceil(seconds * _TIMER_HZ / common.LIMIT_TICKS))
 
 
 @functools.cache
@@ -320,8 +312,8 @@ def _stream_down_shared(N, K, block_m):
     return (
         block_m >= 32
         and N % 512 == 0
-        and stream_a8w4.down_stream_lds(K, block_m, W=4, R=8, ATOMIC=True)
-        <= layout.LDS_BYTES
+        and stream.down_stream_lds(K, block_m, W=4, R=8, ATOMIC=True)
+        <= common.LDS_BYTES
     )
 
 
@@ -364,7 +356,7 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=
         w = next((w for w in range(W, 2 * W + 1) if blocks % w == 0), None)
         if w is not None:
             tile.update(W=w, I_REAL=inter)
-    return stream_a8w4.compile_a8w4_gateup_stream(
+    return stream.compile_a8w4_gateup_stream(
         N=N,
         K=K,
         TOPK=topk,
@@ -384,7 +376,7 @@ def _stream_down_kernel(
 ):
     shared, eight, options = _stream_down_params(N, K, block_m, slim)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
-    return stream_a8w4.compile_a8w4_down_stream(
+    return stream.compile_a8w4_down_stream(
         N=N,
         K=K,
         TOPK=topk,
@@ -501,10 +493,10 @@ class _SharedFold:
         lanes = (
             64
             if M <= SHARED_MID_WAVE_ROW_MAX_M
-            else shared_a8w4.mid_row_lanes(w.inter_padded)
+            else common.mid_row_lanes(w.inter_padded)
         )
         mid = _kernel(
-            shared_a8w4.compile_shared_mid,
+            common.compile_shared_mid,
             dev.index,
             I=w.inter_padded,
             KP=kp,
@@ -613,12 +605,12 @@ class MegaMoeTPGfx942:
             w2_scale=w2_scale,
             **dict(zip(SHARED_NAMES, shared)),
         )
-        self._comm_key, self._comm = layer_comm.acquire(group, cpu_group, device)
+        self._comm_key, self._comm = host.acquire_comm(group, cpu_group, device)
         self._ws_key, self._ws = None, None
         try:
             m_max = cfg.max_local_tokens * world
             mid_m = min(m_max, TUNE[(world, cfg.model_dim)].ar.mid_max_m)
-            self._ws_key, self._ws = layer_workspace.acquire(
+            self._ws_key, self._ws = host.acquire_workspace(
                 self._comm_key,
                 self._comm,
                 rank,
@@ -631,9 +623,9 @@ class MegaMoeTPGfx942:
                 self._ws.add_entry()
         except Exception:
             if self._ws_key is not None:
-                layer_workspace.release(self._ws_key)
+                host.release_workspace(self._ws_key)
                 self._ws_key, self._ws = None, None
-            layer_comm.release(self._comm_key)
+            host.release_comm(self._comm_key)
             self._comm = None
             raise
         # Sticky watchdog bits of this instance's fused launches (error_flag).
@@ -877,10 +869,10 @@ class MegaMoeTPGfx942:
         s = torch.empty((rows,), dtype=torch.float32, device=self.device)
         dev = self.device.index
         if dtype is None:
-            kernel = _kernel(decode_a8w4.compile_a8w4_row_quant, dev, COLS=cols)
+            kernel = _kernel(decode.compile_a8w4_row_quant, dev, COLS=cols)
             self._launch("a8w4_row_quant_decode", kernel, x, q, s, rows)
         else:
-            kernel = _kernel(compile_row_quant_fp8, dev, cols, dtype)
+            kernel = _kernel(common.compile_row_quant_fp8, dev, cols, dtype)
             self._launch("a8w4_row_quant_fp8", kernel, x, q, s, rows)
         return q, s
 
@@ -896,7 +888,7 @@ class MegaMoeTPGfx942:
             unpad = _unpad_inter(w)
             pairs = _gateup_block_pairs(M * cols * ((unpad or I) // 16), dev)
             gateup = _kernel(
-                decode_a8w4.compile_a8w4_gateup_decode_mixed,
+                decode.compile_a8w4_gateup_decode_mixed,
                 dev,
                 N=2 * I,
                 K=H,
@@ -910,22 +902,22 @@ class MegaMoeTPGfx942:
             self._launch("a8w4_gateup_decode", gateup, x, tw, ids, *w1, mid, M)
             paired = M >= DECODE_TP_PREQUANT_MIN_M
             mq, ms = self._quantize(mid, M * cols, I) if paired else (mid, tw)
-            down = decode_tp.compile_down_decode_tp(
+            down = decode.compile_down_decode_tp(
                 N=H,
                 K=I,
                 TOPK=cols,
-                WAVES=decode_a8w4._down_pq_waves(cols) if paired else cols,
+                WAVES=decode._down_pq_waves(cols) if paired else cols,
                 WORLD=cfg.world_size,
                 PAIRED=paired,
                 DEST=dest,
                 K_REAL=unpad,
             )
-            name = decode_tp.down_name(dest, PAIRED=paired)
+            name = decode.down_name(dest, PAIRED=paired)
             self._launch(name, down, mq, ms, ids, tw, *w2, *tail)
             return
         # The shared expert (the last column) runs as one more route in both kernels.
         gateup = _kernel(
-            decode_a8w4.compile_a8w4_gateup_decode_mixed,
+            decode.compile_a8w4_gateup_decode_mixed,
             dev,
             N=2 * I,
             K=H,
@@ -942,7 +934,7 @@ class MegaMoeTPGfx942:
         )
         self._launch("a8w4_gateup_decode", gateup, *rows, ids, *w1, *shared1, mid, M)
         if M * (cols - 1) * I <= DECODE_SHARED_MIXED_TP_MAX_WORK:
-            down = decode_tp.compile_down_decode_mixed_tp(
+            down = decode.compile_down_decode_mixed_tp(
                 N=H,
                 K=I,
                 KP=w.shared_w2.shape[1],
@@ -952,21 +944,21 @@ class MegaMoeTPGfx942:
                 DEST=dest,
                 DEFER=dest == "ar" and M >= DECODE_TP_DEFER_MIN_M,
             )
-            name = decode_tp.mixed_name(dest)
+            name = decode.mixed_name(dest)
             self._launch(name, down, mid, ids, tw, *w2, *shared2, *tail)
         else:
             mq, ms = self._quantize(mid, M * cols, I)
-            down = decode_tp.compile_down_decode_tp(
+            down = decode.compile_down_decode_tp(
                 N=H,
                 K=I,
                 TOPK=cols,
-                WAVES=decode_a8w4._down_pq_waves(cols - 1) + 1,
+                WAVES=decode._down_pq_waves(cols - 1) + 1,
                 WORLD=cfg.world_size,
                 PAIRED=True,
                 DEST=dest,
                 MIXED=(w.experts, w.shared_w2.shape[1]),
             )
-            name = decode_tp.down_name(dest, PAIRED=True, MIXED=True)
+            name = decode.down_name(dest, PAIRED=True, MIXED=True)
             self._launch(name, down, mq, ms, ids, tw, *w2, *shared2, *tail)
         self._path.append("shared_mixed")
 
@@ -976,9 +968,9 @@ class MegaMoeTPGfx942:
         w = self._weights
         M, H = x.shape
         cols, E, dev = ids.shape[1], w.experts, self.device
-        n_sort, rows, blocks = stream_a8w4.stream_prep_sizes(M, cols, E, block_m)
+        n_sort, rows, blocks = stream.stream_prep_sizes(M, cols, E, block_m)
         if self._shared:
-            _, rows, blocks = stream_a8w4.stream_prep_sizes(M, cols - 1, E, block_m)
+            _, rows, blocks = stream.stream_prep_sizes(M, cols - 1, E, block_m)
         i32 = torch.int32
         sort = (
             torch.empty((rows,), dtype=i32, device=dev),
@@ -994,7 +986,7 @@ class MegaMoeTPGfx942:
         else:
             xq = x
         prep = _kernel(
-            stream_a8w4.compile_stream_prep,
+            stream.compile_stream_prep,
             dev.index,
             H=H,
             TOPK=cols,
@@ -1093,22 +1085,22 @@ class MegaMoeTPGfx942:
         target = out if home is None else home
         if fuses:
             # tp_reduce: each tile's partials (and routes) summed by its owner rank.
-            tt = layer_workspace.tile_tokens(M, H)
+            tt = host.tile_tokens(M, H)
             topk_r = 0 if atomic else loc_ids.shape[1]
             world = cfg.world_size
             tiles = -(-M // tt) if home is None else world * -(-(M // world) // tt)
             owners = {} if home is None else _HOME_OWNERS
-            launch = tp_reduce.compile_tp_reduce(
+            launch = cross_rank.compile_tp_reduce(
                 WORLD=world, H=H, TOPK=topk_r, TT=tt, **owners
             )
             first = (ws.epoch, out) if atomic else (loc_ids, routes)
             sync = (ws.tab, ws.epoch, self._err, M, cfg.rank, ws.slots, limit, tiles)
-            name = tp_reduce.reduce_name(topk_r, dest)
+            name = cross_rank.reduce_name(topk_r, dest)
             self._launch(name, launch, *first, target, *sync)
             return True
         if M <= ws.mid_m:
             # sum_tp: the route sum and the cross-rank sum in one kernel.
-            launch = sum_tp.compile_sum_tp(
+            launch = cross_rank.compile_sum_tp(
                 WORLD=cfg.world_size,
                 H=H,
                 TOPK=loc_ids.shape[1],
@@ -1117,7 +1109,7 @@ class MegaMoeTPGfx942:
             )
             nwg = -(-M * (H // 512) // 4)
             sync = (ws.mtab, ws.mparity, self._err, M, cfg.rank, limit, nwg)
-            name = sum_tp.route_sum_name(dest)
+            name = cross_rank.route_sum_name(dest)
             self._launch(name, launch, loc_ids, routes, target, *sync)
             return True
         assert atomic, "routes written by sorted row need a fused sum"
@@ -1197,7 +1189,7 @@ class MegaMoeTPGfx942:
     def _gather(self, M, spec, out, limit):
         # After a streamed Down_tp: copy the rows the other ranks summed (OWN_HOME: wait for the owners only).
         cfg, ws = self.cfg, self._ws
-        if spec.OWNER == down_tp.OWN_HOME:
+        if spec.OWNER == common.OWN_HOME:
             tiles = cfg.world_size * -(-(M // cfg.world_size) // spec.TT)
         else:
             tiles = -(-M // spec.TT)
@@ -1224,12 +1216,12 @@ class MegaMoeTPGfx942:
         xs = torch.empty((M,), dtype=torch.float32, device=dev)
         ido = torch.empty((M, width), dtype=torch.int32, device=dev)
         two = torch.empty((M, width), dtype=torch.float32, device=dev)
-        launch = quant_ag_tp.compile_quant_ag_tp(
+        launch = cross_rank.compile_quant_ag_tp(
             WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
-        sync = (cfg.rank, self._limit_of(M), quant_ag_tp.grid(m))
-        self._launch(quant_ag_tp.NAME, launch, *args, *sync)
+        sync = (cfg.rank, self._limit_of(M), cross_rank.ag_grid(m))
+        self._launch(cross_rank.AG_NAME, launch, *args, *sync)
         return xq, xs, ido, two
 
     def _balanced_batch(self, start, m):
@@ -1327,8 +1319,8 @@ class MegaMoeTPGfx942:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = None
         if self._ws is not None:
-            layer_workspace.release(self._ws_key)
+            host.release_workspace(self._ws_key)
             self._ws = None
         if self._comm is not None:
-            layer_comm.release(self._comm_key)
+            host.release_comm(self._comm_key)
             self._comm = None

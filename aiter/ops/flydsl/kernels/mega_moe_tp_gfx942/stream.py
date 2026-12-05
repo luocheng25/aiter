@@ -2,81 +2,51 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup_stream_bmB and Down
-a8w4_down_stream_bmB[_tp]. Design: ../kernels.md, 3.1 B, 3.2 B and 3.4 C."""
+a8w4_down_stream_bmB[_tp]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl.compiler.kernel_function import CompilationContext
-from flydsl.expr import arith as farith
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from . import common_a8w4 as a8w4
-from .decode_a8w4 import _fast_div_ok, _fp8_word_q, _quant_fast
+from .common import (
+    _DROP,
+    D_BLOCK_BYTES,
+    LDS_BYTES,
+    W_BLOCK_BYTES,
+    XCDS,
+    _abs_bits_max,
+    _address,
+    _bf16_pair,
+    _decode,
+    _fast_div_ok,
+    _fp8_byte,
+    _fp8_word_q,
+    _lanes_max,
+    _load,
+    _pack64,
+    _pack_bytes,
+    _perm,
+    _quant_fast,
+    _row_scale,
+    _rsrc,
+    _store,
+    _uniform,
+    _uniform_if,
+    delta_bytes,
+    delta_dwords,
+    fp8_lut,
+    swiglu_clamp,
+    swiglu_kernel_name,
+    weight_bytes,
+)
 
-_DROP = 0x7FFFFF00  # past every buffer: loads return 0, stores are dropped
 _LOG2_EXP1 = -1.4426950408889634
-
-
-def _address(p):
-    return fx.Int64(fx.ptrtoint(p))
-
-
-def _rsrc(address, nbytes):
-    # Raw descriptor of a 64-bit address (flags 0x27000 as fx.rocdl.make_buffer_ptr's on CDNA).
-    pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr"), fx.Int64(address).ir_value())
-    return rocdl.make_buffer_rsrc(
-        ir.Type.parse("!llvm.ptr<8>"),
-        pointer,
-        fx.Int16(0).ir_value(),
-        fx.Int64(nbytes).ir_value(),
-        fx.Int32(0x27000).ir_value(),
-    )
-
-
-def _load(rsrc, voffset, soffset, dwords, aux=0):
-    if dwords == 1:
-        value = rocdl.raw_ptr_buffer_load(
-            fx.Int32.ir_type,
-            rsrc,
-            fx.Int32(voffset).ir_value(),
-            fx.Int32(soffset).ir_value(),
-            aux=aux,
-        )
-        return [fx.Uint32(value)]
-    value = rocdl.raw_ptr_buffer_load(
-        ir.VectorType.get([dwords], fx.Int32.ir_type),
-        rsrc,
-        fx.Int32(voffset).ir_value(),
-        fx.Int32(soffset).ir_value(),
-        aux=aux,
-    )
-    vec = Vec(value).bitcast(fx.Uint32)
-    return [vec[i] for i in range(dwords)]
-
-
-def _store(rsrc, words, voffset, aux=0):
-    words = list(words)
-    value = (
-        fx.Int32(words[0])
-        if len(words) == 1
-        else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
-    )
-    rocdl.raw_ptr_buffer_store(
-        value.ir_value(),
-        rsrc,
-        fx.Int32(voffset).ir_value(),
-        fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
-    )
-
-
-def _uniform(value):
-    return fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(value).ir_value()))
 
 
 def _atomic_add_bf16x2(address, word):
@@ -111,19 +81,6 @@ def _f32(word):
     return fx.Uint32(word).bitcast(fx.Float32)
 
 
-def _pack64(lo, hi):
-    return Vec.from_elements([lo, hi], fx.Uint32).bitcast(fx.Int64)[0]
-
-
-def _decode(raw, lut):
-    lo, hi = lut
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    even = ((raw << 4) & sign) | a8w4._perm(hi, lo, raw & mag)
-    odd = (raw & sign) | a8w4._perm(hi, lo, (raw >> 4) & mag)
-    return _pack64(even, odd)
-
-
 def _decode_row(raw, lut):
     lo, hi = lut
     sign = fx.Uint32(0x80808080)
@@ -134,8 +91,8 @@ def _decode_row(raw, lut):
     ops = []
     for c in range(2):
         r = fx.Uint32(raw[c])
-        even = (fx.Uint32(left[c]) & sign) | a8w4._perm(hi, lo, r & mag)
-        odd = (r & sign) | a8w4._perm(hi, lo, fx.Uint32(right[c]) & mag)
+        even = (fx.Uint32(left[c]) & sign) | _perm(hi, lo, r & mag)
+        odd = (r & sign) | _perm(hi, lo, fx.Uint32(right[c]) & mag)
         ops.append(_pack64(even, odd))
     return ops
 
@@ -167,74 +124,6 @@ def _lds(address):
 def _lds_base(nbytes):
     storage = fx.SharedAllocator().allocate(fx.Array[fx.Int8, nbytes, 16]).peek()
     return fx.Int32(fx.ptrtoint(fx.get_iter(storage.view(fx.make_layout(nbytes, 1)))))
-
-
-def _fp8_raw(q):
-    q = q.maximumf(fx.Float32(-240.0)).minimumf(fx.Float32(240.0))
-    return fx.Uint32(
-        rocdl.cvt_pk_fp8_f32(T.i32, q, fx.Float32(0.0), fx.Int32(0), False)
-    ) & fx.Uint32(0xFF)
-
-
-def _fp8_byte(q):
-    byte = _fp8_raw(q)
-    return (byte == fx.Uint32(0x80)).select(fx.Uint32(0), byte)
-
-
-def _clamp240(q):
-    return fx.Float32(
-        farith.minnumf(farith.maxnumf(q, fx.Float32(-240.0)), fx.Float32(240.0))
-    )
-
-
-def _uniform_if(cond, then_fn, else_words):
-    loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [T.i32] * len(else_words), has_else=True, loc=loc)
-    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
-        scf.YieldOp([fx.Uint32(w).ir_value() for w in then_fn()], loc=loc)
-    if len(if_op.regions[1].blocks) == 0:
-        if_op.regions[1].blocks.append(*[])
-    with ir.InsertionPoint(if_op.regions[1].blocks[0]):
-        scf.YieldOp([fx.Uint32(w).ir_value() for w in else_words], loc=loc)
-    return [fx.Uint32(r) for r in if_op.results]
-
-
-def _pack_bytes(bytes4):
-    word = bytes4[0]
-    for v in range(1, 4):
-        word = word | (bytes4[v] << (8 * v))
-    return word
-
-
-def _umax(a, b):
-    return (a > b).select(a, b)
-
-
-def _abs_bits_max(values):
-    # |v| bits order as unsigned integers; NaN beats Inf, so a NaN propagates.
-    peak = values[0].bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF)
-    for v in values[1:]:
-        peak = _umax(peak, v.bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF))
-    return peak
-
-
-def _lanes_max(peak, steps):
-    for step in steps:
-        other = (
-            fx.Float32(peak.bitcast(fx.Float32))
-            .shuffle_xor(step, 64)
-            .bitcast(fx.Uint32)
-        )
-        peak = _umax(peak, other)
-    return peak
-
-
-def _bf16_pair(lo, hi):
-    words = []
-    for value in (lo, hi):
-        bits = value.bitcast(fx.Uint32)
-        words.append(bits + fx.Uint32(0x7FFF) + ((bits >> 16) & fx.Uint32(1)))
-    return a8w4._perm(words[1], words[0], fx.Uint32(0x07060302))
 
 
 def _lds_store(address, words):
@@ -286,11 +175,6 @@ def _lds_barrier():
     # Raw s_waitcnt(lgkmcnt=0) + s_barrier: gpu.barrier's fences would also wait for the weight loads in flight.
     rocdl.s_waitcnt(lgkmcnt=0)
     rocdl.s_barrier()
-
-
-def _row_scale(peak):
-    scale = peak / 240.0
-    return (scale == 0.0).select(fx.Float32(1.0), scale)
 
 
 class _Block:
@@ -356,7 +240,7 @@ def compile_a8w4_gateup_stream(
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
     x_scale, M, task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate,
     up) of x FP8 [M, K], K = H (% 64), N = 2I (gate rows first, I % (16 W) == 0), BLOCK_M (16 / 32 / 64)-row sorted
-    blocks, w / w_delta in the common_a8w4 layout, w_scale f32 [E, N], x_scale f32 [M]; the W waves of a workgroup
+    blocks, w / w_delta in the A8W4 layout, w_scale f32 [E, N], x_scale f32 [M]; the W waves of a workgroup
     share the block's activations through an LDS ring of 2 * SYNC 64-K steps. I_REAL: real I of zero-padded weights
     (padded channels of out stored as 0)."""
     I = N // 2
@@ -368,8 +252,8 @@ def compile_a8w4_gateup_stream(
     )
     assert K % 64 == 0, f"K={K} must be a multiple of 64"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
-    KB, KQ = K // 64, a8w4.delta_dwords(K)
-    W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
+    KB, KQ = K // 64, delta_dwords(K)
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
     UP = I // 16
     SLOT = BLOCK_M * 64
     if ACT_STEPS > 1:
@@ -417,19 +301,15 @@ def compile_a8w4_gateup_stream(
         rb = group * W + wave
         up_lane = (lane >> 3) & 1
         w_voff = (
-            (lane >> 4) * 128
-            + (lane & 7) * 16
-            + up_lane * (UP * KB * a8w4.W_BLOCK_BYTES)
+            (lane >> 4) * 128 + (lane & 7) * 16 + up_lane * (UP * KB * W_BLOCK_BYTES)
         )
-        d_voff = (
-            (lane >> 5) * 64 + (lane & 7) * 8 + up_lane * (UP * KQ * a8w4.D_BLOCK_BYTES)
-        )
+        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + up_lane * (UP * KQ * D_BLOCK_BYTES)
 
         def load_w(kb):
-            w = _load(w_rsrc, w_voff, (rb * KB + kb) * a8w4.W_BLOCK_BYTES, 4, W_AUX)
+            w = _load(w_rsrc, w_voff, (rb * KB + kb) * W_BLOCK_BYTES, 4, W_AUX)
             d = None
             if kb % 4 == 0:
-                d_off = (rb * KQ + kb // 4) * a8w4.D_BLOCK_BYTES
+                d_off = (rb * KQ + kb // 4) * D_BLOCK_BYTES
                 d = _load(d_rsrc, d_voff, d_off, 2, W_AUX)
             return w, d
 
@@ -524,7 +404,7 @@ def compile_a8w4_gateup_stream(
             if LUT_LDS:
                 lut = _lut_at(lut_lds, lut_deltas, kb % 4)
             else:
-                lut = a8w4.fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
+                lut = fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
             return _decode_row(w[2 * p : 2 * p + 2], lut)
 
         AHEAD = S == 4
@@ -599,7 +479,7 @@ def compile_a8w4_gateup_stream(
             for v in range(4):
                 g = gates[s][v] * gate_scale[v] * x_scale[s]
                 u = ups[s][v] * up_scale[v] * x_scale[s]
-                g, u = a8w4.swiglu_clamp(g, u, SWIGLU_LIMIT)
+                g, u = swiglu_clamp(g, u, SWIGLU_LIMIT)
                 t = rocdl.exp2(T.f32, _raw(g * _LOG2_EXP1))
                 row.append(fx.Float32((g * rocdl.rcp(T.f32, 1.0 + t)) * u))
             values.append(row)
@@ -617,7 +497,7 @@ def compile_a8w4_gateup_stream(
 
     @flyc.kernel(
         known_block_size=[64 * W, 1, 1],
-        name=a8w4.swiglu_kernel_name("a8w4_gateup_stream", SWIGLU_LIMIT),
+        name=swiglu_kernel_name("a8w4_gateup_stream", SWIGLU_LIMIT),
     )
     def a8w4_gateup_stream(
         p_x: fx.Pointer,
@@ -1047,7 +927,7 @@ def compile_a8w4_down_stream(
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
     w_scale, x_scale, M, task_num, stream): x FP8 [M, TOPK, K] (K = padded I, % 64), N = H (% 16 R W, R even <= 16),
-    w / w_delta common_a8w4, w_scale f32 [E, N], x_scale f32 [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted
+    w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32 [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted
     row (padding rows untouched), or ATOMIC: added with BF16x2 atomics into out BF16 [M, N] (zeroed by the caller).
     SHARE (W > 1): the block's rows loaded once into LDS (LDS_ACTS: read from there at every 64-K step). K_REAL: real
     K of a zero-padded K. TP (a DownTP, W == 4): the Down_tp compute role; loc, out, ctr, tab, epoch, err, rank,
@@ -1059,14 +939,14 @@ def compile_a8w4_down_stream(
         R <= 16
     ), "one 16-byte load per lane stages at most 16 blocks of channel factors"
     assert R % 2 == 0, "the 16-byte weight loads cover pairs of 16-row blocks"
-    KB, KQ = K // 64, a8w4.delta_dwords(K)
+    KB, KQ = K // 64, delta_dwords(K)
     KL = _down_row_bytes(K, K_REAL)
     TAIL = KL < K
     assert not TAIL or K - K_REAL < 64, f"K={K} with K_REAL={K_REAL}"
     P = min(PREFETCH, R)
     PAIRS = R // 2
     PP = max(min(P // 2, PAIRS - 1), 1)
-    W_BYTES, D_BYTES = a8w4.weight_bytes(N, K), a8w4.delta_bytes(N, K)
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
     SHARE = SHARE and W > 1
     LATE_SWAP = KQ >= 3 and not SHARE
     REGION = R * 64 if SHARE else 1024
@@ -1082,7 +962,7 @@ def compile_a8w4_down_stream(
     TABLE = SPLIT
     LDS = _LUT_LDS + W * REGION + ACT_LDS + (8 * BLOCK_M if TABLE else 0)
     assert LDS == down_stream_lds(K, BLOCK_M, W, SHARE, R, ATOMIC, LDS_ACTS)
-    assert LDS <= a8w4.LDS_BYTES, f"Down needs {LDS} B of LDS (K={K})"
+    assert LDS <= LDS_BYTES, f"Down needs {LDS} B of LDS (K={K})"
     LDS_ACTS = LDS_ACTS or SPLIT
     ROUTE_AUX = 0
     if TP is not None:
@@ -1129,13 +1009,11 @@ def compile_a8w4_down_stream(
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
         rb0 = (group * W + wave) * R
         second = (lane >> 3) & 1
-        w_voff = (
-            (lane >> 4) * 128 + (lane & 7) * 16 + second * (KB * a8w4.W_BLOCK_BYTES)
-        )
-        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + second * (KQ * a8w4.D_BLOCK_BYTES)
+        w_voff = (lane >> 4) * 128 + (lane & 7) * 16 + second * (KB * W_BLOCK_BYTES)
+        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + second * (KQ * D_BLOCK_BYTES)
         # Lanes 16b + i and 16(b ^ 1) + i share delta dwords: one load serves two K groups, swapped across 16 lanes.
         odd = (lane >> 4) & 1
-        d_voff_pair = d_voff + odd * a8w4.D_BLOCK_BYTES
+        d_voff_pair = d_voff + odd * D_BLOCK_BYTES
         if TAIL:
             w_voff_tail = w_voff - (lane >> 5) * 256
             hi_half = lane >= 32
@@ -1144,7 +1022,7 @@ def compile_a8w4_down_stream(
             return _load(
                 w_rsrc,
                 w_voff_tail if TAIL and kb == KB - 1 else w_voff,
-                ((rb0 + 2 * u) * KB + kb) * a8w4.W_BLOCK_BYTES,
+                ((rb0 + 2 * u) * KB + kb) * W_BLOCK_BYTES,
                 4,
                 W_AUX,
             )
@@ -1154,7 +1032,7 @@ def compile_a8w4_down_stream(
                 _load(
                     d_rsrc,
                     d_voff_pair if q + 1 < KQ else d_voff,
-                    ((rb0 + 2 * u) * KQ + q) * a8w4.D_BLOCK_BYTES,
+                    ((rb0 + 2 * u) * KQ + q) * D_BLOCK_BYTES,
                     2,
                     W_AUX,
                 )
@@ -1664,7 +1542,7 @@ def compile_a8w4_down_stream(
         if M * TOPK <= E:
             task_num = M * TOPK
         # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
-        task_pad = (task_num * GPB + (a8w4.XCDS - 1)) // a8w4.XCDS * a8w4.XCDS
+        task_pad = (task_num * GPB + (XCDS - 1)) // XCDS * XCDS
         a8w4_down_stream_tp(
             p_x,
             p_w,
