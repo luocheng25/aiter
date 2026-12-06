@@ -446,19 +446,32 @@ def compile_a8w4_gemm1(
             _m_reps * (k_iters + 1),
             _m_reps * (k_iters + int(KB_PER_TILE != 2)),
         ]
+        # 64 rows, two A slots: no global loads in a stage's first half (> 128 VGPRs: LLVM reverts it to source order).
+        late_vmem = TILE_M == 64 and A_AHEAD == 2
 
         def hot_loop_scheduler(issue_a, has_next, n_w):
             valu = 0x002
             n_a = a_vmem_cnt * int(issue_a)
             n_dswr = a_vmem_cnt * int(has_next)
+            last0 = (k_iters - 1) * mfma_per_ki
+            if const_expr(late_vmem):
+                n_wq = min(n_w, _m_reps * k_iters)
+                tail = last0 + mfma_per_ki // 2
+                at = [last0 + i for i in range_constexpr(n_wq)]
+                at += [tail + i for i in range_constexpr(n_w - n_wq)]
+                at += [tail + i for i in range_constexpr(n_a)]
+            else:
+                at = [i for i in range_constexpr(n_a)]
+                at += [last0 + i for i in range_constexpr(n_w)]
+            vmem = [at.count(g) for g in range_constexpr(k_iters * mfma_per_ki)]
             rocdl.sched_dsrd(dsrd_per_ki)
             for ki in range_constexpr(k_iters):
                 last = ki + 1 == k_iters
                 valu_per_ki = valu_for(ki)
                 for j in range_constexpr(mfma_per_ki):
                     rocdl.sched_mfma(1)
-                    if const_expr((ki == 0 and j < n_a) or (last and j < n_w)):
-                        rocdl.sched_vmem(1)
+                    if const_expr(vmem[ki * mfma_per_ki + j] > 0):
+                        rocdl.sched_vmem(vmem[ki * mfma_per_ki + j])
                     if const_expr(not last or has_next):
                         cnt = (valu_per_ki * (j + 1)) // mfma_per_ki - (
                             valu_per_ki * j
@@ -474,11 +487,16 @@ def compile_a8w4_gemm1(
             # W(k + 2) reuses this tile's weight slot: issued once its last block is decoded.
             write_i = read_i ^ 1
             issue_a = (ahead is not None) if A_AHEAD == 2 else has_next
-            if const_expr(issue_a):
-                if const_expr(A_AHEAD == 2):
-                    a_idx.copy(buf_cp_atom_r, ahead, a_cp_frag[read_i])
-                else:
-                    a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag[0])
+
+            def load_a():
+                if const_expr(issue_a):
+                    if const_expr(A_AHEAD == 2):
+                        a_idx.copy(buf_cp_atom_r, ahead, a_cp_frag[read_i])
+                    else:
+                        a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag[0])
+
+            if const_expr(not late_vmem):
+                load_a()
             for ki in range_constexpr(k_iters):
                 fx.copy(
                     uni_cp_atom,
@@ -489,6 +507,8 @@ def compile_a8w4_gemm1(
                     decode_weights(read_i, read_i, ki)
                 if const_expr(ki + 1 == k_iters and ahead is not None):
                     load_weights(read_i, ahead)
+                if const_expr(ki + 1 == k_iters and late_vmem):
+                    load_a()  # after the W loads: the VMEM groups take loads in program order
                 for n in range_constexpr(_n_reps):
                     for m in range_constexpr(_m_reps):
                         for k in range_constexpr(2):

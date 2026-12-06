@@ -17,9 +17,9 @@
 | stream（#4–#10） | [`stream_prep`](#b-排序与量化)（DP：`stream_sort`） | [`gateup_stream_bmB`](#b-stream) | [`row_quant_fp8`](#33-行量化) | [`down_stream_bmB`](#c-stream) | #4 `custom_all_reduce`；#6、#7 [`moesum_{ar,rs}_lamport`](#b-路由求和与跨卡求和合一)；#5、#8 [`ar_flag` / `moesum_rs_flag`](#c-down-之后单独规约)；#9、#10 [流式 `Down_tp`](#d-求和藏进-down-的列块)，与 ④ 同一 kernel |
 | prefill（#11、#12） | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_{ar,rs}`](#d-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
 
-- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.39 TB/s（占峰值 26%）。
-- **stream**：瓶颈是读一遍权重的带宽；最好 2.73 TB/s（52%）。
-- **prefill**：瓶颈是 MFMA 吞吐；最好 298 TFLOPS（49%）。
+- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.37 TB/s（占峰值 26%）。
+- **stream**：瓶颈是读一遍权重的带宽；最好 2.70 TB/s（51%）。
+- **prefill**：瓶颈是 MFMA 吞吐；最好 297 TFLOPS（49%）。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；只有 #4 在 Down 后另做 all-reduce；shared 见 [3.6](#36-shared-expert)。
 - **`Down_tp`**：指跨卡求和融进 Down 的那一族 kernel（`a8w4_down_{stream,prefill}_bmB_{ar,rs}` 加 `a8w4_down_ar_gather` / `a8w4_down_rs_wait`），模块 down_tp.py。
 
@@ -47,9 +47,9 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 
 | 档 | 瓶颈 | 最好（占峰值） | 差距主要在哪 |
 |---|---|---|---|
-| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.39 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.37 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
-| stream #4–#10 | 读权重的带宽 | 2.73 TB/s（52%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.95（37%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
-| prefill #11、#12 | MFMA 吞吐 | 298 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 178（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
+| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.37 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.35 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
+| stream #4–#10 | 读权重的带宽 | 2.70 TB/s（51%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.90（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
+| prefill #11、#12 | MFMA 吞吐 | 297 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 176（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 
@@ -619,7 +619,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 - **用在哪**：prefill 档（#11、#12）的 ②，路由不到持久化门槛时用（否则换 D），标签 `a8w4_gateup_prefill_bm64_bn128_tk128`。
 - **输入 → 输出**：`xq` FP8 `[M, H]`、`xs`、64 行一块的排序行 → bf16 `mid` `[M, TOPK, I]`。
 - **任务划分**：grid = (`I`/64, 排序块)；一个 WG（4 个 wave）算一个排序块的 64 个 gate 通道与同通道的 64 个 up，每个 wave 16 + 16 个，只算有效行。grid 例：Qwen TP2 M4096 为 5 × 1208 = 6040 个 WG（约 19 轮）。占用：寄存器钉在 128 个 → 每 SIMD 4 个 wave → 每 CU 4 个 WG（也受 16 KiB LDS 限）。
-- **数据放置**：激活按 token 号从 `xq` 取进寄存器，再写进 LDS 双缓冲（每次一个 K-tile），提前 2 个 K-tile（`H ≤ 2560`）或 1 个；权重 gate 行与同通道 up 行成对直读寄存器，两槽轮换、提前 2 个 K-tile。
+- **数据放置**：激活按 token 号从 `xq` 取进寄存器，再写进 LDS 双缓冲（每次一个 K-tile），提前 2 个 K-tile（`H ≤ 2560`；有效行数 64 时在阶段后半才发）或 1 个；权重 gate 行与同通道 up 行成对直读寄存器，两槽轮换、提前 2 个 K-tile。
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；`A(k)`、`W(k)` = 第 `k` 个 K-tile 的激活、权重，`A(k,i)`、`W(k,i)` = 它的第 `i` 个 64-K 半步）：
 
 ```text
@@ -631,19 +631,23 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   发读 A(0)、W(0) → 等齐
   → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 → [H ≤ 2560] 发读 A(1)（A 槽 1）
   → 解码 W(0) 前半 → b
-稳态：每个 K-tile k（W 槽、LDS 缓冲按 k % 2 轮换）
-  前半
+稳态：每个 K-tile k（W 槽、LDS 缓冲按 k % 2 轮换）；下面是有效行数 64、H ≤ 2560 的排法，
+     一个 K-tile 32 条 MFMA：前半第 1–16 条、后半第 17–32 条
+  前半（不发全局读）
     从 LDS 读 A(k,0)
     → 交错：MFMA(k,0)
-            | 发读 A(k+2) 进 A 槽 k%2（H > 2560 时改发 A(k+1)，只有一个 A 槽）
             | 解码 W(k,1)
-            | 从 LDS 读 A(k,1)
+            | 从 LDS 读 A(k,1)（每隔一条 MFMA 读一条：第 2 / 4 / 6 / 8 条后）
   后半
     交错：MFMA(k,1)
-        | 发读 W(k+2) 进 W(k) 的槽（W(k,1) 已在前半解码完）
+        | 第 17、18 条后发读 W(k+2) 进 W(k) 的槽（W(k,1) 已在前半解码完）
         | 等 W(k+1) → 解码 W(k+1,0)
-        | 等 A(k+1) → 写入另一块 LDS（排在最后几条 MFMA 旁）
+        | 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
+        | 等 A(k+1) → 写入另一块 LDS（最后两条 MFMA 旁）
     → b
+  有效行数 16 / 32 / 48（一个 K-tile 8 / 16 / 24 条 MFMA）或 H > 2560 时，全局读改在：
+    前半开头 1–2 条 MFMA 后发激活读（H > 2560 发 A(k+1)：只有一个 A 槽，同阶段末写进 LDS）；
+    后半开头连着发 W(k+2) 与 [k 偶数] 指数差字
 收尾
   发读通道因子（gate、up）与各输出行的 xs | 交换一半累加器
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 舍入 bf16 → 按输出行号写 mid
@@ -668,9 +672,14 @@ barrier         | b           |             | b           |               | b   
 
 **为什么这样排**：
 - 权重提前 2：两个寄存器槽轮换，`W(k+2)` 复用 `W(k)` 的槽，只能在后半、`W(k)` 解码完以后发；这样 `W(k+1)` 前半的解码等的是一整个阶段之前发的读。
-- 激活提前 2（`H ≤ 2560`）：`A(k+2)` 在阶段 `k` 开头发进寄存器槽 `k % 2`（`A(k)` 上阶段末已写进 LDS，槽已空），阶段 `k+1` 末写进 LDS；`H` 更大时这第二个槽在每 SIMD 4 个 wave（128 个寄存器）下会溢出、慢 2–5%，所以只提前 1（`A(k+1)` 阶段开头发、同阶段末写进 LDS）。
-- 占用钉在 4 wave：放开时编译器用 132 个寄存器、每 SIMD 3 个 wave，更慢（幅度依据未记录）。钉住后仍溢出几个寄存器：编译产物里 Qwen 每 lane 24 B、DS 12 B 写到 scratch，是全部 kernel 里唯一真正写 scratch 的。
-- **已知偏差**：Qwen（`H ≤ 2560`）64 行 tile 的奇数 K-tile 阶段，按上图的穿插排寄存器压力是 129 个、超过每 SIMD 4 个 wave 的上限 128，编译器退回源码顺序：这一阶段的读与解码成块排在 MFMA 之后（偶数阶段与 16 / 32 / 48 行 tile 都按图穿插）。调整读的发出位置可以修正，是下一步；上图按代码里的调度写。
+- 激活提前 2（`H ≤ 2560`）：`A(k+2)` 在阶段 `k` 里发进寄存器槽 `k % 2`（`A(k)` 上阶段末已写进 LDS，槽已空），阶段 `k+1` 末写进 LDS；`H` 更大时这第二个槽在每 SIMD 4 个 wave（128 个寄存器）下会溢出、慢 2–5%，所以只提前 1（`A(k+1)` 阶段开头发、同阶段末写进 LDS）。
+- 有效行数 64、`H ≤ 2560` 时前半不发全局读，Gate/Up 是前半发读的 0.980×（Qwen TP2 M4096）：
+  - 前半发 `A(k+2)`：两条读多占 8 个寄存器、活到阶段末；奇数 K-tile 阶段的前半本来就比偶数阶段多占约 3 个，按图穿插要 129 个、超过 128。
+  - 超过时编译器把这一阶段退回源码顺序：读与解码成块排在 MFMA 之后，还溢出 5 个寄存器；读挪到后半，两个阶段都按图穿插、不溢出。
+  - 代价：`A(k+2)` 从发出到必须到齐约 1.2 个阶段，前半发读约 1.5 个（访存计数按发出顺序，下一阶段后半等 `W(k+2)` 时连带等它）。
+  - 程序里先写 `W(k+2)` 的读、后写 `A(k+2)` 的读：调度提示按程序顺序把读分到各个位置。试过只挪奇数阶段的读：不再退回，但溢出 8–17 个寄存器。
+  - 有效行数 16 / 32 / 48 与 `H > 2560` 在前半发读没有被退回、按图穿插，所以不挪，激活提前得更多。
+- 占用钉在 4 wave：放开时编译器用 132 个寄存器、每 SIMD 3 个 wave，更慢（幅度依据未记录）。钉住后 DS / MTP（`H` 5120）仍溢出：编译产物里每 lane 12 B 写到 scratch，是全部 kernel 里唯一真正写 scratch 的；Qwen 不溢出。
 - 只算有效行（向上取整到 16），激活仍按 32 行一趟搬进 LDS；收尾每 lane 写 8 B，填充行的写落在缓冲外、被丢弃。
 - 两个 K-tile 共用一个指数差字（只在偶数 K-tile 读）；每个 128-K 步内重排 K，每步只建一张小表（2.2）。
 - 按 XCD 分块（`H ≥ 5120` 且路由 ≥ 16384）：grid 改一维，同一排序块的各通道格与同 expert 的相邻块排在同一个 XCD、共用 L2：DS M32768 0.96×。
@@ -1088,7 +1097,7 @@ b（各 wave 的 partial 已写进 LDS）
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
 - 交换不用 LDS；一个 wave 里每 16 个 lane 管一张卡。
-- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.90–0.94×，混合版（DS M1–2、MTP M1–4）0.92–1.001×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
+- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.90–0.94×，混合版（DS M1–2、MTP M1–4）0.92–0.995×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
 - lane `16s + c` 管第 `s` 张卡的第 `c` 列；`inbox` 按最多 32 行开（DS 5.2 MB，两套），decode 上限由 1.4 定。
 - 读奇偶位、错误位与地址的标量读夹在读 LDS 里各 wave partial 的那批读下面，不放在 kernel 开头：放开头会让槽对版的寄存器在部分形状上跨过一个占用档。
 - 不会死锁：每个 WG 先发后等、只等各卡同一块的 WG，加上按 XCD 编号派发（2.4）。
@@ -1387,7 +1396,7 @@ prefill 档（#11、#12，不开侧流）
 | ② `gateup_decode`：Qwen 1 块 / 2 块 | 4 / 8 | 76–78 → 6 | 3.1 / 3.6 KiB | 6 / 3 | 每 wave 先发 6 对 |
 | 同上：DS、MTP 混合 / DS 混合的 DP 版 | 4 | 102 → 4 / 142 → 3 | 5.6 KiB（DS） | 4 / 3 | 6 对 / 全部先发 |
 | ② `gateup_stream`：块 16 / 32 / 64 | 4（Qwen TP4 块 16 / 32 为 5） | 65–70 → 7 / 82 → 5（Qwen TP2 78 → 6）/ 126–128 → 4 | 4.1–8.6 / 8.1–8.6 / 16 KiB | 7 / 5（Qwen TP2 6）/ 4（块 64 也受 LDS）；5 wave 的 WG 5 / 4 | 权重提前 5 个 64-K 步；激活两组环 |
-| ② `gateup_prefill`：4 wave 版 / 持久化版 | 4 / 8 | 128（钉住）→ 4 / 195–201 → 2 | 16 / 32 KiB | 4（也受 LDS）/ 1 | 权重 2 个 K-tile，激活 2（`H ≤ 2560`）或 1；持久化版跨项提前，每 CU 约 32 条读在途 |
+| ② `gateup_prefill`：4 wave 版 / 持久化版 | 4 / 8 | 128（钉住）→ 4 / 195–201 → 2 | 16 / 32 KiB | 4（也受 LDS）/ 1 | 权重 2 个 K-tile，激活 2（`H ≤ 2560`；有效行数 64 时在阶段后半发）或 1；持久化版跨项提前，每 CU 约 32 条读在途 |
 | ③ `row_quant_fp8` / `row_quant_decode` | 4 | 16–61 → 8；DS prefill 的 bf16 `mid` 88 → 5 | 0 | 8（上限）/ 5 | — |
 | ④⑤ `down_decode_ar`（Qwen 单槽） | 11 | 50–60 → 8 | 4.5–5.8 KiB | 2（上限） | 先发 3 块 |
 | ④⑤ `down_decode_mixed_{ar,rs}`：DS / MTP | 8 / 4 | 86 → 5 / 104 → 4 | 6.1 / 3.1 KiB | 2 / 4 | 全部先发 |
@@ -1406,7 +1415,7 @@ prefill 档（#11、#12，不开侧流）
 
 <details><summary>溢出与数据来源</summary>
 
-- 真正把寄存器溢出到 scratch 的只有 4 wave 的 prefill Gate/Up（每 lane Qwen 24 B、DS 12 B）；其余 kernel 的溢出是 SGPR 借用 VGPR 的 lane，不写内存。
+- 真正把寄存器溢出到 scratch 的只有 DS / MTP 的 4 wave prefill Gate/Up（每 lane 12 B）；其余 kernel 的溢出是 SGPR 借用 VGPR 的 lane，不写内存。
 - DP 的 `a8w4_stream_sort` 与 `a8w4_stream_prep` 是同一个编译好的 kernel（参数相同），DP 运行时只发排序 WG，所以占用就是 `stream_prep` 的。
 - MTP AR 的混合 Down（`a8w4_down_decode_mixed_ar`，4 个槽列）与 DP 版相同：每 WG 4 个 wave、104 个寄存器、LDS 3200 B；MTP 的混合 decode Gate/Up 102 个寄存器。
 
