@@ -24,16 +24,17 @@ from .common import (
     _address,
     _bf16_pair,
     _decode,
+    _decode_pair,
     _fast_div_ok,
     _fp8_byte,
     _fp8_word_q,
     _lanes_max,
     _load,
     _load_if,
+    _mfma,
     _pack64,
     _pack_bytes,
-    _perm,
-    _quant_fast,
+    _quantizer,
     _row_scale,
     _rsrc,
     _store,
@@ -81,30 +82,6 @@ def _if(cond, then_fn, else_fn=None):
 
 def _f32(word):
     return fx.Uint32(word).bitcast(fx.Float32)
-
-
-def _decode_row(raw, lut):
-    lo, hi = lut
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    wide = Vec.from_elements(list(raw), fx.Uint32).bitcast(fx.Uint64)[0]
-    right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
-    left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
-    ops = []
-    for c in range(2):
-        r = fx.Uint32(raw[c])
-        even = (fx.Uint32(left[c]) & sign) | _perm(hi, lo, r & mag)
-        odd = (r & sign) | _perm(hi, lo, fx.Uint32(right[c]) & mag)
-        ops.append(_pack64(even, odd))
-    return ops
-
-
-def _mfma(a, b, acc):
-    return Vec(
-        rocdl.mfma_f32_16x16x32_fp8_fp8(
-            ir.VectorType.get([4], fx.Float32.ir_type), [a, b, acc, 0, 0, 0]
-        )
-    )
 
 
 def _zeros():
@@ -407,7 +384,7 @@ def compile_a8w4_gateup_stream(
                 lut = _lut_at(lut_lds, lut_deltas, kb % 4)
             else:
                 lut = fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
-            return _decode_row(w[2 * p : 2 * p + 2], lut)
+            return _decode_pair(w[2 * p : 2 * p + 2], lut)
 
         AHEAD = S == 4
         ahead = None
@@ -719,12 +696,9 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             fx.Float32
         )
         scale = _row_scale(amax)
-        inv = fx.Float32(1.0) / scale
+        quantize = _quantizer(scale, 1)
         quads = [values[k : k + 4] for k in range(0, len(values), 4)]
-        fast = [
-            _fp8_word_q(*[_quant_fast(v, scale, inv, 1) for v in quad])
-            for quad in quads
-        ]
+        fast = [_fp8_word_q(*[quantize(v) for v in quad]) for quad in quads]
         slow = fx.Int64(rocdl.ballot(T.i64, _raw(_fast_div_ok(amax)))) == fx.Int64(0)
         words = _uniform_if(
             slow,
@@ -1233,7 +1207,7 @@ def compile_a8w4_down_stream(
                     continue
                 if ATOMIC:
                     ops = [
-                        _decode_row(
+                        _decode_pair(
                             wk[2 * p : 2 * p + 2],
                             _lut_at(lut_lds, d[kb // 4][p], kb % 4),
                         )
@@ -1246,7 +1220,7 @@ def compile_a8w4_down_stream(
                     continue
                 for p in range(2):
                     lut = _lut_at(lut_lds, d[kb // 4][p], kb % 4)
-                    ops = _decode_row(wk[2 * p : 2 * p + 2], lut)
+                    ops = _decode_pair(wk[2 * p : 2 * p + 2], lut)
                     for c in range(2):
                         for s in range(S):
                             acc[p][c][s] = _mfma(ops[c], b[s][c], acc[p][c][s])

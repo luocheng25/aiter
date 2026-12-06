@@ -90,6 +90,13 @@ def load_dwordx2(buffer, voffset_bytes, soffset_bytes):
     ).bitcast(fx.Uint32)
 
 
+def load_dwordx4(buffer, voffset_bytes, soffset_bytes):
+    packet = BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1)))
+    return packet.load(
+        voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
+    ).bitcast(fx.Uint32)
+
+
 def load_dword(buffer, voffset_bytes, soffset_bytes):
     resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
     value = rocdl_dialect.RawPtrBufferLoadOp(
@@ -216,6 +223,26 @@ def _decode(raw, lut):
     return _pack64(even, odd)
 
 
+def _decode_pair(raw, lut):
+    lo, hi = lut
+    sign = fx.Uint32(0x80808080)
+    mag = fx.Uint32(0x07070707)
+    wide = Vec.from_elements(list(raw), fx.Uint32).bitcast(fx.Uint64)[0]
+    right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
+    left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
+    ops = []
+    for c in range(2):
+        r = fx.Uint32(raw[c])
+        even = (fx.Uint32(left[c]) & sign) | _perm(hi, lo, r & mag)
+        odd = (r & sign) | _perm(hi, lo, fx.Uint32(right[c]) & mag)
+        ops.append(_pack64(even, odd))
+    return ops
+
+
+def _mfma(a, b, acc):
+    return Vec(rocdl.mfma_f32_16x16x32_fp8_fp8(T.f32x4, [a, b, acc, 0, 0, 0]))
+
+
 def _fp8_raw(q):
     q = q.maximumf(fx.Float32(-240.0)).minimumf(fx.Float32(240.0))
     return fx.Uint32(
@@ -328,15 +355,15 @@ def _quant(value, scale):
     )
 
 
-def _fp8_pair(v0, v1, scale):
-    packed = fx.Uint32(
-        rocdl.cvt_pk_fp8_f32(
-            T.i32, _quant(v0, scale), _quant(v1, scale), fx.Int32(0), False
-        )
-    )
+def _fp8_pair_q(q0, q1):
+    packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False))
     mag = packed & fx.Uint32(0x7F7F)
     keep = (mag + fx.Uint32(0x7F7F)) & fx.Uint32(0x8080)
     return mag | (packed & keep)
+
+
+def _fp8_pair(v0, v1, scale):
+    return _fp8_pair_q(_quant(v0, scale), _quant(v1, scale))
 
 
 def _fp8_words(values, scale):
@@ -366,6 +393,14 @@ def _quant_fast(value, scale, inv, steps):
     return fx.minnumf(fx.maxnumf(q, fx.Float32(-FP8_MAX)), fx.Float32(FP8_MAX))
 
 
+def _quantizer(scale, steps=None):
+    # Per-value FP8 quotient: IEEE division, or the reciprocal with steps FMA corrections (rows of _fast_div_ok).
+    if steps is None:
+        return lambda v: _quant(v, scale)
+    inv = fx.Float32(1.0) / scale
+    return lambda v: _quant_fast(v, scale, inv, steps)
+
+
 def _fp8_word_q(q0, q1, q2, q3):
     lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q2, q3, lo, True))
@@ -375,8 +410,8 @@ def _fp8_word_q(q0, q1, q2, q3):
     return mag | (packed & keep)
 
 
-def _fp8_words_fast(values, scale, inv, steps):
-    q = [_quant_fast(v, scale, inv, steps) for v in values]
+def _fp8_words_fast(values, quant):
+    q = [quant(v) for v in values]
     return Vec.from_elements(
         [
             _fp8_word_q(q[4 * w], q[4 * w + 1], q[4 * w + 2], q[4 * w + 3])
@@ -793,8 +828,7 @@ def _row_max(value, lanes):
 
 
 def _row_fp8_words(values, amax, scale):
-    inv = fx.Float32(1.0) / scale
-    fast = _fp8_words_fast(values, scale, inv, 2)
+    fast = _fp8_words_fast(values, _quantizer(scale, 2))
     n = len(values) // 4
     fast = [fx.Uint32(fast[i]) for i in range(n)]
     off = (amax >= fx.Float32(_FAST_DIV_MAX)) | (

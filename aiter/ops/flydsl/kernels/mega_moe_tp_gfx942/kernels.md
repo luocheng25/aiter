@@ -17,9 +17,9 @@
 | stream（#4–#10） | [`stream_prep`](#b-排序与量化)（DP：`stream_sort`） | [`gateup_stream_bmB`](#b-stream) | [`row_quant_fp8`](#33-行量化) | [`down_stream_bmB`](#c-stream) | #4 `custom_all_reduce`；#6、#7 [`moesum_{ar,rs}_lamport`](#b-路由求和与跨卡求和合一)；#5、#8 [`ar_flag` / `moesum_rs_flag`](#c-down-之后单独规约)；#9、#10 [流式 `Down_tp`](#d-求和藏进-down-的列块)，与 ④ 同一 kernel |
 | prefill（#11、#12） | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_{ar,rs}`](#d-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
 
-- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.39 TB/s（占峰值 26%）。
-- **stream**：瓶颈是读一遍权重的带宽；最好 2.73 TB/s（51%）。
-- **prefill**：瓶颈是 MFMA 吞吐；最好 298 TFLOPS（49%）。
+- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.38 TB/s（占峰值 26%）。
+- **stream**：瓶颈是读一遍权重的带宽；最好 2.73 TB/s（52%）。
+- **prefill**：瓶颈是 MFMA 吞吐；最好 297 TFLOPS（49%）。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；只有 #4 在 Down 后另做 all-reduce；shared 见 [3.6](#36-shared-expert)。
 - **`Down_tp`**：指跨卡求和融进 Down 的那一族 kernel（`a8w4_down_{stream,prefill}_bmB_{ar,rs}` 加 `a8w4_down_ar_gather` / `a8w4_down_rs_wait`），模块 down_tp.py。
 
@@ -47,9 +47,9 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 
 | 档 | 瓶颈 | 最好（占峰值） | 差距主要在哪 |
 |---|---|---|---|
-| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.39 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.35 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
-| stream #4–#10 | 读权重的带宽 | 2.73 TB/s（51%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.93（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
-| prefill #11、#12 | MFMA 吞吐 | 298 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 177（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
+| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.38 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.35 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
+| stream #4–#10 | 读权重的带宽 | 2.73 TB/s（52%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.92（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
+| prefill #11、#12 | MFMA 吞吐 | 297 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 177（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 
@@ -61,6 +61,7 @@ TP 层（mega_moe_tp_gfx942.py）
     （无 host 同步，可被 CUDA graph 捕获）；折叠的 shared 在 stream 档放侧流（3.6）
   · 各档末步直接发带跨卡求和的 kernel（3.5）
 kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求和（down_tp.py、cross_rank.py）+ 共用原语（common.py）
+  · 各档共用的计算原语（MXFP4 解码、MFMA、16 B 权重读、FP8 量化）只在 common.py 写一份
   · 带求和的 Down 复用本卡 Down 的计算体；跨卡状态全在设备上，各卡同序调用即自动对齐
 ```
 
@@ -866,7 +867,7 @@ I < 512（Qwen）：| routes ← LDS(n−1) | 解 W(n,0) | 各 64-K 步：MFMA(n
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
 - 交换不用 LDS；一个 wave 里每 16 个 lane 管一张卡。
-- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.89–0.94×，混合版（DS M1–2、MTP M1–4）0.92–0.99×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
+- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.89–0.94×，混合版（DS M1–2、MTP M1–4）0.92–0.996×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
 - lane `16s + c` 管第 `s` 张卡的第 `c` 列；`inbox` 按最多 32 行开（DS 5.2 MB，两套），decode 上限由 1.4 定。
 - 序言里交换的 wave 在 b 之后把各 wave 的结果加成本卡这一块的 f32 partial，同时读奇偶位、错误位与各卡 `inbox` 地址；收尾相加时自己那份在寄存器里。
 - 这几个标量读夹在读 LDS 里各 wave partial 的那批读下面，不放在 kernel 开头：放开头会让槽对版的寄存器在部分形状上跨过一个占用档。

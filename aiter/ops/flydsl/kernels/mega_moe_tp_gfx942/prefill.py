@@ -33,6 +33,7 @@ from .common import (
     lane_offsets,
     load_dword,
     load_dwordx2,
+    load_dwordx4,
     store_vector,
     swiglu_clamp,
     swiglu_kernel_name,
@@ -99,6 +100,12 @@ def _bf16_pair(hi_bits, lo_bits):
 
 def _pt_w_loads(tile):
     return 2 + int(tile % 2 == 0)
+
+
+def _rmem(elem, n, *dims):
+    if not dims:
+        return fx.make_rmem_tensor(fx.make_layout(n, 1), elem)
+    return [_rmem(elem, n, *dims[1:]) for _ in range(dims[0])]
 
 
 def _pt_vmcnt(num_tiles, a_loads, mid_events, post_events, ahead):
@@ -256,6 +263,35 @@ def compile_a8w4_gemm1(
         )
         return mma_atom, tiled_mma
 
+    def _lds_view(ptr, rows, read=False):
+        # Swizzled A tile; read: the MMA's K order, permuted per 128-K step (a LUT per lane and step): MMA K
+        # 64h + 16g + 8c + v sits at 32g + 16h + 8c + v.
+        swz = fx.static(fx.SwizzleType.get(3, 4, 3))
+        if read:
+            k_shape = (8, 2, 4, 2, TILE_K // 128)
+            layout = fx.make_layout((rows, k_shape), (TILE_K, (1, 8, 32, 16, 128)))
+        else:
+            layout = fx.make_ordered_layout((rows, TILE_K), order=(1, 0))
+        return fx.make_view(ptr, fx.make_composed_layout(swz, layout))
+
+    def _mma_frags(tiled_mma, x, cols, rows, sets, c_stride):
+        # Fragments shaped by fake views of x: decoded weights [set][p], the even / odd accumulators (zeroed).
+        w_fake = fx.make_view(
+            fx.get_iter(x), fx.make_layout((cols, TILE_K), (TILE_K, 1))
+        )
+        w_frags = [
+            [tiled_mma.make_fragment_A(w_fake) for _ in range(2)] for _ in range(sets)
+        ]
+        c_fake_buf = fx.rocdl.make_buffer_tensor(
+            fx.make_view(fx.get_iter(x), fx.make_layout((cols, rows), c_stride)),
+            max_size=False,
+        )
+        c_fake = fx.flat_divide(c_fake_buf, fx.make_tile(cols, rows))[None, None, 0, 0]
+        accs = [tiled_mma.make_fragment_C(c_fake) for _ in range(2)]
+        for acc in accs:
+            acc.fill(0)
+        return w_frags, accs[0], accs[1]
+
     @flyc.jit
     def gemm_1x4(TILE_M, TILE_N, blk_n: int, arg_p_input: fx.Tensor, w_buf, d_buf, lds):
         tid = gpu.thread_idx.x
@@ -306,18 +342,8 @@ def compile_a8w4_gemm1(
         # All indices must be captured before a_ping reuses sorted_lds.
         gpu.barrier()
 
-        swz = fx.SwizzleType.get(3, 4, 3)
-
-        def _tile_view(buf, rows):
-            return fx.make_view(
-                buf.ptr,
-                fx.make_composed_layout(
-                    fx.static(swz), fx.make_ordered_layout((rows, TILE_K), order=(1, 0))
-                ),
-            )
-
-        a_ping = _tile_view(lds.gemm.a_ping, TILE_M_LD)
-        a_pong = _tile_view(lds.gemm.a_pong, TILE_M_LD)
+        a_ping = _lds_view(lds.gemm.a_ping.ptr, TILE_M_LD)
+        a_pong = _lds_view(lds.gemm.a_pong.ptr, TILE_M_LD)
         uni_cp_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fp8)
         a_r2s = fx.make_tiled_copy(
             uni_cp_atom, g2r_tv_layout, fx.make_tile(_thrs_m, TILE_K)
@@ -327,53 +353,22 @@ def compile_a8w4_gemm1(
             a_r2s.get_slice(tid).partition_D(a_pong),
         ]
         a_cp_frag_retile = [a_r2s.get_slice(tid).retile(frag) for frag in a_cp_frag]
-
-        # K permuted per 128-K step (a LUT per lane and step): MMA K 64h + 16g + 8c + v sits at 32g + 16h + 8c + v.
-        k_shape = (8, 2, 4, 2, TILE_K // 128)
-        k_stride = (1, 8, 32, 16, 128)
-
-        def _read_view(buf):
-            return fx.make_view(
-                buf.ptr,
-                fx.make_composed_layout(
-                    fx.static(swz),
-                    fx.make_layout((TILE_M, k_shape), (TILE_K, k_stride)),
-                ),
-            )
-
         a_lds_r = [
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma)
             .get_slice(tid)
-            .partition_S(_read_view(lds.gemm.a_ping)),
+            .partition_S(_lds_view(lds.gemm.a_ping.ptr, TILE_M, read=True)),
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma)
             .get_slice(tid)
-            .partition_S(_read_view(lds.gemm.a_pong)),
+            .partition_S(_lds_view(lds.gemm.a_pong.ptr, TILE_M, read=True)),
         ]
-        a_frag = tiled_mma.make_fragment_B(_tile_view(lds.gemm.a_ping, TILE_M))
+        a_frag = tiled_mma.make_fragment_B(_lds_view(lds.gemm.a_ping.ptr, TILE_M))
         a_frag_retile = (
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma).get_slice(tid).retile(a_frag)
         )
 
-        w_fake = fx.make_view(
-            fx.get_iter(arg_p_input),
-            fx.make_layout((contiguous_n, TILE_K), (TILE_K, 1)),
+        (w_frag,), c_even, c_odd = _mma_frags(
+            tiled_mma, arg_p_input, contiguous_n, TILE_M, 1, (TILE_M, 1)
         )
-        w_frag = [tiled_mma.make_fragment_A(w_fake), tiled_mma.make_fragment_A(w_fake)]
-
-        c_fake_buf = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.get_iter(arg_p_input),
-                fx.make_layout((contiguous_n, TILE_M), (TILE_M, 1)),
-            ),
-            max_size=False,
-        )
-        c_fake = fx.flat_divide(c_fake_buf, fx.make_tile(contiguous_n, TILE_M))[
-            None, None, 0, 0
-        ]
-        c_even = tiled_mma.make_fragment_C(c_fake)
-        c_odd = tiled_mma.make_fragment_C(c_fake)
-        c_even.fill(0)
-        c_odd.fill(0)
 
         num_tiles = K // TILE_K
         _m_reps = fx.size(fx.get_shape(c_even)[1]).to_py_value()
@@ -398,38 +393,9 @@ def compile_a8w4_gemm1(
             + wave * (KQ * D_BLOCK_BYTES)
         )
         lut_sel = [fx.Uint32((lane_group // 2 + 2 * v) * 0x01010101) for v in range(2)]
-        lut_regs = [
-            [
-                fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32)
-                for _ in range(_m_reps)
-            ]
-            for _ in range(2)
-        ]
-        w_regs = [
-            [
-                [
-                    fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Uint32)
-                    for _ in range(k_iters)
-                ]
-                for _ in range(_m_reps)
-            ]
-            for _ in range(2)
-        ]
-        d_regs = [
-            [
-                fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32)
-                for _ in range(_m_reps)
-            ]
-            for _ in range(2)
-        ]
-
-        def load16(buffer, voff, soff):
-            packet = fxh.BufferTensor(
-                fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1))
-            )
-            return packet.load(voffset_bytes=voff, soffset_bytes=soff).bitcast(
-                fx.Uint32
-            )
+        lut_regs = _rmem(fx.Uint32, 2, 2, _m_reps)
+        w_regs = _rmem(fx.Uint32, 4, 2, _m_reps, k_iters)
+        d_regs = _rmem(fx.Uint32, 2, 2, _m_reps)
 
         def row_block16(m):
             return blk_n * (contiguous_n // 16) + m * 4
@@ -440,7 +406,7 @@ def compile_a8w4_gemm1(
                 rb = row_block16(m)
                 for ki in range_constexpr(k_iters):
                     w_regs[slot][m][ki].store(
-                        load16(
+                        load_dwordx4(
                             w_buf,
                             w_voff,
                             fx.Int32(
@@ -783,71 +749,29 @@ def compile_a8w4_gemm1(
         all_ids_voff = [fx.Int32(lane * 4)]
         bcast_addr = [fx.Int32((lane % 16 + 16 * n) * 4) for n in range(BM // 16)]
         zero_voff = fx.Int32(0)
-
-        swz = fx.SwizzleType.get(3, 4, 3)
-
-        def _tile_view(ptr, rows):
-            return fx.make_view(
-                ptr,
-                fx.make_composed_layout(
-                    fx.static(swz), fx.make_ordered_layout((rows, TILE_K), order=(1, 0))
-                ),
-            )
-
-        k_shape = (8, 2, 4, 2, TILE_K // 128)
-        k_stride = (1, 8, 32, 16, 128)
-
-        def _read_view(ptr):
-            return fx.make_view(
-                ptr,
-                fx.make_composed_layout(
-                    fx.static(swz),
-                    fx.make_layout((TILE_M, k_shape), (TILE_K, k_stride)),
-                ),
-            )
-
         a_bufs = [a_base, a_base + a_lds_size]
         a_r2s = fx.make_tiled_copy(
             uni_cp_atom, g2r_tv_layout, fx.make_tile(_thrs_m, TILE_K)
         )
         a_lds_w = [
-            a_r2s.get_slice(gtid).partition_D(_tile_view(p, TILE_M)) for p in a_bufs
+            a_r2s.get_slice(gtid).partition_D(_lds_view(p, TILE_M)) for p in a_bufs
         ]
         a_stage_r2s = [a_r2s.get_slice(gtid).retile(frag) for frag in a_stage]
         a_lds_r = [
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma)
             .get_slice(gtid)
-            .partition_S(_read_view(p))
+            .partition_S(_lds_view(p, TILE_M, read=True))
             for p in a_bufs
         ]
-        a_frag = tiled_mma.make_fragment_B(_tile_view(a_bufs[0], TILE_M))
+        a_frag = tiled_mma.make_fragment_B(_lds_view(a_bufs[0], TILE_M))
         a_frag_retile = (
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma).get_slice(gtid).retile(a_frag)
         )
 
-        w_fake = fx.make_view(
-            fx.get_iter(arg_p_input),
-            fx.make_layout((contiguous_n, TILE_K), (TILE_K, 1)),
-        )
         # Decoded weights per [set][p]: tile k's block 0 in set k % 2 (decoded a stage ahead), block 1 in set 0.
-        w_frags = [
-            [tiled_mma.make_fragment_A(w_fake), tiled_mma.make_fragment_A(w_fake)]
-            for _ in range(2)
-        ]
-        c_fake_buf = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.get_iter(arg_p_input),
-                fx.make_layout((contiguous_n, TILE_M), (1, contiguous_n)),
-            ),
-            max_size=False,
+        w_frags, c_even, c_odd = _mma_frags(
+            tiled_mma, arg_p_input, contiguous_n, TILE_M, 2, (1, contiguous_n)
         )
-        c_fake = fx.flat_divide(c_fake_buf, fx.make_tile(contiguous_n, TILE_M))[
-            None, None, 0, 0
-        ]
-        c_even = tiled_mma.make_fragment_C(c_fake)
-        c_odd = tiled_mma.make_fragment_C(c_fake)
-        c_even.fill(0)
-        c_odd.fill(0)
 
         num_tiles = K // TILE_K
         _m_reps = fx.size(fx.get_shape(c_even)[1]).to_py_value()
@@ -874,28 +798,9 @@ def compile_a8w4_gemm1(
         is_up = lane >= 32
         partner = fx.Int32((lane ^ 32) * 4)
         lut_sel = [fx.Uint32((lane_group // 2 + 2 * v) * 0x01010101) for v in range(2)]
-        lut_regs = [
-            fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32) for _ in range(2)
-        ]
-        w_regs = [
-            [
-                fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Uint32)
-                for _ in range(k_iters)
-            ]
-            for _ in range(PT_W_SLOTS)
-        ]
-        d_regs = [
-            fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32)
-            for _ in range(PT_W_SLOTS)
-        ]
-
-        def load16(buffer, voff, soff):
-            packet = fxh.BufferTensor(
-                fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1))
-            )
-            return packet.load(voffset_bytes=voff, soffset_bytes=soff).bitcast(
-                fx.Uint32
-            )
+        lut_regs = _rmem(fx.Uint32, 2, 2)
+        w_regs = _rmem(fx.Uint32, 4, PT_W_SLOTS, k_iters)
+        d_regs = _rmem(fx.Uint32, 2, PT_W_SLOTS)
 
         def load_a_g2r(slot, k_off, voff, packet):
             for j in range_constexpr(A_PASSES):
@@ -907,7 +812,7 @@ def compile_a8w4_gemm1(
             kb0 = k_tile * KB_PER_TILE
             for ki in range_constexpr(k_iters):
                 w_regs[slot][ki].store(
-                    load16(
+                    load_dwordx4(
                         wb,
                         w_voff,
                         w_base + (kb0 + ki - ki % 2) * W_BLOCK_BYTES + (ki % 2) * 128,
@@ -1040,9 +945,7 @@ def compile_a8w4_gemm1(
             ),
             max_size=False,
         )
-        sc_regs = [
-            fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32) for _ in range(2)
-        ]
+        sc_regs = _rmem(fx.Float32, 4, 2)
         c_prev = [fx.make_fragment_like(c_even), fx.make_fragment_like(c_odd)]
 
         def ws_packet_of(expert):
@@ -2019,20 +1922,8 @@ def compile_a8w4_gemm2(
 
             def weight_state(ops, mm):
                 w_voff, d_voff = lane_offsets(tid, K)
-                w_regs = [
-                    [
-                        fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Uint32)
-                        for _ in range(KB)
-                    ]
-                    for _ in range(2)
-                ]
-                d_regs = [
-                    [
-                        fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Uint32)
-                        for _ in range(KQ)
-                    ]
-                    for _ in range(2)
-                ]
+                w_regs = _rmem(fx.Uint32, 2, 2, KB)
+                d_regs = _rmem(fx.Uint32, 1, 2, KQ)
                 frag_pc_scales = [None, None]
 
                 def load_g2r(n, slot, loads):

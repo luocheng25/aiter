@@ -31,8 +31,9 @@ from .common import (
     _address,
     _ballot_any,
     _decode,
+    _decode_pair,
     _fast_div_ok,
-    _fp8_pair,
+    _fp8_pair_q,
     _fp8_word_q,
     _fp8_words,
     _fp8_words_fast,
@@ -40,11 +41,10 @@ from .common import (
     _home,
     _keep,
     _load,
+    _mfma,
     _pack64,
-    _perm,
     _pick,
-    _quant,
-    _quant_fast,
+    _quantizer,
     _report_timeout,
     _row_scale,
     _rsrc,
@@ -56,6 +56,7 @@ from .common import (
     delta_dwords,
     expert_bytes,
     load_dwordx2,
+    load_dwordx4,
     swiglu_clamp,
     swiglu_kernel_name,
     tp_name,
@@ -120,13 +121,6 @@ def _lut_at(base, deltas, shift):
     return pair[0], pair[1]
 
 
-def _load_dwordx4(buffer, voffset_bytes, soffset_bytes):
-    packet = fxh.BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1)))
-    return packet.load(
-        voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
-    ).bitcast(fx.Uint32)
-
-
 def _all_bytes(p, unit):
     # The range ends unit bytes below 2**32: a masked route's 32-bit offsets (expert -1) read 0 without memory access.
     return fx.rocdl.make_buffer_tensor(
@@ -134,26 +128,6 @@ def _all_bytes(p, unit):
         max_size=False,
         num_records_bytes=(1 << 32) - unit,
     )
-
-
-def _decode_block(raw, lut):
-    lo, hi = lut
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    wide = Vec(raw).bitcast(fx.Uint64)[0]
-    right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
-    left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
-    ops = []
-    for c in range_constexpr(2):
-        r = fx.Uint32(raw[c])
-        even = (fx.Uint32(left[c]) & sign) | _perm(hi, lo, r & mag)
-        odd = (r & sign) | _perm(hi, lo, fx.Uint32(right[c]) & mag)
-        ops.append(Vec.from_elements([even, odd], fx.Uint32).bitcast(fx.Int64)[0])
-    return ops
-
-
-def _mfma(a, b, acc):
-    return fx.rocdl.mfma_f32_16x16x32_fp8_fp8(T.f32x4, [a, b, acc, 0, 0, 0])
 
 
 def _wave_index(tid):
@@ -172,10 +146,7 @@ def _row_block_pair_offsets(lane, KB, KQ):
 
 def _row_block_pair_mfmas(xop, raw, deltas, lut_base, shift, accs):
     ops = [
-        _decode_block(
-            Vec.from_elements([raw[2 * h], raw[2 * h + 1]], fx.Uint32),
-            _lut_at(lut_base, deltas[h], shift),
-        )
+        _decode_pair([raw[2 * h], raw[2 * h + 1]], _lut_at(lut_base, deltas[h], shift))
         for h in range_constexpr(2)
     ]
     for c in range_constexpr(2):
@@ -364,7 +335,7 @@ def down_decode_pq_partials(
                     )
                 )
             raws[r].append(
-                _load_dwordx4(
+                load_dwordx4(
                     w_all,
                     lane_experts[r] * W_BYTES
                     + (w_lane_tail if TAIL and i == KB - 1 else w_lane),
@@ -423,20 +394,10 @@ def down_decode_pq_partials(
                     )
                 else:
                     xop = _lds_load(mq_base, a_off + i * 64, fx.Int64, 2, 16)
-                    ops = [
-                        _decode_block(
-                            Vec.from_elements(
-                                [raws[r][i][2 * h], raws[r][i][2 * h + 1]], fx.Uint32
-                            ),
-                            _lut_at(
-                                lut_base, deltas[r][i // 4][h], fx.Uint32(8 * (i % 4))
-                            ),
-                        )
-                        for h in range_constexpr(2)
-                    ]
-                    for c in range_constexpr(2):
-                        for h in range_constexpr(2):
-                            accs[h] = _mfma(xop[c], ops[h][c], accs[h])
+                    shift = fx.Uint32(8 * (i % 4))
+                    accs = _row_block_pair_mfmas(
+                        xop, raws[r][i], deltas[r][i // 4], lut_base, shift, accs
+                    )
             for h in range_constexpr(2):
                 acc = Vec(accs[h])
                 for s in range_constexpr(2):
@@ -585,9 +546,9 @@ def compile_a8w4_row_quant(*, COLS):
             scale = _row_scale(amax)
             dst = _global_ptr(p_q, fx.Uint32, VEC) + fx.Int64(row) * (COLS // 4)
             if _fast_div_ok(amax):
-                inv = fx.Float32(1.0) / scale
+                quant = _quantizer(scale, STEPS)
                 for m in range_constexpr(LOADS):
-                    stored = _fp8_words_fast(values[m], scale, inv, STEPS)
+                    stored = _fp8_words_fast(values[m], quant)
                     if const_expr(STRIDE * (m + 1) <= PIECES):
                         fx.ptr_store(stored, dst + pieces[m] * (VEC // 4))
                     else:
@@ -631,29 +592,16 @@ def _silu_mul(gate, up):
     return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
 
 
-def _fp8_pair_q(q0, q1):
-    packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False))
-    mag = packed & fx.Uint32(0x7F7F)
-    keep = (mag + fx.Uint32(0x7F7F)) & fx.Uint32(0x8080)
-    return mag | (packed & keep)
-
-
-def _fp8_pair_fast(v0, v1, scale, inv, steps):
-    return _fp8_pair_q(
-        _quant_fast(v0, scale, inv, steps), _quant_fast(v1, scale, inv, steps)
-    )
-
-
 def _row_amax_scale(values):
     amax = _wave_max(_abs_max(values))
     return amax, _row_scale(amax)
 
 
-def _stage_row(mq_base, base, lane, values, pair_of):
+def _stage_row(mq_base, base, lane, values, quant):
     count = len(values)
     padded = values + ([fx.Float32(0.0)] if count % 2 else [])
     for u in range(0, count, 2):
-        pair = pair_of(padded[u], padded[u + 1])
+        pair = _fp8_pair_q(quant(padded[u]), quant(padded[u + 1]))
         _lds_store(
             mq_base,
             base + lane + 64 * u,
@@ -669,21 +617,6 @@ def _stage_row(mq_base, base, lane, values, pair_of):
                 fx.Uint8,
                 1,
             )
-
-
-def _stage_row_ieee(mq_base, base, lane, values, scale):
-    _stage_row(mq_base, base, lane, values, lambda v0, v1: _fp8_pair(v0, v1, scale))
-
-
-def _stage_row_fast(mq_base, base, lane, values, scale, steps):
-    inv = fx.Float32(1.0) / scale
-    _stage_row(
-        mq_base,
-        base,
-        lane,
-        values,
-        lambda v0, v1: _fp8_pair_fast(v0, v1, scale, inv, steps),
-    )
 
 
 @flyc.jit
@@ -711,17 +644,6 @@ def _stage_x(xq_base, tid, values, quant, stride, total):
         m += 2
     for r in range(m, pairs):
         store(r, _fp8_pair_q(q[2 * r], q[2 * r + 1]))
-
-
-def _stage_x_ieee(xq_base, tid, values, scale, stride, total):
-    _stage_x(xq_base, tid, values, lambda v: _quant(v, scale), stride, total)
-
-
-def _stage_x_fast(xq_base, tid, values, scale, steps, stride, total):
-    inv = fx.Float32(1.0) / scale
-    _stage_x(
-        xq_base, tid, values, lambda v: _quant_fast(v, scale, inv, steps), stride, total
-    )
 
 
 def _wave_fence():
@@ -988,9 +910,9 @@ def compile_a8w4_gateup_decode_mixed(
             scale = _row_scale(row_max)
             # One correction suffices for BF16 values (exact at the FP8 level, checked exhaustively).
             if _fast_div_ok(row_max):
-                _stage_x_fast(xq_base, tid, values, scale, 1, THREADS, X_PAIRS)
+                _stage_x(xq_base, tid, values, _quantizer(scale, 1), THREADS, X_PAIRS)
             else:
-                _stage_x_ieee(xq_base, tid, values, scale, THREADS, X_PAIRS)
+                _stage_x(xq_base, tid, values, _quantizer(scale), THREADS, X_PAIRS)
             gpu.barrier()
 
         accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
@@ -1015,18 +937,9 @@ def compile_a8w4_gateup_decode_mixed(
                     issue(p + PREFETCH - 1, r_raws, r_deltas)
                 xop = _lds_load(xq_base, (kb0 + 2 * p) * 64 + x_off, fx.Int64, 2, 16)
                 shift = d_shift + fx.Uint32(16 * (p % 2))
-                ops = [
-                    _decode_block(
-                        Vec.from_elements(
-                            [r_raws[p][2 * h], r_raws[p][2 * h + 1]], fx.Uint32
-                        ),
-                        _lut_at(lut_base, r_deltas[p // 2][h], shift),
-                    )
-                    for h in range_constexpr(2)
-                ]
-                for c in range_constexpr(2):
-                    for h in range_constexpr(2):
-                        accs[h] = _mfma(xop[c], ops[h][c], accs[h])
+                accs = _row_block_pair_mfmas(
+                    xop, r_raws[p], r_deltas[p // 2], lut_base, shift, accs
+                )
 
         if shared:
             if lane < 16:
@@ -1320,9 +1233,9 @@ def down_decode_mixed_partials(
         rocdl.sched_barrier(0)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
-            _stage_row_fast(mq_base, stage, lane, mids, row_scale, 2)
+            _stage_row(mq_base, stage, lane, mids, _quantizer(row_scale, 2))
         else:
-            _stage_row_ieee(mq_base, stage, lane, mids, row_scale)
+            _stage_row(mq_base, stage, lane, mids, _quantizer(row_scale))
         _wave_fence()
         accs = [fx.full(4, 0.0, fx.Float32) for _ in blocks]
         for i in range_constexpr(KB):
@@ -1376,7 +1289,7 @@ def down_decode_mixed_partials(
                     )
                 )
             raws.append(
-                _load_dwordx4(
+                load_dwordx4(
                     w_buf,
                     w_voff_tail if TAIL and i == KB - 1 else w_voff,
                     fx.Int32((2 * j * KB + i) * W_BLOCK_BYTES),
@@ -1390,9 +1303,9 @@ def down_decode_mixed_partials(
         rocdl.sched_barrier(0)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
-            _stage_row_fast(mq_base, base, lane, mids, row_scale, 2)
+            _stage_row(mq_base, base, lane, mids, _quantizer(row_scale, 2))
         else:
-            _stage_row_ieee(mq_base, base, lane, mids, row_scale)
+            _stage_row(mq_base, base, lane, mids, _quantizer(row_scale))
         _wave_fence()
         accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
         for i in range_constexpr(KB):
