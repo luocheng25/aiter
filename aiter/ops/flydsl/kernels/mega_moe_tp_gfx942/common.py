@@ -736,8 +736,8 @@ def launcher(kernel, grid, block, extra=(), derived=None, attrs=None, packed_fp3
     Relies on FlyDSL 0.5.3 internals: the private KernelFunction._sig; @flyc.jit taking the launcher's parameters from
     inspect.signature (honors __signature__) and keeping its attributes through the AST rewrite (replaces __code__ in
     place, else functools.update_wrapper); the trace calling the launcher by keyword. On a FlyDSL upgrade check that
-    every kernel still gets the same arguments, grid and block and compiles to the same ISA as on 0.5.3 (the trim
-    task's tools/launch_args_cpu.py and tools/tp_guard/isa.sh)."""
+    every kernel still gets the same arguments, grid and block and compiles to the same ISA as on 0.5.3.
+    """
     P, sig, derived = inspect.Parameter, kernel._sig.parameters, derived or {}
     names = [n for n, p in sig.items() if p.annotation is not fx.Constexpr]
     assert set(derived) <= set(names), (derived, names)

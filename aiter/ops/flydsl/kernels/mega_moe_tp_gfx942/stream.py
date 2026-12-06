@@ -121,7 +121,7 @@ def _lut_at(lut_lds, deltas, j):
 
 
 def _lds_barrier():
-    # Raw s_waitcnt(lgkmcnt=0) + s_barrier: gpu.barrier's fences would also wait for the weight loads in flight.
+    # LDS-only barrier: wait for this wave's LDS traffic, then s_barrier; global loads in flight keep going.
     rocdl.s_waitcnt(lgkmcnt=0)
     rocdl.s_barrier()
 
