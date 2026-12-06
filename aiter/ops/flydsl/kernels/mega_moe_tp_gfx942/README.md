@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-06 21:11）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 16 个里程碑（含本提交 M18） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
+> 由 mf 生成（12-06 23:15）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 17 个里程碑（含本提交 M19） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -43,8 +43,8 @@ layer.close()                            # 释放权重与本实例占的工作�
 ```
 
 - 集体调用：构造、`forward`、`prepare`、`reset`、`close` 各卡都要调，次数与顺序相同；AR 各卡给相同的 x 与路由。
-- 进程组：`group` 是 TP 进程组（不传为默认组，即全体进程）；`cpu_group` 是同一组卡的 gloo 组，给 custom all-reduce 用。
-- 不传 `cpu_group` 时构造里调 `new_group`（全体进程的集体操作），所以每个进程都要在同一处构造；只有 TP 组的卡构造时要传它。
+- stream：共享工作区的实例（同通信器、H 与批上限）只能在同一条 stream 上按调用顺序串行用：跨调用不串数据靠同一 stream 按序执行（[kernels.md 2.4](kernels.md#24-跨卡同步)）。
+- 进程组：`group` 为 TP 组（默认全体进程）；`cpu_group` 为同组卡的 gloo 组，不传时构造里调 `new_group`（全体进程的集体操作），所以只在 TP 组的卡上构造时要传它。
 - 输出：`forward` 返回 bf16（AR `[M, H]`，DP `[M_r, H]`）；传了 `out`（同形状、连续的 bf16）就写进它并返回它。
 - DS / MTP 另传 FP8 的 `shared_w1` / `shared_w1_scale` / `shared_w2` / `shared_w2_scale`；I 补零到 64 的倍数由层在转换权重时做。
 - 路由：id 为 int32 / int64、权重为浮点；宽度 Qwen `[M, 11]`（末槽是融合的 shared，id 512，调用方填），DS / MTP `[M, topk + 1]`。
@@ -53,23 +53,24 @@ layer.close()                            # 释放权重与本实例占的工作�
 - `prepare(local_tokens)`：AR 编译并跑一遍 ⌈M/W⌉ 落在列表里的全部批（W = 4、列表含 2 时是 M 5–8），DP 是 M_r 在列表里的批；上线前调。
 - GPU 要独占：跨卡 kernel 在 GPU 内自旋等别卡，等超时（10 s；某批大小首次 300 s，别卡可能还在编译）只置本卡的粘滞错误位、不挂住。
 - 错误恢复：`check_errors()` 只查本卡，抛错即上次检查后的输出作废；晚到的卡可能没超时、不报错，所以上层要跨卡汇总（如对标志做 all-reduce）、任一卡出错就一起 `reset()`，`prepare` 就这样做。
-- 运行要求：MI308X（gfx942）× 4（TP2 用 2 张）、FlyDSL 0.5.3。
+- 运行要求：MI308X（gfx942）× 4（TP2 用 2 张）、FlyDSL 0.5.3；进程不设 CU 掩码（不死锁靠 WG 按编号派发，掩码下未验证，[kernels.md 2.4](kernels.md#24-跨卡同步)）。
 - 完整契约与报错清单：[mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py) 里 `MegaMoeTPGfx942` 类与各公开方法的 docstring。
 
 ## 3. 设计概要
 
 - 一次调用五步：（DP 先过入口 `quant_ag`）→ ① 排序、按行量化 x → ② Gate/Up → ③ 行量化 mid → ④ Down → ⑤ 跨卡求和；decode 档无 ①，x 在 Gate/Up 里量化。
 - 每卡在本卡 I 切片上算出整层输出的一份 partial（W 份相加才是结果）；层在各档末步直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel。
-- Down_tp 指跨卡求和融进 Down 的那一族：`a8w4_down_{stream,prefill}_bmB_{ar,rs}` 加 `a8w4_down_{ar_gather,rs_wait}`，模块 [down_tp.py](down_tp.py)。
+- Down_tp：跨卡求和融进 Down 的那一族，`a8w4_down_stream_bmB_ar`、`a8w4_down_prefill_bm64_{ar,rs}` 加 `a8w4_down_{ar_gather,rs_wait}`。
 - 按批大小分三档：decode 看 M，stream / prefill 看每个 expert 平均分到的行数 R = M·topk/E（DP 的 M = 4·M_r）；⑤ 再按形状与输出字节选（3.1）。
+- 为什么按 R：R 越大，一份权重被越多行共用，瓶颈从读权重（stream）移到 MFMA（prefill）；档界按这 4 种形状上的实测定（有的是交叉点，有的只知道在哪两个测点之间，见 [kernels.md 1.4](kernels.md#14-分档边界与确定性)），换形状要重测。
 
 ### 3.1 分档与跨卡求和
 
 | 档（路径） | M 区间（Qwen TP2 / TP4、DS / MTP；DP 为 M_r） | 本卡怎么算 | 跨卡怎么求和 | 一个数字 |
 |---|---|---|---|---|
-| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序：Gate/Up 每个 WG 管一条路由的 16（或 32）个通道、核内量化 x（DP 用入口量化好的），Down 每个 WG 管一个 token 的一段 H；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对），更小的 M 由 Down 自己量化 | decode 交换 | 不排序：M1 快 2.6–5.8 倍（单卡测量） |
-| stream（#4–#10） | TP2 7–2052、TP4 11–2611；DS 7–1536、MTP 7–1365；DP：DS 2–384、MTP 2–341（上限按 R：Qwen TP2 44、TP4 56；H 5120 且路由 ≥ 4096 时 24） | 路由排成 16 / 32 / 64 行的排序块，权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | 按输出字节：一趟往返、reduce_flag 或流式 Down_tp（下表） | R44 时是 prefill 的 0.93×（Qwen TP2） |
-| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | 64 行排序块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid，路由多时换持久化版（每 CU 一个常驻 WG，两组 wave 一组算、一组搬） | prefill Down_tp | mid 写 bf16：行量化 0.66–0.80× |
+| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序（路由太少，排序块几乎全是填充）：Gate/Up 每个 WG 管一条路由的 16（或 32）个通道、核内量化 x（DP 用入口量化好的），Down 每个 WG 管一个 token 的一段 H；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对），更小的 M 由 Down 自己量化 | decode 交换 | 不排序：M1 快 2.6–5.8 倍（单卡测量） |
+| stream（#4–#10） | TP2 7–2052、TP4 11–2611；DS 7–1536、MTP 7–1365；DP：DS 2–384、MTP 2–341（上限按 R：默认 44，Qwen TP4 56；H 5120 且路由 ≥ 4096 时 24，MTP 到 M1365 路由不满 4096，仍按 44） | 路由排成 16 / 32 / 64 行的排序块，权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | 按输出字节：一趟往返、reduce_flag 或流式 Down_tp（下表） | Qwen TP2 R44 是 prefill 的 0.93×、R88 1.00×（交叉点在两者之间，没有实测点；TP4 的 56 是实测交叉点） |
+| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | 64 行排序块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid；路由多时换持久化版：4 wave 版每个 WG 只做一块，序言与收尾时 MFMA 空着，改成每 CU 一个常驻 WG、两组 wave 一组算一组搬，MFMA 不断流（Gate/Up 耗时：Qwen TP2 M16384 0.91×、DS 0.94×） | prefill Down_tp | mid 写 bf16：行量化是写 f32 mid 时的 0.66–0.80×（DS M32768 170 → 113 µs） |
 
 | ⑤ 做法 | 怎么做 | 何时用 | Qwen TP2 | Qwen TP4 | DS / MTP AR | DS / MTP DP（M_r） |
 |---|---|---|---|---|---|---|
@@ -119,7 +120,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 | 确定性取舍：DS / MTP 流式档写 routes 再求和，Qwen 原子加 | 全部原子加 | DS 的 AR / DP 要逐位可复现、可核对求和序；Qwen 省 routes 与求和 kernel | Qwen 流式档两次调用末位可能不同 |
 | DP 先量化后汇集（`quant_ag`），来源卡按卡号序求和 | all-gather bf16 再各卡量化；RCCL reduce-scatter | 字节减半、不重复量化：DP 约快 6%；RCCL 逐跳 bf16 相加，不能逐位核对 | `max_local_tokens > 102300` 时入口缓冲超 32 位偏移，退回 bf16 all-gather |
 
-每步各档调哪个 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档)，档界的实测依据见 [1.4](kernels.md#14-分档边界与确定性)，kernel 级的取舍（Down_tp、bf16 mid、持久化 Gate/Up 等）见 [1.3](kernels.md#13-相对标准-2-stage-moe-的改动)。
+每步各档调哪个 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档)，kernel 级的取舍（Down_tp、bf16 mid、持久化 Gate/Up 等）见 [1.3](kernels.md#13-相对标准-2-stage-moe-的改动)。
 
 ## 4. 性能与精度
 
@@ -140,6 +141,8 @@ layer.close()                            # 释放权重与本实例占的工作�
 - 对照的调用：从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter；与本实现同进程逐次交替、同协议计时。
 - 对照在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起。
 - 基线与计时：基线冻结于 6857ba24ee（生成块首行）；每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I。
+- 相对冻结基线的已知回退（生成块的累计加速）：Qwen TP2 M8192 / 16384 / 32768 0.948 / 0.918 / 0.897×，因去掉分段 + SDMA（[kernels.md 3.5 D](kernels.md#d-求和藏进-down-的列块)）。
+- 去掉自写 shared Down（3.2）让 DS / MTP 大 M 慢 1–3%（最差 MTP DP M_r 8192 0.970×）；这两项都为省代码，经用户批准。
 - 精度：参考是独立的 FP32 实现（用例的 mid 按路径量化：prefill 先舍入 bf16，其余按行 FP8；bench 一律按行），bench 实测误差 ≤ 3.6%·max|ref|（随输入种子变）。
 
 <!-- mf:perf -->
@@ -286,17 +289,15 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | DP 的逐位规则：M_r 1 / 4 / 32 与 AR 相同，M_r 385 等于各卡 partial 的 f32 和 | 容差放过别的量化与求和序 | test_dp_entry_and_sum_order | 过 |
 
 - 未覆盖：不足 4 张 gfx942 时跳过；AR 的 RCCL 回退、DP 入口退回 bf16 all-gather、真实权重精度、多 stream 并发、各卡 M_r 不同、批过 32 位偏移的报错、建工作区出错时的清理都无用例。
-- 未覆盖（bench 与用例最多 32768 行）：shared 的两个 GEMM 超过 40960 行（Gate/Up）、65536 行（Down）时的按行分段。
+- 未覆盖（bench 与用例最多 32768 行）：shared 的两个 GEMM 超过 40960 行（Gate/Up）、65536 行（Down）时的分段。
 - 只测一部分：分派交界的上侧；graph 不含 reduce_flag 与 DP moesum_lamport 出口；Qwen TP4 的 prefill 档只由 bench 核判据与各卡逐位。
 
 ## 6. 风险与待定
 
 - DS 大 M：Down_tp 里求和 WG 与计算 WG 争 CU 占位，提速只兑现一部分 → 改求和 WG 结构；moesum_lamport 缓冲到 M1024 每卡约 105 MB → 显存紧时调小 `mid_max_m`。
 - bench 代表性：路由均匀随机、不重复 expert，偏斜路由下的分档边界与 ÷ 对照没评估 → 拿到真实路由分布后复测；tp2_m32 的对照随运行顺序变约 6% → 单独查。
-- 共用 GPU：跨卡 kernel 在 GPU 内自旋等别卡，超过 `WAIT_S`（10 s，每个批大小首次 300 s）就放弃、置粘滞错误位 → 独占 GPU；`check_errors()` 报错后集体 `reset()`。
 - 合入 roofline 的单卡改动：op 已拆进层文件、kernel 文件已按档合并，都不再与单卡的文件一一对应 → 按函数（kernel 函数没改名）手工移植，丢掉落在已删代码的 hunk。
-- FlyDSL 升级：launcher（host 侧发 kernel 的函数）由 common 的工厂按 kernel 签名生成，依赖 0.5.3 的内部行为 → 升级时逐字核对 ISA 与 launch 参数，不符就退回手写。
-  - 依赖：私有的 `KernelFunction._sig`、`inspect.signature` 认 `__signature__`、AST 改写原地换 `__code__`、trace 按关键字调用 launcher。
+- FlyDSL 升级：launcher（host 侧发 kernel 的函数）由 common 的工厂生成，依赖 0.5.3 的内部行为（列在工厂的 docstring）→ 升级时逐字核对 ISA 与 launch 参数，不符就退回手写。
 
 ## 7. 代码与文档索引
 
@@ -304,9 +305,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 |---|---|---|
 | TP 层 | [mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py) | 建层查白名单；分档表 `TUNE`；每次调用先校验参数（两种模式同一份），DP 先发入口 kernel，再按 M 与 R 选档、依次发各档 kernel（无 host 同步，可被 CUDA graph 捕获）；docstring 写接口约定与报错清单 |
 | 权重 | [weights.py](weights.py) | 层把权重反 shuffle 后交给它，转成私有 A8W4 布局（只转一次，[kernels.md 2.1](kernels.md#21-权重格式与解码)） |
-| kernel | [decode.py](decode.py)、[stream.py](stream.py)、[prefill.py](prefill.py)；[down_tp.py](down_tp.py)；[cross_rank.py](cross_rank.py)；[common.py](common.py) | 按档分文件：各档的 kernel（带求和的 Down 的计算体也在本档文件里）；Down_tp 的求和角色与其后的 gather / wait；moesum_lamport、reduce_flag 与 DP 入口；各档共用的原语、launcher 工厂与 mid kernel（`row_quant_fp8`、shared 的 mid） |
+| kernel | [decode.py](decode.py)、[stream.py](stream.py)、[prefill.py](prefill.py)；[down_tp.py](down_tp.py)；[cross_rank.py](cross_rank.py)；[common.py](common.py) | 按档分文件：各档的 kernel（带求和的 Down 的计算体也在本档文件里）；Down_tp 的求和角色与其后的 gather / wait；moesum_lamport、reduce_flag 与 DP 入口；各档共用的原语、launcher 工厂与 mid kernel（`row_quant_fp8`、shared 的 mid）；源码只留调用契约与关键不变量，怎么排、为什么、实测见 [kernels.md](kernels.md) |
 | 主机侧 | [host.py](host.py) | 同组实例共享的 hipIpc 对称工作区、custom all-reduce / RCCL 通信器 |
-| 设计 | [kernels.md](kernels.md) | 每个 kernel 怎么排、为什么、实测（kernel 源码只留调用契约与关键不变量） |
 
 <!-- mf:roadmap -->
 - M1 ✅ 已推送 · 维护 · kernel 文件的 docstring 与注释压到契约 + 关键不变量（mo… · 1.001× 对基线 · [提交](https://github.com/luocheng25/aiter/commit/0e406672af10ad3b212864387bcfbc1bdf159c2f)
@@ -329,7 +329,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M16 ✅ 已推送 · 维护 · 通用 launcher 工厂（D1，依赖 FlyDSL 0.5.3 内部行为） · 1.000× 对 M15 · [提交](https://github.com/luocheng25/aiter/commit/e3e0b8aabe8736e24c067dc0c84aa10bc0029d87)
 - M13b ✅ 已推送 · 维护 · 计算侧小 helper（buffer 视图、LDS 读写、f32 存取、SiL… · 1.001× 对 M13 · [提交](https://github.com/luocheng25/aiter/commit/9eec39944157992bb63070cbcdbce3fbfca4fe20)
 - M17 ✅ 已推送 · 维护 · 文档：kernels.md 全部流水线小节改成「序言 → 稳态 → 收尾」流程… · 1.000× 对 M16 · [提交](https://github.com/luocheng25/aiter/commit/ce3daf0389cd1807331f573fc4179ef266a15673)
-- M18 ✅ 本提交 · 维护 · prefill 4 wave Gate/Up：Qwen 64 行 tile 调… · 1.000× 对 M17
+- M18 ✅ 已推送 · 维护 · prefill 4 wave Gate/Up：Qwen 64 行 tile 调… · 1.000× 对 M17 · [提交](https://github.com/luocheng25/aiter/commit/33b59c725f5d7790ea6588fad502d0bfca2796b8)
+- M19 ✅ 本提交 · 维护 · 文档：补最终听讲测试的缺口（README 分档依据，kernels.md 展开…
 
 下一步（本提交的承诺）：写报告
 
