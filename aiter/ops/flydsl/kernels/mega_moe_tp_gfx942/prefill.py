@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Prefill-tier kernels (kernels.md 3.2 C-D, 3.4 D, 3.5 D): Gate/Up a8w4_gateup_prefill (4-wave tile, persistent
-8-wave ping-pong), Down a8w4_down_prefill_bm64_tp[_rs] (the compute role of Down_tp)."""
+8-wave ping-pong), Down a8w4_down_prefill_bm64_{ar,rs} (the compute role of Down_tp)."""
 
 import functools
 

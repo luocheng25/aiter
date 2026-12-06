@@ -133,15 +133,15 @@ def release_comm(key):
 
 
 def tile_tokens(m, H):
-    """Tokens per tp_reduce tile of an m-row batch: both the workspace sizes and the layer's launches use it."""
+    """Tokens per reduce_flag tile of an m-row batch: both the workspace sizes and the layer's launches use it."""
     if m < 1024:
         return 1
     return 4 if H <= 1280 else 2 if H <= 2560 else 1
 
 
 class Workspace:
-    """Symmetric (hipIpc, uncached) buffers of tp_reduce, Down_tp, the decode Down, sum_tp (batches of up to mid_m
-    rows) and quant_ag_tp (add_entry) for one communicator, H and m_max. Creation, add_entry, reset and close are
+    """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
+    mid_m rows) and quant_ag (add_entry) for one communicator, H and m_max. Creation, add_entry, reset and close are
     collective over the communicator's gloo group."""
 
     def __init__(self, comm, rank, world, H, m_max, *, mid_m):
@@ -221,7 +221,7 @@ class Workspace:
         self.mparity = torch.zeros(self.munits, dtype=torch.int32, device=comm.device)
 
     def add_entry(self):
-        """Collective: quant_ag_tp's buffers, once; a no-op when they exist or the inbox would pass 32-bit offsets."""
+        """Collective: quant_ag's buffers, once; a no-op when they exist or the inbox would pass 32-bit offsets."""
         from ...communication_ops_host_utils import IpcSymmetricHeap
 
         nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)

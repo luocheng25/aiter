@@ -23,18 +23,22 @@ from .common import (
     POISON,
     SYS,
     _address,
+    _ag_pending,
     _ballot_any,
     _entry,
     _flag_peers,
+    _lane_rows,
     _load,
+    _load_if,
     _loop,
     _loop_carry,
-    _report_timeout,
-    _route_row,
+    _pick,
     _rsrc,
     _store,
+    _store_if,
     _sum_bf16,
     _sum_bf16_scaled,
+    _tiles,
     _uniform,
     _wave0_wait,
     _when,
@@ -128,11 +132,10 @@ class DownTP:
         return "dp" if self.OWNER == OWN_HOME else "ar"
 
     def down_name(self, tier, block_m):
-        return tp_name(f"a8w4_down_{tier}_bm{block_m}_tp", self.dest)
+        return tp_name(f"a8w4_down_{tier}_bm{block_m}", self.dest)
 
     def gather_name(self):
-        base = "a8w4_down_tp_gather" if self.AG else "a8w4_down_tp_wait"
-        return tp_name(base, self.dest)
+        return tp_name("a8w4_down", self.dest, "_gather" if self.AG else "_wait")
 
     def _rows(self):
         return 1 if self.COPY else self.TOPK
@@ -241,32 +244,24 @@ class DownTP:
             ),
         )
 
-    def _geometry(self, a):
-        W, TT = self.WORLD, self.TT
+    def _geometry(self, M, tpq, p_tab, rank):
+        W = self.WORLD
         ROW = 2 * self.H
-        home = tpr = None
-        if self.OWNER == OWN_TILE:
-            tiles = (a.M + (TT - 1)) // TT
-            rps = (tiles + (W - 1)) // W * TT
-        else:
-            home = a.M // W
-            tpr = (home + (TT - 1)) // TT
-            tiles = tpr * W
-            rps = tpr * TT
-        slots = a.tpq * NSPLIT_MAX
+        tiles, rps, home, tpr = _tiles(M, self.TT, W, self.OWNER)
+        slots = tpq * NSPLIT_MAX
         return {
             "ROW": ROW,
             "tiles": tiles,
             "rps": rps,
             "slots": slots,
-            "tab": _rsrc(_address(a.p_tab), 3 * W * 8),
+            "tab": _rsrc(_address(p_tab), 3 * W * 8),
             "inbox_bytes": rps * (W * ROW),
             "flag_bytes": slots * ((W + 1) * 4),
-            "out_bytes": a.M * ROW,
+            "out_bytes": M * ROW,
             "home": home,
             "tpr": tpr,
-            "out0": 0 if self.AG else a.rank * home,
-            "own_out_bytes": a.M * ROW if self.AG else home * ROW,
+            "out0": 0 if self.AG else rank * home,
+            "own_out_bytes": M * ROW if self.AG else home * ROW,
         }
 
     def _owner_of(self, tile):
@@ -311,7 +306,7 @@ class DownTP:
         UPW = self._upw(w)
         UX = self.UX or UPW
         STEPS = UPW // UX
-        g = self._geometry(a)
+        g = self._geometry(a.M, a.tpq, a.p_tab, a.rank)
         ROW, rps, tab, tiles = g["ROW"], g["rps"], g["tab"], g["tiles"]
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
@@ -338,11 +333,7 @@ class DownTP:
 
         def pending():
             at = (lane == 0).select(fx.Int32(0), q * 4)
-            seen = fx.Int32(
-                _load(ctr_rsrc, (lane < 2).select(at, fx.Int32(_DROP)), 0, 1, aux=SYS)[
-                    0
-                ]
-            )
+            seen = fx.Int32(_load_if(ctr_rsrc, lane < 2, at, 1, aux=SYS)[0])
             return _ballot_any((lane < 2) & (seen < a.task_pad))
 
         _wait(a.p_err, a.limit, pending)
@@ -374,9 +365,8 @@ class DownTP:
             token = t0 + idx // CH
             ok = (lane < UPW * TOPK) & (i < n) & (token < end) & (idx < UNITS)
             ok = ok & (lk < TR) & (loc >= 0)
-            drop = fx.Int32(_DROP)
-            ms = _load(sc_rsrc, ok.select(token * (TR * 4) + lk * 4, drop), 0, 1)[0]
-            sw = _load(sw_rsrc, ok.select(loc * 4, drop), 0, 1)[0]
+            ms = _load_if(sc_rsrc, ok, token * (TR * 4) + lk * 4, 1)[0]
+            sw = _load_if(sw_rsrc, ok, loc * 4, 1)[0]
             return [fx.Int32(ms), fx.Int32(sw)]
 
         def row_scales(loc, ms, sw):
@@ -396,23 +386,10 @@ class DownTP:
             for u in range(s * UX, (s + 1) * UX):
                 token, col2, ok = unit(i, u)
                 if self.COPY:
-                    words += _load(
-                        src_rsrc,
-                        ok.select(token * ROW + col2, fx.Int32(_DROP)),
-                        0,
-                        4,
-                        aux=SYS,
-                    )
+                    words += _load_if(src_rsrc, ok, token * ROW + col2, 4, aux=SYS)
                     continue
-                for k in range(TOPK):
-                    loc = fx.Int32(
-                        rocdl.readlane(
-                            fx.Int32.ir_type,
-                            slots.ir_value(),
-                            fx.Int32(u * TOPK + k).ir_value(),
-                        )
-                    )
-                    words += _route_row(src_base, loc, ok, col2, ROW, SYS)
+                rows = _lane_rows(src_base, slots, u * TOPK, TOPK, ok, col2, ROW, SYS)
+                words += [w for row in rows for w in row]
             return words
 
         def release(i):
@@ -420,16 +397,11 @@ class DownTP:
             tile = tile_of(first + tid)
             ok = (tid < G) & (first + tid <= i) & (tile < tiles)
             v = q * a.tpq + tile
-            epoch = (
-                fx.Int32(_load(ep_rsrc, ok.select(v * 4, fx.Int32(_DROP)), 0, 1)[0]) + 1
-            )
-            rocdl.s_waitcnt(vmcnt=0)
-            gpu.barrier()
-            owner = self._owner_of(tile)
+            epoch = fx.Int32(_load_if(ep_rsrc, ok, v * 4, 1)[0]) + 1
             _flag_peers(
                 flags,
-                [epoch],
-                lambda p: (ok & (owner == p)).select(
+                lambda: [epoch],
+                lambda p: (ok & (self._owner_of(tile) == p)).select(
                     (v * W + rank) * 4, fx.Int32(_DROP)
                 ),
             )
@@ -445,10 +417,7 @@ class DownTP:
             t0, _, i_own = self._span(tile, g, M)
             region = (rank + (W - 1) - owner) & (W - 1)
             base = region * rps + i_own * TT - t0
-            address = inbox_addr[0]
-            for p in range(1, W):
-                address = (owner == p).select(inbox_addr[p], address)
-            dest = _rsrc(address, g["inbox_bytes"])
+            dest = _rsrc(_pick(inbox_addr, owner), g["inbox_bytes"])
             loc_far = None
             sc_next = []
             for s in range(STEPS):
@@ -484,12 +453,7 @@ class DownTP:
                     loc_far = loc_load(i + 2)
                 for v in range(UX):
                     token, col2, ok = unit(i, s * UX + v)
-                    _store(
-                        dest,
-                        partials[v],
-                        ok.select((base + token) * ROW + col2, fx.Int32(_DROP)),
-                        SYS,
-                    )
+                    _store_if(dest, partials[v], ok, (base + token) * ROW + col2, SYS)
             _when((i % G == G - 1) | (i == n - 1), lambda: release(i))
             return words + [loc_next, loc_far] + sc_next
 
@@ -504,7 +468,7 @@ class DownTP:
     def _owner(self, a, q, j, w=None):
         W, TT, G = self.WORLD, self.TT, self.GY
         UPW = self._upw(w)
-        g = self._geometry(a)
+        g = self._geometry(a.M, a.tpq, a.p_tab, a.rank)
         ROW, rps, tab = g["ROW"], g["rps"], g["tab"]
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
@@ -527,14 +491,8 @@ class DownTP:
                 for s in range(W):
                     row = ((s + (W - 1) - rank) & (W - 1)) * rps + i * TT - t0 + token
                     parts.append(
-                        _load(
-                            own_inbox,
-                            (ok & (i < owned)).select(
-                                row * ROW + col2, fx.Int32(_DROP)
-                            ),
-                            0,
-                            4,
-                            aux=SYS,
+                        _load_if(
+                            own_inbox, ok & (i < owned), row * ROW + col2, 4, aux=SYS
                         )
                     )
             return parts
@@ -544,10 +502,7 @@ class DownTP:
             il = first + lane // W
             ok_l = (lane < G * W) & (il < owned)
             v_l = q * a.tpq + self._owned_tile(rank, il)
-            want = (
-                fx.Int32(_load(ep_rsrc, ok_l.select(v_l * 4, fx.Int32(_DROP)), 0, 1)[0])
-                + 1
-            )
+            want = fx.Int32(_load_if(ep_rsrc, ok_l, v_l * 4, 1)[0]) + 1
 
             def pending():
                 at = ok_l.select((v_l * W + (lane & (W - 1))) * 4, fx.Int32(_DROP))
@@ -569,34 +524,20 @@ class DownTP:
                 for total, (token, col2, ok) in zip(totals, units):
                     ok = ok & (i < owned)
                     offset = token * ROW + col2
-                    _store(
-                        out_rsrc,
-                        total,
-                        ok.select(offset - g["out0"] * ROW, fx.Int32(_DROP)),
-                    )
+                    _store_if(out_rsrc, total, ok, offset - g["out0"] * ROW)
                     if not self.AG:
                         continue
                     for p in range(W):
-                        _store(
-                            landing[p],
-                            total,
-                            (ok & (rank != p)).select(offset, fx.Int32(_DROP)),
-                            SYS,
-                        )
+                        _store_if(landing[p], total, ok & (rank != p), offset, SYS)
             ok = (tid < G) & (first + tid < owned)
             v = q * a.tpq + self._owned_tile(rank, first + tid)
-            epoch = (
-                fx.Int32(_load(ep_rsrc, ok.select(v * 4, fx.Int32(_DROP)), 0, 1)[0]) + 1
-            )
-            rocdl.s_waitcnt(vmcnt=0)
-            gpu.barrier()
-            ag = (epoch & _EPOCH_BITS) | poison
+            epoch = fx.Int32(_load_if(ep_rsrc, ok, v * 4, 1)[0]) + 1
             _flag_peers(
                 flags,
-                [ag],
+                lambda: [(epoch & _EPOCH_BITS) | poison],
                 lambda p: (ok & (rank != p)).select((ag0 + v) * 4, fx.Int32(_DROP)),
             )
-            _store(ep_rsrc, [epoch], ok.select(v * 4, fx.Int32(_DROP)))
+            _store_if(ep_rsrc, [epoch], ok, v * 4)
 
         _loop(0, n, 1, group)
 
@@ -697,21 +638,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         first = fx.Int32(gpu.block_id("x"))
-        a = TPArgs(
-            p_loc=None,
-            p_routes=None,
-            p_out=p_out,
-            p_ctr=p_ctr,
-            p_tab=p_tab,
-            p_epoch=p_epoch,
-            p_err=p_err,
-            M=M,
-            rank=rank,
-            tpq=tpq,
-            limit=limit,
-            task_pad=None,
-        )
-        g = spec._geometry(a)
+        g = spec._geometry(M, tpq, p_tab, rank)
         ROW, tiles = g["ROW"], g["tiles"]
         own_landing = _rsrc(_entry(g["tab"], WORLD, 0, rank), g["out_bytes"])
         own_flags = _rsrc(_entry(g["tab"], WORLD, 2, rank), g["flag_bytes"])
@@ -719,10 +646,11 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
         ep_rsrc = _rsrc(_address(p_epoch), g["slots"] * 4)
         ag0 = g["slots"] * WORLD
         # The streamed Down has ended: its counters restart from zero for the next call.
-        _store(
+        _store_if(
             _rsrc(_address(p_ctr), NSPLIT * 4),
             [fx.Int32(0)],
-            ((first == 0) & (tid < NSPLIT)).select(tid * 4, fx.Int32(_DROP)),
+            (first == 0) & (tid < NSPLIT),
+            tid * 4,
             SYS,
         )
 
@@ -737,15 +665,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
                 v = q * tpq + tile
                 epoch = fx.Int32(_uniform(_load(ep_rsrc, v * 4, 0, 1)[0])) + 1
                 want = epoch & _EPOCH_BITS
-
-                def pending():
-                    seen = fx.Int32(_load(own_flags, (ag0 + v) * 4, 0, 1, aux=SYS)[0])
-                    _report_timeout(
-                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_REDUCE
-                    )
-                    return _ballot_any((seen & _EPOCH_BITS) != want)
-
-                _wait(p_err, limit, pending)
+                _wait(p_err, limit, _ag_pending(own_flags, ag0, v, want, p_err, lane))
 
                 def rows_of(w):
                     rows = []
@@ -758,7 +678,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
 
                 if AG:
                     spec._by_width(q, rows_of)
-                _store(ep_rsrc, [epoch], (tid == 0).select(v * 4, drop))
+                _store_if(ep_rsrc, [epoch], tid == 0, v * 4)
 
             _when(_uniform(spec._owner_of(tile)) != rank, copy)
 
@@ -781,17 +701,9 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
                 & (spec._owner_of(tile) != rank)
             )
             v = q * tpq + tile
-            epoch = fx.Int32(_load(ep_rsrc, live.select(v * 4, drop), 0, 1)[0]) + 1
+            epoch = fx.Int32(_load_if(ep_rsrc, live, v * 4, 1)[0]) + 1
             want = epoch & _EPOCH_BITS
-
-            def pending():
-                seen = fx.Int32(
-                    _load(own_flags, live.select((ag0 + v) * 4, drop), 0, 1, aux=SYS)[0]
-                )
-                _report_timeout(live & (seen == (want | POISON)), p_err, ERR_REDUCE)
-                return _ballot_any(live & ((seen & _EPOCH_BITS) != want))
-
-            _wait(p_err, limit, pending)
+            _wait(p_err, limit, _ag_pending(own_flags, ag0, v, want, p_err, lane, live))
 
             def rows_of(w):
                 rows = []
@@ -814,7 +726,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
 
             if AG:
                 spec._by_width(q, rows_of)
-            _store(ep_rsrc, [epoch], (live & (tid < 64)).select(v * 4, drop))
+            _store_if(ep_rsrc, [epoch], live & (tid < 64), v * 4)
 
         if G == 1:
             _loop(first, total, nwg, item)

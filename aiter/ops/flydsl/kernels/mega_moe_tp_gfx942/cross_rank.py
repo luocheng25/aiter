@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Cross-rank kernels (kernels.md 3.5 B-C, 3.1 A, 2.4): route + cross-rank sum a8w4_route_sum_tp[_rs], the reduction
-after Down a8w4_[route_]sum_tile_tp[_rs] and the DP entry a8w4_quant_ag_tp."""
+"""Cross-rank kernels (kernels.md 3.5 B-C, 3.1 A, 2.4): route + cross-rank sum a8w4_moesum_{ar,rs}_lamport, the
+reduction after Down a8w4_[moesum_]{ar,rs}_flag and the DP entry a8w4_quant_ag."""
 
 import functools
 
@@ -10,7 +10,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
-from flydsl.expr.typing import T
 
 from .common import (
     _DROP,
@@ -25,27 +24,34 @@ from .common import (
     SYS,
     _abs_bits_max,
     _address,
+    _ag_pending,
     _ballot_any,
-    _clamp240,
     _entry,
+    _f32_pairs,
     _flag_peers,
     _fp8_byte,
+    _fp8_word_q,
     _home,
     _keep,
     _lanes_max,
     _load,
+    _load_if,
     _loop,
     _pack64,
     _pack_bytes,
+    _peers_pending,
     _pick,
+    _quant_fast,
     _report_timeout,
-    _route_row,
     _row_scale,
     _rsrc,
     _s_load,
     _spin,
     _store,
+    _store_if,
     _sum_bf16,
+    _tiles,
+    _token_rows,
     _uniform,
     _uniform_if,
     _wave0_wait,
@@ -65,8 +71,8 @@ def landing_words(UNITS):
     return 2 * UNITS * (_UNIT_BYTES // 4)
 
 
-def route_sum_name(DEST):
-    return tp_name("a8w4_route_sum_tp", DEST)
+def moesum_lamport_name(DEST):
+    return tp_name("a8w4_moesum", DEST, "_lamport")
 
 
 def _missing(words):
@@ -92,7 +98,7 @@ def _canonical(words):
 
 
 @functools.cache
-def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
+def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
     """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2 or 4)
     ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once.
     H % 512 == 0; out BF16 [M, H] ("dp": this rank's [M / WORLD, H]); tab int64 [2, WORLD] (as int32) inbox / landing
@@ -123,22 +129,8 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                 row = _s_load(p_tab, q, count=4)
                 state += [fx.Int32(row[i]) for i in range(4)]
             src_base = _address(p_src)
-            mine = fx.Int32(
-                _load(
-                    _rsrc(_address(p_loc), M * (TOPK * 4)),
-                    (lane < TOPK).select(t * (TOPK * 4) + lane * 4, fx.Int32(_DROP)),
-                    0,
-                    1,
-                )[0]
-            )
-            rows = []
-            for k in range(TOPK):
-                loc = fx.Int32(
-                    rocdl.readlane(
-                        fx.Int32.ir_type, mine.ir_value(), fx.Int32(k).ir_value()
-                    )
-                )
-                rows.append(_route_row(src_base, loc, None, col2, ROW))
+            loc_rsrc = _rsrc(_address(p_loc), M * (TOPK * 4))
+            rows = _token_rows(src_base, loc_rsrc, None, lane, t, col2, TOPK, ROW)
             _keep(state)
             partial = _sum_bf16(rows)
             # Sentinel-free (0xFFFF -> 0x7FFF) as sent and as every rank adds it: no pack looks missing, sums match.
@@ -158,13 +150,7 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                 def poll():
                     words, miss = [], None
                     for s in range(WORLD):
-                        got = _load(
-                            own_inbox,
-                            (rank != s).select(slot(s), fx.Int32(_DROP)),
-                            0,
-                            4,
-                            aux=SYS,
-                        )
+                        got = _load_if(own_inbox, rank != s, slot(s), 4, aux=SYS)
                         words += got
                         m = _missing(got)
                         miss = m if miss is None else miss | m
@@ -172,17 +158,16 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
 
                 late, words = _spin(poll, wait_limit, carry=4 * WORLD, cast=fx.Uint32)
                 for s in range(WORLD):
-                    _store(
-                        own_inbox,
-                        ONES,
-                        (rank != s).select(slot(s), fx.Int32(_DROP)),
-                        SYS,
-                    )
+                    _store_if(own_inbox, ONES, rank != s, slot(s), SYS)
                 _report_timeout(late & (lane == 0), p_err, ERR_SUM)
                 return [
                     [(rank == s).select(w, g) for w, g in zip(sent, words[4 * s :])]
                     for s in range(WORLD)
                 ]
+
+            def send(owner):
+                inbox = _rsrc(_pick(bases[:WORLD], owner), INBOX)
+                _store(inbox, sent, slot(rank), SYS)
 
             if DEST == "ar":
                 owner = u & (WORLD - 1)
@@ -195,17 +180,10 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                     total = _canonical(_sum_bf16(receive()))
                     _store(out, total, t * ROW + col2)
                     for p in range(WORLD):
-                        _store(
-                            landing[p],
-                            total,
-                            (rank != p).select(at, fx.Int32(_DROP)),
-                            SYS,
-                        )
+                        _store_if(landing[p], total, rank != p, at, SYS)
 
                 def as_peer():
-                    _store(
-                        _rsrc(_pick(bases[:WORLD], owner), INBOX), sent, slot(rank), SYS
-                    )
+                    send(owner)
 
                     def poll():
                         got = _load(own_landing, at, 0, 4, aux=SYS)
@@ -216,8 +194,6 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                     _store(out, got, t * ROW + col2)
                     _report_timeout(late & (lane == 0), p_err, ERR_SUM)
 
-                _when(owner == rank, as_owner)
-                _when(owner != rank, as_peer)
             else:
                 owner = _home(t, M, WORLD)
                 local = M >> (WORLD.bit_length() - 1)
@@ -231,22 +207,21 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
                     )
 
                 def as_peer():
-                    _store(
-                        _rsrc(_pick(bases[:WORLD], owner), INBOX), sent, slot(rank), SYS
-                    )
+                    send(owner)
 
-                _when(owner == rank, as_owner)
-                _when(owner != rank, as_peer)
-            _store(
+            _when(owner == rank, as_owner)
+            _when(owner != rank, as_peer)
+            _store_if(
                 _rsrc(_address(p_parity), UNITS * 4),
                 [buf ^ fx.Int32(1)],
-                (lane == 0).select(u * 4, fx.Int32(_DROP)),
+                lane == 0,
+                u * 4,
             )
 
         _when(u < M * CB, unit)
 
-    @flyc.kernel(name=route_sum_name(DEST), known_block_size=[256, 1, 1])
-    def a8w4_sum_tp(
+    @flyc.kernel(name=moesum_lamport_name(DEST), known_block_size=[256, 1, 1])
+    def kernel(
         p_loc: fx.Pointer,
         p_src: fx.Pointer,
         p_out: fx.Pointer,
@@ -274,19 +249,19 @@ def compile_sum_tp(*, WORLD, H, TOPK, UNITS, DEST):
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_sum_tp(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit).launch(
+        kernel(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit).launch(
             grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream
         )
 
     return launch
 
 
-def reduce_name(TOPK, DEST):
-    return tp_name("a8w4_route_sum_tile_tp" if TOPK else "a8w4_sum_tile_tp", DEST)
+def reduce_flag_name(TOPK, DEST):
+    return tp_name("a8w4_moesum" if TOPK else "a8w4", DEST, "_flag")
 
 
 @functools.cache
-def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
+def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
     """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = the sum over WORLD (2 or 4)
     ranks of their BF16 partials, rounded once, bitwise equal on every rank. TOPK > 0: partial = sum_k src[loc[t, k]]
     (BF16 routes by sorted row, loc int32 [M, TOPK], < 0: none); TOPK == 0: partial = src BF16 [M, H] (may be out).
@@ -309,14 +284,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
         lane = tid & 63
         wave = _uniform(tid >> 6)
         first = fx.Int32(gpu.block_id("x"))
-        if OWNER == OWN_TILE:
-            tiles = (M + (TT - 1)) // TT
-            rps = (tiles + (WORLD - 1)) // WORLD * TT
-        else:
-            home = M // WORLD
-            tpr = (home + (TT - 1)) // TT
-            tiles = tpr * WORLD
-            rps = tpr * TT
+        tiles, rps, home, _ = _tiles(M, TT, WORLD, OWNER)
         out_bytes = M * ROW
         inbox_bytes = rps * ((WORLD - 1) * ROW)
         flag_bytes = slots * ((WORLD + 1) * 4)
@@ -372,49 +340,17 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
             for j in range(IPW):
                 token, col2, ok = item(t0, j, end)
                 if TOPK > 0:
-                    mine = fx.Int32(
-                        _load(
-                            loc_rsrc,
-                            (ok & (lane < TOPK)).select(
-                                token * (TOPK * 4) + lane * 4, fx.Int32(_DROP)
-                            ),
-                            0,
-                            1,
-                        )[0]
+                    rows = _token_rows(
+                        src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW
                     )
-                    rows = []
-                    for k in range(TOPK):
-                        loc = fx.Int32(
-                            rocdl.readlane(
-                                fx.Int32.ir_type,
-                                mine.ir_value(),
-                                fx.Int32(k).ir_value(),
-                            )
-                        )
-                        rows.append(_route_row(src_base, loc, ok, col2, ROW))
                     partial = _sum_bf16(rows)
                 else:
-                    partial = _load(
-                        src_rsrc, ok.select(token * ROW + col2, fx.Int32(_DROP)), 0, 4
-                    )
+                    partial = _load_if(src_rsrc, ok, token * ROW + col2, 4)
                 items.append((partial, token, col2, ok))
                 rocdl.sched_barrier(0)
 
             def owner_part():
-                peer = (lane < WORLD) & (lane != rank)
-
-                def pending():
-                    seen = fx.Int32(
-                        _load(
-                            own_flags,
-                            peer.select((tile * WORLD + lane) * 4, fx.Int32(_DROP)),
-                            0,
-                            1,
-                            aux=SYS,
-                        )[0]
-                    )
-                    return _ballot_any(peer & (seen != epoch))
-
+                pending = _peers_pending(own_flags, tile, epoch, lane, rank, WORLD)
                 # Only wave 0 knows whether the wait gave up: then thread 0 poisons the AG flags.
                 poison = (wait(pending) != 0).select(fx.Int32(POISON), fx.Int32(0))
                 for partial, token, col2, ok in items:
@@ -422,67 +358,43 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                     for s in range(WORLD):
                         region = (s + (WORLD - 1) - rank) & (WORLD - 1)
                         row = region * rps + base + token
-                        got = _load(
-                            own_inbox,
-                            (ok & (rank != s)).select(
-                                row * ROW + col2, fx.Int32(_DROP)
-                            ),
-                            0,
-                            4,
-                            aux=SYS,
+                        got = _load_if(
+                            own_inbox, ok & (rank != s), row * ROW + col2, 4, aux=SYS
                         )
                         parts.append(
                             [(rank == s).select(w, g) for w, g in zip(partial, got)]
                         )
                     total = _sum_bf16(parts)
                     row_out = token if AG else token - owner * home
-                    _store(
-                        out_rsrc,
-                        total,
-                        ok.select(row_out * ROW + col2, fx.Int32(_DROP)),
-                    )
+                    _store_if(out_rsrc, total, ok, row_out * ROW + col2)
                     if AG:
                         for p in range(WORLD):
-                            _store(
+                            _store_if(
                                 landing[p],
                                 total,
-                                (ok & (rank != p)).select(
-                                    token * ROW + col2, fx.Int32(_DROP)
-                                ),
+                                ok & (rank != p),
+                                token * ROW + col2,
                                 SYS,
                             )
                     rocdl.sched_barrier(0)
-                rocdl.s_waitcnt(vmcnt=0)
-                gpu.barrier()
-                ag = (epoch & _EPOCH_BITS) | poison
                 _flag_peers(
                     flags,
-                    [ag],
+                    lambda: [(epoch & _EPOCH_BITS) | poison],
                     lambda p: ((tid == 0) & (rank != p)).select(
                         (ag0 + tile) * 4, fx.Int32(_DROP)
                     ),
                 )
-                _store(ep_rsrc, [epoch], (tid == 0).select(tile * 4, fx.Int32(_DROP)))
+                _store_if(ep_rsrc, [epoch], tid == 0, tile * 4)
 
             def peer_part():
-                address = inbox_addr[0]
-                for p in range(1, WORLD):
-                    address = (owner == p).select(inbox_addr[p], address)
-                owner_inbox = _rsrc(address, inbox_bytes)
+                owner_inbox = _rsrc(_pick(inbox_addr, owner), inbox_bytes)
                 region = (rank + (WORLD - 1) - owner) & (WORLD - 1)
                 for partial, token, col2, ok in items:
                     row = region * rps + base + token
-                    _store(
-                        owner_inbox,
-                        partial,
-                        ok.select(row * ROW + col2, fx.Int32(_DROP)),
-                        SYS,
-                    )
-                rocdl.s_waitcnt(vmcnt=0)
-                gpu.barrier()
+                    _store_if(owner_inbox, partial, ok, row * ROW + col2, SYS)
                 _flag_peers(
                     flags,
-                    [epoch],
+                    lambda: [epoch],
                     lambda p: ((tid == 0) & (owner == p)).select(
                         (tile * WORLD + rank) * 4, fx.Int32(_DROP)
                     ),
@@ -502,17 +414,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                     t0, end = home_t0, home_end
                 epoch = epoch_of(tile)
                 want = epoch & _EPOCH_BITS
-
-                def pending():
-                    seen = fx.Int32(
-                        _load(own_flags, (ag0 + tile) * 4, 0, 1, aux=SYS)[0]
-                    )
-                    _report_timeout(
-                        (lane == 0) & (seen == (want | POISON)), p_err, ERR_REDUCE
-                    )
-                    return _ballot_any((seen & _EPOCH_BITS) != want)
-
-                wait(pending)
+                wait(_ag_pending(own_flags, ag0, tile, want, p_err, lane))
                 rows = []
                 for j in range(IPW if AG else 0):
                     token, col2, ok = item(t0, j, end)
@@ -520,7 +422,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                     rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
                 for words, offset in rows:
                     _store(out_rsrc, words, offset)
-                _store(ep_rsrc, [epoch], (tid == 0).select(tile * 4, fx.Int32(_DROP)))
+                _store_if(ep_rsrc, [epoch], tid == 0, tile * 4)
 
             if OWNER == OWN_TILE:
                 owner = _uniform(tile % WORLD)
@@ -530,7 +432,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
         _loop(first, tiles, nwg, copy_body)
 
     @flyc.kernel(
-        name=reduce_name(TOPK, "dp" if OWNER == OWN_HOME else "ar"),
+        name=reduce_flag_name(TOPK, "dp" if OWNER == OWN_HOME else "ar"),
         known_block_size=[256, 1, 1],
     )
     def kernel(
@@ -571,7 +473,7 @@ def compile_tp_reduce(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
     return launch
 
 
-AG_NAME = tp_name("a8w4_quant_ag_tp", "ar")
+AG_NAME = "a8w4_quant_ag"
 AG_NWG_MAX = 256
 AG_META = 128  # inbox row: the FP8 row, then the scale, ids and weights (a word each)
 AG_WIDTH_MAX = (AG_META // 4 - 1) // 2
@@ -601,19 +503,10 @@ def _ag_scale_odd(scale):
 
 # Bitwise compile_stream_prep's quantization (correctly rounded quotient, clamp +-240, RNE, -0 -> +0): DP equals AR.
 def _ag_fp8_words(values, scale, recip, odd):
-    fast = []
-    for i in range(0, len(values), 4):
-        q = []
-        for v in values[i : i + 4]:
-            q0 = v * recip
-            residual = fx.Float32(fx.fma(-q0, scale, v))
-            q.append(_clamp240(fx.Float32(fx.fma(residual, recip, q0))))
-        low = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False))
-        word = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], low, True))
-        mag = word & fx.Uint32(0x7F7F7F7F)
-        # -0 -> +0: a byte keeps its sign bit only when its magnitude is not zero.
-        keep = (mag + fx.Uint32(0x7F7F7F7F)) & fx.Uint32(0x80808080)
-        fast.append(mag | (word & keep))
+    fast = [
+        _fp8_word_q(*[_quant_fast(v, scale, recip, 1) for v in values[i : i + 4]])
+        for i in range(0, len(values), 4)
+    ]
     return _uniform_if(
         odd,
         lambda: [
@@ -625,7 +518,7 @@ def _ag_fp8_words(values, scale, recip, odd):
 
 
 @functools.cache
-def compile_quant_ag_tp(*, WORLD, H, WIDTH):
+def compile_quant_ag(*, WORLD, H, WIDTH):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
     [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2 or 4, H % 1024 == 0,
@@ -688,20 +581,18 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
             return cols
 
         def store_meta(g, ok, word):
-            _store(xs_rsrc, [word], (ok & (lane == 0)).select(g * 4, fx.Int32(_DROP)))
-            _store(
+            _store_if(xs_rsrc, [word], ok & (lane == 0), g * 4)
+            _store_if(
                 ido_rsrc,
                 [word],
-                (ok & (lane >= 1) & (lane <= WIDTH)).select(
-                    (g * WIDTH + lane - 1) * 4, fx.Int32(_DROP)
-                ),
+                ok & (lane >= 1) & (lane <= WIDTH),
+                (g * WIDTH + lane - 1) * 4,
             )
-            _store(
+            _store_if(
                 two_rsrc,
                 [word],
-                (ok & (lane > WIDTH) & (lane < MW)).select(
-                    (g * WIDTH + lane - (1 + WIDTH)) * 4, fx.Int32(_DROP)
-                ),
+                ok & (lane > WIDTH) & (lane < MW),
+                (g * WIDTH + lane - (1 + WIDTH)) * 4,
             )
 
         def push(q):
@@ -713,32 +604,21 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
             for col, live in cols:
                 at = r * (2 * H) + col * 2
                 raw.append(
-                    _load(x_rsrc, live.select(at, fx.Int32(_DROP)), 0, 4)
-                    + _load(x_rsrc, live.select(at + 16, fx.Int32(_DROP)), 0, 4)
+                    _load_if(x_rsrc, live, at, 4) + _load_if(x_rsrc, live, at + 16, 4)
                 )
-            id_word = _load(
+            id_word = _load_if(
                 ids_rsrc,
-                (ok & (lane >= 1) & (lane <= WIDTH)).select(
-                    (r * WIDTH + lane - 1) * 4, fx.Int32(_DROP)
-                ),
-                0,
+                ok & (lane >= 1) & (lane <= WIDTH),
+                (r * WIDTH + lane - 1) * 4,
                 1,
             )[0]
-            tw_word = _load(
+            tw_word = _load_if(
                 tw_rsrc,
-                (ok & (lane > WIDTH) & (lane < MW)).select(
-                    (r * WIDTH + lane - (1 + WIDTH)) * 4, fx.Int32(_DROP)
-                ),
-                0,
+                ok & (lane > WIDTH) & (lane < MW),
+                (r * WIDTH + lane - (1 + WIDTH)) * 4,
                 1,
             )[0]
-            values = []
-            for words in raw:
-                chunk = []
-                for word in words:
-                    chunk.append((word << 16).bitcast(fx.Float32))
-                    chunk.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
-                values.append(chunk)
+            values = [_f32_pairs(words) for words in raw]
             peak = _lanes_max(
                 _abs_bits_max([v for chunk in values for v in chunk]),
                 (32, 16, 8, 4, 2, 1),
@@ -748,41 +628,15 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
             odd = _ag_scale_odd(scale)
             for (col, live), chunk in zip(cols, values):
                 words = _ag_fp8_words(chunk, scale, recip, odd)
-                _store(xq_rsrc, words, live.select(g * H + col, fx.Int32(_DROP)))
+                _store_if(xq_rsrc, words, live, g * H + col)
                 for inbox in peer_inbox:
-                    _store(
-                        inbox, words, live.select(g * REC + col, fx.Int32(_DROP)), SYS
-                    )
+                    _store_if(inbox, words, live, g * REC + col, SYS)
             meta = (lane == 0).select(
                 scale.bitcast(fx.Uint32), (lane <= WIDTH).select(id_word, tw_word)
             )
             store_meta(g, ok, meta)
             for inbox in peer_inbox:
-                _store(
-                    inbox,
-                    [meta],
-                    (ok & (lane < MW)).select(g * REC + H + lane * 4, fx.Int32(_DROP)),
-                    SYS,
-                )
-
-        def wait():
-            peer = (lane < WORLD) & (lane != rank)
-
-            def pending():
-                seen = fx.Int32(
-                    _load(
-                        own_flags,
-                        peer.select((w * WORLD + lane) * 4, fx.Int32(_DROP)),
-                        0,
-                        1,
-                        aux=SYS,
-                    )[0]
-                )
-                return _ballot_any(peer & (seen != want))
-
-            _wave0_wait(
-                pending, limit, err_rsrc, p_err, lane, wave, ERR_ENTRY, gave_up=False
-            )
+                _store_if(inbox, [meta], ok & (lane < MW), g * REC + H + lane * 4, SYS)
 
         def copy(q):
             r = q * 4 + wave
@@ -793,23 +647,13 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
                 g = s * m + r
                 got = [
                     (
-                        _load(
-                            own_inbox,
-                            live.select(g * REC + col, fx.Int32(_DROP)),
-                            0,
-                            4,
-                            aux=SYS,
-                        ),
+                        _load_if(own_inbox, live, g * REC + col, 4, aux=SYS),
                         live.select(g * H + col, fx.Int32(_DROP)),
                     )
                     for col, live in cols
                 ]
-                meta = _load(
-                    own_inbox,
-                    (ok & (lane < MW)).select(g * REC + H + lane * 4, fx.Int32(_DROP)),
-                    0,
-                    1,
-                    aux=SYS,
+                meta = _load_if(
+                    own_inbox, ok & (lane < MW), g * REC + H + lane * 4, 1, aux=SYS
                 )[0]
                 rows.append((g, got, meta))
             for g, got, meta in rows:
@@ -818,19 +662,20 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
                 store_meta(g, ok, meta)
 
         _loop(w, quads, nwg, push)
-        rocdl.s_waitcnt(vmcnt=0)
-        gpu.barrier()
         _flag_peers(
             peer_flags,
-            [want],
+            lambda: [want],
             lambda p: (tid == 0).select((w * WORLD + rank) * 4, fx.Int32(_DROP)),
         )
-        wait()
+        pending = _peers_pending(own_flags, w, want, lane, rank, WORLD)
+        _wave0_wait(
+            pending, limit, err_rsrc, p_err, lane, wave, ERR_ENTRY, gave_up=False
+        )
         _loop(w, quads, nwg, copy)
-        _store(ep_rsrc, [epoch], (tid == 0).select(w * 4, fx.Int32(_DROP)))
+        _store_if(ep_rsrc, [epoch], tid == 0, w * 4)
 
     @flyc.kernel(name=AG_NAME, known_block_size=[256, 1, 1])
-    def a8w4_quant_ag_tp(
+    def kernel(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,
         p_tw: fx.Pointer,
@@ -882,7 +727,7 @@ def compile_quant_ag_tp(*, WORLD, H, WIDTH):
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_quant_ag_tp(
+        kernel(
             p_x,
             p_ids,
             p_tw,

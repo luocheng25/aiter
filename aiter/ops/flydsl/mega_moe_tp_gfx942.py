@@ -913,7 +913,7 @@ class MegaMoeTPGfx942:
                 WORLD=cfg.world_size,
                 DEST=dest,
             )
-            name = decode.mixed_name(dest)
+            name = decode.down_name(dest, MIXED=True)
             self._launch(name, down, mid, ids, tw, *w2, *shared2, *tail)
         else:
             mq, ms = self._quantize(mid, M * cols, I)
@@ -1051,23 +1051,23 @@ class MegaMoeTPGfx942:
         dest = "ar" if home is None else "dp"
         target = out if home is None else home
         if fuses:
-            # tp_reduce: each tile's partials (and routes) summed by its owner rank.
+            # reduce_flag: each tile's partials (and routes) summed by its owner rank.
             tt = host.tile_tokens(M, H)
             topk_r = 0 if atomic else loc_ids.shape[1]
             world = cfg.world_size
             tiles = -(-M // tt) if home is None else world * -(-(M // world) // tt)
             owners = {} if home is None else _HOME_OWNERS
-            launch = cross_rank.compile_tp_reduce(
+            launch = cross_rank.compile_reduce_flag(
                 WORLD=world, H=H, TOPK=topk_r, TT=tt, **owners
             )
             first = (ws.epoch, out) if atomic else (loc_ids, routes)
             sync = (ws.tab, ws.epoch, self._err, M, cfg.rank, ws.slots, limit, tiles)
-            name = cross_rank.reduce_name(topk_r, dest)
+            name = cross_rank.reduce_flag_name(topk_r, dest)
             self._launch(name, launch, *first, target, *sync)
             return True
         if M <= ws.mid_m:
-            # sum_tp: the route sum and the cross-rank sum in one kernel.
-            launch = cross_rank.compile_sum_tp(
+            # moesum_lamport: the route sum and the cross-rank sum in one kernel.
+            launch = cross_rank.compile_moesum_lamport(
                 WORLD=cfg.world_size,
                 H=H,
                 TOPK=loc_ids.shape[1],
@@ -1076,7 +1076,7 @@ class MegaMoeTPGfx942:
             )
             nwg = -(-M * (H // 512) // 4)
             sync = (ws.mtab, ws.mparity, self._err, M, cfg.rank, limit, nwg)
-            name = cross_rank.route_sum_name(dest)
+            name = cross_rank.moesum_lamport_name(dest)
             self._launch(name, launch, loc_ids, routes, target, *sync)
             return True
         assert atomic, "routes written by sorted row need a fused sum"
@@ -1174,14 +1174,14 @@ class MegaMoeTPGfx942:
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
     def _quant_gather(self, M, x_local, ids, tw):
-        # quant_ag_tp: every rank's rows quantized as the tiers quantize x, with their routing, on every rank.
+        # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank.
         cfg, ws, dev = self.cfg, self._ws, self.device
         m, width = x_local.shape[0], ids.shape[1]
         xq = torch.empty((M, cfg.model_dim), dtype=torch.float8_e4m3fnuz, device=dev)
         xs = torch.empty((M,), dtype=torch.float32, device=dev)
         ido = torch.empty((M, width), dtype=torch.int32, device=dev)
         two = torch.empty((M, width), dtype=torch.float32, device=dev)
-        launch = cross_rank.compile_quant_ag_tp(
+        launch = cross_rank.compile_quant_ag(
             WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
@@ -1250,8 +1250,8 @@ class MegaMoeTPGfx942:
         return False
 
     def error_flag(self) -> torch.Tensor:
-        """The sticky watchdog bits as a device tensor (no sync): nonzero once a fused wait gave up (1 tp_reduce /
-        Down_tp, 2 decode, 4 sum_tp, 8 the ag_rs entry); the outputs since are invalid.
+        """The sticky watchdog bits as a device tensor (no sync): nonzero once a fused wait gave up (1 reduce_flag /
+        Down_tp, 2 decode, 4 moesum_lamport, 8 the ag_rs entry); the outputs since are invalid.
         """
         return self._err
 

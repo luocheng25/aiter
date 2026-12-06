@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup_stream_bmB and Down
-a8w4_down_stream_bmB[_tp]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
+a8w4_down_stream_bmB[_ar]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -29,6 +29,7 @@ from .common import (
     _fp8_word_q,
     _lanes_max,
     _load,
+    _load_if,
     _pack64,
     _pack_bytes,
     _perm,
@@ -36,6 +37,7 @@ from .common import (
     _row_scale,
     _rsrc,
     _store,
+    _store_if,
     _uniform,
     _uniform_if,
     delta_bytes,
@@ -700,11 +702,7 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         row = ok.select(pos * 4, fx.Int32(_DROP))
         _store(sid_rsrc, [fx.Uint32(token | ((i - token * TOPK) << 24))], row)
         _store(sw_rsrc, [fx.Uint32(weights)], row)
-        _store(
-            loc_rsrc,
-            [fx.Uint32(ok.select(pos, fx.Int32(-1)))],
-            (i < R).select(i * 4, fx.Int32(_DROP)),
-        )
+        _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], i < R, i * 4)
 
     def quant(q, lane, wave, M, p_x, p_xq, p_xs, p_out):
         row = q * 4 + wave
@@ -712,11 +710,8 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         in_rsrc = _rsrc(_address(p_x), M * (H * 2))
         values = []
         for c in range(chunks):
-            for word in _load(
-                in_rsrc,
-                live.select(row * (H * 2) + (c * 64 + lane) * 16, fx.Int32(_DROP)),
-                0,
-                4,
+            for word in _load_if(
+                in_rsrc, live, row * (H * 2) + (c * 64 + lane) * 16, 4
             ):
                 values.append((word << 16).bitcast(fx.Float32))
                 values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
@@ -741,21 +736,21 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         out_rsrc = _rsrc(_address(p_xq), M * H)
         zero_rsrc = _rsrc(_address(p_out), M * (H * 2))
         for c in range(chunks):
-            _store(
-                out_rsrc,
-                words[2 * c : 2 * c + 2],
-                live.select(row * H + (c * 64 + lane) * 8, fx.Int32(_DROP)),
+            _store_if(
+                out_rsrc, words[2 * c : 2 * c + 2], live, row * H + (c * 64 + lane) * 8
             )
             if ZERO:
-                _store(
+                _store_if(
                     zero_rsrc,
                     [fx.Uint32(0)] * 4,
-                    live.select(row * (H * 2) + (c * 64 + lane) * 16, fx.Int32(_DROP)),
+                    live,
+                    row * (H * 2) + (c * 64 + lane) * 16,
                 )
-        _store(
+        _store_if(
             _rsrc(_address(p_xs), M * 4),
             [scale.bitcast(fx.Uint32)],
-            (live & (lane == 0)).select(row * 4, fx.Int32(_DROP)),
+            live & (lane == 0),
+            row * 4,
         )
 
     @flyc.kernel(known_block_size=[256, 1, 1])
@@ -832,10 +827,11 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
                 for p in range(p4, p1, fx.Int32(4)):
                     _store(sid_rsrc, [fx.Uint32(M)] * 4, p * 4)
                     _store(sw_rsrc, [fx.Uint32(0)] * 4, p * 4)
-            _store(
+            _store_if(
                 _rsrc(_address(p_nv), 8),
                 [fx.Uint32(total), fx.Uint32(M)],
-                ((wg == 0) & (tid == 0)).select(fx.Int32(0), fx.Int32(_DROP)),
+                (wg == 0) & (tid == 0),
+                fx.Int32(0),
             )
         else:
             quant(wg - n_sort, lane, wave, M, p_x, p_xq, p_xs, p_out)
@@ -1084,9 +1080,7 @@ def compile_a8w4_down_stream(
                     )
                     src = (sub == s).select(other, src)
                 live = i < total
-                words = _load(
-                    x_rsrc, live.select(src * K + chunk * 16, fx.Int32(_DROP)), 0, 4
-                )
+                words = _load_if(x_rsrc, live, src * K + chunk * 16, 4)
                 # A lane past the rows writes into the unread 16 bytes at the end of a row (stride KP = K + 16).
                 pad = act_lds + ((wave * 64 + lane) & PAD_MASK) * KP + K
                 pending.append(
@@ -1116,12 +1110,7 @@ def compile_a8w4_down_stream(
                 row = table + (s * 16 + (lane & 15)) * 4
                 _lds_store(row, [(token < M).select(token * (2 * N), fx.Int32(-1))])
                 _lds_store(row + BLOCK_M * 4, [scale.bitcast(fx.Uint32)])
-        factors = _load(
-            ws_rsrc,
-            (lane * 16 < R * 64).select(rb0 * 64 + lane * 16, fx.Int32(_DROP)),
-            0,
-            4,
-        )
+        factors = _load_if(ws_rsrc, lane * 16 < R * 64, rb0 * 64 + lane * 16, 4)
         weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
         delta_loads = {u: load_d(u) for u in range(PP)}
         factor_slot = region + lane * 16

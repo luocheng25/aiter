@@ -476,47 +476,48 @@ def _rows(results, shape):
 # bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's
 # streaming Down: BF16 atomics, tolerance), the padding token 0, out returned.
 PARTS = {
-    "AG": "a8w4_quant_ag_tp>a8w4_stream_sort",
+    "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
-    "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_tp",
+    "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
+    "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
 }
 PATHS = """
-tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_tp
-ds_layer_tp4   2     row   a8w4_gateup_decode>a8w4_down_decode_mixed_tp>shared_mixed
-mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_tp>shared_mixed
-ds_dp4         1     row   a8w4_quant_ag_tp>a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_tp_rs>shared_mixed
-mtp_dp4        1     row   a8w4_quant_ag_tp>a8w4_gateup_decode>a8w4_down_decode_mixed_tp_rs>shared_mixed
-tp2            3     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_tp
-ds_layer_tp4   4     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_tp>shared_mixed
+tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
+ds_layer_tp4   2     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_dp4         1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_rs>shared_mixed
+mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
+tp2            3     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_ar
+ds_layer_tp4   4     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_ar>shared_mixed
 tp2            7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>custom_all_reduce
-ds_layer_tp4   7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp
-mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp
-ds_dp4         2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp_rs
-mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tp_rs
-tp4            205   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>a8w4_sum_tile_tp
-ds_dp4         26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tile_tp_rs
-mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_route_sum_tile_tp_rs
-tp2            410   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16_tp>a8w4_down_tp_gather
-ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
-mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tile_tp_rs
-mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_route_sum_tile_tp_rs
-tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
-tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
-ds_layer_tp4   769   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
-mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_route_sum_tp
-ds_layer_tp4   1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
-mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_tp>a8w4_down_tp_gather
-mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
-tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
-tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
-ds_dp4         385   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
-mtp_dp4        342   bf16  {AG}>{SG}>{PF}_rs>a8w4_down_tp_wait_rs
-tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
-tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_tp>a8w4_down_tp_gather
-ds_layer_tp4   1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
-mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_tp_gather
-tp2            9999  bf16  a8w4_stream_prep>{PF}>a8w4_down_tp_gather
+ds_layer_tp4   7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
+mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
+ds_dp4         2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
+mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
+tp4            205   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>a8w4_ar_flag
+ds_dp4         26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
+mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
+tp2            410   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16_ar>a8w4_down_ar_gather
+ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
+mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
+mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
+tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
+tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
+ds_layer_tp4   769   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
+mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
+ds_layer_tp4   1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
+mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
+mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+ds_dp4         385   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
+tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+ds_layer_tp4   1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+tp2            9999  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
 tp4            0     row   -
 ds_dp4         0     row   -
 """
@@ -677,8 +678,9 @@ def test_cuda_graph(pool, shape, M):
 
 # --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
-# call: the others give up in time with PEER's error bits (need, may; 1 tp_reduce / Down_tp, 2 decode, 4 sum_tp, 8 the
-# ag_rs entry) and check_errors() raises; its own call then returns; reset() restores right sums.
+# call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
+# 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
+# right sums.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 7): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 
@@ -762,7 +764,7 @@ def test_mid_precision_guard(pool):
 
 
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
-# ds_dp4 has ds_layer_tp4's weights: on the decode, sum_tp and tp_reduce paths (DP_SAME) its rows are bitwise
+# ds_dp4 has ds_layer_tp4's weights: on the decode, moesum_lamport and reduce_flag paths (DP_SAME) its rows are bitwise
 # ds_layer_tp4's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill path (DP_HOME, the home ranks sum
 # column blocks) the output is the f32 sum in rank order 0..3 of the ranks' partials (the layer with only that rank's
 # weights live, the others zero), rounded to BF16 once.

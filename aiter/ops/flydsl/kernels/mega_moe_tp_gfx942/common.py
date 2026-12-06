@@ -190,6 +190,15 @@ def _store(rsrc, words, voffset, aux=0):
     )
 
 
+def _load_if(rsrc, ok, voffset, dwords, aux=0):
+    # Masked-off lanes read 0 (offset _DROP); the mask is an argument before the offset to keep the op order.
+    return _load(rsrc, ok.select(voffset, fx.Int32(_DROP)), 0, dwords, aux=aux)
+
+
+def _store_if(rsrc, words, ok, voffset, aux=0):
+    _store(rsrc, words, ok.select(voffset, fx.Int32(_DROP)), aux)
+
+
 def _uniform(value):
     return fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(value).ir_value()))
 
@@ -387,10 +396,21 @@ OWN_TILE, OWN_HOME = 0, 1
 DESTS = ("ar", "dp")  # result on every rank / on the token's home rank only
 
 
-def tp_name(base, dest):
-    """Kernel symbol of a TP kernel, also its last_path label: base, "_rs" appended for dest "dp"."""
-    assert dest in DESTS and "tp" in base.split("_"), (base, dest)
-    return base + ("_rs" if dest == "dp" else "")
+def tp_name(base, dest, tail=""):
+    """Kernel symbol of a cross-rank kernel, also its last_path label: base, the collective ("_ar" for dest "ar",
+    "_rs" for "dp"), tail."""
+    assert dest in DESTS and base.startswith("a8w4"), (base, dest)
+    return base + ("_rs" if dest == "dp" else "_ar") + tail
+
+
+def _tiles(M, TT, WORLD, OWNER):
+    # (tiles, inbox rows per source rank, home rows, tiles per rank); OWN_HOME tiles each home's rows apart.
+    if OWNER == OWN_TILE:
+        tiles = (M + (TT - 1)) // TT
+        return tiles, (tiles + (WORLD - 1)) // WORLD * TT, None, None
+    home = M // WORLD
+    tpr = (home + (TT - 1)) // TT
+    return tpr * WORLD, tpr * TT, home, tpr
 
 
 def _when(cond, fn):
@@ -492,9 +512,40 @@ def _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, bit, gave_up=True):
 
 
 def _flag_peers(flags, words, at):
-    # Callers release the payload first: s_waitcnt vmcnt(0), then a workgroup barrier.
+    # Release: the payload's stores complete (vmcnt 0) and the workgroup meets before words() and any flag.
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    words = words()
     for p, f in enumerate(flags):
         _store(f, words, at(p), SYS)
+
+
+def _peers_pending(own_flags, slot, want, lane, rank, WORLD):
+    peer = (lane < WORLD) & (lane != rank)
+
+    def pending():
+        seen = fx.Int32(
+            _load_if(own_flags, peer, (slot * WORLD + lane) * 4, 1, aux=SYS)[0]
+        )
+        return _ballot_any(peer & (seen != want))
+
+    return pending
+
+
+def _ag_pending(own_flags, ag0, slot, want, p_err, lane, live=None):
+    # The owner sets the AG flag of slot to want, or to want | POISON when it gave up (reported here).
+    def pending():
+        at = (ag0 + slot) * 4
+        if live is None:
+            seen = fx.Int32(_load(own_flags, at, 0, 1, aux=SYS)[0])
+        else:
+            seen = fx.Int32(_load_if(own_flags, live, at, 1, aux=SYS)[0])
+        report = lane == 0 if live is None else live
+        _report_timeout(report & (seen == (want | POISON)), p_err, ERR_REDUCE)
+        late = (seen & _EPOCH_BITS) != want
+        return _ballot_any(late if live is None else live & late)
+
+    return pending
 
 
 def _ld64(rsrc, offset, aux=0):
@@ -510,7 +561,23 @@ def _route_row(src_base, loc, ok, col2, ROW, aux=0):
     live = loc >= 0 if ok is None else ok & (loc >= 0)
     # One row per descriptor from a 64-bit base: routes may exceed the 2 GiB voffset range.
     row = _rsrc(src_base + fx.Int64(live.select(loc, 0)) * ROW, ROW)
-    return _load(row, live.select(col2, fx.Int32(_DROP)), 0, 4, aux=aux)
+    return _load_if(row, live, col2, 4, aux=aux)
+
+
+def _lane_rows(src_base, locs, first, n, ok, col2, ROW, aux=0):
+    rows = []
+    for k in range(first, first + n):
+        loc = fx.Int32(
+            rocdl.readlane(fx.Int32.ir_type, locs.ir_value(), fx.Int32(k).ir_value())
+        )
+        rows.append(_route_row(src_base, loc, ok, col2, ROW, aux))
+    return rows
+
+
+def _token_rows(src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW):
+    live = lane < TOPK if ok is None else ok & (lane < TOPK)
+    locs = fx.Int32(_load_if(loc_rsrc, live, token * (TOPK * 4) + lane * 4, 1)[0])
+    return _lane_rows(src_base, locs, 0, TOPK, ok, col2, ROW)
 
 
 def _f32_pairs(words):

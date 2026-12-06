@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Decode-tier kernels (#1-#3), design in kernels.md 3.2 A, 3.3, 3.4 A-B, 3.5 A and 2.2: Gate/Up a8w4_gateup_decode,
-a8w4_row_quant and the Down a8w4_down_decode[_pq][_mixed]_tp[_rs]."""
+a8w4_row_quant and the Down a8w4_down_decode[_pq][_mixed]_{ar,rs}."""
 
 import functools
 
@@ -1455,11 +1455,7 @@ def inbox_words(N, WORLD):
 
 def down_name(DEST, PAIRED=False, MIXED=False):
     pq = "_pq" if PAIRED else ""
-    return tp_name("a8w4_down_decode" + pq + ("_mixed" if MIXED else "") + "_tp", DEST)
-
-
-def mixed_name(DEST):
-    return tp_name("a8w4_down_decode_mixed_tp", DEST)
+    return tp_name("a8w4_down_decode" + pq + ("_mixed" if MIXED else ""), DEST)
 
 
 def _exchange_state(blk, WORLD, p_tab, p_parity, p_err):
@@ -1470,24 +1466,9 @@ def _exchange_state(blk, WORLD, p_tab, p_parity, p_err):
     return words
 
 
-def _exchange(
-    partial,
-    lane,
-    jj,
-    token,
-    M,
-    p_out,
-    p_tab,
-    p_parity,
-    p_err,
-    rank,
-    limit,
-    N,
-    NB,
-    BLKS,
-    WORLD,
-    DEST,
-):
+def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
+    p_tab, p_parity, p_err, rank, limit = sync
+    N, NB, BLKS, WORLD, DEST = tail
     blk = token * NB + jj
     state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
     y = partial()
@@ -1554,13 +1535,18 @@ def _exchange(
     _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
 
-def _exchange_pair(partial, tid, j, token, *args):
+def _exchange_mixed(TOPK, args, M, p_out, sync, tail):
+    tid, j, token, part_base = down_decode_mixed_partials(*args)
+    gpu.barrier()
+
     def wave():
         sub = _wave_index(tid)
         lane = tid % 64
-        _exchange(
-            lambda: partial(sub * 16 + lane % 16), lane, 2 * j + sub, token, *args
-        )
+
+        def partial():
+            return down_decode_mixed_sum(TOPK, part_base, sub * 16 + lane % 16)
+
+        _exchange(partial, lane, 2 * j + sub, token, M, p_out, sync, tail)
 
     _when(tid < 128, wave)
 
@@ -1609,6 +1595,7 @@ def compile_down_decode_tp(
         ), f"unsupported Down decode shape K={K} TOPK={TOPK} WAVES={WAVES}"
         PREFETCH = down_decode_mixed_prefetch(K, False)
         Storage = down_decode_mixed_storage(K, TOPK, False)
+        MIX = (N, K, K, TOPK, 0, False, PREFETCH, Storage)
         grid_x = N // 32
 
     def body(
@@ -1621,7 +1608,7 @@ def compile_down_decode_tp(
         p_w_scale,
         p_out,
         M,
-        state,
+        sync,
         shared=(),
     ):
         if PAIRED:
@@ -1648,54 +1635,17 @@ def compile_down_decode_tp(
             else:
                 total = lambda: down_decode_pq_sum(WAVES, part_base, tid % 16)
             _when(
-                tid < 64,
-                lambda: _exchange(
-                    total,
-                    tid,
-                    j,
-                    token,
-                    M,
-                    p_out,
-                    *state,
-                    *tail,
-                ),
+                tid < 64, lambda: _exchange(total, tid, j, token, M, p_out, sync, tail)
             )
         else:
-            tid, j, token, part_base = down_decode_mixed_partials(
-                N,
-                K,
-                K,
-                TOPK,
-                0,
-                False,
-                PREFETCH,
-                Storage,
-                p_mid,
-                p_ids,
-                p_topk_weight,
-                p_weight,
-                p_w_delta,
-                p_w_scale,
-                p_weight,
-                p_w_scale,
-                K_REAL,
-            )
-            gpu.barrier()
-            _exchange_pair(
-                lambda c: down_decode_mixed_sum(TOPK, part_base, c),
-                tid,
-                j,
-                token,
-                M,
-                p_out,
-                *state,
-                *tail,
-            )
+            ptrs = (p_mid, p_ids, p_topk_weight, p_weight, p_w_delta, p_w_scale)
+            args = (*MIX, *ptrs, p_weight, p_w_scale, K_REAL)
+            _exchange_mixed(TOPK, args, M, p_out, sync, tail)
 
     SP = fx.Pointer if mixed else fx.Constexpr
 
     @flyc.kernel(name=down_name(DEST, PAIRED, mixed))
-    def a8w4_down_decode_tp(
+    def kernel(
         p_mid: fx.Pointer,
         p_mid_scale: fx.Pointer,
         p_ids: fx.Pointer,
@@ -1750,7 +1700,7 @@ def compile_down_decode_tp(
             stream: fx.Stream,
         ):
             CompilationContext.get_current()
-            a8w4_down_decode_tp(
+            kernel(
                 p_mid,
                 p_mid_scale,
                 p_ids,
@@ -1790,7 +1740,7 @@ def compile_down_decode_tp(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_down_decode_tp(
+        kernel(
             p_mid,
             p_mid_scale,
             p_ids,
@@ -1825,9 +1775,10 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
     _, WAVES = _down_mixed_waves(K, TOPK, True)
     PREFETCH = down_decode_mixed_prefetch(K, True)
     Storage = down_decode_mixed_storage(K, TOPK, True)
+    MIX = (N, K, KP, TOPK, E, True, PREFETCH, Storage)
 
-    @flyc.kernel(name=mixed_name(DEST))
-    def a8w4_down_decode_mixed_tp(
+    @flyc.kernel(name=down_name(DEST, MIXED=True))
+    def kernel(
         p_mid: fx.Pointer,
         p_ids: fx.Pointer,
         p_topk_weight: fx.Pointer,
@@ -1844,39 +1795,10 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
         rank: fx.Int32,
         limit: fx.Int32,
     ):
-        tid, j, token, part_base = down_decode_mixed_partials(
-            N,
-            K,
-            KP,
-            TOPK,
-            E,
-            True,
-            PREFETCH,
-            Storage,
-            p_mid,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_shared,
-            p_shared_scale,
-        )
-        gpu.barrier()
-        _exchange_pair(
-            lambda c: down_decode_mixed_sum(TOPK, part_base, c),
-            tid,
-            j,
-            token,
-            M,
-            p_out,
-            p_tab,
-            p_parity,
-            p_err,
-            rank,
-            limit,
-            *tail,
-        )
+        ptrs = (p_mid, p_ids, p_topk_weight, p_weight, p_w_delta, p_w_scale)
+        args = (*MIX, *ptrs, p_shared, p_shared_scale)
+        sync = (p_tab, p_parity, p_err, rank, limit)
+        _exchange_mixed(TOPK, args, M, p_out, sync, tail)
 
     @flyc.jit
     def launch(
@@ -1898,7 +1820,7 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        a8w4_down_decode_mixed_tp(
+        kernel(
             p_mid,
             p_ids,
             p_topk_weight,
