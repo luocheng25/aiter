@@ -20,7 +20,6 @@ from ..communication_ops_utils import (
 )
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from .common import (
-    _LOG2E,
     D_BLOCK_BYTES,
     DESTS,
     ERR_DECODE,
@@ -30,6 +29,7 @@ from .common import (
     _abs_max,
     _address,
     _ballot_any,
+    _buffer_view,
     _decode,
     _decode_pair,
     _fast_div_ok,
@@ -49,6 +49,7 @@ from .common import (
     _row_scale,
     _rsrc,
     _s_load,
+    _silu_mul,
     _spin,
     _wave_max,
     _when,
@@ -99,6 +100,14 @@ def _lds_store(base, byte_off, vec, elem, align):
     fx.ptr_store(vec, _lds_ptr(base, byte_off, elem, align))
 
 
+def _put_f32(base, index, value):
+    _lds_store(base, index * 4, Vec.from_elements([value], fx.Float32), fx.Float32, 4)
+
+
+def _get_f32(base, index):
+    return _lds_load(base, index * 4, fx.Float32, 1, 4)[0]
+
+
 def _tree_sum(values):
     if len(values) == 1:
         return values[0]
@@ -123,11 +132,7 @@ def _lut_at(base, deltas, shift):
 
 def _all_bytes(p, unit):
     # The range ends unit bytes below 2**32: a masked route's 32-bit offsets (expert -1) read 0 without memory access.
-    return fx.rocdl.make_buffer_tensor(
-        fx.make_view(fx.recast_iter(fx.Uint8, fxh._as_ptr(p)), fx.make_layout(1, 1)),
-        max_size=False,
-        num_records_bytes=(1 << 32) - unit,
-    )
+    return _buffer_view(p, fx.Uint8, (1 << 32) - unit)
 
 
 def _wave_index(tid):
@@ -190,18 +195,36 @@ def _tail_mfmas(xop, raw, deltas, hi, lut_base, shift, accs):
     return accs
 
 
+def _down_storage(mq_bytes, parts, lut_bytes):
+    @fx.struct
+    class SharedStorage:
+        mq: fx.Array[fx.Uint8, mq_bytes, 16]
+        part: fx.Array[fx.Float32, parts, 16]
+        lut: fx.Array[fx.Uint8, lut_bytes, 16]
+
+    return SharedStorage
+
+
+def _down_prologue(Storage, lut_stride=0):
+    tid = gpu.thread_idx.x
+    lane = tid % 64
+    wave = _wave_index(tid)
+    j = gpu.block_idx.x
+    token = gpu.block_idx.y
+    lds = fx.SharedAllocator().allocate(Storage).peek()
+    mq_base = fx.recast_iter(fx.Uint8, lds.mq.ptr)
+    part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
+    lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
+    if lut_stride:
+        lut_base = fx.add_offset(lut_base, fx.make_int_tuple(wave * lut_stride))
+    return tid, lane, wave, j, token, mq_base, part_base, lut_base
+
+
 def down_decode_pq_storage(K, TOPK, WAVES, MIXED=False):
     PAIRS = (TOPK - MIXED + 1) // 2
     ROUNDS = (PAIRS + WAVES - MIXED - 1) // (WAVES - MIXED)
     ROWS = 2 * (WAVES - MIXED) * ROUNDS + MIXED
-
-    @fx.struct
-    class SharedStorage:
-        mq: fx.Array[fx.Uint8, (ROWS + 1) * K, 16]
-        part: fx.Array[fx.Float32, WAVES * 32, 16]
-        lut: fx.Array[fx.Uint8, _LUT_BYTES, 16]
-
-    return SharedStorage
+    return _down_storage((ROWS + 1) * K, WAVES * 32, _LUT_BYTES)
 
 
 def down_decode_pq_mixed_fits(K, TOPK, WAVES):
@@ -249,16 +272,7 @@ def down_decode_pq_partials(
     D_BYTES = delta_bytes(N, K)
     TAIL = _decode_tail(K, K_REAL)
 
-    tid = gpu.thread_idx.x
-    lane = tid % 64
-    wave = _wave_index(tid)
-    j = gpu.block_idx.x
-    token = gpu.block_idx.y
-
-    lds = fx.SharedAllocator().allocate(Storage).peek()
-    mq_base = fx.recast_iter(fx.Uint8, lds.mq.ptr)
-    part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
-    lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
+    tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_prologue(Storage)
     # Every wave writes the LUT and the zero row itself (same bytes, same place) and reads only those and its own
     # rows: no barrier before the MFMAs.
     _lut_table_init(lut_base, lane)
@@ -410,13 +424,7 @@ def down_decode_pq_partials(
         # Columns 0..7 from row 0 / 1 (lane n), columns 8..15 from row 8 / 9 (lane 32 + n).
         if (lane < 8) | ((lane >= 40) & (lane < 48)):
             for h in range_constexpr(2):
-                _lds_store(
-                    part_base,
-                    ((wave * 2 + h) * 16 + lane % 16) * 4,
-                    Vec.from_elements([vals[h]], fx.Float32),
-                    fx.Float32,
-                    4,
-                )
+                _put_f32(part_base, (wave * 2 + h) * 16 + lane % 16, vals[h])
 
     def shared_wave():
         E, KP = MIXED
@@ -472,13 +480,7 @@ def down_decode_pq_partials(
         live = (expert == E) & (first >= 0)
         total = live.select(Vec(acc)[0] * factor * row_scale * weight, fx.Float32(0.0))
         if lane < 16:
-            _lds_store(
-                part_base,
-                (WR * 32 + lane) * 4,
-                Vec.from_elements([total], fx.Float32),
-                fx.Float32,
-                4,
-            )
+            _put_f32(part_base, WR * 32 + lane, total)
 
     if const_expr(MIXED is None):
         routed()
@@ -493,15 +495,14 @@ def down_decode_pq_partials(
 def down_decode_pq_sum(WAVES, part_base, c):
     col = (c & 1) * 16 + c // 2
     parts = [
-        _lds_load(part_base, (w * 32 + col) * 4, fx.Float32, 1, 4)[0]
-        + _lds_load(part_base, (w * 32 + col + 8) * 4, fx.Float32, 1, 4)[0]
+        _get_f32(part_base, w * 32 + col) + _get_f32(part_base, w * 32 + col + 8)
         for w in range_constexpr(WAVES)
     ]
     return _tree_sum(parts)
 
 
 def down_decode_pq_mixed_sum(WAVES, part_base, c):
-    shared = _lds_load(part_base, ((WAVES - 1) * 32 + c) * 4, fx.Float32, 1, 4)[0]
+    shared = _get_f32(part_base, (WAVES - 1) * 32 + c)
     return down_decode_pq_sum(WAVES - 1, part_base, c) + shared
 
 
@@ -585,11 +586,6 @@ def compile_a8w4_row_quant(*, COLS):
         )
 
     return launch
-
-
-def _silu_mul(gate, up):
-    tmp = rocdl.exp2(T.f32, _raw(gate * (-_LOG2E)))
-    return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
 
 
 def _row_amax_scale(values):
@@ -889,13 +885,7 @@ def compile_a8w4_gateup_decode_mixed(
                 values.append((bits & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
             amax = _wave_max(_abs_max(values))
             if lane == 0:
-                _lds_store(
-                    red_base,
-                    wave * 4,
-                    Vec.from_elements([amax], fx.Float32),
-                    fx.Float32,
-                    4,
-                )
+                _put_f32(red_base, wave, amax)
             gpu.barrier()
             red = _lds_load(red_base, 0, fx.Float32, 4, 16)
             row_max = fx.maxnumf(fx.maxnumf(red[0], red[1]), fx.maxnumf(red[2], red[3]))
@@ -943,39 +933,21 @@ def compile_a8w4_gateup_decode_mixed(
 
         if shared:
             if lane < 16:
-                _lds_store(
-                    part_base,
-                    (wave * 16 + lane) * 4,
-                    Vec.from_elements([Vec(accs[0])[0]], fx.Float32),
-                    fx.Float32,
-                    4,
-                )
+                _put_f32(part_base, wave * 16 + lane, Vec(accs[0])[0])
         else:
             if (lane < 8) | ((lane >= 40) & (lane < 48)):
                 for h in range_constexpr(2):
-                    _lds_store(
-                        part_base,
-                        ((wave * 2 + h) * 16 + lane % 16) * 4,
-                        Vec.from_elements([Vec(accs[h])[0]], fx.Float32),
-                        fx.Float32,
-                        4,
+                    _put_f32(
+                        part_base, (wave * 2 + h) * 16 + lane % 16, Vec(accs[h])[0]
                     )
         gpu.barrier()
         if shared:
             if tid < 8:
                 gate = _tree_sum(
-                    [
-                        _lds_load(part_base, (w * 16 + tid) * 4, fx.Float32, 1, 4)[0]
-                        for w in range_constexpr(4)
-                    ]
+                    [_get_f32(part_base, w * 16 + tid) for w in range_constexpr(4)]
                 )
                 up = _tree_sum(
-                    [
-                        _lds_load(part_base, (w * 16 + 8 + tid) * 4, fx.Float32, 1, 4)[
-                            0
-                        ]
-                        for w in range_constexpr(4)
-                    ]
+                    [_get_f32(part_base, w * 16 + 8 + tid) for w in range_constexpr(4)]
                 )
                 gate, up = swiglu_clamp(
                     gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
@@ -993,8 +965,8 @@ def compile_a8w4_gateup_decode_mixed(
                     base = (tid // 16) * 4 * 32
                 pcol = base + (t & 1) * 16 + t // 2
                 parts = [
-                    _lds_load(part_base, (w * 32 + pcol) * 4, fx.Float32, 1, 4)[0]
-                    + _lds_load(part_base, (w * 32 + pcol + 8) * 4, fx.Float32, 1, 4)[0]
+                    _get_f32(part_base, w * 32 + pcol)
+                    + _get_f32(part_base, w * 32 + pcol + 8)
                     for w in range_constexpr(4)
                 ]
                 gate = (parts[0] + parts[2]) * ws_gate * scale
@@ -1123,14 +1095,7 @@ def down_decode_mixed_prefetch(K, SHARED):
 
 def down_decode_mixed_storage(K, TOPK, SHARED=True):
     _, WAVES = _down_mixed_waves(K, TOPK, SHARED)
-
-    @fx.struct
-    class SharedStorage:
-        mq: fx.Array[fx.Uint8, WAVES * K, 16]
-        part: fx.Array[fx.Float32, TOPK * 32, 16]
-        lut: fx.Array[fx.Uint8, WAVES * _LUT_BYTES, 16]
-
-    return SharedStorage
+    return _down_storage(WAVES * K, TOPK * 32, WAVES * _LUT_BYTES)
 
 
 @flyc.jit
@@ -1166,18 +1131,9 @@ def down_decode_mixed_partials(
     SPLIT, _ = _down_mixed_waves(K, TOPK, SHARED)
     TAIL = _decode_tail(K, K_REAL)
 
-    tid = gpu.thread_idx.x
-    lane = tid % 64
-    wave = _wave_index(tid)
-    j = gpu.block_idx.x  # 16-row blocks 2 j and 2 j + 1
-    token = gpu.block_idx.y
-
-    lds = fx.SharedAllocator().allocate(Storage).peek()
-    mq_base = fx.recast_iter(fx.Uint8, lds.mq.ptr)
-    part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
-    lut_base = fx.add_offset(
-        fx.recast_iter(fx.Uint8, lds.lut.ptr),
-        fx.make_int_tuple(wave * _LUT_BYTES),
+    # j: 16-row blocks 2 j and 2 j + 1
+    tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_prologue(
+        Storage, _LUT_BYTES
     )
     _lut_table_init(lut_base, lane)
 
@@ -1254,13 +1210,7 @@ def down_decode_mixed_partials(
         ]
         if lane < 16:
             for b in range_constexpr(len(blocks)):
-                _lds_store(
-                    part_base,
-                    (R * 32 + blocks[b] * 16 + lane) * 4,
-                    Vec.from_elements([totals[b]], fx.Float32),
-                    fx.Float32,
-                    4,
-                )
+                _put_f32(part_base, R * 32 + blocks[b] * 16 + lane, totals[b])
     else:
         base = wave * K
         mid = fx.make_view(
@@ -1340,21 +1290,12 @@ def down_decode_mixed_partials(
         ]
         if lane < 16:
             for h in range_constexpr(2):
-                _lds_store(
-                    part_base,
-                    (wave * 32 + _pair_channel(lane, h)) * 4,
-                    Vec.from_elements([totals[h]], fx.Float32),
-                    fx.Float32,
-                    4,
-                )
+                _put_f32(part_base, wave * 32 + _pair_channel(lane, h), totals[h])
     return tid, j, token, part_base
 
 
 def down_decode_mixed_sum(TOPK, part_base, c):
-    parts = [
-        _lds_load(part_base, (w * 32 + c) * 4, fx.Float32, 1, 4)[0]
-        for w in range_constexpr(TOPK)
-    ]
+    parts = [_get_f32(part_base, w * 32 + c) for w in range_constexpr(TOPK)]
     return _tree_sum(parts)
 
 

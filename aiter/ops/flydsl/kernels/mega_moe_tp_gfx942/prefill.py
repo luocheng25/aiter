@@ -22,8 +22,13 @@ from .common import (
     D_BLOCK_BYTES,
     W_BLOCK_BYTES,
     XCDS,
+    _bpermute,
     _buffer_rsrc,
+    _buffer_view,
     _perm,
+    _silu_mul,
+    _swap_halves,
+    _uniform,
     _vstore,
     delta_bytes,
     delta_dwords,
@@ -188,18 +193,11 @@ def compile_a8w4_gemm1(
     def _store_silu_bf16(
         gate_frag, up_frag, tid, blk_n, contiguous_n, asc_idx, M, p_output
     ):
-        log2_exp1 = -1.4426950408889634
         I = N // 2
         lane = tid % 64
         wave = tid // 64
         oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
-        out = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
-            ),
-            max_size=False,
-            num_records_bytes=fx.Int64(oob),
-        )
+        out = _buffer_view(p_output, fx.BFloat16, fx.Int64(oob))
         channel = blk_n * contiguous_n + wave * 16 + _chan_base(lane)
         m_reps = fx.size(fx.get_shape(gate_frag)[1]).to_py_value()
         n_reps = fx.size(fx.get_shape(gate_frag)[2]).to_py_value()
@@ -211,10 +209,7 @@ def compile_a8w4_gemm1(
             for m in range_constexpr(m_reps):
                 gate = gate_frag[None, m, n].load()
                 up = up_frag[None, m, n].load()
-                acc = []
-                for j in range_constexpr(gate.numel):
-                    tmp = rocdl.exp2(T.f32, _raw(gate[j] * log2_exp1))
-                    acc.append((gate[j] * rocdl.rcp(T.f32, 1.0 + tmp)) * up[j])
+                acc = [_silu_mul(gate[j], up[j]) for j in range_constexpr(gate.numel)]
                 offset = row_bytes + (channel + m * 64) * 2
                 # Padding rows carry token id >= M: redirect them past the buffer end.
                 offset = (token < M).select(offset, oob)
@@ -240,16 +235,7 @@ def compile_a8w4_gemm1(
                 ev = c_even[None, m, n].load()
                 od = c_odd[None, m, n].load()
                 vals = [ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3]]
-                gate, up = [], []
-                for k in range_constexpr(4):
-                    keep = is_up.select(vals[4 + k], vals[k])
-                    send = is_up.select(vals[k], vals[4 + k])
-                    got = rocdl.ds_bpermute(
-                        T.i32, _raw(partner), _raw(send.bitcast(fx.Int32))
-                    )
-                    got = fx.Int32(got).bitcast(fx.Float32)
-                    gate.append(is_up.select(got, keep))
-                    up.append(is_up.select(keep, got))
+                gate, up = _swap_halves(vals, is_up, partner)
                 c_even[None, m, n].store(Vec.from_elements(gate, fx.Float32))
                 c_odd[None, m, n].store(Vec.from_elements(up, fx.Float32))
 
@@ -591,12 +577,7 @@ def compile_a8w4_gemm1(
         fx.copy(cp_atom_scale, sg_thr, gate_scale)
         fx.copy(cp_atom_scale, su_thr, up_scale)
 
-        a_scale_tensor = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)), fx.make_layout(M, 1)
-            ),
-            max_size=False,
-        )
+        a_scale_tensor = _buffer_view(p_a_scale, fx.Float32, size=M)
         a_sc_n = [
             a_scale_tensor[asc_idx[0, n] & 0xFFFFFF] for n in range_constexpr(n_reps)
         ]
@@ -727,22 +708,8 @@ def compile_a8w4_gemm1(
         lane = gtid % 64
         lane_group = lane // 16
         wave = gtid // 64
-        ids_buf = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.Int32, fxh._as_ptr(p_sorted_ids)),
-                fx.make_layout(1, 1),
-            ),
-            max_size=False,
-            num_records_bytes=fx.Int64(task_num) * (BM * 4),
-        )
-        eid_buf = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.Int32, fxh._as_ptr(p_sorted_expert_ids)),
-                fx.make_layout(1, 1),
-            ),
-            max_size=False,
-            num_records_bytes=fx.Int64(task_num) * 4,
-        )
+        ids_buf = _buffer_view(p_sorted_ids, fx.Int32, fx.Int64(task_num) * (BM * 4))
+        eid_buf = _buffer_view(p_sorted_expert_ids, fx.Int32, fx.Int64(task_num) * 4)
         gather_ids_voff = [
             fx.Int32((a_lane_row + _thrs_m * j) * 4) for j in range(A_PASSES)
         ]
@@ -938,13 +905,7 @@ def compile_a8w4_gemm1(
         ), "loop-body vmcnt budgets must repeat every PT_UNROLL tiles"
 
         oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
-        log2_exp1 = -1.4426950408889634
-        as_buf = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)), fx.make_layout(M, 1)
-            ),
-            max_size=False,
-        )
+        as_buf = _buffer_view(p_a_scale, fx.Float32, size=M)
         sc_regs = _rmem(fx.Float32, 4, 2)
         c_prev = [fx.make_fragment_like(c_even), fx.make_fragment_like(c_odd)]
 
@@ -983,9 +944,6 @@ def compile_a8w4_gemm1(
         def load_expert(block):
             return fx.Int32(load_dword(eid_buf, zero_voff, fx.Int32(block * 4))[0])
 
-        def uniform(value):
-            return fx.Int32(rocdl.readfirstlane(T.i32, _raw(fx.Int32(value))))
-
         def gather_voff(ids):
             # A gather offsets of an item's rows; a padding row (token >= M) reads past the activations: 0.
             return [
@@ -1001,13 +959,8 @@ def compile_a8w4_gemm1(
 
         def epi_swap(ep, n):
             for kk in range_constexpr(4):
-                ep[("got", n, kk)] = fx.Int32(
-                    rocdl.ds_bpermute(
-                        T.i32,
-                        _raw(partner),
-                        _raw(ep[("send", n, kk)].bitcast(fx.Int32)),
-                    )
-                ).bitcast(fx.Float32)
+                send = ep[("send", n, kk)].bitcast(fx.Int32)
+                ep[("got", n, kk)] = _bpermute(partner, send).bitcast(fx.Float32)
 
         def epi_units(ep, ops):
             units = []
@@ -1048,9 +1001,7 @@ def compile_a8w4_gemm1(
                 else:
 
                     def silu(n=n, ch=ch):
-                        g, u = ep[("g", n, ch)], ep[("u", n, ch)]
-                        tmp = rocdl.exp2(T.f32, _raw(g * log2_exp1))
-                        ep[("o", n, ch)] = (g * rocdl.rcp(T.f32, 1.0 + tmp)) * u
+                        ep[("o", n, ch)] = _silu_mul(ep[("g", n, ch)], ep[("u", n, ch)])
                         ep[("b", n, ch)] = _bf16_rne_bits(ep[("o", n, ch)])
                         if const_expr(ch % 2 == 1):
                             ep[("w", n, ch // 2)] = _bf16_pair(
@@ -1162,8 +1113,8 @@ def compile_a8w4_gemm1(
         lb1, n1 = _pt_next(lb0, n0)
         lb1, n1 = has1.select(lb1, lb0), has1.select(n1, n0)
         b1 = _pt_block(lb1, xcd)
-        e0 = uniform(load_expert(b0))
-        e1 = uniform(load_expert(b1))
+        e0 = _uniform(load_expert(b0))
+        e1 = _uniform(load_expert(b1))
         a_voff0 = gather_voff(load_ids(b0, gather_ids_voff))
         w_buf0 = expert_bytes(p_weight, e0, W_BYTES)
         d_buf0 = expert_bytes(p_w_delta, e0, D_BYTES)
@@ -1209,18 +1160,15 @@ def compile_a8w4_gemm1(
                     load_dword(as_buf, meta["as_all"], fx.Int32(0))[0]
                 )
 
-            def bpermute(value, n):
-                return fx.Int32(
-                    rocdl.ds_bpermute(T.i32, _raw(bcast_addr[n]), _raw(value))
-                )
-
             def bcast_ids():
                 for n in range_constexpr(_n_reps):
-                    ids_epi[n] = bpermute(meta["ids_all"], n)
+                    ids_epi[n] = _bpermute(bcast_addr[n], meta["ids_all"])
 
             def bcast_asc():
                 for n in range_constexpr(_n_reps):
-                    meta[("asc", n)] = bpermute(meta["asc_all"], n).bitcast(fx.Float32)
+                    meta[("asc", n)] = _bpermute(
+                        bcast_addr[n], meta["asc_all"]
+                    ).bitcast(fx.Float32)
 
             return {
                 "ids_all": ids_all,
@@ -1302,13 +1250,8 @@ def compile_a8w4_gemm1(
             b_nxt2 = _pt_block(lb_nxt2, xcd)
             ids_epi = [None] * _n_reps
             # Before the first item there is nothing to store: a 0-byte view drops the stores.
-            out_buf = fx.rocdl.make_buffer_tensor(
-                fx.make_view(
-                    fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)),
-                    fx.make_layout(1, 1),
-                ),
-                max_size=False,
-                num_records_bytes=(jj > 0).select(fx.Int64(oob), fx.Int64(0)),
+            out_buf = _buffer_view(
+                p_output, fx.BFloat16, (jj > 0).select(fx.Int64(oob), fx.Int64(0))
             )
             meta = {}
             meta_fn = item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2)
@@ -1389,7 +1332,7 @@ def compile_a8w4_gemm1(
             nstate += [meta[("asc", n)] for n in range(_n_reps)]
             nstate += [
                 e_nxt,
-                uniform(meta["e_raw2"]),
+                _uniform(meta["e_raw2"]),
                 b_nxt,
                 n_nxt,
                 lb_nxt2,
@@ -1410,13 +1353,7 @@ def compile_a8w4_gemm1(
         }
         n_last = fx.Int32(results[o + 2 * _n_reps + 7])
         rocdl.s_waitcnt(vmcnt=0)
-        out_last = fx.rocdl.make_buffer_tensor(
-            fx.make_view(
-                fx.recast_iter(fx.BFloat16, fxh._as_ptr(p_output)), fx.make_layout(1, 1)
-            ),
-            max_size=False,
-            num_records_bytes=fx.Int64(oob),
-        )
+        out_last = _buffer_view(p_output, fx.BFloat16, fx.Int64(oob))
         for n in range_constexpr(_n_reps):
             epi_units(ep, [("send", n, None)])[0][0]()
             epi_swap(ep, n)
@@ -1911,13 +1848,8 @@ def compile_a8w4_gemm2(
                 (BLOCK_N, 16),
             )
             # Activation scales by route (token * TOPK + slot); padding rows (token >= M) read 0 past the end.
-            arg_a_scale_flat = fx.rocdl.make_buffer_tensor(
-                fx.make_view(
-                    fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)),
-                    fx.make_layout(M * TOPK, 1),
-                ),
-                max_size=False,
-                num_records_bytes=fx.Int64(M) * TOPK * 4,
+            arg_a_scale_flat = _buffer_view(
+                p_a_scale, fx.Float32, size=M * TOPK, nbytes=fx.Int64(M) * TOPK * 4
             )
 
             def weight_state(ops, mm):
@@ -2051,21 +1983,10 @@ def compile_a8w4_gemm2(
 
                 def epilogue_tile(acc, t):
                     vals = acc[None, 0, t].load()
-                    pack = _pack_bf16_rta
-                    if const_expr(XS):
-                        fragC_bf16[None, 0, t].store(pack(vals))
-                    else:
-                        fragC_bf16[None, 0, t].store(
-                            pack(
-                                Vec.from_elements(
-                                    [
-                                        vals[v] * row_scale[t]
-                                        for v in range_constexpr(4)
-                                    ],
-                                    fx.Float32,
-                                )
-                            )
-                        )
+                    if const_expr(not XS):
+                        vals = [vals[v] * row_scale[t] for v in range_constexpr(4)]
+                        vals = Vec.from_elements(vals, fx.Float32)
+                    fragC_bf16[None, 0, t].store(_pack_bf16_rta(vals))
 
                 def write_r2s(buf):
                     fx.copy(copy_atom_, fragC_bf16r, thrv_ldsCt[None, None, None, buf])

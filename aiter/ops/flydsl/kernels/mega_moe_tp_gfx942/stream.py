@@ -7,7 +7,7 @@ a8w4_down_stream_bmB[_ar]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm, scf
+from flydsl._mlir.dialects import llvm
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -23,6 +23,7 @@ from .common import (
     _abs_bits_max,
     _address,
     _bf16_pair,
+    _bpermute,
     _decode,
     _decode_pair,
     _fast_div_ok,
@@ -37,10 +38,13 @@ from .common import (
     _quantizer,
     _row_scale,
     _rsrc,
+    _silu_mul,
     _store,
     _store_if,
+    _swap_halves,
     _uniform,
     _uniform_if,
+    _when,
     delta_bytes,
     delta_dwords,
     fp8_lut,
@@ -48,8 +52,6 @@ from .common import (
     swiglu_kernel_name,
     weight_bytes,
 )
-
-_LOG2_EXP1 = -1.4426950408889634
 
 
 def _atomic_add_bf16x2(address, word):
@@ -63,21 +65,6 @@ def _atomic_add_bf16x2(address, word):
         syncscope="agent",
         alignment=4,
     )
-
-
-def _if(cond, then_fn, else_fn=None):
-    # Raw scf.IfOp: FlyDSL lowers a dynamic if only in the AST of a @flyc.kernel / @flyc.jit function.
-    loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [], has_else=else_fn is not None, loc=loc)
-    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
-        then_fn()
-        scf.YieldOp([], loc=loc)
-    if else_fn is not None:
-        if len(if_op.regions[1].blocks) == 0:
-            if_op.regions[1].blocks.append(*[])
-        with ir.InsertionPoint(if_op.regions[1].blocks[0]):
-            else_fn()
-            scf.YieldOp([], loc=loc)
 
 
 def _f32(word):
@@ -115,16 +102,12 @@ def _lds_store(address, words):
     llvm.store(value.ir_value(), _lds(address), alignment=4 * len(words))
 
 
-def _lds_load4(address):
-    return Vec(
-        llvm.load(ir.VectorType.get([4], fx.Int32.ir_type), _lds(address), alignment=16)
-    ).bitcast(fx.Uint32)
-
-
-def _lds_load2(address):
-    return Vec(
-        llvm.load(ir.VectorType.get([2], fx.Int32.ir_type), _lds(address), alignment=8)
-    ).bitcast(fx.Uint32)
+def _lds_vec(address, n, elem=fx.Uint32):
+    raw = fx.Float32 if elem is fx.Float32 else fx.Int32
+    vec = Vec(
+        llvm.load(ir.VectorType.get([n], raw.ir_type), _lds(address), alignment=4 * n)
+    )
+    return vec if elem is raw else vec.bitcast(elem)
 
 
 _LUT_LDS = 16 * 8
@@ -140,13 +123,7 @@ def _lut_table(lut_lds, lane):
 
 def _lut_at(lut_lds, deltas, j):
     byte = (fx.Uint32(deltas) >> (8 * j)) & fx.Uint32(0xFF)
-    pair = Vec(
-        llvm.load(
-            ir.VectorType.get([2], fx.Int32.ir_type),
-            _lds(lut_lds + fx.Int32(byte)),
-            alignment=8,
-        )
-    ).bitcast(fx.Uint32)
+    pair = _lds_vec(lut_lds + fx.Int32(byte), 2)
     return pair[0], pair[1]
 
 
@@ -257,22 +234,8 @@ def compile_a8w4_gateup_stream(
     RING = 2 * SYNC
     ACT_LDS = RING * SLOT + (64 * LOADER if LOADERS < W else 0)
 
-    def body(
-        S,
-        lut_lds,
-        act_lds,
-        block,
-        lane,
-        wave,
-        group,
-        M,
-        p_x,
-        p_w,
-        p_d,
-        p_out,
-        p_w_scale,
-        p_x_scale,
-    ):
+    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs):
+        p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
         expert = block.expert
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
         d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * D_BYTES, D_BYTES)
@@ -305,9 +268,7 @@ def compile_a8w4_gateup_stream(
                 token = block.token[0]
                 for s in range(1, S):
                     token = (ld_sub == s).select(block.token[s], token)
-                token = fx.Int32(
-                    rocdl.ds_bpermute(T.i32, _raw(ld_row * 4), _raw(token))
-                )
+                token = _bpermute(ld_row * 4, token)
                 ld_voff = (ld_sub < S).select(token * K + off, fx.Int32(_DROP))
                 ld_lds = (
                     act_lds
@@ -335,7 +296,7 @@ def compile_a8w4_gateup_stream(
             token = block.token[0]
             for s in range(1, S):
                 token = (ld_sub == s).select(block.token[s], token)
-            token = fx.Int32(rocdl.ds_bpermute(T.i32, _raw(ld_row * 4), _raw(token)))
+            token = _bpermute(ld_row * 4, token)
             ld_voff = (ld_sub < S).select(token * K + (within & 63), fx.Int32(_DROP))
             ld_lds = (
                 act_lds
@@ -359,7 +320,7 @@ def compile_a8w4_gateup_stream(
         rd_lds = act_lds + row * 64 + (((lane >> 4) ^ ((row >> 1) & 3)) << 4)
 
         def read_a(kb):
-            xs = [_lds_load4(rd_lds + (kb % RING) * SLOT + s * 1024) for s in range(S)]
+            xs = [_lds_vec(rd_lds + (kb % RING) * SLOT + s * 1024, 4) for s in range(S)]
             return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
 
         # Activations go first in each step: waiting for them never waits for later weights (vmcnt order).
@@ -432,17 +393,7 @@ def compile_a8w4_gateup_stream(
         for s in range(S):
             even, odd = acc[0][s], acc[1][s]
             vals = [x for v in range(4) for x in (even[v], odd[v])]
-            gate, up = [], []
-            for k in range(4):
-                keep = is_up.select(vals[4 + k], vals[k])
-                send = is_up.select(vals[k], vals[4 + k])
-                got = fx.Int32(
-                    rocdl.ds_bpermute(
-                        T.i32, _raw(partner), _raw(send.bitcast(fx.Int32))
-                    )
-                ).bitcast(fx.Float32)
-                gate.append(is_up.select(got, keep))
-                up.append(is_up.select(keep, got))
+            gate, up = _swap_halves(vals, is_up, partner)
             gates.append(gate)
             ups.append(up)
         chan_off = ((lane >> 4) & 1) * 8 + (lane >> 5) * 4
@@ -459,8 +410,7 @@ def compile_a8w4_gateup_stream(
                 g = gates[s][v] * gate_scale[v] * x_scale[s]
                 u = ups[s][v] * up_scale[v] * x_scale[s]
                 g, u = swiglu_clamp(g, u, SWIGLU_LIMIT)
-                t = rocdl.exp2(T.f32, _raw(g * _LOG2_EXP1))
-                row.append(fx.Float32((g * rocdl.rcp(T.f32, 1.0 + t)) * u))
+                row.append(fx.Float32(_silu_mul(g, u)))
             values.append(row)
         out_rsrc = _rsrc(_address(p_out), M * (TOPK * I * 4))
         for s in range(S):
@@ -505,23 +455,11 @@ def compile_a8w4_gateup_stream(
         live, block = _block_head(
             blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
         )
+        ptrs = (p_x, p_w, p_d, p_out, p_w_scale, p_x_scale)
         for subs in range_constexpr(1, BLOCK_M // 16 + 1):
             if live == subs:
                 body(
-                    subs,
-                    lds,
-                    act_lds,
-                    _first(block, subs),
-                    lane,
-                    wave,
-                    group,
-                    M,
-                    p_x,
-                    p_w,
-                    p_d,
-                    p_out,
-                    p_w_scale,
-                    p_x_scale,
+                    subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs
                 )
 
     @flyc.jit
@@ -639,7 +577,7 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
                     )
 
     def histogram(lds, base, tid, lane, R, start, words):
-        _if(
+        _when(
             base < start,
             lambda: count(lds, base, tid, lane, R, start, words, True),
             lambda: count(lds, base, tid, lane, R, start, words, False),
@@ -653,7 +591,7 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
             local = local + p
         incl = local
         for d in (1, 2, 4, 8, 16, 32):
-            other = fx.Int32(rocdl.ds_bpermute(T.i32, _raw((lane - d) * 4), _raw(incl)))
+            other = _bpermute((lane - d) * 4, incl)
             incl = incl + (lane >= d).select(other, fx.Int32(0))
         _lds_put(lds + (lane == 63).select(WTOT + wave, CNT + ES + lane) * 4, incl)
         gpu.barrier()
@@ -1049,9 +987,7 @@ def compile_a8w4_down_stream(
                 chunk = i - (i // chunks) * chunks
                 src = fx.Int32(0)
                 for s in range(LS):
-                    other = fx.Int32(
-                        rocdl.ds_bpermute(T.i32, _raw(row * 4), _raw(route[s]))
-                    )
+                    other = _bpermute(row * 4, route[s])
                     src = (sub == s).select(other, src)
                 live = i < total
                 words = _load_if(x_rsrc, live, src * K + chunk * 16, 4)
@@ -1092,11 +1028,7 @@ def compile_a8w4_down_stream(
             factor_slot = (lane * 16 < R * 64).select(
                 factor_slot, act_lds + ((wave * 64 + lane) & PAD_MASK) * KP + K
             )
-        llvm.store(
-            Vec.from_elements(factors, fx.Uint32).bitcast(fx.Int32).ir_value(),
-            _lds(factor_slot),
-            alignment=16,
-        )
+        _lds_store(factor_slot, factors)
         acts = []
         if SHARE:
             for address, words in pending:
@@ -1108,9 +1040,9 @@ def compile_a8w4_down_stream(
 
             def read_act(s, kb):
                 if TAIL and kb == KB - 1:
-                    x = _lds_load2(act_rd_tail + s * (16 * KP) + kb * 64)
+                    x = _lds_vec(act_rd_tail + s * (16 * KP) + kb * 64, 2)
                     return _pack64(x[0], x[1])
-                x = _lds_load4(act_rd + s * (16 * KP) + kb * 64)
+                x = _lds_vec(act_rd + s * (16 * KP) + kb * 64, 4)
                 return _pack64(x[0], x[1]), _pack64(x[2], x[3])
 
             if not LDS_ACTS:
@@ -1130,8 +1062,8 @@ def compile_a8w4_down_stream(
 
             def rows_of(s):
                 at = table + (s * 16 + (lane >> 4) * 4) * 4
-                offs = _lds_load4(at)
-                facs = _lds_load4(at + BLOCK_M * 4)
+                offs = _lds_vec(at, 4)
+                facs = _lds_vec(at + BLOCK_M * 4, 4)
                 return (
                     [fx.Int32(offs[v]) + lane_bytes for v in range(4)],
                     [_f32(facs[v]) for v in range(4)],
@@ -1141,24 +1073,10 @@ def compile_a8w4_down_stream(
             for s in range(0 if TABLE else S):
                 token = block.token[s]
                 own = (token < M).select(token * (2 * N), fx.Int32(-1))
-                row_off.append(
-                    [
-                        fx.Int32(rocdl.ds_bpermute(T.i32, _raw(src[v]), _raw(own)))
-                        + lane_bytes
-                        for v in range(4)
-                    ]
-                )
+                row_off.append([_bpermute(src[v], own) + lane_bytes for v in range(4)])
+                factor = row_scale[s].bitcast(fx.Uint32)
                 row_factor.append(
-                    [
-                        fx.Uint32(
-                            rocdl.ds_bpermute(
-                                T.i32,
-                                _raw(src[v]),
-                                _raw(row_scale[s].bitcast(fx.Uint32)),
-                            )
-                        ).bitcast(fx.Float32)
-                        for v in range(4)
-                    ]
+                    [_bpermute(src[v], factor).bitcast(fx.Float32) for v in range(4)]
                 )
             full = [
                 fx.Int32(
@@ -1227,13 +1145,7 @@ def compile_a8w4_down_stream(
             if u + 1 < PAIRS and LATE_SWAP:
                 deltas[u + 1] = resolve(delta_loads.pop(u + 1))
             if ATOMIC:
-                ws = Vec(
-                    llvm.load(
-                        ir.VectorType.get([2], fx.Float32.ir_type),
-                        _lds(region + (u * 32 + (lane & 15) * 2) * 4),
-                        alignment=8,
-                    )
-                )
+                ws = _lds_vec(region + (u * 32 + (lane & 15) * 2) * 4, 2, fx.Float32)
 
                 def add_rows(s, predicated, u=u, ws=ws, acc=acc):
                     offs, facs = rows_of(s) if TABLE else (row_off[s], row_factor[s])
@@ -1252,12 +1164,12 @@ def compile_a8w4_down_stream(
                             _atomic_add_bf16x2(address, word)
 
                         if predicated:
-                            _if(offs[v] >= lane_bytes, add)
+                            _when(offs[v] >= lane_bytes, add)
                         else:
                             add()
 
                 for s in range(S):
-                    _if(
+                    _when(
                         full[s],
                         lambda s=s: add_rows(s, False),
                         lambda s=s: add_rows(s, True),
@@ -1265,13 +1177,7 @@ def compile_a8w4_down_stream(
                 rocdl.sched_barrier(0)
                 continue
             ws = [
-                Vec(
-                    llvm.load(
-                        ir.VectorType.get([4], fx.Float32.ir_type),
-                        _lds(region + (u * 32 + (lane >> 4) * 8 + 4 * h) * 4),
-                        alignment=16,
-                    )
-                )
+                _lds_vec(region + (u * 32 + (lane >> 4) * 8 + 4 * h) * 4, 4, fx.Float32)
                 for h in range(2)
             ]
             channel = (rb0 + 2 * u) * 16 + (lane >> 4) * 8

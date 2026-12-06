@@ -37,7 +37,6 @@ from .common import (
     _store,
     _store_if,
     _sum_bf16,
-    _sum_bf16_scaled,
     _tiles,
     _uniform,
     _wave0_wait,
@@ -429,7 +428,7 @@ class DownTP:
                     partials = rows
                 elif self.XS:
                     partials = [
-                        _sum_bf16_scaled(
+                        _sum_bf16(
                             rows[v * TOPK : (v + 1) * TOPK],
                             [
                                 lane_word(scales, (s * UX + v) * TOPK + k)

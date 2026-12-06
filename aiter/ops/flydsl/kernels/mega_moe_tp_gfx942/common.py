@@ -210,6 +210,21 @@ def _uniform(value):
     return fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(value).ir_value()))
 
 
+def _bpermute(address, value):
+    return fx.Int32(rocdl.ds_bpermute(T.i32, _raw(address), _raw(value)))
+
+
+def _swap_halves(vals, is_up, partner):
+    gate, up = [], []
+    for k in range(4):
+        keep = is_up.select(vals[4 + k], vals[k])
+        send = is_up.select(vals[k], vals[4 + k])
+        got = _bpermute(partner, send.bitcast(fx.Int32)).bitcast(fx.Float32)
+        gate.append(is_up.select(got, keep))
+        up.append(is_up.select(keep, got))
+    return gate, up
+
+
 def _pack64(lo, hi):
     return Vec.from_elements([lo, hi], fx.Uint32).bitcast(fx.Int64)[0]
 
@@ -313,6 +328,11 @@ def _bf16_pair(lo, hi):
 
 FP8_MAX = 240.0
 _LOG2E = 1.4426950408889634
+
+
+def _silu_mul(gate, up):
+    tmp = rocdl.exp2(T.f32, _raw(gate * (-_LOG2E)))
+    return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
 
 
 def _global_ptr(p, elem, align):
@@ -448,13 +468,17 @@ def _tiles(M, TT, WORLD, OWNER):
     return tpr * WORLD, tpr * TT, home, tpr
 
 
-def _when(cond, fn):
+def _when(cond, fn, else_fn=None):
     # Raw scf.if: FlyDSL's AST rewriter does not convert control flow in closures outside the kernel function.
     loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [], has_else=False, loc=loc)
+    if_op = scf.IfOp(_raw(cond), [], has_else=else_fn is not None, loc=loc)
     with ir.InsertionPoint(if_op.regions[0].blocks[0]):
         fn()
         scf.YieldOp([], loc=loc)
+    if else_fn is not None:
+        with ir.InsertionPoint(if_op.regions[1].blocks[0]):
+            else_fn()
+            scf.YieldOp([], loc=loc)
 
 
 def _when_int(cond, fn):
@@ -623,21 +647,15 @@ def _f32_pairs(words):
     return values
 
 
-def _sum_bf16(rows):
+def _sum_bf16(rows, scales=None):
     total = None
-    for words in rows:
-        values = _f32_pairs(words)
-        total = values if total is None else [a + b for a, b in zip(total, values)]
-    return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
-
-
-def _sum_bf16_scaled(rows, scales):
-    total = None
-    for words, bits in zip(rows, scales):
-        scale = bits.bitcast(fx.Float32)
+    for words, bits in zip(rows, scales or [None] * len(rows)):
+        scale = None if bits is None else bits.bitcast(fx.Float32)
         values = _f32_pairs(words)
         if total is None:
-            total = [v * scale for v in values]
+            total = values if scale is None else [v * scale for v in values]
+        elif scale is None:
+            total = [a + b for a, b in zip(total, values)]
         else:
             total = [fx.Float32(fx.fma(v, scale, t)) for v, t in zip(values, total)]
     return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
@@ -682,12 +700,13 @@ def _lanes_per_row(chunks):
     return lanes
 
 
+def _buffer_view(p, elem, nbytes=None, size=1):
+    view = fx.make_view(fx.recast_iter(elem, fxh._as_ptr(p)), fx.make_layout(size, 1))
+    return fx.rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
+
+
 def _buffer_rsrc(ptr, nbytes):
-    view = fx.make_view(
-        fx.recast_iter(fx.Uint8, fxh._as_ptr(ptr)), fx.make_layout(1, 1)
-    )
-    tensor = fx.rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
-    return fx.rocdl.get_buffer_rsrc(fx.get_iter(tensor))
+    return fx.rocdl.get_buffer_rsrc(fx.get_iter(_buffer_view(ptr, fx.Uint8, nbytes)))
 
 
 def _vstore(rsrc, value, offset, aux=0):
@@ -906,8 +925,7 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
                             u_bits.bitcast(fx.Float32),
                             SWIGLU_LIMIT,
                         )
-                        tmp = rocdl.exp2(T.f32, _raw(gate * (-_LOG2E)))
-                        h = (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
+                        h = _silu_mul(gate, up)
                         values.append(live.select(h, fx.Float32(0.0)))
             amax = _row_max(_abs_max(values), G)
             scale = _row_scale(amax)
