@@ -811,8 +811,8 @@ class MegaMoeTPGfx942:
             waves = decode._down_pq_waves(cols - 1) + 1
             down = {"WAVES": waves, "MIXED": (w.experts, kp)}
         else:
-            # Placeholders: the Gate/Up's shared pointers are unread, the Down's None.
-            sw1, sw2, unpad = (tw, mid), (None, None), _unpad_inter(w)
+            # Placeholders: the Gate/Up's shared pointers are unread; the Down takes none.
+            sw1, sw2, unpad = (tw, mid), (), _unpad_inter(w)
             pairs = _gateup_block_pairs(M * cols * ((unpad or I) // 16), dev)
             gateup = {"PREQUANT": False, "BLOCKS": 2 if pairs else 1, "I_REAL": unpad}
             paired = M >= DECODE_TP_PREQUANT_MIN_M
@@ -828,7 +828,8 @@ class MegaMoeTPGfx942:
             SHARED=shared,
             **gateup,
         )
-        self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, xs)
+        x_scale = () if xs is None else (xs,)  # PREQUANT only
+        self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
         if shared and not paired:
             launch = decode.compile_down_decode_mixed_tp(KP=kp, E=w.experts, **size)
             name = decode.down_name(dest, MIXED=True)
@@ -921,11 +922,10 @@ class MegaMoeTPGfx942:
                 fold.join()
             sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
             name = spec.down_name("stream", block_m)
-            self._launch(name, kernel, *down, ms, M, task_num, loc_ids, out, *sync)
+            self._launch(name, kernel, *down, ms, M, loc_ids, out, *sync, task_num)
             self._gather(M, spec, out, limit)
             return True
-        args = (*down, ms, M, task_num, *[None] * 9)  # no Down_tp arguments
-        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *args)
+        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *down, ms, M, task_num)
         if fold:
             fold.join()
         dest = "ar" if home is None else "dp"
@@ -1012,8 +1012,8 @@ class MegaMoeTPGfx942:
             TP=spec,
         )
         dst = out if home is None else home
-        args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids)
-        sync = (dst, ws.ctr, ws.tab2, ws.epoch2, self._err, M, cfg.rank, ws.tpq, limit)
+        args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids, M)
+        sync = (dst, ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
         self._launch(spec.down_name("prefill", 64), launch, *args, *sync, grid)
         self._gather(M, spec, dst, limit)
 

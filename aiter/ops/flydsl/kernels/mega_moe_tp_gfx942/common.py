@@ -4,12 +4,13 @@
 """Helpers of all kernels (MXFP4 layout and decode, buffer / LDS access, FP8 row quantization, cross-rank sync) and
 mid kernels row_quant_fp8, a8w4_shared_mid. Design: kernels.md 2.1, 2.3, 2.4, 3.6."""
 
+import inspect
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl._mlir.dialects import rocdl as rocdl_dialect
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import arith as farith
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -727,6 +728,53 @@ def _pack_fp8x4(q):
     return ((low + fx.Uint32(0x7F7F7F7F)) & packed) | low
 
 
+def launcher(kernel, grid, block, extra=(), derived=None, attrs=None, packed_fp32=True):
+    """The @flyc.jit launcher of a @flyc.kernel. Its parameters: the kernel's runtime ones (Constexpr ones keep their
+    defaults) in the kernel's order less those in `derived`, then the Int32 ones named in `extra`, then stream.
+    grid(a) and derived {name: f(a)} (evaluated in order) read the arguments by name; attrs: the kernel's value_attrs;
+    packed_fp32=False: no packed FP32 VALU (v_pk_* never issues beside an MFMA), as attribute plus compile hint.
+    Relies on FlyDSL 0.5.3 internals: the private KernelFunction._sig; @flyc.jit taking the launcher's parameters from
+    inspect.signature (honors __signature__) and keeping its attributes through the AST rewrite (replaces __code__ in
+    place, else functools.update_wrapper); the trace calling the launcher by keyword. On a FlyDSL upgrade check that
+    every kernel still gets the same arguments, grid and block and compiles to the same ISA as on 0.5.3 (the trim
+    task's tools/launch_args_cpu.py and tools/tp_guard/isa.sh)."""
+    P, sig, derived = inspect.Parameter, kernel._sig.parameters, derived or {}
+    names = [n for n, p in sig.items() if p.annotation is not fx.Constexpr]
+    assert set(derived) <= set(names), (derived, names)
+    params = [sig[n].replace(default=P.empty) for n in names if n not in derived]
+    params += [P(n, P.POSITIONAL_OR_KEYWORD, annotation=fx.Int32) for n in extra]
+    params.append(P("stream", P.POSITIONAL_OR_KEYWORD, annotation=fx.Stream))
+
+    def value_attrs():
+        va = dict(attrs or {})
+        if not packed_fp32:
+            va["llvm.target_features"] = ir.Attribute.parse(
+                '#llvm.target_features<["-packed-fp32-ops"]>'
+            )
+        return va or None
+
+    def launch(**a):
+        for name, f in derived.items():
+            a[name] = f(a)
+        kernel(**{n: a[n] for n in names}, value_attrs=value_attrs()).launch(
+            grid=grid(a), block=block, stream=a["stream"]
+        )
+
+    launch.__signature__ = inspect.Signature(params)
+    launch = flyc.jit(launch)
+    if not packed_fp32:
+        launch.compile_hints["target_features"] = "-packed-fp32-ops"
+    return launch
+
+
+@flyc.jit
+def sorted_blocks(M, task_num, TOPK, E):
+    # Blocks to launch: at most one non-empty sorted block per route when M * TOPK <= E.
+    if M * TOPK <= E:
+        task_num = M * TOPK
+    return task_num
+
+
 def compile_row_quant_fp8(cols, in_dtype):
     """Launcher (x, q, scale, rows, stream): x in_dtype ("bf16" or "f32") [rows, cols], finite -> q FP8 E4M3FNUZ
     [rows, cols] and scale f32 [rows] = amax / 240 (1 for an all-zero row), q bitwise torch's RNE(x / scale);
@@ -807,22 +855,11 @@ def compile_row_quant_fp8(cols, in_dtype):
         else:
             emit(lambda x: x / scale)
 
-    @flyc.jit
-    def launch(
-        p_in: fx.Pointer,
-        p_out: fx.Pointer,
-        p_scale: fx.Pointer,
-        rows: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        row_quant_fp8(p_in, p_out, p_scale, rows).launch(
-            grid=((rows + rows_per_block - 1) // rows_per_block, 1, 1),
-            block=(256, 1, 1),
-            stream=stream,
-        )
-
-    return launch
+    return launcher(
+        row_quant_fp8,
+        lambda a: ((a["rows"] + rows_per_block - 1) // rows_per_block, 1, 1),
+        (256, 1, 1),
+    )
 
 
 # DPP controls: quad_perm [1, 0, 3, 2], quad_perm [2, 3, 0, 1], row_half_mirror, row_mirror.
@@ -959,23 +996,8 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
                 )
                 loc_out[0] = live.select(base + row, fx.Int32(-1))
 
-    @flyc.jit
-    def launch(
-        p_in: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_q: fx.Pointer,
-        p_scale: fx.Pointer,
-        p_loc: fx.Pointer,
-        rows: fx.Int32,
-        base: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        a8w4_shared_mid(p_in, p_ids, p_weight, p_q, p_scale, p_loc, rows, base).launch(
-            grid=((rows + ROWS - 1) // ROWS, 1, 1),
-            block=(64 * WAVES, 1, 1),
-            stream=stream,
-        )
-
-    return launch
+    return launcher(
+        a8w4_shared_mid,
+        lambda a: ((a["rows"] + ROWS - 1) // ROWS, 1, 1),
+        (64 * WAVES, 1, 1),
+    )

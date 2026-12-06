@@ -8,7 +8,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
 from .common import (
@@ -56,6 +55,7 @@ from .common import (
     _uniform_if,
     _wave0_wait,
     _when,
+    launcher,
     tp_name,
 )
 
@@ -234,26 +234,7 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
     ):
         body(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit)
 
-    @flyc.jit
-    def launch(
-        p_loc: fx.Pointer,
-        p_src: fx.Pointer,
-        p_out: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_parity: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        limit: fx.Int32,
-        nwg: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit).launch(
-            grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    return launch
+    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1), extra=("nwg",))
 
 
 def reduce_flag_name(TOPK, DEST):
@@ -450,27 +431,7 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
     ):
         body(p_loc, p_src, p_out, p_tab, p_epoch, p_err, M, rank, slots, limit, nwg)
 
-    @flyc.jit
-    def launch(
-        p_loc: fx.Pointer,
-        p_src: fx.Pointer,
-        p_out: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        slots: fx.Int32,
-        limit: fx.Int32,
-        nwg: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(
-            p_loc, p_src, p_out, p_tab, p_epoch, p_err, M, rank, slots, limit, nwg
-        ).launch(grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream)
-
-    return launch
+    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1))
 
 
 AG_NAME = "a8w4_quant_ag"
@@ -708,40 +669,4 @@ def compile_quant_ag(*, WORLD, H, WIDTH):
             nwg,
         )
 
-    @flyc.jit
-    def launch(
-        p_x: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_tw: fx.Pointer,
-        p_xq: fx.Pointer,
-        p_xs: fx.Pointer,
-        p_ido: fx.Pointer,
-        p_two: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        m: fx.Int32,
-        rank: fx.Int32,
-        limit: fx.Int32,
-        nwg: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(
-            p_x,
-            p_ids,
-            p_tw,
-            p_xq,
-            p_xs,
-            p_ido,
-            p_two,
-            p_tab,
-            p_epoch,
-            p_err,
-            m,
-            rank,
-            limit,
-            nwg,
-        ).launch(grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream)
-
-    return launch
+    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1))

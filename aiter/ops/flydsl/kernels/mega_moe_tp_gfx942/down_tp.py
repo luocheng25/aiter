@@ -10,7 +10,6 @@ from typing import ClassVar
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import gpu, rocdl
 
 from ..communication_ops_utils import atomic_add_global_at
@@ -41,6 +40,7 @@ from .common import (
     _uniform,
     _wave0_wait,
     _when,
+    launcher,
     tp_name,
 )
 
@@ -691,23 +691,4 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
     ):
         body(p_out, p_tab, p_epoch, p_ctr, p_err, M, rank, tpq, limit, nwg)
 
-    @flyc.jit
-    def launch(
-        p_out: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_ctr: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        tpq: fx.Int32,
-        limit: fx.Int32,
-        nwg: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(p_out, p_tab, p_epoch, p_ctr, p_err, M, rank, tpq, limit, nwg).launch(
-            grid=(nwg, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    return launch
+    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1))

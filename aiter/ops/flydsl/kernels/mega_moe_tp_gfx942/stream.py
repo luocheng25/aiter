@@ -8,7 +8,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -48,6 +47,8 @@ from .common import (
     delta_bytes,
     delta_dwords,
     fp8_lut,
+    launcher,
+    sorted_blocks,
     swiglu_clamp,
     swiglu_kernel_name,
     weight_bytes,
@@ -73,14 +74,6 @@ def _f32(word):
 
 def _zeros():
     return Vec.filled(4, 0.0, fx.Float32)
-
-
-def _no_packed_fp32():
-    return {
-        "llvm.target_features": ir.Attribute.parse(
-            '#llvm.target_features<["-packed-fp32-ops"]>'
-        )
-    }
 
 
 def _lds(address):
@@ -462,41 +455,16 @@ def compile_a8w4_gateup_stream(
                     subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs
                 )
 
-    @flyc.jit
-    def launch(
-        p_x: fx.Pointer,
-        p_w: fx.Pointer,
-        p_d: fx.Pointer,
-        p_out: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_experts: fx.Pointer,
-        p_num_valid: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        rows = task_num * BLOCK_M
-        if M * TOPK <= E:
-            task_num = M * TOPK
-        a8w4_gateup_stream(
-            p_x,
-            p_w,
-            p_d,
-            p_out,
-            p_sorted_ids,
-            p_sorted_experts,
-            p_num_valid,
-            p_w_scale,
-            p_x_scale,
-            p_x_scale,
-            M,
-            rows,
-        ).launch(grid=(NB // W, task_num, 1), block=(64 * W, 1, 1), stream=stream)
-
-    return launch
+    return launcher(
+        a8w4_gateup_stream,
+        lambda a: (NB // W, sorted_blocks(a["M"], a["task_num"], TOPK, E), 1),
+        (64 * W, 1, 1),
+        extra=("task_num",),
+        derived={
+            "p_unused": lambda a: a["p_x_scale"],
+            "rows": lambda a: a["task_num"] * BLOCK_M,
+        },
+    )
 
 
 # Sorting: 256 routes per piece, 4096 per histogram round, at most 64 sorting workgroups (more pieces each).
@@ -748,47 +716,11 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         else:
             quant(wg - n_sort, lane, wave, M, p_x, p_xq, p_xs, p_out)
 
-    @flyc.jit
-    def launch(
-        p_ids: fx.Pointer,
-        p_w: fx.Pointer,
-        p_x: fx.Pointer,
-        p_sid: fx.Pointer,
-        p_sw: fx.Pointer,
-        p_se: fx.Pointer,
-        p_nv: fx.Pointer,
-        p_loc: fx.Pointer,
-        p_xq: fx.Pointer,
-        p_xs: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-        n_sort: fx.Int32,
-        rows: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        a8w4_stream_prep(
-            p_ids,
-            p_w,
-            p_x,
-            p_sid,
-            p_sw,
-            p_se,
-            p_nv,
-            p_loc,
-            p_xq,
-            p_xs,
-            p_out,
-            M,
-            n_sort,
-            rows,
-        ).launch(
-            grid=(n_sort + (M + 3) // 4 if QUANT else n_sort, 1, 1),
-            block=(256, 1, 1),
-            stream=stream,
-        )
-
-    return launch
+    return launcher(
+        a8w4_stream_prep,
+        lambda a: (a["n_sort"] + (a["M"] + 3) // 4 if QUANT else a["n_sort"], 1, 1),
+        (256, 1, 1),
+    )
 
 
 # (BLOCK_M, W, K) of the atomic shared Down taking the split layout (_down_layout): one more workgroup per CU.
@@ -833,13 +765,13 @@ def compile_a8w4_down_stream(
     K_REAL=None,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
-    w_scale, x_scale, M, task_num, loc, final, ctr, tab, epoch, err, rank, tpq, limit, stream): x FP8 [M, TOPK, K]
+    w_scale, x_scale, M, [loc, final, ctr, tab, epoch, err, rank, tpq, limit,] task_num, stream): x FP8 [M, TOPK, K]
     (K = padded I, % 64), N = H (% 16 R W, R even <= 16), w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32
     [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted row (padding rows untouched), or ATOMIC: added with BF16x2
     atomics into out BF16 [M, N] (zeroed by the caller). SHARE (W > 1): the block's rows loaded once into LDS
     (LDS_ACTS: read from there at every 64-K step). K_REAL: real K of a zero-padded K. TP (a DownTP, W == 4, COPY ==
     ATOMIC): the Down_tp compute role with loc (TP.TOPK columns), final (the summed out), ctr, tab, epoch, err, rank,
-    tpq, limit; None without TP."""
+    tpq, limit (TP only)."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
@@ -1295,65 +1227,23 @@ def compile_a8w4_down_stream(
                 ),
             )
 
-    @flyc.jit
-    def launch(
-        p_x: fx.Pointer,
-        p_w: fx.Pointer,
-        p_d: fx.Pointer,
-        p_out: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_experts: fx.Pointer,
-        p_num_valid: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        p_loc: TP_PTR,
-        p_final: TP_PTR,
-        p_ctr: TP_PTR,
-        p_tab: TP_PTR,
-        p_epoch: TP_PTR,
-        p_err: TP_PTR,
-        rank: TP_I32,
-        tpq: TP_I32,
-        limit: TP_I32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        rows = task_num * BLOCK_M
-        if M * TOPK <= E:
-            task_num = M * TOPK
-        task_pad, grid = None, (N // (16 * R * W), task_num, 1)
-        if const_expr(TP is not None):
-            # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
-            task_pad = (task_num * GPB + (XCDS - 1)) // XCDS * XCDS
-            grid = (TP.grid(task_pad), 1, 1)
-        a8w4_down_stream(
-            p_x,
-            p_w,
-            p_d,
-            p_out,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_experts,
-            p_num_valid,
-            p_w_scale,
-            p_x_scale,
-            M,
-            rows,
-            p_loc,
-            p_final,
-            p_ctr,
-            p_tab,
-            p_epoch,
-            p_err,
-            rank,
-            tpq,
-            limit,
-            task_pad,
-            value_attrs=_no_packed_fp32(),
-        ).launch(grid=grid, block=(64 * W, 1, 1), stream=stream)
+    def blocks(a):
+        return sorted_blocks(a["M"], a["task_num"], TOPK, E)
 
-    launch.compile_hints["target_features"] = "-packed-fp32-ops"
-    return launch
+    def grid(a):
+        if TP is None:
+            return (N // (16 * R * W), blocks(a), 1)
+        return (TP.grid(a["task_pad"]), 1, 1)
+
+    derived = {"rows": lambda a: a["task_num"] * BLOCK_M}
+    if TP is not None:
+        # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
+        derived["task_pad"] = lambda a: (blocks(a) * GPB + (XCDS - 1)) // XCDS * XCDS
+    return launcher(
+        a8w4_down_stream,
+        grid,
+        (64 * W, 1, 1),
+        extra=("task_num",),
+        derived=derived,
+        packed_fp32=False,
+    )

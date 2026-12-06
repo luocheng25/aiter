@@ -10,7 +10,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -36,9 +35,11 @@ from .common import (
     fp4x8_to_fp8,
     fp8_lut,
     lane_offsets,
+    launcher,
     load_dword,
     load_dwordx2,
     load_dwordx4,
+    sorted_blocks,
     store_vector,
     swiglu_clamp,
     swiglu_kernel_name,
@@ -1552,58 +1553,29 @@ def compile_a8w4_gemm1(
                 else:
                     run(64)
 
-    @flyc.jit
-    def launch(
-        p_input: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_output: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_expert_ids: fx.Pointer,
-        p_num_valid_ids: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_a_scale: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        args = (
-            p_input,
-            p_weight,
-            p_w_delta,
-            p_output,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_expert_ids,
-            p_num_valid_ids,
-            p_w_scale,
-            p_a_scale,
-            M,
-        )
-        if const_expr(PERSIST):
-            features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
-            attrs = {"rocdl.waves_per_eu": 2, "llvm.target_features": features}
-            a8w4_gateup_prefill_pt(*args, task_num, value_attrs=attrs).launch(
-                grid=(PT_WGS, 1, 1), block=(512, 1, 1), stream=stream
-            )
-        else:
-            num_n_blocks = fxh.div_up(N, BN)
-            if M * TOPK <= E:
-                task_num = M * TOPK
-            if const_expr(XCD_CHUNK > 0):
-                per = XCDS * XCD_CHUNK
-                grid = ((task_num + (per - 1)) // per * (XCDS * CHUNK), 1, 1)
-            else:
-                grid = (num_n_blocks, task_num, 1)
-            a8w4_gateup_prefill(
-                *args, value_attrs={"rocdl.waves_per_eu": WAVES_PER_EU}
-            ).launch(grid=grid, block=(256, 1, 1), stream=stream)
-
     if PERSIST:
-        launch.compile_hints["target_features"] = "-packed-fp32-ops"
-    return launch
+        return launcher(
+            a8w4_gateup_prefill_pt,
+            lambda a: (PT_WGS, 1, 1),
+            (512, 1, 1),
+            attrs={"rocdl.waves_per_eu": 2},
+            packed_fp32=False,
+        )
+    per = XCDS * XCD_CHUNK
+
+    def grid(a):
+        blocks = sorted_blocks(a["M"], a["task_num"], TOPK, E)
+        if XCD_CHUNK > 0:
+            return ((blocks + (per - 1)) // per * (XCDS * CHUNK), 1, 1)
+        return (NUM_N_BLOCKS, blocks, 1)
+
+    return launcher(
+        a8w4_gateup_prefill,
+        grid,
+        (256, 1, 1),
+        extra=("task_num",),
+        attrs={"rocdl.waves_per_eu": WAVES_PER_EU},
+    )
 
 
 A_TWO_PASS_MIN_K = 512
@@ -1614,7 +1586,7 @@ def compile_a8w4_gemm2(*, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP):
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
     w / w_delta (A8W4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
-    of each valid route; other entries kept), out, ctr, tab, epoch, err, M, rank, tpq, limit, task_num,
+    of each valid route; other entries kept), M, out, ctr, tab, epoch, err, rank, tpq, limit, task_num,
     stream."""
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     LOC_TOPK = TP.TOPK
@@ -2103,61 +2075,13 @@ def compile_a8w4_gemm2(*, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP):
             ),
         )
 
-    @flyc.jit
-    def launch_tp(
-        p_input: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_output: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_expert_ids: fx.Pointer,
-        p_num_valid_ids: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_a_scale: fx.Pointer,
-        p_loc: fx.Pointer,
-        p_out: fx.Pointer,
-        p_ctr: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        tpq: fx.Int32,
-        limit: fx.Int32,
-        task_num: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        # Packed FP32 VALU off (v_pk_* never issues beside an MFMA): this attribute plus the launcher's compile hint.
-        features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
-        # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
-        per = XCDS * max(XCD_CHUNK, 1)
-        task_pad = (task_num + (per - 1)) // per * per
-        a8w4_down_prefill(
-            p_input,
-            p_weight,
-            p_w_delta,
-            p_output,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_expert_ids,
-            p_num_valid_ids,
-            p_w_scale,
-            p_a_scale,
-            p_loc,
-            M,
-            p_out,
-            p_ctr,
-            p_tab,
-            p_epoch,
-            p_err,
-            rank,
-            tpq,
-            limit,
-            task_pad,
-            value_attrs={"llvm.target_features": features},
-        ).launch(grid=(TP.grid(task_pad), 1, 1), block=(256, 1, 1), stream=stream)
-
-    launch_tp.compile_hints["target_features"] = "-packed-fp32-ops"
-    return launch_tp
+    # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
+    per = XCDS * max(XCD_CHUNK, 1)
+    return launcher(
+        a8w4_down_prefill,
+        lambda a: (TP.grid(a["task_pad"]), 1, 1),
+        (256, 1, 1),
+        extra=("task_num",),
+        derived={"task_pad": lambda a: (a["task_num"] + (per - 1)) // per * per},
+        packed_fp32=False,
+    )

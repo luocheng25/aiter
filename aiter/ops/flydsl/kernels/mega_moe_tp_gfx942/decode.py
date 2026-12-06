@@ -8,7 +8,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -56,6 +55,7 @@ from .common import (
     delta_bytes,
     delta_dwords,
     expert_bytes,
+    launcher,
     load_dwordx2,
     load_dwordx4,
     swiglu_clamp,
@@ -570,22 +570,11 @@ def compile_a8w4_row_quant(*, COLS):
                 )
                 scale_out[0] = scale
 
-    @flyc.jit
-    def launch(
-        p_in: fx.Pointer,
-        p_q: fx.Pointer,
-        p_scale: fx.Pointer,
-        rows: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        a8w4_row_quant(p_in, p_q, p_scale, rows).launch(
-            grid=((rows + ROWS - 1) // ROWS, 1, 1),
-            block=(64 * ROWS, 1, 1),
-            stream=stream,
-        )
-
-    return launch
+    return launcher(
+        a8w4_row_quant,
+        lambda a: ((a["rows"] + ROWS - 1) // ROWS, 1, 1),
+        (64 * ROWS, 1, 1),
+    )
 
 
 def _row_amax_scale(values):
@@ -675,13 +664,14 @@ def compile_a8w4_gateup_decode_mixed(
     BLOCKS=1,
     I_REAL=None,
 ):
-    """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, x_scale, stream): out f32
+    """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
     [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
     N = 2I (gate rows first, I % 16 == 0), K = H (% 512); x BF16 [M, K] quantized in the kernel; w / w_delta in the
-    A8W4 layout, w_scale f32 [E, N]; topk_ids int32 [M, TOPK] (-1: masked, out row 0); aux0, aux1 unread, x_scale
-    None. SHARED: the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last
-    column, aux0 = shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT:
-    x FP8 [M, K] with x_scale f32 [M]. I_REAL: the real I of zero-padded weights (padded channels stored as 0).
+    A8W4 layout, w_scale f32 [E, N]; topk_ids int32 [M, TOPK] (-1: masked, out row 0); aux0, aux1 unread. SHARED:
+    the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last column, aux0 =
+    shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT: x FP8 [M, K]
+    with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
+    as 0).
     """
     I = N // 2
     assert (
@@ -991,28 +981,11 @@ def compile_a8w4_gateup_decode_mixed(
             ):
                 pad_row[fx.Int32(tid) + (I_REAL - first_pad)] = fx.Float32(0.0)
 
-    @flyc.jit
-    def launch(
-        p_x: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        p_aux0: fx.Pointer,
-        p_aux1: fx.Pointer,
-        M: fx.Int32,
-        p_aux2: X_SCALE,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        a8w4_gateup_decode(
-            p_x, p_ids, p_weight, p_w_delta, p_w_scale, p_out, p_aux0, p_aux1, M, p_aux2
-        ).launch(
-            grid=(NJ_RUN // BLOCKS, M * SLOTS, 1), block=(THREADS, 1, 1), stream=stream
-        )
-
-    return launch
+    return launcher(
+        a8w4_gateup_decode,
+        lambda a: (NJ_RUN // BLOCKS, a["M"] * SLOTS, 1),
+        (THREADS, 1, 1),
+    )
 
 
 def _down_mixed_waves(K, TOPK, SHARED):
@@ -1351,11 +1324,11 @@ def compile_down_decode_tp(
     K_REAL=None,
 ):
     """Launcher (mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
-    shared_w, shared_scale, stream): the decode Down of M <= MAX_M tokens whose epilogue sums the f32 partials over
+    [shared_w, shared_scale,] stream): the decode Down of M <= MAX_M tokens whose epilogue sums the f32 partials over
     WORLD (2 or 4) ranks into out BF16 [M, N] ("dp": only a token's home rank writes its row). Single-slot: quantizes
     its f32 mid rows itself, one wave per routing column (WAVES == TOPK; mid_scale unread); PAIRED: slot pairs of
     row_quant_decode's mid and mid_scale; MIXED = (E, KP), PAIRED only: the shared expert in the last column and wave
-    (shared_w, shared_scale; None without MIXED). K_REAL: real K of a zero-padded K; parity int32 [MAX_M * N / 16].
+    (shared_w, shared_scale: MIXED only). K_REAL: real K of a zero-padded K; parity int32 [MAX_M * N / 16].
     """
     assert WORLD in (2, 4), WORLD  # lanes 16 s + c of one wave cover the ranks
     assert DEST in DESTS, DEST
@@ -1464,47 +1437,7 @@ def compile_down_decode_tp(
             (p_shared, p_shared_scale),
         )
 
-    @flyc.jit
-    def launch(
-        p_mid: fx.Pointer,
-        p_mid_scale: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_topk_weight: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-        p_tab: fx.Pointer,
-        p_parity: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        limit: fx.Int32,
-        p_shared: SP,
-        p_shared_scale: SP,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(
-            p_mid,
-            p_mid_scale,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_out,
-            M,
-            p_tab,
-            p_parity,
-            p_err,
-            rank,
-            limit,
-            p_shared,
-            p_shared_scale,
-        ).launch(grid=(grid_x, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
-
-    return launch
+    return launcher(kernel, lambda a: (grid_x, a["M"], 1), (64 * WAVES, 1, 1))
 
 
 @functools.cache
@@ -1547,42 +1480,4 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
         sync = (p_tab, p_parity, p_err, rank, limit)
         _exchange_mixed(TOPK, args, M, p_out, sync, tail)
 
-    @flyc.jit
-    def launch(
-        p_mid: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_topk_weight: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_shared: fx.Pointer,
-        p_shared_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        M: fx.Int32,
-        p_tab: fx.Pointer,
-        p_parity: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        limit: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        kernel(
-            p_mid,
-            p_ids,
-            p_topk_weight,
-            p_weight,
-            p_w_delta,
-            p_w_scale,
-            p_shared,
-            p_shared_scale,
-            p_out,
-            M,
-            p_tab,
-            p_parity,
-            p_err,
-            rank,
-            limit,
-        ).launch(grid=(N // 32, M, 1), block=(64 * WAVES, 1, 1), stream=stream)
-
-    return launch
+    return launcher(kernel, lambda a: (N // 32, a["M"], 1), (64 * WAVES, 1, 1))
