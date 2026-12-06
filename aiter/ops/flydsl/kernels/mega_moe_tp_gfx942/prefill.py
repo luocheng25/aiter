@@ -1439,47 +1439,6 @@ def compile_a8w4_gemm1(
                 p_sorted_expert_ids,
             )
 
-    @flyc.jit
-    def launch_pt(
-        p_input: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_output: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_expert_ids: fx.Pointer,
-        p_num_valid_ids: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_a_scale: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
-        a8w4_gateup_prefill_pt(
-            p_input,
-            p_weight,
-            p_w_delta,
-            p_output,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_expert_ids,
-            p_num_valid_ids,
-            p_w_scale,
-            p_a_scale,
-            M,
-            task_num,
-            value_attrs={
-                "rocdl.waves_per_eu": 2,
-                "llvm.target_features": features,
-            },
-        ).launch(grid=(PT_WGS, 1, 1), block=(512, 1, 1), stream=stream)
-
-    if PERSIST:
-        launch_pt.compile_hints["target_features"] = "-packed-fp32-ops"
-        return launch_pt
-
     @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill", SWIGLU_LIMIT))
     def a8w4_gateup_prefill(
         p_input: fx.Pointer,
@@ -1610,15 +1569,7 @@ def compile_a8w4_gemm1(
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
-        num_n_blocks = fxh.div_up(N, BN)
-        if M * TOPK <= E:
-            task_num = M * TOPK
-        if const_expr(XCD_CHUNK > 0):
-            per = XCDS * XCD_CHUNK
-            grid = ((task_num + (per - 1)) // per * (XCDS * CHUNK), 1, 1)
-        else:
-            grid = (num_n_blocks, task_num, 1)
-        a8w4_gateup_prefill(
+        args = (
             p_input,
             p_weight,
             p_w_delta,
@@ -1630,9 +1581,28 @@ def compile_a8w4_gemm1(
             p_w_scale,
             p_a_scale,
             M,
-            value_attrs={"rocdl.waves_per_eu": WAVES_PER_EU},
-        ).launch(grid=grid, block=(256, 1, 1), stream=stream)
+        )
+        if const_expr(PERSIST):
+            features = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
+            attrs = {"rocdl.waves_per_eu": 2, "llvm.target_features": features}
+            a8w4_gateup_prefill_pt(*args, task_num, value_attrs=attrs).launch(
+                grid=(PT_WGS, 1, 1), block=(512, 1, 1), stream=stream
+            )
+        else:
+            num_n_blocks = fxh.div_up(N, BN)
+            if M * TOPK <= E:
+                task_num = M * TOPK
+            if const_expr(XCD_CHUNK > 0):
+                per = XCDS * XCD_CHUNK
+                grid = ((task_num + (per - 1)) // per * (XCDS * CHUNK), 1, 1)
+            else:
+                grid = (num_n_blocks, task_num, 1)
+            a8w4_gateup_prefill(
+                *args, value_attrs={"rocdl.waves_per_eu": WAVES_PER_EU}
+            ).launch(grid=grid, block=(256, 1, 1), stream=stream)
 
+    if PERSIST:
+        launch.compile_hints["target_features"] = "-packed-fp32-ops"
     return launch
 
 

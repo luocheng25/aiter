@@ -833,12 +833,13 @@ def compile_a8w4_down_stream(
     K_REAL=None,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
-    w_scale, x_scale, M, task_num, stream): x FP8 [M, TOPK, K] (K = padded I, % 64), N = H (% 16 R W, R even <= 16),
-    w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32 [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted
-    row (padding rows untouched), or ATOMIC: added with BF16x2 atomics into out BF16 [M, N] (zeroed by the caller).
-    SHARE (W > 1): the block's rows loaded once into LDS (LDS_ACTS: read from there at every 64-K step). K_REAL: real
-    K of a zero-padded K. TP (a DownTP, W == 4, COPY == ATOMIC): the Down_tp compute role; loc (TP.TOPK columns), out,
-    ctr, tab, epoch, err, rank, tpq, limit follow task_num."""
+    w_scale, x_scale, M, task_num, loc, final, ctr, tab, epoch, err, rank, tpq, limit, stream): x FP8 [M, TOPK, K]
+    (K = padded I, % 64), N = H (% 16 R W, R even <= 16), w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32
+    [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted row (padding rows untouched), or ATOMIC: added with BF16x2
+    atomics into out BF16 [M, N] (zeroed by the caller). SHARE (W > 1): the block's rows loaded once into LDS
+    (LDS_ACTS: read from there at every 64-K step). K_REAL: real K of a zero-padded K. TP (a DownTP, W == 4, COPY ==
+    ATOMIC): the Down_tp compute role with loc (TP.TOPK columns), final (the summed out), ctr, tab, epoch, err, rank,
+    tpq, limit; None without TP."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
@@ -1308,65 +1309,26 @@ def compile_a8w4_down_stream(
         p_x_scale: fx.Pointer,
         M: fx.Int32,
         task_num: fx.Int32,
+        p_loc: TP_PTR,
+        p_final: TP_PTR,
+        p_ctr: TP_PTR,
+        p_tab: TP_PTR,
+        p_epoch: TP_PTR,
+        p_err: TP_PTR,
+        rank: TP_I32,
+        tpq: TP_I32,
+        limit: TP_I32,
         stream: fx.Stream,
     ):
         CompilationContext.get_current()
         rows = task_num * BLOCK_M
         if M * TOPK <= E:
             task_num = M * TOPK
-        a8w4_down_stream(
-            p_x,
-            p_w,
-            p_d,
-            p_out,
-            p_sorted_ids,
-            p_sorted_weights,
-            p_sorted_experts,
-            p_num_valid,
-            p_w_scale,
-            p_x_scale,
-            M,
-            rows,
-            value_attrs=_no_packed_fp32(),
-        ).launch(
-            grid=(N // (16 * R * W), task_num, 1), block=(64 * W, 1, 1), stream=stream
-        )
-
-    launch.compile_hints["target_features"] = "-packed-fp32-ops"
-    if TP is None:
-        return launch
-
-    @flyc.jit
-    def launch_tp(
-        p_x: fx.Pointer,
-        p_w: fx.Pointer,
-        p_d: fx.Pointer,
-        p_out: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_experts: fx.Pointer,
-        p_num_valid: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        M: fx.Int32,
-        task_num: fx.Int32,
-        p_loc: fx.Pointer,
-        p_final: fx.Pointer,
-        p_ctr: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        tpq: fx.Int32,
-        limit: fx.Int32,
-        stream: fx.Stream,
-    ):
-        CompilationContext.get_current()
-        rows = task_num * BLOCK_M
-        if M * TOPK <= E:
-            task_num = M * TOPK
-        # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
-        task_pad = (task_num * GPB + (XCDS - 1)) // XCDS * XCDS
+        task_pad, grid = None, (N // (16 * R * W), task_num, 1)
+        if const_expr(TP is not None):
+            # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
+            task_pad = (task_num * GPB + (XCDS - 1)) // XCDS * XCDS
+            grid = (TP.grid(task_pad), 1, 1)
         a8w4_down_stream(
             p_x,
             p_w,
@@ -1391,7 +1353,7 @@ def compile_a8w4_down_stream(
             limit,
             task_pad,
             value_attrs=_no_packed_fp32(),
-        ).launch(grid=(TP.grid(task_pad), 1, 1), block=(64 * W, 1, 1), stream=stream)
+        ).launch(grid=grid, block=(64 * W, 1, 1), stream=stream)
 
-    launch_tp.compile_hints["target_features"] = "-packed-fp32-ops"
-    return launch_tp
+    launch.compile_hints["target_features"] = "-packed-fp32-ops"
+    return launch

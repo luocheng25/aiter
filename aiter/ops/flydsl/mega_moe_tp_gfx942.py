@@ -804,15 +804,15 @@ class MegaMoeTPGfx942:
         size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
         if shared:
             # The shared expert (the last column) runs as one more route in both kernels.
-            w1 += (w.shared_w1, w.shared_w1_scale)
-            w2 += (w.shared_w2, w.shared_w2_scale)
-            rows, kp = (x,) if xs is None else (x, xs), w.shared_w2.shape[1]
+            sw1, kp = (w.shared_w1, w.shared_w1_scale), w.shared_w2.shape[1]
+            sw2 = (w.shared_w2, w.shared_w2_scale)
             gateup = {"E": w.experts, "PREQUANT": xs is not None}
             paired = M * (cols - 1) * I > DECODE_SHARED_MIXED_TP_MAX_WORK
             waves = decode._down_pq_waves(cols - 1) + 1
             down = {"WAVES": waves, "MIXED": (w.experts, kp)}
         else:
-            rows, unpad = (x, tw), _unpad_inter(w)
+            # Placeholders: the Gate/Up's shared pointers are unread, the Down's None.
+            sw1, sw2, unpad = (tw, mid), (None, None), _unpad_inter(w)
             pairs = _gateup_block_pairs(M * cols * ((unpad or I) // 16), dev)
             gateup = {"PREQUANT": False, "BLOCKS": 2 if pairs else 1, "I_REAL": unpad}
             paired = M >= DECODE_TP_PREQUANT_MIN_M
@@ -828,16 +828,16 @@ class MegaMoeTPGfx942:
             SHARED=shared,
             **gateup,
         )
-        self._launch("a8w4_gateup_decode", launch, *rows, ids, *w1, mid, M)
+        self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, xs)
         if shared and not paired:
             launch = decode.compile_down_decode_mixed_tp(KP=kp, E=w.experts, **size)
             name = decode.down_name(dest, MIXED=True)
-            self._launch(name, launch, mid, ids, tw, *w2, *tail)
+            self._launch(name, launch, mid, ids, tw, *w2, *sw2, *tail)
         else:
             mq, ms = self._quantize(mid, M * cols, I) if paired else (mid, tw)
             launch = decode.compile_down_decode_tp(PAIRED=paired, **size, **down)
             name = decode.down_name(dest, paired, shared)
-            self._launch(name, launch, mq, ms, ids, tw, *w2, *tail)
+            self._launch(name, launch, mq, ms, ids, tw, *w2, *tail, *sw2)
         if shared:
             self._path.append("shared_mixed")
 
@@ -924,7 +924,8 @@ class MegaMoeTPGfx942:
             self._launch(name, kernel, *down, ms, M, task_num, loc_ids, out, *sync)
             self._gather(M, spec, out, limit)
             return True
-        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *down, ms, M, task_num)
+        args = (*down, ms, M, task_num, *[None] * 9)  # no Down_tp arguments
+        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *args)
         if fold:
             fold.join()
         dest = "ar" if home is None else "dp"
