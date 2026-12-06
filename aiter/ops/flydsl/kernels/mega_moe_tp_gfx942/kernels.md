@@ -17,7 +17,7 @@
 | stream（#4–#10） | [`stream_prep`](#b-排序与量化)（DP：`stream_sort`） | [`gateup_stream_bmB`](#b-stream) | [`row_quant_fp8`](#33-行量化) | [`down_stream_bmB`](#c-stream) | #4 `custom_all_reduce`；#6、#7 [`moesum_{ar,rs}_lamport`](#b-路由求和与跨卡求和合一)；#5、#8 [`ar_flag` / `moesum_rs_flag`](#c-down-之后单独规约)；#9、#10 [流式 `Down_tp`](#d-求和藏进-down-的列块)，与 ④ 同一 kernel |
 | prefill（#11、#12） | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_{ar,rs}`](#d-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
 
-- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.37 TB/s（占峰值 26%）。
+- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.38 TB/s（占峰值 26%）。
 - **stream**：瓶颈是读一遍权重的带宽；最好 2.74 TB/s（52%）。
 - **prefill**：瓶颈是 MFMA 吞吐；最好 298 TFLOPS（49%）。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；只有 #4 在 Down 后另做 all-reduce；shared 见 [3.6](#36-shared-expert)。
@@ -47,9 +47,9 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 
 | 档 | 瓶颈 | 最好（占峰值） | 差距主要在哪 |
 |---|---|---|---|
-| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.37 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.35 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
-| stream #4–#10 | 读权重的带宽 | 2.74 TB/s（52%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.94（37%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
-| prefill #11、#12 | MFMA 吞吐 | 298 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 177（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
+| decode #1–#3 | 读权重的延迟与指令数、kernel / WG 固定开销 | 1.38 TB/s（26%，Qwen TP4 M8）；DS / MTP 1.35 | 单卡测量：每个 kernel 约 2.3–2.5 µs、每个 WG 序言 1.5–2.7 µs 的固定开销与 FP4 解码 VALU 各占差距的三到四成 |
+| stream #4–#10 | 读权重的带宽 | 2.74 TB/s（52%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.96（37%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
+| prefill #11、#12 | MFMA 吞吐 | 298 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 176（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 
@@ -95,7 +95,7 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | stream 档：小排序块，权重直读寄存器、只读一遍 | ②④ | 中 M 一份权重基本只用一次 | 比 prefill 快 2–7%（Qwen TP2 R44 0.93×、DS R24 0.97×） | [3.2 B](#b-stream)、[3.4 C](#c-stream) |
 | 持久化乒乓 Gate/Up：每 CU 一个常驻 WG，两组 wave 一组算一组搬 | ② | 序言与收尾期间 MFMA 空着 | TP2 M16384 0.91×、DS 0.94× | [3.2 D](#d-prefill-持久化乒乓版) |
 | prefill 的 `mid` 写 bf16 | ②③ | 行量化读的字节减半 | 行量化 0.66–0.80× | [3.2 C](#c-prefill-4-wave-版)、[3.3](#33-行量化) |
-| decode 交换：Down 末步直接交换未舍入的 f32 partial | ④⑤ | 省掉 Down 后的 all-reduce，少舍入一次 | 0.89–0.93×（Qwen TP2 M1–4） | [3.5 A](#a-decode-交换) |
+| decode 交换：Down 末步直接交换未舍入的 f32 partial | ④⑤ | 省掉 Down 后的 all-reduce，少舍入一次 | 0.89–0.94×（Qwen TP2 M1–4） | [3.5 A](#a-decode-交换) |
 | `moesum_lamport`：按 token 加 `routes` 与 all-reduce 合成一个 kernel | ⑤ | 两趟通信变一趟往返 | 0.97–0.99×（对 all-reduce） | [3.5 B](#b-路由求和与跨卡求和合一) |
 | `Down_tp`：求和 WG 插在后续列块的计算 WG 之间 | ④⑤ | 单独求和时通信露出 12–33% | M ≥ 4096 藏住其中 28–61% | [3.5 D](#d-求和藏进-down-的列块) |
 | DP 入口：各卡只量化自己的行，FP8 推给各卡 | 入口 | 汇集字节减半、不重复量化 | DP 约快 6% | [3.1 A](#a-dp-入口) |
@@ -862,12 +862,12 @@ I < 512（Qwen）：| routes ← LDS(n−1) | 解 W(n,0) | 各 64-K 步：MFMA(n
   - 序言：b → 把各 wave 的结果加成本卡这一块的 f32 partial。
   - 稳态：写穿到其余每张卡的 `inbox`（每卡一次 64 B；DP 只发 home 卡）→ 轮询本卡 `inbox` 到每个字都不是哨兵（DP 只有 home 卡等）。
   - 收尾：写回哨兵 → `W` 份按卡号序 f32 相加 → 舍入 bf16 写 `out` → 翻转奇偶位。
-- **关键设计**：一个 kernel 替代 Down + all-reduce（DP：reduce-scatter），交换没舍入的 f32、只舍入一次：0.89–0.93×（Qwen TP2 M1–4，对单卡 decode + custom all-reduce）。
+- **关键设计**：一个 kernel 替代 Down + all-reduce（DP：reduce-scatter），交换没舍入的 f32、只舍入一次：0.89–0.94×（Qwen TP2 M1–4，对单卡 decode + custom all-reduce）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
 - 交换不用 LDS；一个 wave 里每 16 个 lane 管一张卡。
-- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.89–0.93×，混合版（DS M1–2、MTP M1–4）0.92–0.998×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
+- 对照（单卡 op 的 decode kernel + 单独 custom all-reduce，README 第 4 节 bench）：Qwen TP2 M1–4 0.89–0.94×，混合版（DS M1–2、MTP M1–4）0.92–0.996×；提交信息另记 TP2 32 行 0.97×（32 行在现在的 decode 上限之外）。
 - lane `16s + c` 管第 `s` 张卡的第 `c` 列；`inbox` 按最多 32 行开（DS 5.2 MB，两套），decode 上限由 1.4 定。
 - 序言里交换的 wave 在 b 之后把各 wave 的结果加成本卡这一块的 f32 partial，同时读奇偶位、错误位与各卡 `inbox` 地址；收尾相加时自己那份在寄存器里。
 - 这几个标量读夹在读 LDS 里各 wave partial 的那批读下面，不放在 kernel 开头：放开头会让槽对版的寄存器在部分形状上跨过一个占用档。

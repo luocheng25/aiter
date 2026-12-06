@@ -1639,24 +1639,14 @@ def compile_a8w4_gemm1(
 A_TWO_PASS_MIN_K = 512
 
 
-def compile_a8w4_gemm2(
-    *,
-    N,
-    K,
-    TOPK,
-    BLOCK_TILE_SIZE_M=64,
-    E,
-    NSPLIT=1,
-    XCD_CHUNK=0,
-    TP,
-):
-    """Prefill Down launcher of down_tp.compile_down_tp (TP: its DownTP). N = H (% 256), K = I (% 64, zero-padded
+def compile_a8w4_gemm2(*, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP):
+    """Prefill Down launcher with TP's (a DownTP) streamed cross-rank sum. N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
     w / w_delta (A8W4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
     of each valid route; other entries kept), out, ctr, tab, epoch, err, M, rank, tpq, limit, task_num,
     stream."""
-    BM = BLOCK_TILE_SIZE_M
+    BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
     assert (N // 64) % (

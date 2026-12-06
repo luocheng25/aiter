@@ -41,7 +41,7 @@ class Comm:
             )
         else:
             self._own_cpu_group = None
-        self.group, self.cpu_group, self.device, self.refs = group, cpu_group, device, 0
+        self.group, self.cpu_group, self.device = group, cpu_group, device
         self.world = dist.get_world_size(group=group)
         _align_ipc_pool_seq(cpu_group)
         ca = CustomAllreduce(group=cpu_group, device=device)
@@ -108,28 +108,26 @@ class Comm:
             self._own_cpu_group = None
 
 
-_COMMS: dict = {}
+_SHARED: dict = {}  # key -> [object, references]
 
 
-def acquire_comm(group, cpu_group, device):
-    """(key, the shared Comm of (group, cpu_group, device)), one more reference; created if needed (collective)."""
-    key = (id(group), id(cpu_group), device.index)
-    comm = _COMMS.get(key)
-    if comm is None:
-        comm = _COMMS[key] = Comm(group, cpu_group, device)
-    comm.refs += 1
-    return key, comm
+def acquire(key, make):
+    """The object shared under key with one more reference; make() creates it for the first one (collective)."""
+    if key not in _SHARED:
+        _SHARED[key] = [make(), 0]
+    _SHARED[key][1] += 1
+    return _SHARED[key][0]
 
 
-def release_comm(key):
-    """Drops a reference of acquire_comm; the last one closes the Comm (collective)."""
-    comm = _COMMS.get(key)
-    if comm is None:
+def release(key):
+    """Drops a reference of acquire; the last one closes the object (collective)."""
+    entry = _SHARED.get(key)
+    if entry is None:
         return
-    comm.refs -= 1
-    if comm.refs <= 0:
-        comm.close()
-        del _COMMS[key]
+    entry[1] -= 1
+    if entry[1] <= 0:
+        del _SHARED[key]
+        entry[0].close()
 
 
 def tile_tokens(m, H):
@@ -139,15 +137,19 @@ def tile_tokens(m, H):
     return 4 if H <= 1280 else 2 if H <= 2560 else 1
 
 
+def _table(heap, *bufs):
+    # Every rank's address of each buffer: int64 [len(bufs), world], viewed as int32.
+    return torch.stack([heap.p2p_table(t) for t in bufs]).view(torch.int32)
+
+
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
     mid_m rows) and quant_ag (add_entry) for one communicator, H and m_max. Creation, add_entry, reset and close are
     collective over the communicator's gloo group."""
 
     def __init__(self, comm, rank, world, H, m_max, *, mid_m):
-        from ...communication_ops_host_utils import IpcSymmetricHeap
-
-        self.H, self.m_max = H, m_max
+        self.comm, self.rank, self.world = comm, rank, world
+        self.H, self.m_max, self.mid_m = H, m_max, mid_m
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
 
         # Sized for both owner maps (tile i -> rank i % world, OWN_HOME); down_tp owners keep their own partials.
@@ -160,73 +162,34 @@ class Workspace:
         rps2 = max(
             (-(-m_max // tt) + world - 1) // world * tt for tt in down_tp.TILE_TOKENS
         )
-        self.mid_m = mid_m
-        self.munits = max(1, self.mid_m * (H // 512))
-        self.comm, self.refs = comm, 0
-        self.heap = IpcSymmetricHeap(
-            rank=rank,
-            world_size=world,
-            device=comm.device,
-            group=comm.cpu_group,
-            memory="uncached",
+        self.munits = max(1, mid_m * (H // 512))
+        i32, bf16, dev = torch.int32, torch.bfloat16, comm.device
+        self.heap, bufs = self._heap(
+            ((m_max, H), bf16, None),
+            ((max((world - 1) * rps, world * rps2), H), bf16, None),
+            ((self.slots * (world + 1),), i32, None),
+            ((self.slots2 * (world + 1),), i32, None),
+            ((decode.inbox_words(H, world),), i32, decode.SENTINEL),
+            ((cross_rank.inbox_words(self.munits, world),), i32, cross_rank.SENTINEL),
+            ((cross_rank.landing_words(self.munits),), i32, cross_rank.SENTINEL),
         )
-        error = None
-        try:
-            self.landing = self.heap.create_tensor((m_max, H), torch.bfloat16)
-            self.inbox = self.heap.create_tensor(
-                (max((world - 1) * rps, world * rps2), H), torch.bfloat16
-            )
-            self.flags = self.heap.create_tensor(
-                (self.slots * (world + 1),), torch.int32
-            )
-            self.flags2 = self.heap.create_tensor(
-                (self.slots2 * (world + 1),), torch.int32
-            )
-            self.dinbox = self.heap.create_tensor(
-                (decode.inbox_words(H, world),), torch.int32
-            )
-            self.minbox = self.heap.create_tensor(
-                (cross_rank.inbox_words(self.munits, world),), torch.int32
-            )
-            self.mland = self.heap.create_tensor(
-                (cross_rank.landing_words(self.munits),), torch.int32
-            )
-            # Filled before the handles are published: from then on a peer may write into them.
-            self.dinbox.fill_(decode.SENTINEL)
-            self.minbox.fill_(cross_rank.SENTINEL)
-            self.mland.fill_(cross_rank.SENTINEL)
-            torch.cuda.synchronize(comm.device)
-        except Exception as exc:  # noqa: BLE001
-            error = exc
-        self.heap.publish(error)
-        self.tab = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags)]
-        ).view(torch.int32)
-        self.epoch = torch.zeros(self.slots, dtype=torch.int32, device=comm.device)
-        self.tab2 = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.landing, self.inbox, self.flags2)]
-        ).view(torch.int32)
-        self.epoch2 = torch.zeros(self.slots2, dtype=torch.int32, device=comm.device)
-        self.ctr = torch.zeros(
-            down_tp.NSPLIT_MAX, dtype=torch.int32, device=comm.device
-        )
-        self.rank, self.world = rank, world
+        self.landing, self.inbox, self.flags, self.flags2 = bufs[:4]
+        self.dinbox, self.minbox, self.mland = bufs[4:]
+        self.tab = _table(self.heap, self.landing, self.inbox, self.flags)
+        self.epoch = torch.zeros(self.slots, dtype=i32, device=dev)
+        self.tab2 = _table(self.heap, self.landing, self.inbox, self.flags2)
+        self.epoch2 = torch.zeros(self.slots2, dtype=i32, device=dev)
+        self.ctr = torch.zeros(down_tp.NSPLIT_MAX, dtype=i32, device=dev)
         self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
-        self.parity = torch.zeros(
-            decode.MAX_M * (H // 16), dtype=torch.int32, device=comm.device
-        )
-        self.mtab = torch.stack(
-            [self.heap.p2p_table(t) for t in (self.minbox, self.mland)]
-        ).view(torch.int32)
-        self.mparity = torch.zeros(self.munits, dtype=torch.int32, device=comm.device)
+        self.parity = torch.zeros(decode.MAX_M * (H // 16), dtype=i32, device=dev)
+        self.mtab = _table(self.heap, self.minbox, self.mland)
+        self.mparity = torch.zeros(self.munits, dtype=i32, device=dev)
 
-    def add_entry(self):
-        """Collective: quant_ag's buffers, once; a no-op when they exist or the inbox would pass 32-bit offsets."""
+    def _heap(self, *bufs):
+        # Collective: a symmetric heap of (shape, dtype, fill or None) buffers, filled before the handles are
+        # published (from then on a peer may write into them).
         from ...communication_ops_host_utils import IpcSymmetricHeap
 
-        nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
-        if self.qinbox is not None or nbytes >= 2**31:
-            return
         heap = IpcSymmetricHeap(
             rank=self.rank,
             world_size=self.world,
@@ -234,18 +197,28 @@ class Workspace:
             group=self.comm.cpu_group,
             memory="uncached",
         )
-        error = inbox = flags = None
+        made, error = [], None
         try:
-            inbox = heap.create_tensor((nbytes,), torch.uint8)
-            flags = heap.create_tensor(
-                (cross_rank.ag_flag_words(self.world),), torch.int32
-            )
+            made = [heap.create_tensor(shape, dtype) for shape, dtype, _ in bufs]
+            for t, (_, _, fill) in zip(made, bufs):
+                if fill is not None:
+                    t.fill_(fill)
+            torch.cuda.synchronize(self.comm.device)
         except Exception as exc:  # noqa: BLE001
             error = exc
         heap.publish(error)
-        self.qtab = torch.stack([heap.p2p_table(t) for t in (inbox, flags)]).view(
-            torch.int32
+        return heap, made
+
+    def add_entry(self):
+        """Collective: quant_ag's buffers, once; a no-op when they exist or the inbox would pass 32-bit offsets."""
+        nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
+        if self.qinbox is not None or nbytes >= 2**31:
+            return
+        flag_words = (cross_rank.ag_flag_words(self.world),)
+        heap, (inbox, flags) = self._heap(
+            ((nbytes,), torch.uint8, None), (flag_words, torch.int32, None)
         )
+        self.qtab = _table(heap, inbox, flags)
         self.qepoch = torch.zeros(
             cross_rank.AG_NWG_MAX, dtype=torch.int32, device=self.comm.device
         )
@@ -282,28 +255,3 @@ class Workspace:
         self.flags2 = self.tab2 = self.epoch2 = self.ctr = None
         self.dinbox = self.dtab = self.parity = None
         self.minbox = self.mland = self.mtab = self.mparity = None
-
-
-_WORKSPACES: dict = {}
-
-
-def acquire_workspace(comm_key, comm, rank, world, H, m_max, **sizes):
-    """(key, the shared Workspace of (comm_key, H, m_max)) with one more reference; creates it if needed (collective)
-    with sizes, Workspace's keyword arguments, which only then take effect."""
-    key = (comm_key, H, m_max)
-    ws = _WORKSPACES.get(key)
-    if ws is None:
-        ws = _WORKSPACES[key] = Workspace(comm, rank, world, H, m_max, **sizes)
-    ws.refs += 1
-    return key, ws
-
-
-def release_workspace(key):
-    """Drops a reference of acquire_workspace; the last one closes the workspace (collective)."""
-    ws = _WORKSPACES.get(key)
-    if ws is None:
-        return
-    ws.refs -= 1
-    if ws.refs <= 0:
-        del _WORKSPACES[key]
-        ws.close()

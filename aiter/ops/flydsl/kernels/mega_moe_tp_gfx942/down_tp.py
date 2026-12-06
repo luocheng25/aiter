@@ -43,8 +43,6 @@ from .common import (
     _when,
     tp_name,
 )
-from .prefill import compile_a8w4_gemm2
-from .stream import compile_a8w4_down_stream
 
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
 SYS_NT = SYS | 2  # SYS + non-temporal: the route stores of large batches
@@ -558,60 +556,6 @@ class TPArgs:
     p_a_scale: object = None
     p_weights: object = None
     topk: object = None
-
-
-@functools.cache
-def compile_down_tp(*, N, K, TOPK, BLOCK_TILE_SIZE_M, E, XCD_CHUNK, tp):
-    """Prefill Down launcher with tp's streamed sum (prefill.compile_a8w4_gemm2; loc has
-    tp.TOPK columns): the prefill Down's arguments up to loc, then out, ctr, tab, epoch, err, M, rank, tpq, limit,
-    task_num, stream."""
-    return compile_a8w4_gemm2(
-        N=N,
-        K=K,
-        TOPK=TOPK,
-        BLOCK_TILE_SIZE_M=BLOCK_TILE_SIZE_M,
-        E=E,
-        NSPLIT=tp.NSPLIT,
-        XCD_CHUNK=XCD_CHUNK,
-        TP=tp,
-    )
-
-
-@functools.cache
-def compile_down_stream_tp(
-    *,
-    N,
-    K,
-    TOPK,
-    BLOCK_M,
-    E,
-    SHARE,
-    PREFETCH,
-    LDS_ACTS,
-    W_AUX,
-    tp,
-    K_REAL=None,
-):
-    """Streaming Down launcher with tp's streamed sum (compile_a8w4_down_stream, 4 waves of 8 row blocks): the streaming
-    Down's arguments up to task_num, then loc (tp.TOPK columns), out, ctr, tab, epoch, err, rank, tpq, limit, stream.
-    tp.COPY: the atomic Down adds the routes into out (zeroed or the shared rows)."""
-    assert not (tp.CW or tp.XS), tp
-    return compile_a8w4_down_stream(
-        N=N,
-        K=K,
-        TOPK=TOPK,
-        BLOCK_M=BLOCK_M,
-        R=8,
-        W=4,
-        PREFETCH=PREFETCH,
-        SHARE=SHARE,
-        E=E,
-        ATOMIC=bool(tp.COPY),
-        LDS_ACTS=LDS_ACTS,
-        W_AUX=W_AUX,
-        TP=tp,
-        K_REAL=K_REAL,
-    )
 
 
 @functools.cache

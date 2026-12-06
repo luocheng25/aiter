@@ -837,8 +837,8 @@ def compile_a8w4_down_stream(
     w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32 [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted
     row (padding rows untouched), or ATOMIC: added with BF16x2 atomics into out BF16 [M, N] (zeroed by the caller).
     SHARE (W > 1): the block's rows loaded once into LDS (LDS_ACTS: read from there at every 64-K step). K_REAL: real
-    K of a zero-padded K. TP (a DownTP, W == 4): the Down_tp compute role; loc, out, ctr, tab, epoch, err, rank,
-    tpq, limit follow task_num."""
+    K of a zero-padded K. TP (a DownTP, W == 4, COPY == ATOMIC): the Down_tp compute role; loc (TP.TOPK columns), out,
+    ctr, tab, epoch, err, rank, tpq, limit follow task_num."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
@@ -874,7 +874,7 @@ def compile_a8w4_down_stream(
         GPB = N // TP.NSPLIT // (16 * R * W)
         assert W == 4, "the reduce / owner workgroups of TP run four waves"
         assert GPB * TP.NSPLIT * 16 * R * W == N, (N, TP.NSPLIT, R, W)
-        assert TP.COPY == int(ATOMIC) and TP.H == N, TP
+        assert TP.COPY == int(ATOMIC) and TP.H == N and not (TP.CW or TP.XS), TP
         assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
         ROUTE_AUX = TP.ROUTE_AUX
 
@@ -1202,7 +1202,12 @@ def compile_a8w4_down_stream(
     def run(subs, lut_lds, scale_lds, act_lds, block, lane, *rest):
         body(subs, lut_lds, scale_lds, act_lds, _first(block, subs), lane, *rest)
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1])
+    TP_PTR, TP_I32 = (fx.Constexpr,) * 2 if TP is None else (fx.Pointer, fx.Int32)
+
+    @flyc.kernel(
+        known_block_size=[64 * W, 1, 1],
+        name=None if TP is None else TP.down_name("stream", BLOCK_M),
+    )
     def a8w4_down_stream(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
@@ -1216,12 +1221,27 @@ def compile_a8w4_down_stream(
         p_x_scale: fx.Pointer,
         M: fx.Int32,
         rows: fx.Int32,
+        p_loc: TP_PTR = None,
+        p_final: TP_PTR = None,
+        p_ctr: TP_PTR = None,
+        p_tab: TP_PTR = None,
+        p_epoch: TP_PTR = None,
+        p_err: TP_PTR = None,
+        rank: TP_I32 = None,
+        tpq: TP_I32 = None,
+        limit: TP_I32 = None,
+        task_pad: TP_I32 = None,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
-        group = fx.Int32(gpu.block_id("x"))
-        blk = fx.Int32(gpu.block_id("y"))
+        if const_expr(TP is None):
+            group = fx.Int32(gpu.block_id("x"))
+            blk = fx.Int32(gpu.block_id("y"))
+        else:
+            role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
+            blk = idx // GPB
+            group = part * GPB + (idx - blk * GPB)
         lut_lds = _lds_base(LDS)
         scale_lds = lut_lds + _LUT_LDS
         _lut_table(lut_lds, lane)
@@ -1229,6 +1249,9 @@ def compile_a8w4_down_stream(
         live, block = _block_head(
             blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
         )
+        if const_expr(TP is not None):
+            # Role 0: compute (down_tp.ROLE_COMPUTE).
+            live = (role == 0).select(live, fx.Int32(0))
         for subs in range_constexpr(1, BLOCK_M // 16 + 1):
             if live == subs:
                 run(
@@ -1250,6 +1273,26 @@ def compile_a8w4_down_stream(
                     p_w_scale,
                     p_x_scale,
                 )
+        if const_expr(TP is not None):
+            TP.finish(
+                role,
+                idx,
+                part,
+                TP.args(
+                    p_loc=p_loc,
+                    p_routes=p_out,
+                    p_out=p_final,
+                    p_ctr=p_ctr,
+                    p_tab=p_tab,
+                    p_epoch=p_epoch,
+                    p_err=p_err,
+                    M=M,
+                    rank=rank,
+                    tpq=tpq,
+                    limit=limit,
+                    task_pad=task_pad,
+                ),
+            )
 
     @flyc.jit
     def launch(
@@ -1293,87 +1336,6 @@ def compile_a8w4_down_stream(
     if TP is None:
         return launch
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=TP.down_name("stream", BLOCK_M))
-    def a8w4_down_stream_tp(
-        p_x: fx.Pointer,
-        p_w: fx.Pointer,
-        p_d: fx.Pointer,
-        p_out: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_weights: fx.Pointer,
-        p_sorted_experts: fx.Pointer,
-        p_num_valid: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        M: fx.Int32,
-        rows: fx.Int32,
-        p_loc: fx.Pointer,
-        p_final: fx.Pointer,
-        p_ctr: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        tpq: fx.Int32,
-        limit: fx.Int32,
-        task_pad: fx.Int32,
-    ):
-        tid = fx.Int32(gpu.thread_id("x"))
-        lane = tid & 63
-        wave = _uniform(tid >> 6)
-        role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
-        blk = idx // GPB
-        group = part * GPB + (idx - blk * GPB)
-        lut_lds = _lds_base(LDS)
-        scale_lds = lut_lds + _LUT_LDS
-        _lut_table(lut_lds, lane)
-        act_lds = scale_lds + W * REGION
-        live, block = _block_head(
-            blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
-        )
-        # Role 0: compute (down_tp.ROLE_COMPUTE).
-        live = (role == 0).select(live, fx.Int32(0))
-        for subs in range_constexpr(1, BLOCK_M // 16 + 1):
-            if live == subs:
-                run(
-                    subs,
-                    lut_lds,
-                    scale_lds,
-                    act_lds,
-                    block,
-                    lane,
-                    wave,
-                    group,
-                    M,
-                    rows,
-                    p_x,
-                    p_w,
-                    p_d,
-                    p_out,
-                    p_sorted_weights,
-                    p_w_scale,
-                    p_x_scale,
-                )
-        TP.finish(
-            role,
-            idx,
-            part,
-            TP.args(
-                p_loc=p_loc,
-                p_routes=p_out,
-                p_out=p_final,
-                p_ctr=p_ctr,
-                p_tab=p_tab,
-                p_epoch=p_epoch,
-                p_err=p_err,
-                M=M,
-                rank=rank,
-                tpq=tpq,
-                limit=limit,
-                task_pad=task_pad,
-            ),
-        )
-
     @flyc.jit
     def launch_tp(
         p_x: fx.Pointer,
@@ -1405,7 +1367,7 @@ def compile_a8w4_down_stream(
             task_num = M * TOPK
         # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
         task_pad = (task_num * GPB + (XCDS - 1)) // XCDS * XCDS
-        a8w4_down_stream_tp(
+        a8w4_down_stream(
             p_x,
             p_w,
             p_d,
