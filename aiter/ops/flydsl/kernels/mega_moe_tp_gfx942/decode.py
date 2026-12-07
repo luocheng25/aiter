@@ -1228,6 +1228,8 @@ def _exchange_state(blk, WORLD, p_tab, p_parity, p_err):
 def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     p_tab, p_parity, p_err, rank, limit = sync
     N, NB, BLKS, WORLD, DEST = tail
+    # Sources per lane: lane 16 g + c sends to and polls ranks g, g + 4, ...
+    R = max(1, WORLD // 4)
     blk = token * NB + jj
     state = _exchange_state(blk, WORLD, p_tab, p_parity, p_err)
     y = partial()
@@ -1239,44 +1241,56 @@ def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     ]
     src = lane // 16
     c = lane % 16
-    peer = (src < WORLD) & (src != rank)
+    srcs = [src] + [src + fx.Int32(4 * k) for k in range(1, R)]
+    peers = [(s < WORLD) & (s != rank) for s in srcs]
     if DEST == "ar":
-        send, recv, writes = peer, peer, lane < 16
+        sends, recvs, writes = peers, peers, lane < 16
     else:
         home = _home(token, M, WORLD)
-        send = peer & (src == home)
-        recv = peer & (rank == home)
+        sends = [p & (s == home) for p, s in zip(peers, srcs)]
+        recvs = [p & (rank == home) for p in peers]
         writes = (lane < 16) & (rank == home)
-    slot_rank = (src < WORLD).select(src, rank)
+    slot_ranks = [(s < WORLD).select(s, rank) for s in srcs]
 
     def word(base, s):
         return base + fx.Int64((((buf * WORLD + s) * BLKS + blk) * 16 + c) * 4)
 
+    def peer_base(k):
+        if R == 1:
+            return _pick(bases, slot_ranks[0])
+        return _pick(bases[4 * k : 4 * k + 4], src)
+
     bits = y.bitcast(fx.Int32)
     # A computed sentinel is sent as 0x7FFFFFFF (also NaN): the data is its own flag.
     bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
-    _when(
-        send,
-        lambda: store_i32_global_system_monotonic(
-            word(_pick(bases, slot_rank), rank), bits
-        ),
-    )
-    own = word(_pick(bases, rank), slot_rank)
+    for k in range(R):
+        _when(
+            sends[k],
+            lambda k=k: store_i32_global_system_monotonic(
+                word(peer_base(k), rank), bits
+            ),
+        )
+    mine = _pick(bases, rank)
+    owns = [word(mine, s) for s in slot_ranks]
 
     def poll():
-        seen = fx.Int32(load_i32_global_system(own))
-        return _ballot_any(recv & (seen == fx.Int32(SENTINEL))), [seen]
+        seen = [fx.Int32(load_i32_global_system(o)) for o in owns]
+        pending = None
+        for r, s in zip(recvs, seen):
+            p = r & (s == fx.Int32(SENTINEL))
+            pending = p if pending is None else pending | p
+        return _ballot_any(pending), seen
 
-    late, (seen,) = _spin(
-        poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=1
-    )
-    _when(recv, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
+    late, seen = _spin(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=R)
+    for r, o in zip(recvs, owns):
+        _when(r, lambda o=o: store_i32_global_system_monotonic(o, fx.Int32(SENTINEL)))
 
+    # Rank order 0..WORLD-1 in f32 on every rank: rank s's partial sits in lane 16 (s % 4) + c of seen[s // 4].
     total = None
     for s in range(WORLD):
-        v = fx.Int32(gpu.shuffle_idx(seen, fx.Int32(16 * s) + c, 64)).bitcast(
-            fx.Float32
-        )
+        v = fx.Int32(
+            gpu.shuffle_idx(seen[s // 4], fx.Int32(16 * (s % 4)) + c, 64)
+        ).bitcast(fx.Float32)
         v = (rank == fx.Int32(s)).select(y, v)
         total = v if total is None else total + v
 
@@ -1325,12 +1339,12 @@ def compile_down_decode_tp(
 ):
     """Launcher (mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
     [shared_w, shared_scale,] stream): the decode Down of M <= MAX_M tokens whose epilogue sums the f32 partials over
-    WORLD (2 or 4) ranks into out BF16 [M, N] ("dp": only a token's home rank writes its row). Single-slot: quantizes
+    WORLD (2, 4 or 8) ranks into out BF16 [M, N] ("dp": only a token's home rank writes its row). Single-slot: quantizes
     its f32 mid rows itself, one wave per routing column (WAVES == TOPK; mid_scale unread); PAIRED: slot pairs of
     row_quant_decode's mid and mid_scale; MIXED = (E, KP), PAIRED only: the shared expert in the last column and wave
     (shared_w, shared_scale: MIXED only). K_REAL: real K of a zero-padded K; parity int32 [MAX_M * N / 16].
     """
-    assert WORLD in (2, 4), WORLD  # lanes 16 s + c of one wave cover the ranks
+    assert WORLD in (2, 4, 8), WORLD  # lanes 16 g + c of one wave cover ranks g, g + 4
     assert DEST in DESTS, DEST
     assert (
         N % (16 if PAIRED else 32) == 0 and K % 64 == 0
@@ -1445,7 +1459,7 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
     """Launcher (mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream): the mixed decode Down (shared FP8 expert = last TOPK column) with compile_down_decode_tp's
     exchange."""
-    assert WORLD in (2, 4), WORLD
+    assert WORLD in (2, 4, 8), WORLD
     assert DEST in DESTS, DEST
     assert (
         N % 32 == 0 and KP % 64 == 0 and KP >= K and down_decode_mixed_fits(K, TOPK)

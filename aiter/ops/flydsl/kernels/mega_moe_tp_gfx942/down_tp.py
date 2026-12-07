@@ -61,7 +61,7 @@ def _wait(p_err, limit, poll):
 @dataclass(frozen=True)
 class DownTP:
     """Streamed cross-rank sum of the prefill / streaming Down: compute (C), reduce (X) and owner (Y) workgroups in one
-    grid. WORLD 2 / 4 ranks, H, TOPK = loc's columns (a folded shared expert's included), TT tokens per tile, NSPLIT
+    grid. WORLD 2 / 4 / 8 ranks, H, TOPK = loc's columns (a folded shared expert's included), TT tokens per tile, NSPLIT
     column blocks (CW: their widths in 512 columns); NX / NY (NXT / NYT in the last block) X / Y workgroups per block,
     GX / GY tiles per flag group, UX units per X step; ROUTE_AUX: the route stores' cache policy; COPY: the atomic
     Down summed the routes into routes [M, H]; OWNER: OWN_TILE or OWN_HOME (no all-gather); XS: X applies the row
@@ -89,7 +89,7 @@ class DownTP:
     AY: ClassVar[int] = 6
 
     def __post_init__(self):
-        assert self.WORLD in (2, 4), self.WORLD
+        assert self.WORLD in (2, 4, 8), self.WORLD
         if self.CW:
             assert (
                 len(self.CW) == self.NSPLIT

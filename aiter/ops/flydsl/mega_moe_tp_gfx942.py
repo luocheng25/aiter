@@ -41,7 +41,7 @@ FIRST_WAIT_S = 300.0
 _TIMER_HZ = 100e6  # s_memrealtime on gfx942
 
 # Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of SUPPORTED only.
-FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20}
+FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20, 8: 1 << 20}
 DECODE_TP_PREQUANT_MIN_M = 3
 DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
 STREAM_ROUTES_MIN_I = 512
@@ -117,6 +117,15 @@ TUNE = {
         mid_max_m=1024,
         stream_slim=True,
     ),
+    # Initial values, not tuned: 7 column blocks of 1024 (H 7168 = 14 x 512; the streamed Down_tp takes equal widths).
+    (8, 7168): LayerTune(
+        decode_max_m=8,
+        prefill=_down_fields(7, 32, 16, 4, GX=8, GY=4),
+        stream=_down_fields(7, 16, 8, 8, NXT=128, NYT=64),
+        dp_prefill={"XS": 1},
+        mid_max_m=1024,
+        stream_slim=True,
+    ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
 SUPPORTED = {
@@ -124,6 +133,7 @@ SUPPORTED = {
     (4, 2560, 513, 11, 160, False): ("ar",),  # Qwen3.8 TP4
     (4, 5120, 384, 6, 576, True): ("ar", "ag_rs"),  # DeepSeek-V4.1 TP4
     (4, 5120, 128, 3, 576, True): ("ar", "ag_rs"),  # DeepSeek-V4.1's MTP layer TP4
+    (8, 7168, 384, 6, 384, True): ("ar", "ag_rs"),  # DeepSeek-V4-Pro TP8
 }
 
 
@@ -581,7 +591,8 @@ class MegaMoeTPGfx942:
         scales of 32-K groups after ``e8m0_shuffle``; I is zero-padded to a multiple of 64. ``shared_*``: all four
         exactly when the layer was constructed with a shared expert: FP8 (``float8_e4m3fn`` or
         ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
-        [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]). The previous weights are released first.
+        [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
+        of 128), folded to per-row scales. The previous weights are released first.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -886,8 +897,9 @@ class MegaMoeTPGfx942:
         M, H = x.shape
         topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
         block_m = _stream_block_m(M, topk, E)
-        # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable).
-        atomic = I < STREAM_ROUTES_MIN_I
+        # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable); with a
+        # shared expert it writes them by sorted row for the summing kernel, which adds the shared row too.
+        atomic = I < STREAM_ROUTES_MIN_I and not self._shared
         sort, loc_ids, xq, xs = self._prep(x, tw, ids, block_m, out, atomic, xs)
         task_num = sort[2].numel()
         rows = task_num * block_m

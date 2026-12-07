@@ -99,12 +99,12 @@ def _canonical(words):
 
 @functools.cache
 def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
-    """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2 or 4)
+    """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2, 4 or 8)
     ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once.
     H % 512 == 0; out BF16 [M, H] ("dp": this rank's [M / WORLD, H]); tab int64 [2, WORLD] (as int32) inbox / landing
     addresses; parity int32 [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048).
     Each rank owns a unit per call (ar: M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
-    assert WORLD in (2, 4), WORLD
+    assert WORLD in (2, 4, 8), WORLD
     assert H % 512 == 0, H
     assert 0 < TOPK <= 64, TOPK
     assert DEST in DESTS, DEST
@@ -243,13 +243,13 @@ def reduce_flag_name(TOPK, DEST):
 
 @functools.cache
 def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
-    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = the sum over WORLD (2 or 4)
-    ranks of their BF16 partials, rounded once, bitwise equal on every rank. TOPK > 0: partial = sum_k src[loc[t, k]]
-    (BF16 routes by sorted row, loc int32 [M, TOPK], < 0: none); TOPK == 0: partial = src BF16 [M, H] (may be out).
-    H % 512 == 0, TT tokens per tile (1, 2 or 4); tab int64 [3, WORLD] (as int32) landing / inbox / flags; epoch
-    int32 [slots], slots >= tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads.
+    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = the sum over WORLD (2, 4
+    or 8) ranks of their BF16 partials, rounded once, bitwise equal on every rank. TOPK > 0: partial = sum_k
+    src[loc[t, k]] (BF16 routes by sorted row, loc int32 [M, TOPK], < 0: none); TOPK == 0: partial = src BF16 [M, H]
+    (may be out). H % 512 == 0, TT tokens per tile (1, 2 or 4); tab int64 [3, WORLD] (as int32) landing / inbox /
+    flags; epoch int32 [slots], slots >= tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads.
     OWN_HOME ("dp"): out is this rank's [M / WORLD, H]; the owners do not broadcast."""
-    assert WORLD in (2, 4), WORLD
+    assert WORLD in (2, 4, 8), WORLD
     assert H % 512 == 0, H
     assert TT in (1, 2, 4), TT
     assert 0 <= TOPK <= 64, TOPK
@@ -482,11 +482,11 @@ def _ag_fp8_words(values, scale, recip, odd):
 def compile_quant_ag(*, WORLD, H, WIDTH):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
-    [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2 or 4, H % 1024 == 0,
+    [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2, 4 or 8, H % 1024 == 0,
     WORLD * m * (H + AG_META) < 2**31; tab int64 [2, WORLD] (as int32) inbox / flags, epoch int32 [AG_NWG_MAX],
     nwg = ag_grid(m). Reusing the inbox in the next call relies on this call's reduce-scatter exit hearing from
     every peer (m >= 1)."""
-    assert WORLD in (2, 4), WORLD
+    assert WORLD in (2, 4, 8), WORLD
     assert H % 1024 == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
     REC = H + AG_META

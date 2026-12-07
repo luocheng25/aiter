@@ -16,6 +16,7 @@ _E8M0_DTYPES = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
 _E8M0_NAN = 255
 _FP8_FORMATS = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 _E4M3FN_MAX = 448.0
+_SCALE_BLOCKS = (32, 128)  # square blocks of the shared expert's E8M0 scales
 SHARED_NAMES = ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale")
 
 
@@ -89,20 +90,21 @@ def _shared_scale_format(name, w, scale):
             )
         return "row"
     if scale.dtype in _E8M0_DTYPES:
-        if rows % 32 or cols % 32:
-            raise ValueError(
-                f"{name}_scale: E8M0 scales of 32x32 blocks need both weight dimensions to be multiples of 32, got "
-                f"[{rows}, {cols}]"
-            )
-        if shape != (rows // 32, cols // 32):
-            raise ValueError(
-                f"{name}_scale: E8M0 scales of 32x32 blocks of a [{rows}, {cols}] weight are "
-                f"[{rows // 32}, {cols // 32}], got {list(shape)}"
-            )
-        return "block"
+        for block in _SCALE_BLOCKS:
+            if shape == (-(-rows // block), -(-cols // block)):
+                if rows % block or cols % block:
+                    raise ValueError(
+                        f"{name}_scale: E8M0 scales of {block}x{block} blocks need both weight dimensions to be "
+                        f"multiples of {block}, got [{rows}, {cols}]"
+                    )
+                return block
+        raise ValueError(
+            f"{name}_scale: E8M0 scales of a [{rows}, {cols}] weight are [{-(-rows // 32)}, {-(-cols // 32)}] "
+            f"(32x32 blocks) or [{-(-rows // 128)}, {-(-cols // 128)}] (128x128 blocks), got {list(shape)}"
+        )
     raise ValueError(
-        f"{name}_scale must be float32 per-row scales ([N] or [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32], "
-        f"float8_e8m0fnu or uint8), got {scale.dtype} {list(shape)}"
+        f"{name}_scale must be float32 per-row scales ([N] or [N, 1]) or E8M0 scales of 32x32 or 128x128 blocks "
+        f"([N/32, K/32] or [N/128, K/128], float8_e8m0fnu or uint8), got {scale.dtype} {list(shape)}"
     )
 
 
@@ -135,8 +137,8 @@ def _shared_inputs(tensors, hidden, inter):
     }
     if len(formats) != 1:
         raise ValueError(
-            "shared_w1_scale and shared_w2_scale must have one format (both per-row float32 or both E8M0 32x32 "
-            f"blocks), got {s1.dtype} {list(s1.shape)} and {s2.dtype} {list(s2.shape)}"
+            "shared_w1_scale and shared_w2_scale must have one format (both per-row float32, both E8M0 32x32 "
+            f"blocks or both E8M0 128x128 blocks), got {s1.dtype} {list(s1.shape)} and {s2.dtype} {list(s2.shape)}"
         )
     want1, want2 = (2 * inter, hidden), (hidden, inter)
     if tuple(w1.shape) != want1 or tuple(w2.shape) != want2:
@@ -185,6 +187,8 @@ def _shared_rows(name, w, scale, fmt):
     codes = scale.contiguous().view(torch.uint8)
     if bool((codes == _E8M0_NAN).any()):
         raise ValueError(f"{name}_scale: E8M0 code 255 (NaN) is not supported")
+    if fmt > 32:  # each 128x128 block's code on its 32x32 blocks: the same factors
+        codes = codes.repeat_interleave(fmt // 32, 0).repeat_interleave(fmt // 32, 1)
     folded, s = _fold_blocks(w, codes)
     return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
 
@@ -230,8 +234,8 @@ def prepare_moe_a8w4_ptpc_weight(
     ``w2_scale`` [E, H, I/32], FP4 as ``float4_e2m1fn_x2`` or uint8, E8M0 as ``float8_e8m0fnu`` or uint8.
     Shared expert (all four or none): FP8 ``shared_w1`` [2I, H] (gate rows, then up rows) and ``shared_w2`` [H, I],
     both ``float8_e4m3fn`` or both ``float8_e4m3fnuz`` (its scales taken as already doubled), with float32 per-row
-    scales ([N] or [N, 1]) or, for both, E8M0 scales of 32x32 blocks ([N/32, K/32]), folded to one power-of-two scale
-    per row.
+    scales ([N] or [N, 1]) or, for both, E8M0 scales of 32x32 blocks ([N/32, K/32]) or of 128x128 blocks
+    ([N/128, K/128], N and K multiples of 128), folded to one power-of-two scale per row.
 
     Returns ``MoeA8W4PtpcWeight``: ``w1`` / ``w2`` uint8 FP4 codes [E, bytes], ``w1_delta`` / ``w2_delta`` uint8
     [E, bytes], ``w1_scale`` / ``w2_scale`` float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a
