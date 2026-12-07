@@ -20,7 +20,7 @@
 - **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 1.37 TB/s（占峰值 26%）。
 - **stream**：瓶颈是读一遍权重的带宽；最好 2.70 TB/s（51%）。
 - **prefill**：瓶颈是 MFMA 吞吐；最好 297 TFLOPS（49%）。
-- **峰值**：带宽 5.3 TB/s、FP8 606 TFLOPS；TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，字节与 FLOPs 按本卡 `I` 算。
+- **峰值**：上面三行是 MI308X 的数，按带宽 5.3 TB/s、FP8 606 TFLOPS；MI300X 按 5.3 TB/s、FP8 稠密 2614.9 TFLOPS；TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，字节与 FLOPs 按本卡 `I` 算。
 - **排序块 `BM`**（标签里 `bmB` 的 B）：stream 档按 `R` 取，`R ≤ 12` 取 16、`≤ 28` 取 32、否则 64；prefill 固定 64。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；只有 #4 在 Down 后另做 all-reduce；shared 见 [3.6](#36-shared-expert)。
 - **`Down_tp`**：指跨卡求和融进 Down 的那一族 kernel（`a8w4_down_stream_bmB_ar`、`a8w4_down_prefill_bm64_{ar,rs}` 加 `a8w4_down_ar_gather` / `a8w4_down_rs_wait`；流式的只有 AR 版，DP 的 stream 档在 Down 之后单独求和），模块 down_tp.py。
@@ -45,7 +45,7 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 - stream：每个 expert 几到几十行，一份权重基本只用一次：用小排序块，权重直读寄存器、只读一遍，激活全 WG 共享。
 - prefill：一份权重被整块 64 行共用：用 LDS 双缓冲把读、搬、解码、收尾都藏在 MFMA 下面。
 
-**离峰值多远**（[README 第 4 节](README.md#4-性能与精度) mf 数据里本实现的最好点；峰值见上）：
+**离峰值多远**（MI308X：[README 第 4 节](README.md#4-性能与精度) MI308X 列里本实现的最好点；峰值见上）：
 
 | 档 | 瓶颈 | 最好（占峰值） | 差距主要在哪 |
 |---|---|---|---|
@@ -54,18 +54,19 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 | prefill #11、#12 | MFMA 吞吐 | 297 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 176（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；离它的差距散在各步，没有逐项分解的实测：Gate/Up 持久化版 MFMA 忙 81.6%（3.2 D），`Down_tp` 每列块重取激活、M32768 计算多 28–37%，末块求和与 gather 露在外面（3.5 D）；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
 **MI300X 上 Pro 各档最耗时的 kernel**（bench 的逐 kernel 模式 `--kernels` 跑一次，未冻结；怎么测、怎么算见 [README 第 4 节](README.md#4-性能与精度)）：
-耗时取各卡中位里最慢的，括号是占这次调用 kernel 时间和；占峰值按 5.3 TB/s、1307.4 TFLOPS（bench 的取值；1307.4 是 MI300X 的 BF16 dense，FP8 dense 是 2614.9）。
+耗时取各卡中位里最慢的，括号是占这次调用 kernel 时间和；TFLOPS、TB/s 后的括号是「占峰值 / 占可达」，XGMI 每链路 GB/s 后的是占可达。
+峰值是 MI300X spec（FP8 稠密 2614.9 TFLOPS、HBM 5.3 TB/s），可达是本机实测（FP8 GEMM 1135 TFLOPS、HBM 读 4.55 TB/s、XGMI 每链路 41.6 GB/s，测法见 bench 注释）。
 「等待」= kernel 里含跨卡等待；「重叠」= 与副流上的 kernel 同时跑，耗时被挤长、单看它的 TFLOPS 偏低。
 
-| 档（case，整层 ÷ 对照） | 本实现最耗时的 kernel：µs（占比）· TFLOPS（占峰值）· TB/s（占峰值） | 对照同一步 |
-|---|---|---|
-| decode：TP8 M8（1.16） | `gateup_decode` 73.6（60%）· 8.4（0.6%）· 1.89（36%） | 对照走 stream：Gate/Up 43.0 µs、3.10 TB/s（59%） |
-| decode：DP8 `M_r` 1（1.08） | `gateup_decode` 73.8（54%）· 8.4（0.6%）· 1.89（36%） | 同上：Gate/Up 45.5 µs、2.95 TB/s（56%） |
-| stream 块 16：TP8 M128（0.97） | `gateup_stream_bm16` 222（35%）· 38（2.9%）· 4.32（81%），重叠 | 同一 kernel 223 µs |
-| stream 块 32：TP8 M1024（1.06） | 副流 shared Gate/Up GEMM 294（26%）· 38（2.9%），重叠；同期 `gateup_stream_bm32` 294 µs、3.88 TB/s（73%） | 同一对 kernel 289 / 283 µs；求和：对照 all-reduce 127 µs（含拷贝），本实现 `moesum_ar_lamport` 162 µs（等待） |
-| 流式 Down_tp：TP8 M1280（1.09） | `down_stream_bm32_ar` 351（34%）· 120（9.2%）· 2.45（46%），等待 | Down 173 µs + 拷贝与 all-reduce 158 µs：融进 Down 反而更慢 |
-| prefill：TP8 M4096（0.86） | `down_prefill_bm64_ar` 642（48%）· 211（16%）· 2.28（43%），等待 | Down 344 + 路由求和 126 + RCCL all-reduce 410 µs |
-| prefill：DP8 `M_r` 512（0.81） | `down_prefill_bm64_rs` 576（42%）· 235（18%）· 2.46（46%），等待 | 最耗时是 Gate/Up 544 µs、498 TFLOPS（38%），本实现同一步 541 µs |
+| 档（case，同次运行的整层 ÷ 对照） | 本实现最耗时的 kernel | µs（占比） | TFLOPS（占峰值 / 占可达） | TB/s（占峰值 / 占可达） | XGMI 每链路 GB/s（占可达） | 对照同一步 |
+|---|---|---|---|---|---|---|
+| decode：TP8 M8（1.16） | `gateup_decode` | 73.9（60%） | 8.3（0.3% / 0.7%） | 1.88（35% / 41%） | — | 对照走 stream：Gate/Up 43.5 µs、3.06 TB/s（58% / 67%） |
+| decode：DP8 `M_r` 1（1.06） | `gateup_decode` | 73.5（53%） | 8.4（0.3% / 0.7%） | 1.90（36% / 42%） | — | 同上：Gate/Up 44.6 µs、3.00 TB/s（57% / 66%） |
+| stream 块 16：TP8 M128（0.97） | `gateup_stream_bm16`，重叠 | 221.6（35%） | 38.1（1.5% / 3.4%） | 4.33（82% / 95%） | — | 同一 kernel 222.1 µs |
+| stream 块 32：TP8 M1024（1.07） | `gateup_stream_bm32`，与副流 shared Gate/Up GEMM（293.6 µs、38.4 TFLOPS）重叠 | 293.8（26%） | 230（8.8% / 20%） | 3.88（73% / 85%） | — | 同一对 kernel 279.8 / 284.6 µs；求和：对照 all-reduce 126 µs（含拷贝；XGMI 31.5 GB/s，76%），本实现 `moesum_ar_lamport` 166.6 µs（等待；22.0 GB/s，53%） |
+| 流式 Down_tp：TP8 M1280（1.07） | `down_stream_bm32_ar`，等待 | 354.9（34%） | 119（4.6% / 10%） | 2.42（46% / 53%） | 12.9（31%） | Down 176.6 µs + 拷贝与 all-reduce 159.1 µs（XGMI 30.9 GB/s，74%）：融进 Down 反而更慢 |
+| prefill：TP8 M4096（0.86） | `down_prefill_bm64_ar`，等待 | 631.8（48%） | 214（8.2% / 19%） | 2.32（44% / 51%） | 23.2（56%） | Down 345.5 + 路由求和 125.2 + RCCL all-reduce 398.1 µs（XGMI 36.9 GB/s，89%） |
+| prefill：DP8 `M_r` 512（0.82） | `down_prefill_bm64_rs`，等待 | 589.4（44%） | 230（8.8% / 20%） | 2.40（45% / 53%） | 12.5（30%） | 最耗时是 Gate/Up 498.1 µs、543 TFLOPS（21% / 48%），本实现同一步 502.6 µs |
 
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 

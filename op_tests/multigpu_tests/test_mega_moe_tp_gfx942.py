@@ -928,7 +928,7 @@ def test_dp_entry_and_sum_order(pool, shape):
 # launches on ours' and a8w4_ptpc's side streams first, right after the main stream, and checks they run beside it.
 # --kernels (off by default): after a case's timing, KERNEL_CALLS more calls of ours and a8w4_ptpc each with the same
 # protocol under torch.profiler: per GPU op the slowest rank's median device time with kernel_cost's FLOPs, HBM and
-# XGMI bytes against PEAK_* (MF_KERNEL lines, not metrics; then a table).
+# XGMI bytes against PEAK_* (spec) and REACH_* (measured here; XGMI per link) (MF_KERNEL lines, not metrics; a table).
 OURS, REF = "mega_moe_tp_gfx942", "a8w4_ptpc"
 BENCH_SHAPES = ("tp2", "tp4", "ds_layer_tp4", "ds_dp4")
 TOKENS = {s: sorted({1 << i for i in range(16)} | {48}) for s in BENCH_SHAPES[:3]}
@@ -942,7 +942,11 @@ CASES += [f"pro_dp8_m{1 << i}" for i in range(13)]
 WARMUP, ITERS, GROUPS = 3, 30, 4
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
 KERNEL_CALLS = 10
-PEAK_TFLOPS, PEAK_TBPS = 1307.4, 5.3  # MI300X: FP8 dense, HBM
+# MI300X spec: FP8 dense (1216 SIMD x 1024 FLOP/clk x 2.1 GHz), HBM
+PEAK_TFLOPS, PEAK_TBPS = 2614.9, 5.3
+# reachable here (2026-12-07, mf runs 150135-629c / 150535-18cf, hybrid-eval's ceil.py): FP8 _scaled_mm (hipBLASLt) at
+# its fastest (8192^3), HBM read (sum of 4 GiB), XGMI per link (8-GPU RCCL all_to_all of 1 GiB: egress / 7; 4 GPUs: 46)
+REACH_TFLOPS, REACH_TBPS, REACH_XGMI_GBPS = 1135.0, 4.55, 41.6
 # a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
 # RCCL from there on; the all-gather one custom_all_gatherv of x and the routing below REF_AG_RCCL_MIN_BYTES of x (where
 # it takes them), else RCCL for x and the custom gather (RCCL where it declines) for the routing; the reduce-scatter
@@ -1648,9 +1652,9 @@ def kernel_cost(names, i, c, impl):
 def report_kernels(case, results, r):
     """MF_KERNEL lines (not metrics) and a table of a case's --kernels results: per op (rank 0's order of starts) the
     slowest rank's median time (r0, at: rank 0's time and start after the call's first op), kernel_cost's FLOPs and
-    bytes against PEAK_*, "overlap" where rank 0's op runs beside another (a side stream: they share the GPU); e2e:
-    the case's timed median (slowest rank), span / sum: a call's first op start to last op end / op times (slowest
-    rank)."""
+    bytes against PEAK_* (pct_*) and REACH_* (reach_*; XGMI per link: its bytes over the world - 1 links), "overlap"
+    where rank 0's op runs beside another (a side stream: they share the GPU); e2e: the case's timed median, span /
+    sum: a call's first op start to last op end / op times (all: the slowest rank's)."""
     s = SHAPES[parse_case(case)[0]]
     ranks = [x for x in results if x is not None]
     c = {**s._asdict(), **ranks[0]["routing"]}
@@ -1665,26 +1669,31 @@ def report_kernels(case, results, r):
         table.append(
             f"INFO kernels case={case} impl={label} e2e={r['impls'][impl]['us']:.1f}us "
             f"span={max(g['span'] for g in got):.1f}us sum={max(g['sum'] for g in got):.1f}us ops={len(keys)} "
-            f"(+{odd} not in every call / rank) peaks: FP8 {PEAK_TFLOPS} TFLOPS, HBM {PEAK_TBPS} TB/s"
+            f"(+{odd} not in every call / rank) peaks (%): FP8 {PEAK_TFLOPS} TFLOPS, HBM {PEAK_TBPS} TB/s; "
+            f"reach (%r): FP8 {REACH_TFLOPS} TFLOPS, HBM {REACH_TBPS} TB/s, XGMI {REACH_XGMI_GBPS} GB/s per link"
         )
         table.append(
-            f"  {'idx':>3} {'kernel':40} {'us':>8} {'r0 us':>8} {'at':>7} {'TFLOPS':>7} {'%FP8':>5} {'TB/s':>6} "
-            f"{'%HBM':>5} {'XGMI MB':>8} {'share':>5}  note"
+            f"  {'idx':>3} {'kernel':40} {'us':>8} {'r0 us':>8} {'at':>7} {'TFLOPS':>7} {'%FP8':>5} {'%rFP8':>5} "
+            f"{'TB/s':>6} {'%HBM':>5} {'%rHBM':>5} {'XGMI MB':>8} {'GB/s/l':>6} {'%rXGMI':>6} {'share':>5}  note"
         )
         for i, (key, name, t) in enumerate(zip(keys, names, us)):
             flops, nbytes, xgmi, note = kernel_cost(names, i, c, label)
             r0, at, beside = got[0]["ops"][key]
             note = " ".join(filter(None, (note, "overlap" * (beside >= 0.5))))
             tf, tb = flops / t / 1e6, nbytes / t / 1e6
+            link = xgmi / (c["world"] - 1) / t / 1e3  # GB/s per link
+            pf, pb = 100 * tf / PEAK_TFLOPS, 100 * tb / PEAK_TBPS
+            rf, rb = 100 * tf / REACH_TFLOPS, 100 * tb / REACH_TBPS
+            rx = 100 * link / REACH_XGMI_GBPS
             print(
                 f"MF_KERNEL case={case} impl={label} idx={i} kernel={name} us={t:.2f} flops={flops:.0f} "
-                f"bytes={nbytes:.0f} tflops={tf:.2f} pct_flops={100 * tf / PEAK_TFLOPS:.2f} tbps={tb:.3f} "
-                f"pct_bw={100 * tb / PEAK_TBPS:.2f} share={100 * t / total:.1f} xgmi={xgmi:.0f} "
-                f"note={note.replace(' ', ',') or '-'}"
+                f"bytes={nbytes:.0f} tflops={tf:.2f} pct_flops={pf:.2f} reach_flops={rf:.2f} tbps={tb:.3f} "
+                f"pct_bw={pb:.2f} reach_bw={rb:.2f} share={100 * t / total:.1f} xgmi={xgmi:.0f} "
+                f"xgmi_gbps={link:.2f} reach_xgmi={rx:.2f} note={note.replace(' ', ',') or '-'}"
             )
             table.append(
-                f"  {i:>3} {name[:40]:40} {t:8.2f} {r0:8.2f} {at:7.1f} {tf:7.1f} {100 * tf / PEAK_TFLOPS:5.1f} "
-                f"{tb:6.3f} {100 * tb / PEAK_TBPS:5.1f} {xgmi / 2**20:8.2f} {100 * t / total:5.1f}  {note}"
+                f"  {i:>3} {name[:40]:40} {t:8.2f} {r0:8.2f} {at:7.1f} {tf:7.1f} {pf:5.1f} {rf:5.1f} {tb:6.3f} "
+                f"{pb:5.1f} {rb:5.1f} {xgmi / 2**20:8.2f} {link:6.1f} {rx:6.1f} {100 * t / total:5.1f}  {note}"
             )
     print("\n".join(table), flush=True)
 

@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-07 14:55）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信（1.2× 相对冻结基线）· 已完成 3 个里程碑（含本提交 M2） · 累计 — · 下一步：M3 峰值改正（MI300X FP8 稠密 2614.9 TFLOPS，原 1307.4 是 BF16）+ 逐 kernel 表加“占可达”列（本机实测 FP8 / HBM / xGMI 可达值）
+> 由 mf 生成（12-07 15:39）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信（1.2× 相对冻结基线）· 已完成 4 个里程碑（含本提交 M3） · 累计 — · 下一步：等你决定
 
 <!-- /mf:summary -->
 
@@ -123,27 +123,27 @@ layer.close()                            # 释放权重与本实例占的工作�
 
 对 PTPC 几何均值：MI300X 旧 100 例 0.909×、Pro 30 例 0.888×，MI308X 100 例 0.897×；两卡都是 MTP DP 最低（0.82× / 0.842×），慢的见第 6 节。
 
-| 档（AR：M；DP：M_r） | MI308X 耗时 ÷ 对照（几何均值 0.897；测于修正对照副流之前，推断带侧流的档偏低） | MI308X 本实现最高 TB/s / TFLOPS（占峰值） | MI308X 对照同 case | MI300X 耗时 ÷ 对照（旧 100 例几何均值 0.909；Pro TP8 0.865、DP8 0.918） | MI300X 本实现最高 TB/s / TFLOPS（占峰值） | MI300X 对照同 case | 主要收益来源 |
+| 档（AR：M；DP：M_r） | MI308X 耗时 ÷ 对照（几何均值 0.897；测于修正对照副流之前，推断带侧流的档偏低） | MI308X 本实现最高 TB/s / TFLOPS（占峰值 5.3 TB/s、FP8 606 TFLOPS） | MI308X 对照同 case | MI300X 耗时 ÷ 对照（旧 100 例几何均值 0.909；Pro TP8 0.865、DP8 0.918） | MI300X 本实现最高 TB/s / TFLOPS（占峰值 5.3 TB/s、FP8 稠密 2614.9 TFLOPS） | MI300X 对照同 case | 主要收益来源 |
 |---|---|---|---|---|---|---|---|
-| Qwen decode：TP2 1–4、TP4 1–8 | 0.83–0.94 | 1.37（26%）/ 5.19（0.9%） | 1.19 / 4.89 | 0.84–0.94 | 1.54（29%）/ 5.53（0.4%） | 1.32 / 5.19 | 求和融进 Down，省掉单独的 all-reduce |
-| DS / MTP decode：1–4、DP 1 | 0.76–0.995 | 1.35（25%）/ 5.56（0.9%） | 1.17 / 4.85 | 0.66–0.96 | 1.57（30%）/ 6.31（0.5%） | 1.13 / 4.56 | 同上；DP 入口并进量化，出口免单独的 reduce-scatter |
-| Qwen 流式 + all-reduce：TP2 8–256、TP4 16–128 | 0.79–1.001 | 2.32（44%）/ 44.0（7.3%） | 2.31 / 43.9 | 0.80–1.002 | 2.75（52%）/ 51.7（4.0%） | 2.51 / 51.5 | 与对照同路径：TP2 持平、TP4 更快；首例对照走 decode |
-| moesum_lamport：DS / MTP 8–1024、DP 2–16 | 0.77–0.99 | 2.70（51%）/ 148（24%） | 2.61 / 135 | 0.63–1.004 | 3.78（71%）/ 188（14%） | 3.63 / 181 | 路由求和与跨卡求和合一，一趟往返 |
-| reduce_flag：TP4 256、DP 32–320 | 0.86–0.95 | 2.65（50%）/ 159（26%） | 2.51 / 144 | 0.84–0.95 | 3.67（69%）/ 228（17%） | 3.47 / 194 | 求和单独一个 kernel，未与 Down 重叠 |
-| 流式 Down_tp：Qwen 512–2048、DS 1280、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 0.87–1.17 | 2.51（47%）/ 225（17%） | 2.49 / 203 | 求和藏在后续列块的计算下 |
-| Qwen prefill：TP2、TP4 ≥ 4096 | 0.83–0.91 | 0.63（12%）/ 231（38%） | 0.52 / 198 | 0.89–1.23 | 0.69（13%）/ 286（22%） | 0.68 / 256 | 同上；对照要原子加 Down 再 RCCL all-reduce |
-| DS / MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%） | 1.29 / 254 | 0.76–1.05 | 1.88（36%）/ 440（34%） | 1.72 / 355 | 求和融进 Down_tp；DP 入口并进量化 |
-| Pro decode：TP8 1–8、DP8 1 | — | — | — | 0.34–1.17 | 1.68（32%）/ 7.38（0.6%） | 1.96 / 8.6 | M1–4（0.34–0.61）因对照在 H7168 不开 decode 档、退到 prefill；M8 1.17、DP8 M_r 1 1.07：对照走 stream，本实现 decode 的 Gate/Up 只到 1.89 TB/s |
-| Pro stream：TP8 16–1280、DP8 2–128 | — | — | — | 0.91–1.10 | 3.64（69%）/ 203（16%） | 3.55 / 224 | 同 DS 的 moesum_lamport、reduce_flag；TP8 M512–1280 慢 2–10%（初值未调） |
-| Pro prefill：TP8 ≥ 2048、DP8 ≥ 256 | — | — | — | 0.80–1.12 | 1.82（34%）/ 415（32%） | 2.04 / 346 | 求和融进 Down_tp；TP8 M2048 慢 12%、DP8 M_r 256 慢 1%（初值未调） |
+| Qwen decode：TP2 1–4、TP4 1–8 | 0.83–0.94 | 1.37（26%）/ 5.19（0.9%） | 1.19 / 4.89 | 0.84–0.94 | 1.54（29%）/ 5.53（0.2%） | 1.32 / 5.19 | 求和融进 Down，省掉单独的 all-reduce |
+| DS / MTP decode：1–4、DP 1 | 0.76–0.995 | 1.35（25%）/ 5.56（0.9%） | 1.17 / 4.85 | 0.66–0.96 | 1.57（30%）/ 6.31（0.2%） | 1.13 / 4.56 | 同上；DP 入口并进量化，出口免单独的 reduce-scatter |
+| Qwen 流式 + all-reduce：TP2 8–256、TP4 16–128 | 0.79–1.001 | 2.32（44%）/ 44.0（7.3%） | 2.31 / 43.9 | 0.80–1.002 | 2.75（52%）/ 51.7（2.0%） | 2.51 / 51.5 | 与对照同路径：TP2 持平、TP4 更快；首例对照走 decode |
+| moesum_lamport：DS / MTP 8–1024、DP 2–16 | 0.77–0.99 | 2.70（51%）/ 148（24%） | 2.61 / 135 | 0.63–1.004 | 3.78（71%）/ 188（7.2%） | 3.63 / 181 | 路由求和与跨卡求和合一，一趟往返 |
+| reduce_flag：TP4 256、DP 32–320 | 0.86–0.95 | 2.65（50%）/ 159（26%） | 2.51 / 144 | 0.84–0.95 | 3.67（69%）/ 228（8.7%） | 3.47 / 194 | 求和单独一个 kernel，未与 Down 重叠 |
+| 流式 Down_tp：Qwen 512–2048、DS 1280、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 0.87–1.17 | 2.51（47%）/ 225（8.6%） | 2.49 / 203 | 求和藏在后续列块的计算下 |
+| Qwen prefill：TP2、TP4 ≥ 4096 | 0.83–0.91 | 0.63（12%）/ 231（38%） | 0.52 / 198 | 0.89–1.23 | 0.69（13%）/ 286（11%） | 0.68 / 256 | 同上；对照要原子加 Down 再 RCCL all-reduce |
+| DS / MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%） | 1.29 / 254 | 0.76–1.05 | 1.88（36%）/ 440（17%） | 1.72 / 355 | 求和融进 Down_tp；DP 入口并进量化 |
+| Pro decode：TP8 1–8、DP8 1 | — | — | — | 0.34–1.17 | 1.68（32%）/ 7.38（0.3%） | 1.96 / 8.6 | M1–4（0.34–0.61）因对照在 H7168 不开 decode 档、退到 prefill；M8 1.17、DP8 M_r 1 1.07：对照走 stream，本实现 decode 的 Gate/Up 只到 1.88–1.90 TB/s（占可达 41–42%） |
+| Pro stream：TP8 16–1280、DP8 2–128 | — | — | — | 0.91–1.10 | 3.64（69%）/ 203（7.8%） | 3.55 / 224 | 同 DS 的 moesum_lamport、reduce_flag；TP8 M512–1280 慢 2–10%（初值未调） |
+| Pro prefill：TP8 ≥ 2048、DP8 ≥ 256 | — | — | — | 0.80–1.12 | 1.82（34%）/ 415（16%） | 2.04 / 346 | 求和融进 Down_tp；TP8 M2048 慢 12%、DP8 M_r 256 慢 1%（初值未调） |
 
 | 来源 | 实现与版本 | 怎么调、怎么计时 | 口径 |
 |---|---|---|---|
 | 对照 `a8w4_ptpc`（bench 每例首个 MF_REF，即 mf 表的对照列） | moe-a8w4-roofline M32（f495a13d7）的单卡 `flydsl_moe_a8w4_ptpc` | 从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter，三种都在 custom 与 RCCL 实测等耗时的点换 RCCL（按卡数取值，见 bench 注释）：Pro 的 all-reduce 从 M4096、all-gather 从 M_r 256、reduce-scatter 从 M_r 512 起走 RCCL；与本实现同进程逐次交替、同协议计时：每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；两实现的 shared 侧流在起池时紧跟主流各 launch 一次、各占一个硬件队列，并自检与主流并发（否则退出） | 同一份工作（含 shared），字节与 FLOPs 按本卡 I；它在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起；H7168 不开 decode 档（它的 decode 只开 H ≤ 4096 与 5120，7168 未测过）：Pro TP8 M1–4 退到 prefill、M8–2048 走 stream、≥ 4096 prefill，DP8 M_r ≤ 256 stream、≥ 512 prefill |
 | 额外对照 #8530（只 Pro DP8，打印在 a8w4_ptpc 之后，不进 mf 表；只作参考，不当验收对照） | ROCm/aiter#8530（`tingqli:tq/mega-gfx942-dsv41` @ fca78a10d）的 `MegaMoEGfx942`，EP8 a8w4，MF_REF 名 `mega_moe_gfx942_8530_ep8_noshared` | 从 `MEGA_TP_REF8530_SRC` 的树以独立包名载入，内存里把 Pro 加进它的白名单；同 token、同权重（每卡它的 48 个 expert，全 I）、同路由；main / small_M / large_M 三条路径与其余实现逐次交替，每例取最快并记下路径（M_r ≤ 128 small_M、256–512 main、≥ 1024 large_M） | 不含 shared expert（约占 1/7 FLOPs）；EP：每卡只算自己的 48 个 expert，token 按 expert 派发再收回；精度按它的量化点（x 与中间量每 1×128 一组）建的 FP32 参考核，判据同本实现；一次完整 bench：本实现 ÷ #8530 几何均值 1.130×，M_r 2–32 快（0.87–0.98×），M_r 1 与 ≥ 64 慢（1.08–1.88×） |
-| 逐 kernel（bench `--kernels`，手动开；以后的性能里程碑按它验收） | bench 的 `kernel_cost`：按 kernel 名前缀给 FLOPs、本卡 HBM 与 XGMI 字节（用该例实际路由；每个张量只算一次，是下界；集合通信、排序是近似） | 正常计时后两实现各再调 10 次（同协议），torch.profiler 设备时间线按空转 kernel 切出每次调用的 kernel，每个 kernel 取各卡中位里最慢的；打印 `MF_KERNEL` 行与每例一张表，不进 mf 表 | 占峰值按 5.3 TB/s、1307.4 TFLOPS（bench 与 mf 的取值；1307.4 是 MI300X 的 BF16 dense，FP8 dense 是 2614.9，按它算 TFLOPS 占比减半）；Pro 各档最耗时的 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档) 折叠层 |
+| 逐 kernel（bench `--kernels`，手动开）：性能优化的衡量标准，以后的性能里程碑按它验收；配合 ATT（Advanced Thread Trace，rocprofv3 的指令级追踪）找瓶颈 | bench 的 `kernel_cost`：按 kernel 名前缀给 FLOPs、本卡 HBM 与 XGMI 字节（用该例实际路由；每个张量只算一次，是下界；集合通信、排序是近似） | 正常计时后两实现各再调 10 次（同协议），torch.profiler 设备时间线按空转 kernel 切出每次调用的 kernel，每个 kernel 取各卡中位里最慢的；打印 `MF_KERNEL` 行与每例一张表，不进 mf 表 | 每个 kernel 的 TFLOPS、TB/s（跨卡 kernel 另有 XGMI 每链路 GB/s）各给两个比：占 MI300X spec 峰值（FP8 稠密 2614.9 TFLOPS、HBM 5.3 TB/s）与占本机可达（FP8 GEMM 1135 TFLOPS、HBM 读 4.55 TB/s、XGMI 每链路 41.6 GB/s，本机实测，测法见 bench 注释；4 卡实测每链路 46，4 卡用例的 XGMI 占可达偏高约 11%）；Pro 各档最耗时的 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档) 折叠层 |
 
-- 基线：冻结基线见生成块首行；MI300X 列取自修正对照副流后一次完整 bench（未冻结），生成块生成于修正前，冻结后由 mf 重新生成。
+- 基线：冻结基线见生成块首行；MI300X 列取自修正对照副流后一次完整 bench（未冻结）；生成块生成于修正前、TFLOPS 占峰值按 1307.4 算（偏高 2 倍），冻结后由 mf 按 2614.9 重新生成。
 - 精度：参考是独立的 FP32 实现（用例的 mid 按路径量化：prefill 先舍入 bf16，其余按行 FP8；bench 一律按行），bench 误差 ≤ 3.6%·max|ref|（MI300X 3.1%、Pro 2.3%）。
 
 <!-- mf:perf -->
@@ -278,7 +278,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 
 | 性能：同一文件 `python <文件>`（`commands.bench`，130 case，每次计时都过判据与逐位检查；起池时先自检两实现的 shared 侧流都与主流并发，否则退出） | case | 结果（MI308X / MI300X） |
 |---|---|---|
-| 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 与 Pro 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320）；Pro DP8 另对照 #8530 | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30）；pro_layer_tp8_m*（17）、pro_dp8_m*（13） | ÷ 对照 0.76–1.001，最高 2.70 TB/s、297 TFLOPS / ÷ 对照 0.63–1.23，最高 3.78 TB/s、440 TFLOPS；Pro ÷ 对照 0.34–1.17，最高 3.64 TB/s、415 TFLOPS（MI300X 是修正对照副流后一次完整 bench，未冻结；M32768 走到 shared Gate/Up 的分段）；`--kernels`（手动开，不在 `commands.bench` 里）跑过 Pro 30 例：每个 kernel 都有 FLOPs / 字节模型、无一项超峰值 90%，无副流时 kernel 时间之和等于设备跨度 |
+| 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 与 Pro 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320）；Pro DP8 另对照 #8530 | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30）；pro_layer_tp8_m*（17）、pro_dp8_m*（13） | ÷ 对照 0.76–1.001，最高 2.70 TB/s、297 TFLOPS / ÷ 对照 0.63–1.23，最高 3.78 TB/s、440 TFLOPS；Pro ÷ 对照 0.34–1.17，最高 3.64 TB/s、415 TFLOPS（MI300X 是修正对照副流后一次完整 bench，未冻结；M32768 走到 shared Gate/Up 的分段）；`--kernels`（手动开，不在 `commands.bench` 里）跑过 Pro 30 例：每个 kernel 都有 FLOPs / 字节模型，无一项超本机可达（最高是 stream Gate/Up 读 HBM 96%、shared GEMM 的 FP8 71%、DP 入口 XGMI 85%），无副流时 kernel 时间之和等于设备跨度 |
 
 | 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，44 例，8 卡约 160 s） | 为什么前两类覆盖不了 | 用例 | 结果（MI308X / MI300X） |
 |---|---|---|---|
@@ -314,9 +314,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 <!-- mf:roadmap -->
 - M0 ✅ 已推送 · 功能 · 功能版：跨卡 kernel 支持 8 卡 + V4 Pro TP8/DP8 白… · [提交](https://github.com/luocheng25/aiter/commit/921130b4b7eff6f64315adf84725d712e7ec7a2a)
 - M1 ✅ 已推送 · 功能 · 对照 a8w4_ptpc 的 8 卡 custom / RCCL 分界实测（A… · [提交](https://github.com/luocheng25/aiter/commit/487f8a379d4bbb11ad27a87c7e872658f5309e67)
-- M2 ✅ 本提交 · 功能 · bench 加逐 kernel 计时（每个 kernel 的 TFLOPS /…
-- M3 ⏳ 承诺 · 功能 · 峰值改正（MI300X FP8 稠密 2614.9 TFLOPS，原 1307…
+- M2 ✅ 已推送 · 功能 · bench 加逐 kernel 计时（每个 kernel 的 TFLOPS /… · [提交](https://github.com/luocheng25/aiter/commit/40991b6411e5020f00c1777032ae1e1a3ea82971)
+- M3 ✅ 本提交 · 功能 · 峰值改正（MI300X FP8 稠密 2614.9 TFLOPS，原 1307…
 
-下一步（本提交的承诺）：M3 峰值改正（MI300X FP8 稠密 2614.9 TFLOPS，原 1307.4 是 BF16）+ 逐 kernel 表加“占可达”列（本机实测 FP8 / HBM / xGMI 可达值）
+下一步（本提交的承诺）：等你决定
 
 <!-- /mf:roadmap -->
