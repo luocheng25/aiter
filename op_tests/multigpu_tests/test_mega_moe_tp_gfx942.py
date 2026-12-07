@@ -15,6 +15,7 @@ import collections
 import importlib
 import importlib.abc
 import importlib.util
+import itertools
 import multiprocessing
 import os
 import queue
@@ -921,7 +922,13 @@ def test_dp_entry_and_sum_order(pool, shape):
 # the acceptance against the FP32 reference ("row"), ar bitwise the same on every rank, ag_rs a second call bitwise the
 # first (the references' Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1
 # with a shared expert) * I; bytes: the weights of the experts the batch selects and of the shared expert (the op's
-# layout), x read and y written.
+# layout), x read and y written. Side streams: HIP binds a stream at its first launch to the least used of
+# GPU_MAX_HW_QUEUES (4) hardware queues, so one first launched after others (RCCL's, ...) may share the main stream's
+# and run behind it (a8w4_ptpc's shared_fork 2-22% slower after the 100 cases than alone); each worker therefore
+# launches on ours' and a8w4_ptpc's side streams first, right after the main stream, and checks they run beside it.
+# --kernels (off by default): after a case's timing, KERNEL_CALLS more calls of ours and a8w4_ptpc each with the same
+# protocol under torch.profiler: per GPU op the slowest rank's median device time with kernel_cost's FLOPs, HBM and
+# XGMI bytes against PEAK_* (MF_KERNEL lines, not metrics; then a table).
 OURS, REF = "mega_moe_tp_gfx942", "a8w4_ptpc"
 BENCH_SHAPES = ("tp2", "tp4", "ds_layer_tp4", "ds_dp4")
 TOKENS = {s: sorted({1 << i for i in range(16)} | {48}) for s in BENCH_SHAPES[:3]}
@@ -934,6 +941,8 @@ CASES += [f"pro_layer_tp8_m{m}" for m in sorted({1 << i for i in range(16)} | {1
 CASES += [f"pro_dp8_m{1 << i}" for i in range(13)]
 WARMUP, ITERS, GROUPS = 3, 30, 4
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
+KERNEL_CALLS = 10
+PEAK_TFLOPS, PEAK_TBPS = 1307.4, 5.3  # MI300X: FP8 dense, HBM
 # a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
 # RCCL from there on; the all-gather one custom_all_gatherv of x and the routing below REF_AG_RCCL_MIN_BYTES of x (where
 # it takes them), else RCCL for x and the custom gather (RCCL where it declines) for the routing; the reduce-scatter
@@ -1192,6 +1201,44 @@ def host_us(fn, cycles):
     return statistics.median(times)
 
 
+def _cycles_per_us(device):
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    torch.cuda._sleep(1000)
+    start.record()
+    torch.cuda._sleep(1_000_000)
+    end.record()
+    torch.cuda.synchronize(device)
+    return 1_000_000 / (start.elapsed_time(end) * 1e3)
+
+
+def _job_side_streams(state):
+    """The first launches of the process (see the side streams above): the main stream's, then ours' and a8w4_ptpc's
+    side streams'; -> each side stream's ms for a 1 ms sleep on it beside one on the main stream (2: behind it).
+    """
+    from aiter.ops.flydsl.mega_moe_tp_gfx942 import _side_stream
+
+    dev = state.device
+    main, cycles = torch.cuda.current_stream(dev), _cycles_per_us(dev)
+    sides = {OURS: _side_stream(dev), REF: load_ref()[0]._side_stream(dev)}
+    for side in sides.values():
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(1000)
+    beside = {}
+    for impl, side in sides.items():
+        torch.cuda.synchronize(dev)
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        start.record(main)
+        torch.cuda._sleep(int(1000 * cycles))
+        side.wait_event(start)
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(int(1000 * cycles))
+        main.wait_stream(side)
+        end.record(main)
+        torch.cuda.synchronize(dev)
+        beside[impl] = round(start.elapsed_time(end), 2)
+    return beside
+
+
 def _job_bench_setup(state, shape):
     state.release()
     if not state.member(shape):
@@ -1208,13 +1255,7 @@ def _job_bench_setup(state, shape):
         unset = f"{EP_ENV} unset"
         bench["ep"] = ep_setup(state, shape, raw) if os.environ.get(EP_ENV) else unset
     bench["flush"] = torch.empty(FLUSH_BYTES // 4, device=state.device)
-    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-    torch.cuda._sleep(1000)
-    start.record()
-    torch.cuda._sleep(1_000_000)
-    end.record()
-    torch.cuda.synchronize(state.device)
-    state.bench = bench | {"cycles": 1_000_000 / (start.elapsed_time(end) * 1e3)}
+    state.bench = bench | {"cycles": _cycles_per_us(state.device)}
     took, cycles = round(time.time() - began, 1), round(state.bench["cycles"], 1)
     info = {"took": took, "ref": ref_info, "cycles_per_us": cycles}
     if "ep" in bench:
@@ -1223,15 +1264,13 @@ def _job_bench_setup(state, shape):
     return info
 
 
-def _job_bench(state, case, warmup, iters):
+def _bench_calls(state, case):
+    """(the case's GROUPS input groups of the whole batch, this rank's rows of them, {implementation: its call of group
+    g}) on this rank (collective; bench_setup has run)."""
     shape, M = parse_case(case)
-    if not state.member(shape):
-        return None
     bench, ref_op = state.bench, load_ref()[0]
     assert bench is not None and bench["shape"] == shape, "bench_setup has not run"
-    s, dev = SHAPES[shape], state.device
-    layer, raw, shared = state.layers[shape]
-    group, cpu = state.tp[s.world]
+    s, dev, layer = SHAPES[shape], state.device, state.layers[shape][0]
     comm, dp, limit = bench["comm"], s.mode == "ag_rs", LIMIT if s.ds else 0.0
     rows = s.world * M if dp else M
     mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(0, M)
@@ -1261,6 +1300,20 @@ def _job_bench(state, case, warmup, iters):
         impls[f"{EP_REF}:large"] = lambda g: ep["large"].forward(*eargs[g])
         if M <= EP_SMALL_M:
             impls[f"{EP_REF}:small"] = lambda g: small(*eargs[g], max_tokens=M)
+    return fulls, mine, impls
+
+
+def _job_bench(state, case, warmup, iters):
+    shape, M = parse_case(case)
+    if not state.member(shape):
+        return None
+    fulls, mine, impls = _bench_calls(state, case)
+    bench, ref_op = state.bench, load_ref()[0]
+    s, dev = SHAPES[shape], state.device
+    layer, raw, shared = state.layers[shape]
+    group, cpu = state.tp[s.world]
+    comm, dp = bench["comm"], s.mode == "ag_rs"
+    rows = s.world * M if dp else M
     last, paths = {n: [None] * GROUPS for n in impls}, {}
 
     def aligned(impl, g):  # one call after the ranks' alignment, its output kept
@@ -1336,6 +1389,92 @@ def _job_bench(state, case, warmup, iters):
     return {"flops": flops, "bytes": nbytes, "idle_us": idle_us, "impls": res}
 
 
+def _job_kernels(state, case, idle_us):
+    """--kernels: KERNEL_CALLS calls of ours and a8w4_ptpc each, alternating, with _job_bench's protocol (idle_us: its
+    gap) under torch.profiler (device activity). A call's GPU ops: those starting between its idle sleep and the next
+    sleep, less the alignment's (first) and the next flush's (last), whose op sequences are recorded first between
+    sleeps; an op is its name and its occurrence in the call. -> {impl: {"ops": {(name, occurrence): (median time,
+    median start after the call's first op, share of the calls where it runs beside another op)} of the ops in every
+    call, "span": median first start to last end, "sum": median sum, "dropped": ops not in every call}, "routing": the
+    case's, for kernel_cost}.
+    """
+    from torch.autograd import DeviceType
+    from torch.profiler import ProfilerActivity, profile
+
+    shape = parse_case(case)[0]
+    if not state.member(shape):
+        return None
+    fulls, _, impls = _bench_calls(state, case)
+    bench, s, dev = state.bench, SHAPES[shape], state.device
+    steps = [bench["comm"].barrier] * 3 + [bench["flush"].zero_] * 3
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=state.tp[s.world][1])
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for step in steps:
+            torch.cuda._sleep(1000)
+            step()
+        for i in range(KERNEL_CALLS):
+            for impl in (OURS, REF):
+                bench["flush"].zero_()
+                torch.cuda._sleep(int(idle_us * bench["cycles"]))
+                bench["comm"].barrier()
+                impls[impl](i % GROUPS)
+        torch.cuda._sleep(1000)
+        torch.cuda.synchronize(dev)
+    ops = sorted(
+        (e.start_ns() / 1e3, e.end_ns() / 1e3, e.name())
+        for e in prof.profiler.kineto_results.events()
+        if e.device_type() != DeviceType.CPU
+    )
+    cuts = [i for i, op in enumerate(ops) if "spin_kernel" in op[2]]
+    wins = [ops[a + 1 : b] for a, b in itertools.pairwise(cuts)]
+    assert len(wins) == len(steps) + 2 * KERNEL_CALLS, f"{len(wins)} sleep windows"
+    align, flush = [op[2] for op in wins[0]], [op[2] for op in wins[3]]
+    out = {}
+    for k, impl in enumerate((OURS, REF)):
+        per, calls = collections.defaultdict(list), wins[len(steps) + k :: 2]
+        spans, sums = [], []
+        for w in calls:
+            w = w[len(align) :] if [op[2] for op in w[: len(align)]] == align else w
+            w = w[: -len(flush)] if [op[2] for op in w[-len(flush) :]] == flush else w
+            seen = collections.Counter()
+            for j, (start, end, name) in enumerate(w):
+                beside = any(
+                    min(end, b) - max(start, a) > 0.5 for a, b, _ in w[:j] + w[j + 1 :]
+                )
+                per[name, seen[name]].append((end - start, start - w[0][0], beside))
+                seen[name] += 1
+            spans.append(max(op[1] for op in w) - w[0][0] if w else 0.0)
+            sums.append(sum(op[1] - op[0] for op in w))
+        out[impl] = {
+            "ops": {
+                key: (
+                    *(statistics.median(x[i] for x in got) for i in (0, 1)),
+                    statistics.mean(x[2] for x in got),
+                )
+                for key, got in per.items()
+                if len(got) == len(calls)
+            },
+            "span": statistics.median(spans),
+            "sum": statistics.median(sums),
+            "dropped": sum(len(got) != len(calls) for got in per.values()),
+        }
+    w, ids = bench["ref"], [full[2][:, : s.topk] for full in fulls]
+    size = {n: t.nbytes for n, t in vars(w).items() if torch.is_tensor(t)}
+    out["routing"] = {
+        "rows": fulls[0][0].shape[0],
+        "routes": statistics.mean(int((t >= 0).sum()) for t in ids),
+        "picked": statistics.mean(t[t >= 0].unique().numel() for t in ids),
+        "w1": sum(size[n] for n in ("w1", "w1_delta", "w1_scale")) / w.experts,
+        "w2": sum(size[n] for n in ("w2", "w2_delta", "w2_scale")) / w.experts,
+        "sw1": size.get("shared_w1", 0) + size.get("shared_w1_scale", 0),
+        "sw2": size.get("shared_w2", 0) + size.get("shared_w2_scale", 0),
+        "ip": w.inter_padded,
+        "kp": 0 if w.shared_w2 is None else w.shared_w2.shape[1],
+    }
+    return out
+
+
 def report(case, r, failures):
     ours, ref = r["impls"][OURS], r["impls"][REF]
     tail = f"unit=us flops={r['flops']} bytes={r['bytes']:.0f}"
@@ -1373,11 +1512,191 @@ def report(case, r, failures):
     )
 
 
+def kernel_label(name):
+    """A GPU kernel's symbol without its namespaces, template arguments and parameters."""
+    base = re.sub(r"<.*", "", re.sub(r"\(.*", "", name.removeprefix("void "))).strip()
+    return base.rsplit("::", 1)[-1].replace(" ", "_") or "?"
+
+
+def kernel_cost(names, i, c, impl):
+    """(FLOPs, HBM bytes, XGMI bytes, note) of op i of a call's ops ``names`` (labels, in order of start) on one rank,
+    by the label's prefix, from the case's routing ``c`` (_job_kernels' "routing" with the shape's fields); impl
+    "ours" or a8w4_ptpc (one kernel family and weight layout, kernels.md). Terms: ``rows`` every rank computes (ag_rs:
+    all ranks' tokens), R routes (token, routed slot) among them, n experts they pick, S rows with a shared expert,
+    ``mine`` the output rows of this rank; weights as stored (an expert's w1 [2I, H] / w2 [H, I]: FP4 codes + deltas +
+    f32 channel factors; the shared expert's: FP8 + f32 row scales), activations FP8, x / outputs / routes BF16, mid
+    f32 (prefill BF16); each tensor once (re-reads hit L2 / MALL: a lower bound); FLOPs at the real I. HBM bytes of a
+    cross-rank op include what its peers read from or write into this GPU. XGMI: the bytes this rank receives (as many
+    as it sends). note: "wait" = waits on peers inside (a fused cross-rank sum), "~" = approximate (sorting, atomics,
+    staging copies, collectives: their algorithm), "?" = not modelled (0)."""
+    a, W, H, I, ip, kp = names[i], c["world"], c["H"], c["I"], c["ip"], c["kp"]
+    rows, R, n, cols = c["rows"], c["routes"], c["picked"], c["topk"] + int(c["ds"])
+    S, dp, ours = rows if c["ds"] else 0, c["mode"] == "ag_rs", impl == "ours"
+    mine = rows // W if dp else rows
+    gateup = next((k for k in names if "gateup" in k), "")
+    tier = next((t for t in ("prefill", "stream", "decode") if t in gateup), "")
+    front = names.index(gateup) if gateup else len(names)  # ops before the Gate/Up
+    rccl = any("nccl" in k for k in names[:front])  # a8w4_ptpc gathers x with RCCL
+    # ours' decode runs the shared expert as one more route of its Gate/Up and Down
+    mixed = ours and tier == "decode" and c["ds"]
+    # mid: its rows, bytes per element
+    q, qb = R + mixed * S, 2 if tier == "prefill" else 4
+    # the ranks' sum by owner tile: the partials of the others' tiles sent to them (AR: the sums sent back)
+    sums = (2 - dp) * (W - 1) * rows // W * H * 2
+    if "gateup" in a:
+        # routed Gate/Up, 2 * routes * 2I * H: weights, x (ours' AR decode: BF16, quantized inside), mid written
+        x = rows * 2 * H if ours and tier == "decode" and not dp else rows * (H + 4)
+        b = n * c["w1"] + mixed * c["sw1"] + x + q * ip * qb
+        return 4 * q * I * H, b, 0, ""
+    if a.startswith("a8w4_down") and a.endswith(("_gather", "_wait")):
+        # after Down_tp: copy the rows the other ranks summed from this rank's landing (DP: wait for the owners)
+        return (
+            0,
+            0 if a.endswith("_wait") else 2 * (W - 1) * rows // W * H * 2,
+            0,
+            "wait",
+        )
+    if a.startswith("a8w4_down"):
+        # routed Down, 2 * routes * H * I: weights, mid read (FP8 rows + scales; ours' unpaired decode: f32), output:
+        b = (
+            n * c["w2"]
+            + mixed * c["sw2"]
+            + q * (ip + 4 if tier != "decode" or "_pq" in a else ip * 4)
+        )
+        f = 2 * q * H * I
+        if tier == "decode" and ours:
+            # its slots' and the ranks' f32 partials summed (exchange), BF16 out
+            return f, b + mine * H * 2, (W - 1) * mine * H * 4, "wait"
+        if tier == "decode":
+            # its slots summed onto the shared expert's output
+            return f, b + rows * H * 2 * (1 + c["ds"]), 0, ""
+        if a.endswith(("_ar", "_rs")):
+            # Down_tp: routes written and summed per token, the ranks' sum by owner tile
+            return f, b + (2 * R + S) * H * 2 + rows // W * H * 2 + sums, sums, "wait ~"
+        if ours and c["ds"] or tier == "prefill":
+            # routes by sorted row, summed by the next op
+            return f, b + R * H * 2, 0, ""
+        # BF16 atomic adds into the output (counted once)
+        return f, b + rows * H * 2, 0, "~"
+    if a.startswith("a8w4_route_sum"):
+        # each token's routes (and shared row) summed: routes, loc read, out written
+        return 0, (R + S) * H * 2 + rows * cols * 4 + rows * H * 2, 0, ""
+    if a.startswith(("a8w4_moesum", "a8w4_ar_flag")):
+        # moesum: the routes summed, then (lamport / flag) the ranks' sum by owner tile; ar_flag: of out
+        b = (
+            rows * H * 2
+            if a.startswith("a8w4_ar_flag")
+            else (R + S) * H * 2 + rows * cols * 4
+        )
+        return 0, b + sums + mine * H * 2, sums, "wait ~"
+    if a.startswith("a8w4_quant_ag"):
+        # DP entry: this rank's x and routing read, every rank's FP8 rows + scales + routing written here
+        row = H + 4 + 8 * cols
+        return 0, mine * (2 * H + 8 * cols) + rows * row, (W - 1) * mine * row, "wait ~"
+    if a.startswith("a8w4_stream_prep"):
+        # the routes sorted, x quantized (not after quant_ag), Qwen's out zeroed (its Down adds atomically)
+        quant = not any(k.startswith("a8w4_quant_ag") for k in names[:front])
+        b = rows * cols * 12 + R * 8 + quant * rows * (3 * H + 4)
+        return 0, b + (not c["ds"]) * rows * H * 2, 0, "~"
+    if a.startswith(("a8w4_row_quant", "row_quant")):
+        # rows to FP8 + a scale each: x (before the Gate/Up; "plan": with a8w4_ptpc's dedup plan), else mid
+        if i < front:
+            return 0, rows * (3 * H + 4), 0, "~" * ("plan" in a)
+        return 0, q * (ip * qb + ip + 4), 0, ""
+    if a.startswith("a8w4_shared_mid"):
+        # SwiGLU of the shared Gate/Up's BF16 rows -> FP8 rows + scales for its Down (+ loc's last column)
+        return 0, rows * (4 * ip + 12 + kp + 8), 0, ""
+    if a.startswith(("kernel_gemm", "a8w4_shared_down")):
+        # the shared expert's GEMMs (aiter's preshuffle FP8 GEMM; a8w4_ptpc's Down kernel), in row chunks
+        down = "a8w4_shared_mid" in " ".join(names[:i])
+        part = [
+            j
+            for j, k in enumerate(names)
+            if k == a and ("a8w4_shared_mid" in " ".join(names[:j])) == down
+        ]
+        m = rows / len(part)
+        if down:
+            return 2 * m * H * I, c["sw2"] + m * (kp + 4 + 2 * H), 0, ""
+        return 4 * m * I * H, c["sw1"] + m * (H + 4 + 4 * ip), 0, ""
+    if a.startswith("Memcpy"):
+        # a8w4_ptpc's inputs staged for a custom collective: the gather's (x unless RCCL took it, the routing),
+        # else the sum's partials
+        group = [
+            j for j, k in enumerate(names) if k == a and (j < front) == (i < front)
+        ]
+        b = mine * (2 * H * (not rccl) + 8 * cols) if i < front else rows * H * 2
+        return 0, 2 * b / len(group), 0, "~"
+    if re.search(r"nccl|reduce|gather|scatter", a, re.IGNORECASE):
+        # a8w4_ptpc's collectives. Before the Gate/Up the all-gather of x and the routing (RCCL: x; then the custom
+        # one: the routing): its own read, every rank's written, its own read by the peers
+        if i < front:
+            src = mine * (
+                2 * H * (not rccl or "nccl" in a) + 8 * cols * ("nccl" not in a)
+            )
+            return 0, (2 * W) * src, (W - 1) * src, "~"
+        b = rows * H * 2
+        if dp:
+            # reduce-scatter: the partials read (and by the peers), this rank's rows written
+            return 0, b + mine * H * 2 + (W - 1) * b // W, (W - 1) * b // W, "~"
+        # all-reduce: one-shot reads every peer's partial, two-shot / ring: reduce-scatter + all-gather
+        one = "1stage" in a or "lamport" in a.lower() and "twoshot" not in a.lower()
+        xg = (W - 1) * b if one else 2 * (W - 1) * b // W
+        return 0, 2 * b + xg, xg, "~"
+    return 0, 0, 0, "?"
+
+
+def report_kernels(case, results, r):
+    """MF_KERNEL lines (not metrics) and a table of a case's --kernels results: per op (rank 0's order of starts) the
+    slowest rank's median time (r0, at: rank 0's time and start after the call's first op), kernel_cost's FLOPs and
+    bytes against PEAK_*, "overlap" where rank 0's op runs beside another (a side stream: they share the GPU); e2e:
+    the case's timed median (slowest rank), span / sum: a call's first op start to last op end / op times (slowest
+    rank)."""
+    s = SHAPES[parse_case(case)[0]]
+    ranks = [x for x in results if x is not None]
+    c = {**s._asdict(), **ranks[0]["routing"]}
+    table = []
+    for impl, label in ((OURS, "ours"), (REF, REF)):
+        got = [x[impl] for x in ranks]
+        keys = sorted(got[0]["ops"], key=lambda key: got[0]["ops"][key][1])
+        keys = [key for key in keys if all(key in g["ops"] for g in got)]
+        names = [kernel_label(key[0]) for key in keys]
+        us = [max(g["ops"][key][0] for g in got) for key in keys]
+        total, odd = sum(us), max(g["dropped"] + len(g["ops"]) for g in got) - len(keys)
+        table.append(
+            f"INFO kernels case={case} impl={label} e2e={r['impls'][impl]['us']:.1f}us "
+            f"span={max(g['span'] for g in got):.1f}us sum={max(g['sum'] for g in got):.1f}us ops={len(keys)} "
+            f"(+{odd} not in every call / rank) peaks: FP8 {PEAK_TFLOPS} TFLOPS, HBM {PEAK_TBPS} TB/s"
+        )
+        table.append(
+            f"  {'idx':>3} {'kernel':40} {'us':>8} {'r0 us':>8} {'at':>7} {'TFLOPS':>7} {'%FP8':>5} {'TB/s':>6} "
+            f"{'%HBM':>5} {'XGMI MB':>8} {'share':>5}  note"
+        )
+        for i, (key, name, t) in enumerate(zip(keys, names, us)):
+            flops, nbytes, xgmi, note = kernel_cost(names, i, c, label)
+            r0, at, beside = got[0]["ops"][key]
+            note = " ".join(filter(None, (note, "overlap" * (beside >= 0.5))))
+            tf, tb = flops / t / 1e6, nbytes / t / 1e6
+            print(
+                f"MF_KERNEL case={case} impl={label} idx={i} kernel={name} us={t:.2f} flops={flops:.0f} "
+                f"bytes={nbytes:.0f} tflops={tf:.2f} pct_flops={100 * tf / PEAK_TFLOPS:.2f} tbps={tb:.3f} "
+                f"pct_bw={100 * tb / PEAK_TBPS:.2f} share={100 * t / total:.1f} xgmi={xgmi:.0f} "
+                f"note={note.replace(' ', ',') or '-'}"
+            )
+            table.append(
+                f"  {i:>3} {name[:40]:40} {t:8.2f} {r0:8.2f} {at:7.1f} {tf:7.1f} {100 * tf / PEAK_TFLOPS:5.1f} "
+                f"{tb:6.3f} {100 * tb / PEAK_TBPS:5.1f} {xgmi / 2**20:8.2f} {100 * t / total:5.1f}  {note}"
+            )
+    print("\n".join(table), flush=True)
+
+
 def bench_main(argv=None):
     parser = argparse.ArgumentParser(description="MegaMoeTPGfx942 benchmark, Region 3")
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     parser.add_argument("--iters", type=int, default=ITERS)
     parser.add_argument("--warmup", type=int, default=WARMUP)
+    parser.add_argument(
+        "--kernels", action="store_true", help="per-kernel device times (see above)"
+    )
     args = parser.parse_args(argv)
     if not os.environ.get(REF_ENV):
         parser.error(f"{REF_ENV} must name an aiter tree at moe-a8w4-roofline M32")
@@ -1393,6 +1712,16 @@ def bench_main(argv=None):
     try:
         if p.start() != "gfx942":
             raise SystemExit(f"MegaMoeTPGfx942 runs on gfx942 only (found {p.gfx})")
+        beside = p.run("side_streams")
+        worst = {n: max(b[n] for b in beside) for n in beside[0]}
+        print(
+            f"INFO side streams, ms of 1 ms beside 1 ms on the main stream (slowest rank): {worst}",
+            flush=True,
+        )
+        if max(worst.values()) > 1.5:
+            raise SystemExit(
+                "a side stream runs behind the main stream (see the side streams above)"
+            )
         shape = None
         # in CASES order, a setup per run of one shape's cases
         for case in sorted(args.cases, key=CASES.index):
@@ -1406,6 +1735,9 @@ def bench_main(argv=None):
             t0 = time.time()
             r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
             report(case, r, failures)
+            if args.kernels:
+                k = p.run("kernels", case=case, idle_us=r["idle_us"])
+                report_kernels(case, k, r)
             print(f"INFO case={case} took={time.time() - t0:.0f}s", flush=True)
         p.close()
     finally:

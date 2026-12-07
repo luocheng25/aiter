@@ -53,6 +53,20 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 | stream #4–#10 | 读权重的带宽 | 2.70 TB/s（51%，DS M128，`moesum_lamport`）；`Down_tp` 的 #9、#10 1.90（36%） | 解码 VALU、激活搬运与读权重争发射；单卡测量：块 16 的 Gate/Up 差距约六成是解码 VALU |
 | prefill #11、#12 | MFMA 吞吐 | 297 TFLOPS（49%，DS DP `M_r` 8192）；Qwen TP2 231（38%）、TP4 176（29%） | 单卡测量：功耗限频下 FP8 MFMA 持续只有约 450 TF；离它的差距散在各步，没有逐项分解的实测：Gate/Up 持久化版 MFMA 忙 81.6%（3.2 D），`Down_tp` 每列块重取激活、M32768 计算多 28–37%，末块求和与 gather 露在外面（3.5 D）；Qwen TP4 的 `I` 只有 192，Down 每列步 MFMA 少、访存发射跟不上（K192 访存停顿 17%） |
 
+**MI300X 上 Pro 各档最耗时的 kernel**（bench 的逐 kernel 模式 `--kernels` 跑一次，未冻结；怎么测、怎么算见 [README 第 4 节](README.md#4-性能与精度)）：
+耗时取各卡中位里最慢的，括号是占这次调用 kernel 时间和；占峰值按 5.3 TB/s、1307.4 TFLOPS（bench 的取值；1307.4 是 MI300X 的 BF16 dense，FP8 dense 是 2614.9）。
+「等待」= kernel 里含跨卡等待；「重叠」= 与副流上的 kernel 同时跑，耗时被挤长、单看它的 TFLOPS 偏低。
+
+| 档（case，整层 ÷ 对照） | 本实现最耗时的 kernel：µs（占比）· TFLOPS（占峰值）· TB/s（占峰值） | 对照同一步 |
+|---|---|---|
+| decode：TP8 M8（1.16） | `gateup_decode` 73.6（60%）· 8.4（0.6%）· 1.89（36%） | 对照走 stream：Gate/Up 43.0 µs、3.10 TB/s（59%） |
+| decode：DP8 `M_r` 1（1.08） | `gateup_decode` 73.8（54%）· 8.4（0.6%）· 1.89（36%） | 同上：Gate/Up 45.5 µs、2.95 TB/s（56%） |
+| stream 块 16：TP8 M128（0.97） | `gateup_stream_bm16` 222（35%）· 38（2.9%）· 4.32（81%），重叠 | 同一 kernel 223 µs |
+| stream 块 32：TP8 M1024（1.06） | 副流 shared Gate/Up GEMM 294（26%）· 38（2.9%），重叠；同期 `gateup_stream_bm32` 294 µs、3.88 TB/s（73%） | 同一对 kernel 289 / 283 µs；求和：对照 all-reduce 127 µs（含拷贝），本实现 `moesum_ar_lamport` 162 µs（等待） |
+| 流式 Down_tp：TP8 M1280（1.09） | `down_stream_bm32_ar` 351（34%）· 120（9.2%）· 2.45（46%），等待 | Down 173 µs + 拷贝与 all-reduce 158 µs：融进 Down 反而更慢 |
+| prefill：TP8 M4096（0.86） | `down_prefill_bm64_ar` 642（48%）· 211（16%）· 2.28（43%），等待 | Down 344 + 路由求和 126 + RCCL all-reduce 410 µs |
+| prefill：DP8 `M_r` 512（0.81） | `down_prefill_bm64_rs` 576（42%）· 235（18%）· 2.46（46%），等待 | 最耗时是 Gate/Up 544 µs、498 TFLOPS（38%），本实现同一步 541 µs |
+
 **软件分层**（代码入口见 [README 第 7 节](README.md#7-代码与文档索引)）：
 
 ```text
@@ -1158,7 +1172,7 @@ b（各 wave 的 partial 已写进 LDS）
 - 轮询与之后的取值都在整个 wave 一起做：任一 lane 的任一格还是哨兵就整个 wave 再轮询，不在发散的分支里做跨 lane 操作（发散分支后的跨 lane 读会静默出错）。
 - `W` ≤ 4 时每 lane 只管一张卡，编译产物与只支持 4 卡时逐字相同（W = 2 / 4 的全部 kernel 核过）。
 - 8 卡寄存器：Pro 的槽对版 64 个、混合版 66 个（DS 62 / 86，`I` 不同），都没有 scratch。
-- 8 卡实测（单次 bench、未冻结，对 a8w4_ptpc）：Pro TP8 M1 / 2 / 4 0.33 / 0.47 / 0.62×（对照在这几个 M 走 prefill），M8 1.00×；DP8 `M_r` 1 0.88×。
+- 8 卡实测（修正对照副流的硬件队列后一次完整 bench、未冻结，对 a8w4_ptpc）：Pro TP8 M1 / 2 / 4 0.34 / 0.47 / 0.61×（对照在这几个 M 走 prefill）；M8 1.17×、DP8 `M_r` 1 1.07×（对照走 stream，差在 Gate/Up，见 1.1 的逐 kernel 表）。
 - 读奇偶位、错误位与地址的标量读夹在读 LDS 里各 wave partial 的那批读下面，不放在 kernel 开头：放开头会让槽对版的寄存器在部分形状上跨过一个占用档。
 - 不会死锁：每个 WG 先发后等、只等各卡同一块的 WG，加上按 XCD 编号派发（2.4）。
 
@@ -1423,6 +1437,9 @@ prefill 档（#11、#12，不开侧流）
 - stream 档在侧流上：前端（DP 是排序）发完后侧流等主流（记一个事件），三个 kernel 在主流发出 Gate/Up 之后才发到侧流——主流的 Gate/Up 不会排到侧流后面（0.89–1.00×，对先发 shared）。
 - #6–#8 里它与 Gate/Up、行量化、Down 并行，在求和 kernel 前汇合；#10 在 `Down_tp` 前汇合（X 要读 shared 行），只与 Gate/Up、行量化并行。
 - graph 重放下一次分叉 + 汇合约 8 µs：stream 档用侧流是串行的 0.96–1.03×。
+- 侧流要与主流在不同的硬件队列上才并发：HIP 在一条流第一次 launch 时把它绑到（默认 4 个）硬件队列里用得最少的一个，
+  与主流同队列时侧流排在主流后面，等于串行（推断：最多慢约 4%，即上一条的收益）；层不控制这一点，进程里先建的流多时可能撞上。
+- bench 因此在起池时先在主流、本实现与对照的副流上各 launch 一次（各占一个队列）并自检并发；修正前对照的 shared 侧流在全量 bench 里与主流同队列，比单跑慢 2–22%（bench 注释）。
 - prefill 档不开侧流（1.00–1.02×）。
 
 **三步的细节**：
