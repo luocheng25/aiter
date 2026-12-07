@@ -937,11 +937,12 @@ FLUSH_BYTES, IDLE_US = 512 << 20, 200
 # a8w4_ptpc's collectives: the all-reduce custom below REF_AR_RCCL_MIN_BYTES (where should_custom_ar takes the tensor),
 # RCCL from there on; the all-gather one custom_all_gatherv of x and the routing below REF_AG_RCCL_MIN_BYTES of x (where
 # it takes them), else RCCL for x and the custom gather (RCCL where it declines) for the routing; the reduce-scatter
-# custom below REF_RS_RCCL_MIN_BYTES (where should_custom_rs takes the partials), RCCL from there on. 8 ranks: not
-# measured, the custom ops' default limits (should_custom_* decides).
-REF_AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20, 8: 64 << 20}
-REF_AG_RCCL_MIN_BYTES = {4: 6 << 20, 8: 64 << 20}
-REF_RS_RCCL_MIN_BYTES = {4: 26 << 20, 8: 64 << 20}
+# custom below REF_RS_RCCL_MIN_BYTES (where should_custom_rs takes the partials), RCCL from there on. 8 ranks, as 2 / 4:
+# where the two measured level, this protocol on 8x MI300X with Pro's tensors (custom / RCCL us): AR 52 MiB (52.5 MiB:
+# 377 / 376), AG 3 MiB (3.17 MiB: 130 / 131), RS 33 MiB (33.25 MiB: 159 / 159).
+REF_AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20, 8: 52 << 20}
+REF_AG_RCCL_MIN_BYTES = {4: 6 << 20, 8: 3 << 20}
+REF_RS_RCCL_MIN_BYTES = {4: 26 << 20, 8: 33 << 20}
 REF_ENV, REF_PACKAGE = "MEGA_TP_REF_SRC", "_mega_tp_ref"
 # the reference's own modules (aiter.ops.flydsl.<name>), always the reference tree's: the op and its A8W4 kernels
 REF_OWN = re.compile(r"moe_a8w4|kernels\.moe_gemm_2stage\.gfx9_fp8\.\w+_a8w4")

@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-07 12:23）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信（1.2× 相对冻结基线）· 已完成 1 个里程碑（含本提交 M0） · 累计 — · 下一步：M1 对照 a8w4_ptpc 的 8 卡 custom / RCCL 分界实测（AR / AG / RS），定 REF_*_RCCL_MIN_BYTES[8]
+> 由 mf 生成（12-07 14:02）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信（1.2× 相对冻结基线）· 已完成 2 个里程碑（含本提交 M1） · 累计 — · 下一步：M2 bench 加逐 kernel 计时（每个 kernel 的 TFLOPS / TB/s 与占峰值）+ 查清并修正对照 shared_fork 在全量 bench 里变慢的口径问题
 
 <!-- /mf:summary -->
 
@@ -133,17 +133,17 @@ MI308X 上对 PTPC：100 例几何均值 0.897×（按形状 0.842–0.927×，M
 | 流式 Down_tp：Qwen 512–2048、DS 1280、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 0.85–1.16 | 2.51（47%）/ 225（17%） | 2.47 / 192 | 求和藏在后续列块的计算下 |
 | Qwen prefill：TP2、TP4 ≥ 4096 | 0.83–0.91 | 0.63（12%）/ 231（38%） | 0.52 / 198 | 0.89–1.21 | 0.70（13%）/ 287（22%） | 0.68 / 258 | 同上；对照要原子加 Down 再 RCCL all-reduce |
 | DS / MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%） | 1.29 / 254 | 0.76–1.03 | 1.88（36%）/ 439（34%） | 1.72 / 354 | 求和融进 Down_tp；DP 入口并进量化 |
-| Pro decode：TP8 1–8、DP8 1 | — | — | — | 0.34–1.00 | 1.67（32%）/ 7.3（0.6%） | 1.67 / 7.3 | M1–4（0.34–0.64）主要因对照在 H7168 不开 decode 档、退到 prefill；M8 持平 |
-| Pro stream：TP8 16–1280、DP8 2–128 | — | — | — | 0.81–1.03 | 3.64（69%）/ 202（15%） | 3.32 / 207 | 同 DS 的 moesum_lamport、reduce_flag；TP8 M1024 / 1280 慢 3%（初值未调） |
-| Pro prefill：TP8 ≥ 2048、DP8 ≥ 256 | — | — | — | 0.78–1.08 | 1.81（34%）/ 407（31%） | 1.96 / 340 | 求和融进 Down_tp；TP8 M2048 慢 8%（初值未调） |
+| Pro decode：TP8 1–8、DP8 1 | — | — | — | 0.33–1.00 | 1.69（32%）/ 7.4（0.6%） | 1.68 / 7.4 | M1–4（0.33–0.62）主要因对照在 H7168 不开 decode 档、退到 prefill；M8 持平 |
+| Pro stream：TP8 16–1280、DP8 2–128 | — | — | — | 0.80–1.06 | 3.68（69%）/ 204（16%） | 3.40 / 216 | 同 DS 的 moesum_lamport、reduce_flag；TP8 M1024 / 1280 慢 4% / 6%（初值未调） |
+| Pro prefill：TP8 ≥ 2048、DP8 ≥ 256 | — | — | — | 0.81–1.07 | 1.83（35%）/ 408（31%） | 1.97 / 339 | 求和融进 Down_tp；TP8 M2048 慢 7%（初值未调） |
 
 | 来源 | 实现与版本 | 怎么调、怎么计时 | 口径 |
 |---|---|---|---|
-| 对照 `a8w4_ptpc`（bench 每例首个 MF_REF，即 mf 表的对照列） | moe-a8w4-roofline M32（f495a13d7）的单卡 `flydsl_moe_a8w4_ptpc` | 从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter，2 / 4 卡按实测的分界从 custom 换 RCCL，8 卡的分界未实测（交给 aiter custom 集合操作的 `should_custom_*`）；与本实现同进程逐次交替、同协议计时 | 同一份工作（含 shared）；它在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起；H7168 不开 decode 档（它的 decode 只开 H ≤ 4096 与 5120，7168 未测过）：Pro TP8 M1–4 退到 prefill、M8–2048 走 stream、≥ 4096 prefill，DP8 M_r ≤ 256 stream、≥ 512 prefill |
+| 对照 `a8w4_ptpc`（bench 每例首个 MF_REF，即 mf 表的对照列） | moe-a8w4-roofline M32（f495a13d7）的单卡 `flydsl_moe_a8w4_ptpc` | 从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter，三种都在 custom 与 RCCL 实测等耗时的点换 RCCL（按卡数取值，见 bench 注释）：Pro 的 all-reduce 从 M4096、all-gather 从 M_r 256、reduce-scatter 从 M_r 512 起走 RCCL；与本实现同进程逐次交替、同协议计时 | 同一份工作（含 shared）；它在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起；H7168 不开 decode 档（它的 decode 只开 H ≤ 4096 与 5120，7168 未测过）：Pro TP8 M1–4 退到 prefill、M8–2048 走 stream、≥ 4096 prefill，DP8 M_r ≤ 256 stream、≥ 512 prefill |
 | 额外对照 #8530（只 Pro DP8，打印在 a8w4_ptpc 之后，不进 mf 表；只作参考，不当验收对照） | ROCm/aiter#8530（`tingqli:tq/mega-gfx942-dsv41` @ fca78a10d）的 `MegaMoEGfx942`，EP8 a8w4，MF_REF 名 `mega_moe_gfx942_8530_ep8_noshared` | 从 `MEGA_TP_REF8530_SRC` 的树以独立包名载入，内存里把 Pro 加进它的白名单；同 token、同权重（每卡它的 48 个 expert，全 I）、同路由；main / small_M / large_M 三条路径与其余实现逐次交替，每例取最快并记下路径（M_r ≤ 128 small_M、256–512 main、≥ 1024 large_M） | 不含 shared expert（约占 1/7 FLOPs）；EP：每卡只算自己的 48 个 expert，token 按 expert 派发再收回；精度按它的量化点（x 与中间量每 1×128 一组）建的 FP32 参考核，判据同本实现 |
 
 - 基线与计时：冻结基线见生成块首行；每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I。
-- 首表 Pro 三行取自一次完整 bench（未冻结）：TP8 几何均值 0.833×、DP8 0.870×；DP8 对 #8530 1.137×，M_r 2–32 快、M_r 1 与 ≥ 64 慢。
+- 首表 Pro 三行取自一次完整 bench（仍未冻结）：TP8 几何均值 0.830×、DP8 0.867×；DP8 对 #8530 1.132×，M_r 2–32 快、M_r 1 与 ≥ 64 慢。
 - 精度：参考是独立的 FP32 实现（用例的 mid 按路径量化：prefill 先舍入 bf16，其余按行 FP8；bench 一律按行），bench 误差 ≤ 3.6%·max|ref|（MI300X 3.1%、Pro 2.3%）。
 
 <!-- mf:perf -->
@@ -278,7 +278,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 
 | 性能：同一文件 `python <文件>`（`commands.bench`，130 case，每次计时都过判据与逐位检查） | case | 结果（MI308X / MI300X） |
 |---|---|---|
-| 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 与 Pro 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320）；Pro DP8 另对照 #8530 | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30）；pro_layer_tp8_m*（17）、pro_dp8_m*（13） | ÷ 对照 0.76–1.001，最高 2.70 TB/s、297 TFLOPS / ÷ 对照 0.52–1.21，最高 3.79 TB/s、439 TFLOPS；Pro ÷ 对照 0.34–1.08，最高 3.64 TB/s、407 TFLOPS（单次 bench；M32768 走到 shared Gate/Up 的分段） |
+| 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 与 Pro 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320）；Pro DP8 另对照 #8530 | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30）；pro_layer_tp8_m*（17）、pro_dp8_m*（13） | ÷ 对照 0.76–1.001，最高 2.70 TB/s、297 TFLOPS / ÷ 对照 0.52–1.21，最高 3.79 TB/s、439 TFLOPS；Pro ÷ 对照 0.33–1.07，最高 3.68 TB/s、408 TFLOPS（单次 bench，未冻结；M32768 走到 shared Gate/Up 的分段） |
 
 | 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，44 例，8 卡约 160 s） | 为什么前两类覆盖不了 | 用例 | 结果（MI308X / MI300X） |
 |---|---|---|---|
@@ -297,8 +297,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 ## 6. 风险与待定
 
 - Down_tp 没吃满：求和 WG 与计算 WG 争 CU 占位，DS 大 M 只兑现一部分；MI300X 上 7 例慢于对照 1.02–1.21× → 改求和 WG 结构，按 MI300X 重扫档界。
-- Pro 是未调的初值：TP8 M1024–2048 慢于对照 1.03–1.08×，DP8 M_r ≥ 64 慢于 #8530 1.08–1.89×，8 卡 `quant_ag` 每 SIMD 只 2 个 wave → 按 Pro 调。
-- Pro 的对照口径待用户定：a8w4_ptpc 在 H7168 不开 decode 档，在内存里放开属于改对照定义；8 卡 custom / RCCL 分界未实测 → 实测后改 bench 常量。
+- Pro 是未调的初值：TP8 M1024–2048 慢于对照 1.04–1.07×，DP8 M_r ≥ 64 慢于 #8530 1.07–1.91×，8 卡 `quant_ag` 每 SIMD 只 2 个 wave → 按 Pro 调。
+- Pro 的对照：H7168 不开 decode 档，放开算改定义、待用户定；带 shared 侧流的档（TP8 M8–2048、DP8 M_r ≤ 256）全量 bench 比只跑 Pro 慢 2–18%，÷ 对照偏低 → 查清再冻结。
 - bench 代表性：路由均匀随机、不重复 expert，偏斜路由下的分档边界与 ÷ 对照没评估 → 拿到真实路由分布后复测；tp2_m32 的对照随运行顺序变约 6% → 单独查。
 - 维护：与单卡 op 分叉、文件不再一一对应，合入单卡改动要按函数手工移植；launcher 工厂依赖 FlyDSL 0.5.3 内部行为 → 升级时逐字核对 ISA 与 launch 参数。
 
@@ -312,9 +312,10 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 主机侧 | [host.py](host.py) | 同组实例共享的 hipIpc 对称工作区、custom all-reduce / RCCL 通信器 |
 
 <!-- mf:roadmap -->
-- M0 ✅ 本提交 · 功能 · 功能版：跨卡 kernel 支持 8 卡 + V4 Pro TP8/DP8 白…
-- M1 ⏳ 承诺 · 功能 · 对照 a8w4_ptpc 的 8 卡 custom / RCCL 分界实测（A…
+- M0 ✅ 已推送 · 功能 · 功能版：跨卡 kernel 支持 8 卡 + V4 Pro TP8/DP8 白… · [提交](https://github.com/luocheng25/aiter/commit/921130b4b7eff6f64315adf84725d712e7ec7a2a)
+- M1 ✅ 本提交 · 功能 · 对照 a8w4_ptpc 的 8 卡 custom / RCCL 分界实测（A…
+- M2 ⏳ 承诺 · 功能 · bench 加逐 kernel 计时（每个 kernel 的 TFLOPS /…
 
-下一步（本提交的承诺）：M1 对照 a8w4_ptpc 的 8 卡 custom / RCCL 分界实测（AR / AG / RS），定 REF_*_RCCL_MIN_BYTES[8]
+下一步（本提交的承诺）：M2 bench 加逐 kernel 计时（每个 kernel 的 TFLOPS / TB/s 与占峰值）+ 查清并修正对照 shared_fork 在全量 bench 里变慢的口径问题
 
 <!-- /mf:roadmap -->
