@@ -1173,7 +1173,7 @@ b（各 wave 的 partial 已写进 LDS）
 - 轮询与之后的取值都在整个 wave 一起做：任一 lane 的任一格还是哨兵就整个 wave 再轮询，不在发散的分支里做跨 lane 操作（发散分支后的跨 lane 读会静默出错）。
 - `W` ≤ 4 时每 lane 只管一张卡，编译产物与只支持 4 卡时逐字相同（W = 2 / 4 的全部 kernel 核过）。
 - 8 卡寄存器：Pro 的槽对版 64 个、混合版 66 个（DS 62 / 86，`I` 不同），都没有 scratch。
-- 8 卡实测（修正对照副流的硬件队列后一次完整 bench、未冻结，对 a8w4_ptpc）：Pro TP8 M1 / 2 / 4 0.34 / 0.47 / 0.61×（对照在这几个 M 走 prefill）；M8 1.17×、DP8 `M_r` 1 1.07×（对照走 stream，差在 Gate/Up，见 1.1 的逐 kernel 表）。
+- 8 卡实测（冻结的 3 次中位，对 a8w4_ptpc）：Pro TP8 M1 / 2 / 4 0.94 / 0.95 / 0.96×（对照也走它的 decode kernel + custom all-reduce，H7168 的放行见 [README 第 4 节](README.md#4-性能与精度)）；M8 1.16×、DP8 `M_r` 1 1.08×（对照走 stream，差在 Gate/Up，见 1.1 的逐 kernel 表）。
 - 读奇偶位、错误位与地址的标量读夹在读 LDS 里各 wave partial 的那批读下面，不放在 kernel 开头：放开头会让槽对版的寄存器在部分形状上跨过一个占用档。
 - 不会死锁：每个 WG 先发后等、只等各卡同一块的 WG，加上按 XCD 编号派发（2.4）。
 

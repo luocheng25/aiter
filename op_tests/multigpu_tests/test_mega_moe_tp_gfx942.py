@@ -1022,6 +1022,11 @@ def load_ref():
         loader = TreeLoader(REF_PACKAGE, src, Path(tree.__file__).parent)
         sys.meta_path.insert(0, loader)
         mod, own = importlib.import_module(f"{REF_PACKAGE}.moe_a8w4"), []
+        # Pro's hidden size gets a8w4_ptpc's decode tier as its other hidden sizes from 4096 on do, up to DECODE_MAX_M
+        # tokens (user 12-07): its Gate/Up decode takes K % 512 == 0, but it lets only hidden <= 4096 and the
+        # DECODE_WIDE_HIDDEN ones (5120) in, so Pro's TP8 M <= 7 would skip its decode kernels
+        fits = mod._decode_gateup_fits
+        mod._decode_gateup_fits = lambda H: fits(H) or H == 7168
         for full in sorted(n for n in sys.modules if n.startswith(REF_PACKAGE + ".")):
             rel = full[len(REF_PACKAGE) + 1 :]
             if REF_OWN.fullmatch(rel):
