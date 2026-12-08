@@ -148,13 +148,14 @@ def compile_a8w4_gemm1(
     SWIGLU_LIMIT=0.0,
     XCD_CHUNK=0,
     PERSIST=0,
+    XCDS=XCDS,
 ):
     """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
     (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
     64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (A8W4 layout), out (M * TOPK * I * 2 <
     2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
     [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
-    ping-pong (K % 512 == 0, K >= 2560)."""
+    ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS)."""
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -1601,13 +1602,15 @@ def compile_a8w4_gemm1(
 A_TWO_PASS_MIN_K = 512
 
 
-def compile_a8w4_gemm2(*, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP):
+def compile_a8w4_gemm2(
+    *, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP, XCDS=XCDS
+):
     """Prefill Down launcher with TP's (a DownTP) streamed cross-rank sum. N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
     w / w_delta (A8W4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
     of each valid route; other entries kept), M, out, ctr, tab, epoch, err, rank, tpq, limit, task_num,
-    stream."""
+    stream. XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS)."""
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK

@@ -763,6 +763,7 @@ def compile_a8w4_down_stream(
     W_AUX=0,
     TP=None,
     K_REAL=None,
+    XCDS=XCDS,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
     w_scale, x_scale, M, [loc, final, ctr, tab, epoch, err, rank, tpq, limit,] task_num, stream): x FP8 [M, TOPK, K]
@@ -771,7 +772,7 @@ def compile_a8w4_down_stream(
     atomics into out BF16 [M, N] (zeroed by the caller). SHARE (W > 1): the block's rows loaded once into LDS
     (LDS_ACTS: read from there at every 64-K step). K_REAL: real K of a zero-padded K. TP (a DownTP, W == 4, COPY ==
     ATOMIC): the Down_tp compute role with loc (TP.TOPK columns), final (the summed out), ctr, tab, epoch, err, rank,
-    tpq, limit (TP only)."""
+    tpq, limit (TP only); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS)."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"

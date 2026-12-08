@@ -663,6 +663,7 @@ def compile_a8w4_gateup_decode_mixed(
     PREQUANT=False,
     BLOCKS=1,
     I_REAL=None,
+    W_AUX=0,
 ):
     """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
     [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
@@ -671,7 +672,7 @@ def compile_a8w4_gateup_decode_mixed(
     the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last column, aux0 =
     shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT: x FP8 [M, K]
     with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
-    as 0).
+    as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal).
     """
     I = N // 2
     assert (
@@ -845,9 +846,15 @@ def compile_a8w4_gateup_decode_mixed(
                 rocdl.sched_barrier(0)
                 if const_expr(deltas is not None):
                     deltas.append(
-                        _load(d_rsrc, d_voff, d_soff + (p // 2) * D_BLOCK_BYTES, 2)
+                        _load(
+                            d_rsrc,
+                            d_voff,
+                            d_soff + (p // 2) * D_BLOCK_BYTES,
+                            2,
+                            W_AUX,
+                        )
                     )
-            raws.append(_load(w_rsrc, w_voff, w_soff + p * S_BLOCK, 4))
+            raws.append(_load(w_rsrc, w_voff, w_soff + p * S_BLOCK, 4, W_AUX))
 
         for p in range_constexpr(PREFETCH):
             issue(p, raws, deltas)
@@ -1022,10 +1029,12 @@ def down_decode_mixed_partials(
     p_shared,
     p_shared_scale,
     K_REAL=None,
+    W_AUX=0,
 ):
     """Body of the decode Down that quantizes its f32 mid rows itself: one wave per routing column, 32 channels of
     a token per workgroup, partials into LDS; returns (tid, j, token, part_base) for down_decode_mixed_sum (after a
-    barrier). SHARED: last column = the shared FP8 expert (p_shared, p_shared_scale)."""
+    barrier). SHARED: last column = the shared FP8 expert (p_shared, p_shared_scale). W_AUX: the weight loads' cache
+    policy bits."""
     KB = K // 64
     KBP = KP // 64
     KQ = delta_dwords(K)
@@ -1082,6 +1091,7 @@ def down_decode_mixed_partials(
                         lane * 16,
                         (row_blocks[b] * KBP + i) * S_BLOCK,
                         4,
+                        W_AUX,
                     )
                 )
 
@@ -1141,6 +1151,7 @@ def down_decode_mixed_partials(
                         d_buf,
                         d_voff,
                         fx.Int32((2 * j * KQ + i // 4) * D_BLOCK_BYTES),
+                        W_AUX,
                     )
                 )
             raws.append(
@@ -1148,6 +1159,7 @@ def down_decode_mixed_partials(
                     w_buf,
                     w_voff_tail if TAIL and i == KB - 1 else w_voff,
                     fx.Int32((2 * j * KB + i) * W_BLOCK_BYTES),
+                    W_AUX,
                 )
             )
 
@@ -1308,8 +1320,11 @@ def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
 
-def _exchange_mixed(TOPK, args, M, p_out, sync, tail):
-    tid, j, token, part_base = down_decode_mixed_partials(*args)
+def _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX=0):
+    if W_AUX:
+        tid, j, token, part_base = down_decode_mixed_partials(*args, W_AUX=W_AUX)
+    else:
+        tid, j, token, part_base = down_decode_mixed_partials(*args)
     gpu.barrier()
 
     def wave():
@@ -1455,10 +1470,10 @@ def compile_down_decode_tp(
 
 
 @functools.cache
-def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
+def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0):
     """Launcher (mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream): the mixed decode Down (shared FP8 expert = last TOPK column) with compile_down_decode_tp's
-    exchange."""
+    exchange; W_AUX: the weight loads' cache policy bits (2: non-temporal)."""
     assert WORLD in (2, 4, 8), WORLD
     assert DEST in DESTS, DEST
     assert (
@@ -1492,6 +1507,6 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar"):
         ptrs = (p_mid, p_ids, p_topk_weight, p_weight, p_w_delta, p_w_scale)
         args = (*MIX, *ptrs, p_shared, p_shared_scale)
         sync = (p_tab, p_parity, p_err, rank, limit)
-        _exchange_mixed(TOPK, args, M, p_out, sync, tail)
+        _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX)
 
     return launcher(kernel, lambda a: (N // 32, a["M"], 1), (64 * WAVES, 1, 1))

@@ -553,16 +553,27 @@ tp2            9999  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
 tp4            0     row   -
 ds_dp4         0     row   -
 pro_layer_tp8  1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-pro_dp8        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_rs>shared_mixed
-pro_layer_tp8  5     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_mixed_ar>shared_mixed
-pro_dp8        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
-pro_layer_tp8  9     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
-pro_dp8        10    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
-pro_layer_tp8  769   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
-pro_dp8        97    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
-pro_layer_tp8  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
-pro_dp8        193   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
-pro_layer_tp8  1537  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+pro_dp8        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
+pro_layer_tp8  5     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+pro_dp8        3     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
+pro_layer_tp8  23    row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
+pro_dp8        7     row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_lamport
+pro_layer_tp8  49    row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
+pro_dp8        10    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
+pro_layer_tp8  833   row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+pro_dp8        201   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
+pro_layer_tp8  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+pro_dp8        353   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+pro_layer_tp8  1793  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+pro_layer_tp8  3585  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+pro_dp8        2     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
+pro_layer_tp8  22    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+pro_dp8        6     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
+pro_layer_tp8  48    row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
+pro_dp8        200   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
+pro_layer_tp8  832   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
+pro_dp8        352   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
+pro_layer_tp8  3584  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 """
 BASIC = [line.split() for line in PATHS.strip().splitlines()]
 BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]
@@ -610,7 +621,9 @@ def test_basic(pool, shape, M, path):
 # ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
 # The other PATHS rows, checked as above (basic takes a path's first row; the bench checks no path, call 2, padding):
 # the MTP layer's, mtp 6 (the mixed decode's last), tp4 560 / 1306 (TP4's own block 32 / 64 kernels), tp4 2611 (the
-# last batch under TP4's stream cap, 56 routes per expert; 2612 prefill), tp2 9999 (persistent Gate/Up, 4-item gathers).
+# last batch under TP4's stream cap, 56 routes per expert; 2612 prefill), tp2 9999 (persistent Gate/Up, 4-item gathers),
+# the last batch of each Pro range (TUNE's bounds are inclusive: the decode's M 22 and mixed Down work, R 0.75 / 13 / 25,
+# the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -697,8 +710,8 @@ def test_rejected_arguments(pool):
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 7)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 1537), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 385)]
-GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 9, 1025, 1537)]
-GRAPH += [("pro_dp8", 1), ("pro_dp8", 193)]
+GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
+GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
 
 
 def _job_graph(state, shape, M):
@@ -741,8 +754,8 @@ def test_cuda_graph(pool, shape, M):
 # right sums.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 7): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
-PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 9): (4, 4)}
-PEER |= {("pro_layer_tp8", 1537): (1, 1), ("pro_dp8", 1): (8, 10)}
+PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
+PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
 
 
@@ -830,10 +843,11 @@ def test_mid_precision_guard(pool):
 # first part) its rows are bitwise the ar layer's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill
 # path (its second part, the home ranks sum column blocks) the output is the f32 sum in rank order 0..W-1 of the ranks'
 # partials (the layer with only that rank's weights live, the others zero), rounded to BF16 once. pro_dp8: the same on
-# 8 ranks (the decode exchange's lanes poll two ranks each).
+# 8 ranks (the decode exchange's lanes poll two ranks each; M_r 128: its blocks of 32 and reduce_flag against the ar
+# layer's blocks of 64 and streamed Down_tp, the ag_rs layer's own block bounds).
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill row's M_r)
     "ds_dp4": ({1: 1, 4: 2, 32: 26}, 385),
-    "pro_dp8": ({1: 1, 4: 2, 32: 10}, 193),
+    "pro_dp8": ({1: 1, 4: 3, 32: 10, 128: 10}, 353),
 }
 
 

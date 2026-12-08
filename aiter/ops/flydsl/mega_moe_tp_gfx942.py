@@ -79,7 +79,13 @@ class LayerTune:
     dp_prefill: dict = dataclasses.field(default_factory=dict)
     mid_max_m: int = 0  # ar: moesum_lamport up to this M
     stream_max_rows: int = STREAM_MAX_ROWS
+    stream_bm_rows: tuple = (12, STREAM_BM32_ROWS)  # routes per expert up to which the stream sorts by 16 / 32 rows
     stream_slim: bool = False
+    decode_mixed_max_work: int = DECODE_SHARED_MIXED_TP_MAX_WORK  # M * topk * I
+    dp_stream_max_rows: int | None = None  # ag_rs (None: stream_max_rows)
+    dp_stream_bm_rows: tuple | None = None  # ag_rs (None: stream_bm_rows)
+    decode_w_aux: tuple = (0, 0)  # cache policy bits of the decode Gate/Up's and mixed Down's weight loads
+    xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -117,14 +123,22 @@ TUNE = {
         mid_max_m=1024,
         stream_slim=True,
     ),
-    # Initial values, not tuned: 7 column blocks of 1024 (H 7168 = 14 x 512; the streamed Down_tp takes equal widths).
+    # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
+    # takes equal widths).
     (8, 7168): LayerTune(
-        decode_max_m=8,
-        prefill=_down_fields(7, 32, 16, 4, GX=8, GY=4),
-        stream=_down_fields(7, 16, 8, 8, NXT=128, NYT=64),
-        dp_prefill={"XS": 1},
-        mid_max_m=1024,
+        decode_max_m=22,
+        prefill=_down_fields(14, 32, 16, 4, GX=8, GY=4),
+        stream=_down_fields(7, 32, 16, 8, NXT=256, NYT=128),
+        dp_prefill={"XS": 1, "NSPLIT": 7},
+        mid_max_m=832,
+        stream_max_rows=56,
+        stream_bm_rows=(0.75, 13),
         stream_slim=True,
+        decode_mixed_max_work=22 * 6 * 384,
+        dp_stream_max_rows=44,
+        dp_stream_bm_rows=(0.75, 25),
+        decode_w_aux=(2, 2),
+        xcds=8,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -283,7 +297,7 @@ def _stream_down_params(N, K, block_m, slim):
 
 
 def _stream_max_rows(hidden, inter, routes, rows):
-    if hidden >= 5120 and routes >= STREAM_H5120_MIN_ROUTES:
+    if hidden >= 5120 and routes >= STREAM_H5120_MIN_ROUTES and inter >= 512:
         rows = STREAM_MAX_ROWS_H5120
     if inter >= 512:
         shared = _stream_down_shared(hidden, inter, 64)
@@ -291,11 +305,11 @@ def _stream_max_rows(hidden, inter, routes, rows):
     return rows
 
 
-def _stream_block_m(tokens, topk, experts):
+def _stream_block_m(tokens, topk, experts, bounds):
     rows = tokens * topk / experts
-    if rows <= 12:
+    if rows <= bounds[0]:
         return 16
-    return 32 if rows <= STREAM_BM32_ROWS else 64
+    return 32 if rows <= bounds[1] else 64
 
 
 @functools.cache
@@ -325,13 +339,17 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=
 
 
 @functools.cache
-def _stream_down_kernel(N, K, topk, block_m, experts, atomic, device, slim, k_real, tp):
+def _stream_down_kernel(
+    N, K, topk, block_m, experts, atomic, device, slim, k_real, tp, xcds=common.XCDS
+):
     shared, eight, options = _stream_down_params(N, K, block_m, slim)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
     if tp is not None:
         # Down_tp: four waves of 8 row blocks; LDS_ACTS on slim's block 32 only.
         tile = {"R": 8, "W": 4, "SHARE": shared, "TP": tp}
         options["LDS_ACTS"] = slim and shared and block_m == 32
+        if xcds != common.XCDS:
+            options["XCDS"] = xcds
     return stream.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -780,7 +798,10 @@ class MegaMoeTPGfx942:
             self._decode(x, tw, ids, out, home, xs)
             return True
         routes = M * self.cfg.topk
-        rows = _stream_max_rows(x.shape[1], w.inter_padded, routes, t.stream_max_rows)
+        rows = t.stream_max_rows
+        if home is not None and t.dp_stream_max_rows is not None:
+            rows = t.dp_stream_max_rows
+        rows = _stream_max_rows(x.shape[1], w.inter_padded, routes, rows)
         stream = routes <= rows * w.experts
         fold = None
         if self._shared:
@@ -805,7 +826,7 @@ class MegaMoeTPGfx942:
         return q, s
 
     def _decode(self, x, tw, ids, out, home, xs):
-        cfg, w, ws, shared = self.cfg, self._weights, self._ws, self._shared
+        cfg, w, ws, shared, t = self.cfg, self._weights, self._ws, self._shared, self._tune()
         M, H = x.shape
         cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
         dest = "ar" if home is None else "dp"
@@ -813,12 +834,15 @@ class MegaMoeTPGfx942:
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
+        gu_aux, down_aux = t.decode_w_aux
         if shared:
             # The shared expert (the last column) runs as one more route in both kernels.
             sw1, kp = (w.shared_w1, w.shared_w1_scale), w.shared_w2.shape[1]
             sw2 = (w.shared_w2, w.shared_w2_scale)
             gateup = {"E": w.experts, "PREQUANT": xs is not None}
-            paired = M * (cols - 1) * I > DECODE_SHARED_MIXED_TP_MAX_WORK
+            if gu_aux:
+                gateup["W_AUX"] = gu_aux
+            paired = M * (cols - 1) * I > t.decode_mixed_max_work
             waves = decode._down_pq_waves(cols - 1) + 1
             down = {"WAVES": waves, "MIXED": (w.experts, kp)}
         else:
@@ -842,7 +866,10 @@ class MegaMoeTPGfx942:
         x_scale = () if xs is None else (xs,)  # PREQUANT only
         self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
         if shared and not paired:
-            launch = decode.compile_down_decode_mixed_tp(KP=kp, E=w.experts, **size)
+            aux = {"W_AUX": down_aux} if down_aux else {}
+            launch = decode.compile_down_decode_mixed_tp(
+                KP=kp, E=w.experts, **size, **aux
+            )
             name = decode.down_name(dest, MIXED=True)
             self._launch(name, launch, mid, ids, tw, *w2, *sw2, *tail)
         else:
@@ -896,7 +923,10 @@ class MegaMoeTPGfx942:
         cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
         M, H = x.shape
         topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
-        block_m = _stream_block_m(M, topk, E)
+        bounds = t.stream_bm_rows
+        if home is not None and t.dp_stream_bm_rows is not None:
+            bounds = t.dp_stream_bm_rows
+        block_m = _stream_block_m(M, topk, E, bounds)
         # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable); with a
         # shared expert it writes them by sorted row for the summing kernel, which adds the shared row too.
         atomic = I < STREAM_ROUTES_MIN_I and not self._shared
@@ -926,7 +956,7 @@ class MegaMoeTPGfx942:
         if fuses and home is None:
             spec = self._down_tp(t.stream, M, COPY=int(atomic))
         kernel = _stream_down_kernel(
-            H, I, topk, block_m, E, atomic, dev.index, t.stream_slim, unpad, spec
+            H, I, topk, block_m, E, atomic, dev.index, t.stream_slim, unpad, spec, t.xcds
         )
         if spec is not None:
             # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
@@ -991,6 +1021,7 @@ class MegaMoeTPGfx942:
             fold.start(xq, xs, routes[rows:], loc_ids, rows)
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
         persist = _gateup_persist(H, I, E, M * topk)
+        xcds = {} if t.xcds == common.XCDS else {"XCDS": t.xcds}
         gateup = _kernel(
             compile_a8w4_gemm1,
             dev.index,
@@ -1003,6 +1034,7 @@ class MegaMoeTPGfx942:
                 0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
             ),
             PERSIST=int(persist),
+            **xcds,
         )
         name = "a8w4_gateup_prefill_bm64_bn128_tk128"
         self._launch(
@@ -1022,6 +1054,7 @@ class MegaMoeTPGfx942:
             E=E,
             XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
             TP=spec,
+            **xcds,
         )
         dst = out if home is None else home
         args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids, M)

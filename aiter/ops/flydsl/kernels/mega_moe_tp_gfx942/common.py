@@ -84,14 +84,30 @@ def expert_bytes(p, expert, nbytes, masked=False):
     )
 
 
-def load_dwordx2(buffer, voffset_bytes, soffset_bytes):
+def _load_packet(buffer, dwords, voffset_bytes, soffset_bytes, aux):
+    resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
+    value = rocdl_dialect.RawPtrBufferLoadOp(
+        ir.VectorType.get([dwords], fx.Uint32.ir_type),
+        resource,
+        voffset_bytes.ir_value(),
+        soffset_bytes.ir_value(),
+        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
+    ).result
+    return Vec(value).bitcast(fx.Uint32)
+
+
+def load_dwordx2(buffer, voffset_bytes, soffset_bytes, aux=0):
+    if aux:
+        return _load_packet(buffer, 2, voffset_bytes, soffset_bytes, aux)
     packet = BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(8, 1)))
     return packet.load(
         voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
     ).bitcast(fx.Uint32)
 
 
-def load_dwordx4(buffer, voffset_bytes, soffset_bytes):
+def load_dwordx4(buffer, voffset_bytes, soffset_bytes, aux=0):
+    if aux:
+        return _load_packet(buffer, 4, voffset_bytes, soffset_bytes, aux)
     packet = BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1)))
     return packet.load(
         voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
