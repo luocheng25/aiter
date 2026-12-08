@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-08 15:15）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 23 个里程碑（含本提交 M25） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
+> 由 mf 生成（12-08 23:41）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 24 个里程碑（含本提交 M26） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -59,8 +59,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 ## 3. 设计概要
 
 - 一次调用五步：（DP 先过入口 `quant_ag`）→ ① 排序、按行量化 x → ② Gate/Up → ③ 行量化 mid → ④ Down → ⑤ 跨卡求和；decode 档无 ①，x 在 Gate/Up 里量化。
-- 每卡在本卡 I 切片上算出整层输出的一份 partial（W 份相加才是结果）；层在各档末步直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel。
-- Down_tp：跨卡求和融进 Down 的那一族，`a8w4_down_stream_bmB_ar`、`a8w4_down_prefill_bm64_{ar,rs}` 加 `a8w4_down_{ar_gather,rs_wait}`。
+- 每卡在本卡 I 切片上算出整层输出的一份 partial（W 份相加才是结果）；各档末步直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个（融进 Down 的那一族叫 Down_tp，见 3.1 的 ⑤ 表）。
 - 按批大小分三档：decode 看 M，stream / prefill 看每个 expert 平均分到的行数 R = M·topk/E（DP 的 M = 4·M_r）；⑤ 再按形状与输出字节选（3.1）。
 - 为什么按 R：R 越大，一份权重被越多行共用，瓶颈从读权重（stream）移到 MFMA（prefill）；档界按这 4 种形状上的实测定（有的是交叉点，有的只知道在哪两个测点之间，见 [kernels.md 1.4](kernels.md#14-分档边界与确定性)），换形状要重测。
 
@@ -80,6 +79,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 | 流式 Down_tp（`a8w4_down_stream_bmB_ar` → `a8w4_down_ar_gather`） | Down 沿 H 等宽分 5 个列块，同 grid 的求和 WG 把上一列块的跨卡和藏在下一列块的计算下；后接 `down_ar_gather`，把别卡 owner 加好的行从 landing（各卡上收 owner 广播结果的对称缓冲）拷进 out | 其余过了门槛的 stream 档 | 410–2052 | 385–2611 | DS 1025–1536、MTP 1025–1365 | — |
 | prefill Down_tp（`a8w4_down_prefill_bm64_{ar,rs}` → `a8w4_down_ar_gather` / `a8w4_down_rs_wait`） | 同上，列块前宽后窄：DS / MTP AR 5 个、DP 4 个；Qwen 5 个等宽，TP4 M > 8192 为 4 个；DP 由 home 卡求和，末个 kernel `down_rs_wait` 只等不拷；Down 后单独求和时通信占 12–33%，这样 M ≥ 4096 藏住其中 28–61% | prefill 档 | ≥ 2053 | ≥ 2612 | DS ≥ 1537、MTP ≥ 1366 | DS ≥ 385、MTP ≥ 342 |
 
+- #9–#12 的路由求和在求和 WG：DS / MTP 按槽号在 f32 里加 token 各槽的 routes 行（含 shared 行），Qwen 流式读原子加好的 out，Qwen、DP 的 prefill 加时乘行 scale。
 - 为什么不在 Down 后统一做一次 all-reduce：小批省 launch 与一次舍入，DS / MTP 顺带做路由求和，大批把通信藏进列块（数字见表中各行）。
 - RCCL 只作回退（`rccl_all_reduce`，逐跳 bf16 相加、不能逐位核对）：custom all-reduce 不可用或不接受该张量时才用；按大小（TP2 / TP4 6 / 13 MiB 起）的回退白名单里用不到。
 
@@ -336,7 +336,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M22 ✅ 已推送 · 维护 · 文档：kernels.md 任务划分改成固定格式（首段每 CU 几个 WG、W… · [提交](https://github.com/luocheng25/aiter/commit/80c7f82c3e8ac74c0b86796f71f4f781a55a7f0b)
 - M23 ✅ 已推送 · 维护 · 文档：kernels.md 16 处任务划分改成表格（变体表 → grid 公… · [提交](https://github.com/luocheng25/aiter/commit/36eb8ae12d3ede67fcb05a638d2ca99171b4a406)
 - M24 ✅ 已推送 · 维护 · 文档：6 节流水线改成主路径 + 改动包，完整流程由 mf doc gen 生… · [提交](https://github.com/luocheng25/aiter/commit/0d58e446c5151b0ad6103106a453a1b771e5dd49)
-- M25 ✅ 本提交 · 维护 · 文档：所有 kernel 的完整流程嵌进任务划分表，去掉「流程」列
+- M25 ✅ 已推送 · 维护 · 文档：所有 kernel 的完整流程嵌进任务划分表，去掉「流程」列 · [提交](https://github.com/luocheng25/aiter/commit/85c5a27e059dfdeb8a7af3fee823a4ea128992f3)
+- M26 ✅ 本提交 · 维护 · 文档：补听讲 tb1 的缺口（改动包标题写清改哪段、图例补术语、XCD 与「对…
 
 下一步（本提交的承诺）：写报告
 
