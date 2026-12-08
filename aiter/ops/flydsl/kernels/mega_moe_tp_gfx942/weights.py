@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from .common import MAX_DELTA, delta_dwords
+from .common import MAX_DELTA, delta_dwords, delta_dwords_w16
 
 _PAD_I = 64
 _E8M0_DTYPES = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
@@ -36,6 +36,7 @@ class MoeA8W4PtpcWeight:
     shared_w1_scale: torch.Tensor | None = None
     shared_w2: torch.Tensor | None = None
     shared_w2_scale: torch.Tensor | None = None
+    w2_w16: bool = False
 
 
 def _codes(scale):
@@ -66,11 +67,30 @@ def _to_fd2_layout(q: torch.Tensor, codes: torch.Tensor):
     return out_q.contiguous(), out_d.contiguous(), scale.float().contiguous()
 
 
-def _convert(q, codes, chunk=32):
+def _to_w16_layout(q: torch.Tensor, codes: torch.Tensor):
+    n, half_k = q.shape
+    k = half_k * 2
+    kc, kd = k // 128, delta_dwords_w16(k)
+    codes = codes.to(torch.int32)
+    cmax = codes.amax(dim=-1)
+    diff = cmax[:, None] - codes
+    nib = torch.stack([q & 0xF, q >> 4], dim=-1).view(n, k // 32, 32)
+    nib = nib.masked_fill(nib == 8, 0).masked_fill((diff > MAX_DELTA)[..., None], 0)
+    nib = nib.view(n, k // 8, 8)
+    out_q = (nib[..., :4] | (nib[..., 4:] << 4)).view(n // 16, 16, k // 32, 16)
+    out_q = out_q.permute(0, 2, 1, 3).reshape(-1)
+    delta = (diff.clamp(max=MAX_DELTA) * 8).to(torch.uint8).view(n, kc, 4)
+    delta = F.pad(delta, (0, 0, 0, kd * 4 - kc))
+    out_d = delta.view(n // 16, 16, kd, 4, 4).permute(0, 2, 4, 1, 3).reshape(-1)
+    scale = torch.ldexp(torch.ones_like(cmax, dtype=torch.float64), cmax - 132)
+    return out_q.contiguous(), out_d.contiguous(), scale.float().contiguous()
+
+
+def _convert(q, codes, chunk=32, layout=_to_fd2_layout):
     # Experts converted `chunk` at a time: each expert's 16-row blocks follow the previous expert's.
     E, _, half_k = q.shape
     parts = [
-        _to_fd2_layout(
+        layout(
             q[e : e + chunk].reshape(-1, half_k),
             codes[e : e + chunk].reshape(-1, codes.shape[2]),
         )
@@ -226,6 +246,7 @@ def prepare_moe_a8w4_ptpc_weight(
     shared_w1_scale=None,
     shared_w2=None,
     shared_w2_scale=None,
+    w2_w16=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
@@ -241,7 +262,8 @@ def prepare_moe_a8w4_ptpc_weight(
     [E, bytes], ``w1_scale`` / ``w2_scale`` float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a
     multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
     padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
-    code; groups more than ``common.MAX_DELTA`` codes below it become zero.
+    code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2_w16``: ``w2`` / ``w2_delta`` in the
+    16-byte layout of ``common.py`` (needs I % 128 == 0).
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -264,5 +286,12 @@ def prepare_moe_a8w4_ptpc_weight(
         () if shared_format is None else _prepare_shared(shared, shared_format, I, ip)
     )
     w1q, w1d, w1s = _convert(q1.contiguous(), c1.contiguous())
-    w2q, w2d, w2s = _convert(q2.contiguous(), c2.contiguous())
-    return MoeA8W4PtpcWeight(w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared)
+    if w2_w16:
+        assert ip % 128 == 0, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
+        w2 = _convert(q2.contiguous(), c2.contiguous(), layout=_to_w16_layout)
+    else:
+        w2 = _convert(q2.contiguous(), c2.contiguous())
+    w2q, w2d, w2s = w2
+    return MoeA8W4PtpcWeight(
+        w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared, w2_w16=w2_w16
+    )

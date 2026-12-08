@@ -19,6 +19,8 @@ from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
 from .common import (
     D_BLOCK_BYTES,
+    W16_BLOCK_BYTES,
+    W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
     XCDS,
     _bpermute,
@@ -30,7 +32,9 @@ from .common import (
     _uniform,
     _vstore,
     delta_bytes,
+    delta_bytes_w16,
     delta_dwords,
+    delta_dwords_w16,
     expert_bytes,
     fp4x8_to_fp8,
     fp8_lut,
@@ -1602,15 +1606,26 @@ def compile_a8w4_gemm1(
 A_TWO_PASS_MIN_K = 512
 
 
+def _thr_mma_w16(wave_m):
+    # FP8 16x16x32 MFMAs over K tiles of 128: lane group g takes K 32g + 8c + (0..7) for MMA c (the 16-byte layout).
+    atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
+    k_perm = fx.make_layout((8, 4, 4), (1, 32, 8))
+    tiled = fx.make_tiled_mma(
+        atom, fx.make_layout((wave_m, 1, 1), (1, wave_m, 0)), (None, None, k_perm)
+    )
+    return tiled.get_slice(fx.thread_idx.x)
+
+
 def compile_a8w4_gemm2(
-    *, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP, XCDS=XCDS
+    *, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP, XCDS=XCDS, W16=False
 ):
     """Prefill Down launcher with TP's (a DownTP) streamed cross-rank sum. N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
     w / w_delta (A8W4 layout), routes BF16 [task_num * BM, N] by sorted row, sorted_ids, sorted_weights,
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
     of each valid route; other entries kept), M, out, ctr, tab, epoch, err, rank, tpq, limit, task_num,
-    stream. XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS)."""
+    stream. XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w / w_delta in the 16-byte layout
+    (K % 128 == 0, K <= A_TWO_PASS_MIN_K)."""
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
@@ -1637,6 +1652,14 @@ def compile_a8w4_gemm2(
     KQ = delta_dwords(K)
     W_BYTES = weight_bytes(N, K)
     D_BYTES = delta_bytes(N, K)
+    # MMA K steps (BK values each): W16 steps 128-K blocks, one 16-byte weight load per lane each.
+    NK, BK = KB, 64
+    if W16:
+        assert (
+            K % 128 == 0 and one_pass
+        ), f"the 16-byte layout's Down needs K % 128 == 0, K={K}"
+        NK, BK, KQ = K // 128, 128, delta_dwords_w16(K)
+        D_BYTES = delta_bytes_w16(N, K)
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
     XS = TP.XS
@@ -1644,29 +1667,29 @@ def compile_a8w4_gemm2(
     # Block n+1's loads in issue order (each delta dword before the weights it decodes, channel factors last), spread
     # over block n's steps.
     LOAD_ORDER = []
-    for kb in range(KB):
+    for kb in range(NK):
         if kb % 4 == 0:
             LOAD_ORDER.append(("d", kb // 4))
         LOAD_ORDER.append(("w", kb))
     LOAD_ORDER.append(("s", 0))
     LOAD_AT = [
-        LOAD_ORDER[k * len(LOAD_ORDER) // KB : (k + 1) * len(LOAD_ORDER) // KB]
-        for k in range(KB)
+        LOAD_ORDER[k * len(LOAD_ORDER) // NK : (k + 1) * len(LOAD_ORDER) // NK]
+        for k in range(NK)
     ]
     # K >= 512: block n-1's epilogue tiles ride in block n's steps (EPI_AT), its BF16 tile's LDS write in step WRITE_AT.
     LATE_EPILOGUE = K >= 512
     EPI_AT = {
         bm: [
-            [t for t in range(bm // 16) if t * KB // (bm // 16) == k] for k in range(KB)
+            [t for t in range(bm // 16) if t * NK // (bm // 16) == k] for k in range(NK)
         ]
         for bm in (BM, BM // 2)
     }
     WRITE_AT = {
-        bm: min(KB - 1, 1 + max([k for k in range(KB) if at[k]], default=-1))
+        bm: min(NK - 1, 1 + max([k for k in range(NK) if at[k]], default=-1))
         for bm, at in EPI_AT.items()
     }
-    # VALU ops of one 64-K decode / one epilogue tile (row scale, RTA, v_perm): the sched_group_barrier shares.
-    DECODE_VALU = 20
+    # VALU ops of one K step's decode / one epilogue tile (row scale, RTA, v_perm): the sched_group_barrier shares.
+    DECODE_VALU = 36 if W16 else 20
     EPILOGUE_TILE_VALU = (0 if XS else 4) + 4 + 2
 
     def _pack_bf16_rta(values):
@@ -1739,7 +1762,7 @@ def compile_a8w4_gemm2(
             arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
 
             BLOCK_N = 64
-            BLOCK_K = 64
+            BLOCK_K = BK
             swz = fx.SwizzleType.get(3, 4, 3)
 
             @fx.union
@@ -1808,8 +1831,14 @@ def compile_a8w4_gemm2(
             )
 
             def weight_state(ops, mm):
-                w_voff, d_voff = lane_offsets(tid, K)
-                w_regs = _rmem(fx.Uint32, 2, 2, KB)
+                if const_expr(W16):
+                    lane, wave = fx.Int32(tid) % 64, fx.Int32(tid) // 64
+                    w_voff = fx.Int32(lane * 16 + wave * (NK * W16_BLOCK_BYTES))
+                    d_voff = fx.Int32(lane * 4 + wave * (KQ * W16_D_BLOCK_BYTES))
+                    w_regs = _rmem(fx.Uint32, 4, 2, NK)
+                else:
+                    w_voff, d_voff = lane_offsets(tid, K)
+                    w_regs = _rmem(fx.Uint32, 2, 2, KB)
                 d_regs = _rmem(fx.Uint32, 1, 2, KQ)
                 frag_pc_scales = [None, None]
 
@@ -1817,7 +1846,23 @@ def compile_a8w4_gemm2(
                     rb = (n0 + n) * (BLOCK_N // 16)
                     for i in range_constexpr(len(loads)):
                         kind, j = loads[i]
-                        if const_expr(kind == "w"):
+                        if const_expr(kind == "w" and W16):
+                            w_regs[slot][j].store(
+                                load_dwordx4(
+                                    w_buf,
+                                    w_voff,
+                                    fx.Int32((rb * NK + j) * W16_BLOCK_BYTES),
+                                )
+                            )
+                        elif const_expr(kind == "d" and W16):
+                            d_regs[slot][j].store(
+                                load_dword(
+                                    d_buf,
+                                    d_voff,
+                                    fx.Int32((rb * KQ + j) * W16_D_BLOCK_BYTES),
+                                )
+                            )
+                        elif const_expr(kind == "w"):
                             w_regs[slot][j].store(
                                 load_dwordx2(
                                     w_buf,
@@ -1860,7 +1905,10 @@ def compile_a8w4_gemm2(
                 )
                 ldsC = lds.C.peek().view(layoutC)
                 ldsCt = lds.C.peek().view(layoutCt)
-                mm = ops.create_thr_mma(fp8, (4, 1, 1))
+                if const_expr(W16):
+                    mm = _thr_mma_w16(4)
+                else:
+                    mm = ops.create_thr_mma(fp8, (4, 1, 1))
 
                 c_fake_tensor = fx.make_view(
                     fx.get_iter(arg_p_input),
@@ -1913,7 +1961,7 @@ def compile_a8w4_gemm2(
 
                 w_fake = fx.make_view(
                     fx.get_iter(arg_p_input),
-                    fx.make_layout((BLOCK_N, BLOCK_K, KB), (K, 1, BLOCK_K)),
+                    fx.make_layout((BLOCK_N, BLOCK_K, NK), (K, 1, BLOCK_K)),
                 )
                 frag_w = mm.make_fragment_A(w_fake)
                 w_regs, d_regs, frag_pc_scales, load_g2r = weight_state(ops, mm)
@@ -1924,7 +1972,7 @@ def compile_a8w4_gemm2(
                         fx.Uint32((kb % 4) * 0x01010101),
                     )
                     raw = w_regs[slot][kb].load()
-                    for c in range_constexpr(2):
+                    for c in range_constexpr(BLOCK_K // 32):
                         frag_w[None, 0, c, kb].store(fp4x8_to_fp8(raw[c], lut))
 
                 tcopyLDS, cp_ldsc = ops.get_tiled_copy_coalesced_mn(
@@ -1959,7 +2007,7 @@ def compile_a8w4_gemm2(
                         cp_atom_out_128b, fragOut, thrv_out[None, None, None, 0, n0 + n]
                     )
 
-                num_mfma = bm // 8
+                num_mfma = bm * BLOCK_K // 512
                 epi_at = EPI_AT[bm]
 
                 num_c = bm // 32
@@ -1984,11 +2032,11 @@ def compile_a8w4_gemm2(
                     # Stays in the stage head: in the previous block's last step it would wait for younger loads.
                     decode(slot, 0)
                     acc.fill(0)
-                    for k in range_constexpr(KB):
+                    for k in range_constexpr(NK):
                         # Per-step sched_barrier: else LLVM hoists decodes / MFMAs and sinks the loads to the stage end.
                         rocdl.sched_barrier(0)
                         num_valu = 0
-                        if const_expr(k + 1 < KB):
+                        if const_expr(k + 1 < NK):
                             decode(slot, k + 1)
                             num_valu += DECODE_VALU
                         if const_expr(prev):

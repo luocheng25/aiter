@@ -86,6 +86,7 @@ class LayerTune:
     dp_stream_bm_rows: tuple | None = None  # ag_rs (None: stream_bm_rows)
     decode_w_aux: tuple = (0, 0)  # cache policy bits of the decode Gate/Up's and mixed Down's weight loads
     xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
+    w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -139,6 +140,7 @@ TUNE = {
         dp_stream_bm_rows=(0.75, 25),
         decode_w_aux=(2, 2),
         xcds=8,
+        w2_w16=True,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -340,7 +342,18 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=
 
 @functools.cache
 def _stream_down_kernel(
-    N, K, topk, block_m, experts, atomic, device, slim, k_real, tp, xcds=common.XCDS
+    N,
+    K,
+    topk,
+    block_m,
+    experts,
+    atomic,
+    device,
+    slim,
+    k_real,
+    tp,
+    xcds=common.XCDS,
+    w16=False,
 ):
     shared, eight, options = _stream_down_params(N, K, block_m, slim)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
@@ -350,6 +363,8 @@ def _stream_down_kernel(
         options["LDS_ACTS"] = slim and shared and block_m == 32
         if xcds != common.XCDS:
             options["XCDS"] = xcds
+    if w16:
+        options["W16"] = True
     return stream.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -642,7 +657,12 @@ class MegaMoeTPGfx942:
             c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
             self._weights = None
             self._weights = prepare_moe_a8w4_ptpc_weight(
-                q1, c1, q2, c2, **dict(zip(SHARED_NAMES, shared))
+                q1,
+                c1,
+                q2,
+                c2,
+                **dict(zip(SHARED_NAMES, shared)),
+                w2_w16=self._tune().w2_w16,
             )
         self._shared = has_shared
 
@@ -867,12 +887,15 @@ class MegaMoeTPGfx942:
         self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
         if shared and not paired:
             aux = {"W_AUX": down_aux} if down_aux else {}
+            if w.w2_w16:
+                aux["W16"] = True
             launch = decode.compile_down_decode_mixed_tp(
                 KP=kp, E=w.experts, **size, **aux
             )
             name = decode.down_name(dest, MIXED=True)
             self._launch(name, launch, mid, ids, tw, *w2, *sw2, *tail)
         else:
+            assert not w.w2_w16, "single-slot / slot-pair decode Down: 8-byte w2"
             mq, ms = self._quantize(mid, M * cols, I) if paired else (mid, tw)
             launch = decode.compile_down_decode_tp(PAIRED=paired, **size, **down)
             name = decode.down_name(dest, paired, shared)
@@ -956,7 +979,18 @@ class MegaMoeTPGfx942:
         if fuses and home is None:
             spec = self._down_tp(t.stream, M, COPY=int(atomic))
         kernel = _stream_down_kernel(
-            H, I, topk, block_m, E, atomic, dev.index, t.stream_slim, unpad, spec, t.xcds
+            H,
+            I,
+            topk,
+            block_m,
+            E,
+            atomic,
+            dev.index,
+            t.stream_slim,
+            unpad,
+            spec,
+            t.xcds,
+            w.w2_w16,
         )
         if spec is not None:
             # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
@@ -1045,6 +1079,7 @@ class MegaMoeTPGfx942:
         mq, ms = self._quantize(mid, M * topk, I, "bf16")
         if fold:
             fold.join()
+        w16 = {"W16": True} if w.w2_w16 else {}
         launch = _kernel(
             compile_a8w4_gemm2,
             dev.index,
@@ -1055,6 +1090,7 @@ class MegaMoeTPGfx942:
             XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
             TP=spec,
             **xcds,
+            **w16,
         )
         dst = out if home is None else home
         args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids, M)

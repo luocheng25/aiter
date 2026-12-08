@@ -24,6 +24,8 @@ from .common import (
     ERR_DECODE,
     LDS_BYTES,
     MAX_DELTA,
+    W16_BLOCK_BYTES,
+    W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
     _abs_max,
     _address,
@@ -53,9 +55,12 @@ from .common import (
     _wave_max,
     _when,
     delta_bytes,
+    delta_bytes_w16,
     delta_dwords,
+    delta_dwords_w16,
     expert_bytes,
     launcher,
+    load_dword,
     load_dwordx2,
     load_dwordx4,
     swiglu_clamp,
@@ -1030,11 +1035,13 @@ def down_decode_mixed_partials(
     p_shared_scale,
     K_REAL=None,
     W_AUX=0,
+    W16=False,
 ):
     """Body of the decode Down that quantizes its f32 mid rows itself: one wave per routing column, 32 channels of
     a token per workgroup, partials into LDS; returns (tid, j, token, part_base) for down_decode_mixed_sum (after a
     barrier). SHARED: last column = the shared FP8 expert (p_shared, p_shared_scale). W_AUX: the weight loads' cache
-    policy bits."""
+    policy bits. W16 (SHARED, K % 128 == 0): the routed weights in the 16-byte layout (common.py), all loads issued
+    first."""
     KB = K // 64
     KBP = KP // 64
     KQ = delta_dwords(K)
@@ -1126,6 +1133,74 @@ def down_decode_mixed_partials(
         if lane < 16:
             for b in range_constexpr(len(blocks)):
                 _put_f32(part_base, R * 32 + blocks[b] * 16 + lane, totals[b])
+    elif const_expr(W16):
+        base = wave * K
+        mid = fx.make_view(
+            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + wave) * K,
+            fx.make_layout(K, 1),
+        )
+        mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
+        KC = K // 128
+        KD = delta_dwords_w16(K)
+        w_buf = expert_bytes(p_weight, expert, W_BYTES, masked=True)
+        d_buf = expert_bytes(p_w_delta, expert, delta_bytes_w16(N, K), masked=True)
+        w16_voff, d16_voff = fx.Int32(lane * 16), fx.Int32(lane * 4)
+        # Block b's lane 16g + i: row i of 16-row block 2j + b, K 32g..32g+31 of each 128-K block; all issued here.
+        raws, deltas = [[], []], [[], []]
+        for kc in range_constexpr(KC):
+            for b in range_constexpr(2):
+                if const_expr(kc % 4 == 0):
+                    d_off = ((2 * j + b) * KD + kc // 4) * W16_D_BLOCK_BYTES
+                    deltas[b].append(
+                        load_dword(d_buf, d16_voff, fx.Int32(d_off), W_AUX)[0]
+                    )
+                w_off = ((2 * j + b) * KC + kc) * W16_BLOCK_BYTES
+                raws[b].append(load_dwordx4(w_buf, w16_voff, fx.Int32(w_off), W_AUX))
+        s_buf = expert_bytes(p_w_scale, expert, N * 4, masked=True)
+        factors = [
+            load_dword(s_buf, fx.Int32((lane % 16) * 4), fx.Int32((2 * j + b) * 64))[0]
+            for b in range_constexpr(2)
+        ]
+        rocdl.sched_barrier(0)
+        amax, row_scale = _row_amax_scale(mids)
+        if _fast_div_ok(amax):
+            _stage_row(mq_base, base, lane, mids, _quantizer(row_scale, 2))
+        else:
+            _stage_row(mq_base, base, lane, mids, _quantizer(row_scale))
+        _wave_fence()
+        x16 = base + (lane // 16) * 32
+        accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
+        for kc in range_constexpr(KC):
+            halves = [
+                _lds_load(mq_base, x16 + kc * 128 + 16 * h, fx.Int64, 2, 16)
+                for h in range_constexpr(2)
+            ]
+            xop = [halves[c // 2][c % 2] for c in range_constexpr(4)]
+            ops = []
+            for b in range_constexpr(2):
+                lut = _lut_at(lut_base, deltas[b][kc // 4], fx.Uint32(8 * (kc % 4)))
+                raw = raws[b][kc]
+                ops.append(
+                    _decode_pair([raw[0], raw[1]], lut)
+                    + _decode_pair([raw[2], raw[3]], lut)
+                )
+            for c in range_constexpr(4):
+                for b in range_constexpr(2):
+                    accs[b] = _mfma(xop[c], ops[b][c], accs[b])
+        # A masked route adds nothing, whatever its routing weight (it read no weights above).
+        totals = [
+            (expert >= 0).select(
+                Vec(accs[b])[0]
+                * fx.Uint32(factors[b]).bitcast(fx.Float32)
+                * row_scale
+                * weight,
+                fx.Float32(0.0),
+            )
+            for b in range_constexpr(2)
+        ]
+        if lane < 16:
+            for b in range_constexpr(2):
+                _put_f32(part_base, wave * 32 + b * 16 + lane, totals[b])
     else:
         base = wave * K
         mid = fx.make_view(
@@ -1320,8 +1395,12 @@ def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
 
-def _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX=0):
-    if W_AUX:
+def _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX=0, W16=False):
+    if W16:
+        tid, j, token, part_base = down_decode_mixed_partials(
+            *args, W_AUX=W_AUX, W16=True
+        )
+    elif W_AUX:
         tid, j, token, part_base = down_decode_mixed_partials(*args, W_AUX=W_AUX)
     else:
         tid, j, token, part_base = down_decode_mixed_partials(*args)
@@ -1470,15 +1549,19 @@ def compile_down_decode_tp(
 
 
 @functools.cache
-def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0):
+def compile_down_decode_mixed_tp(
+    *, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0, W16=False
+):
     """Launcher (mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream): the mixed decode Down (shared FP8 expert = last TOPK column) with compile_down_decode_tp's
-    exchange; W_AUX: the weight loads' cache policy bits (2: non-temporal)."""
+    exchange; W_AUX: the weight loads' cache policy bits (2: non-temporal); W16: w / w_delta in the 16-byte
+    layout."""
     assert WORLD in (2, 4, 8), WORLD
     assert DEST in DESTS, DEST
     assert (
         N % 32 == 0 and KP % 64 == 0 and KP >= K and down_decode_mixed_fits(K, TOPK)
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
+    assert not W16 or K % 128 == 0, f"the 16-byte layout needs K % 128 == 0, got {K}"
     NB = N // 16
     tail = (N, NB, MAX_M * NB, WORLD, DEST)
     _, WAVES = _down_mixed_waves(K, TOPK, True)
@@ -1507,6 +1590,6 @@ def compile_down_decode_mixed_tp(*, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0
         ptrs = (p_mid, p_ids, p_topk_weight, p_weight, p_w_delta, p_w_scale)
         args = (*MIX, *ptrs, p_shared, p_shared_scale)
         sync = (p_tab, p_parity, p_err, rank, limit)
-        _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX)
+        _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX, W16)
 
     return launcher(kernel, lambda a: (N // 32, a["M"], 1), (64 * WAVES, 1, 1))

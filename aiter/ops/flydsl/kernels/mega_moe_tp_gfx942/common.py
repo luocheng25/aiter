@@ -27,10 +27,19 @@ from ..moe_gemm_2stage.gfx9_fp8.common import BufferTensor
 W_BLOCK_BYTES = 512
 D_BLOCK_BYTES = 128
 MAX_DELTA = 11
+# The 16-byte layout of Pro's w2 (w2_w16, K % 128 == 0): q uint8 [N/16, K/128, 4, 16, 16], lane 16g + r reads K 32g..32g+31
+# of row r (one E8M0 group), dword c = K 8c..8c+7 with the byte order above; d uint8 [N/16, ceil(K/512), 4, 16, 4] =
+# 8 * min(cmax - code, MAX_DELTA) of group g of 128-K block 4kd + b at [kd, g, r, b]; s as above.
+W16_BLOCK_BYTES = 1024
+W16_D_BLOCK_BYTES = 256
 
 
 def delta_dwords(k):
     return (k // 64 + 3) // 4
+
+
+def delta_dwords_w16(k):
+    return (k // 128 + 3) // 4
 
 
 def weight_bytes(n, k):
@@ -39,6 +48,10 @@ def weight_bytes(n, k):
 
 def delta_bytes(n, k):
     return n // 16 * delta_dwords(k) * D_BLOCK_BYTES
+
+
+def delta_bytes_w16(n, k):
+    return n // 16 * delta_dwords_w16(k) * W16_D_BLOCK_BYTES
 
 
 def _perm(hi, lo, sel):
@@ -114,14 +127,14 @@ def load_dwordx4(buffer, voffset_bytes, soffset_bytes, aux=0):
     ).bitcast(fx.Uint32)
 
 
-def load_dword(buffer, voffset_bytes, soffset_bytes):
+def load_dword(buffer, voffset_bytes, soffset_bytes, aux=0):
     resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
     value = rocdl_dialect.RawPtrBufferLoadOp(
         fx.Int32.ir_type,
         resource,
         voffset_bytes.ir_value(),
         soffset_bytes.ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, 0),
+        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     ).result
     return Vec.from_elements([fx.Uint32(value)], fx.Uint32)
 
