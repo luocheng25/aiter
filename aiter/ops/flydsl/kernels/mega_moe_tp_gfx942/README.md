@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-07 14:33）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 20 个里程碑（含本提交 M22） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
+> 由 mf 生成（12-08 05:15）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 21 个里程碑（含本提交 M23） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -333,7 +333,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M19 ✅ 已推送 · 维护 · 文档：补最终听讲测试的缺口（README 分档依据，kernels.md 展开… · [提交](https://github.com/luocheng25/aiter/commit/78e85e489528a6b489040cecfbecd6f12763b7d3)
 - M20 ✅ 已推送 · 维护 · 文档：写回探测 6 的提前量重扫（decode Gate/Up 先发 6 对、… · [提交](https://github.com/luocheng25/aiter/commit/6727de49c7100c38b158f8d0e7a2f39b139a1628)
 - M21 ✅ 已推送 · 维护 · 文档：kernels.md 各 kernel 的「任务划分」写清每个 WG 几… · [提交](https://github.com/luocheng25/aiter/commit/906eed56b975a273743ef942c144db00f629ce5e)
-- M22 ✅ 本提交 · 维护 · 文档：kernels.md 任务划分改成固定格式（首段每 CU 几个 WG、W…
+- M22 ✅ 已推送 · 维护 · 文档：kernels.md 任务划分改成固定格式（首段每 CU 几个 WG、W… · [提交](https://github.com/luocheng25/aiter/commit/80c7f82c3e8ac74c0b86796f71f4f781a55a7f0b)
+- M23 ✅ 本提交 · 维护 · 文档：kernels.md 16 处任务划分改成表格（变体表 → grid 公…
 
 下一步（本提交的承诺）：写报告
 
