@@ -574,6 +574,8 @@ pro_dp8        200   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_
 pro_layer_tp8  832   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
 pro_dp8        352   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
 pro_layer_tp8  3584  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
+pro_dp8        2048  bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+pro_layer_tp8  16384 bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
 """
 BASIC = [line.split() for line in PATHS.strip().splitlines()]
 BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]
@@ -623,7 +625,8 @@ def test_basic(pool, shape, M, path):
 # the MTP layer's, mtp 6 (the mixed decode's last), tp4 560 / 1306 (TP4's own block 32 / 64 kernels), tp4 2611 (the
 # last batch under TP4's stream cap, 56 routes per expert; 2612 prefill), tp2 9999 (persistent Gate/Up, 4-item gathers),
 # the last batch of each Pro range (TUNE's bounds are inclusive: the decode's M 22 and mixed Down work, R 0.75 / 13 / 25,
-# the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352.
+# the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352; Pro's persistent Gate/Up
+# (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):

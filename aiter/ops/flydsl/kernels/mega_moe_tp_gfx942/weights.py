@@ -37,6 +37,7 @@ class MoeA8W4PtpcWeight:
     shared_w2: torch.Tensor | None = None
     shared_w2_scale: torch.Tensor | None = None
     w2_w16: bool = False
+    w1_w16: bool = False
 
 
 def _codes(scale):
@@ -247,6 +248,7 @@ def prepare_moe_a8w4_ptpc_weight(
     shared_w2=None,
     shared_w2_scale=None,
     w2_w16=False,
+    w1_w16=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
@@ -263,7 +265,7 @@ def prepare_moe_a8w4_ptpc_weight(
     multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
     padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
     code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2_w16``: ``w2`` / ``w2_delta`` in the
-    16-byte layout of ``common.py`` (needs I % 128 == 0).
+    16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it.
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -285,7 +287,11 @@ def prepare_moe_a8w4_ptpc_weight(
     shared = (
         () if shared_format is None else _prepare_shared(shared, shared_format, I, ip)
     )
-    w1q, w1d, w1s = _convert(q1.contiguous(), c1.contiguous())
+    w1q, w1d, w1s = _convert(
+        q1.contiguous(),
+        c1.contiguous(),
+        layout=_to_w16_layout if w1_w16 else _to_fd2_layout,
+    )
     if w2_w16:
         assert ip % 128 == 0, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
         w2 = _convert(q2.contiguous(), c2.contiguous(), layout=_to_w16_layout)
@@ -293,5 +299,5 @@ def prepare_moe_a8w4_ptpc_weight(
         w2 = _convert(q2.contiguous(), c2.contiguous())
     w2q, w2d, w2s = w2
     return MoeA8W4PtpcWeight(
-        w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared, w2_w16=w2_w16
+        w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared, w2_w16=w2_w16, w1_w16=w1_w16
     )

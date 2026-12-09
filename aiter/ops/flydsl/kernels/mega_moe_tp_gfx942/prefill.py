@@ -108,7 +108,9 @@ def _bf16_pair(hi_bits, lo_bits):
     return _perm(hi_bits, lo_bits, 0x07060302)
 
 
-def _pt_w_loads(tile):
+def _pt_w_loads(tile, w16=False):
+    if w16:
+        return 2 + 2 * int(tile % 4 == 0)
     return 2 + int(tile % 2 == 0)
 
 
@@ -118,13 +120,13 @@ def _rmem(elem, n, *dims):
     return [_rmem(elem, n, *dims[1:]) for _ in range(dims[0])]
 
 
-def _pt_vmcnt(num_tiles, a_loads, mid_events, post_events, ahead):
+def _pt_vmcnt(num_tiles, a_loads, mid_events, post_events, ahead, w16=False):
     # Must match the VMEM instructions each memory stage issues (one event each): stage k waits for A(k+1), W(k+1).
     events, last = 0, {}
 
     def issue(tile):
         nonlocal events
-        events += a_loads + _pt_w_loads(tile % num_tiles)
+        events += a_loads + _pt_w_loads(tile % num_tiles, w16)
         last[tile] = events - 1
 
     for tile in range(ahead - 1):
@@ -153,13 +155,15 @@ def compile_a8w4_gemm1(
     XCD_CHUNK=0,
     PERSIST=0,
     XCDS=XCDS,
+    W16=False,
 ):
     """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
     (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
     64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (A8W4 layout), out (M * TOPK * I * 2 <
     2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
     [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
-    ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS)."""
+    ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w /
+    w_delta in the 16-byte layout of common.py."""
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -177,6 +181,13 @@ def compile_a8w4_gemm1(
     WAVES_PER_EU = 4  # pinned occupancy: 128 VGPRs
     W_BYTES = weight_bytes(N, K)
     D_BYTES = delta_bytes(N, K)
+    if W16:
+        # A K tile is one 128-K block: lane 16g + i reads row i's K 32g..32g + 31, the MMA K order of the tile.
+        KC, KD = K // TILE_K, delta_dwords_w16(K)
+        D_BYTES = delta_bytes_w16(N, K)
+        # Gate row block -> the same channels' up block.
+        UP16 = (N // 32) * KC * W16_BLOCK_BYTES
+        UPD16 = (N // 32) * KD * W16_D_BLOCK_BYTES
     fp8 = fx.Float8E4M3FNUZ
     NUM_N_BLOCKS = (N + BN - 1) // BN
     CHUNK = XCD_CHUNK * NUM_N_BLOCKS  # workgroups of one XCD chunk
@@ -194,6 +205,8 @@ def compile_a8w4_gemm1(
     TensorWithIndex, _read_sorted_index, _ = make_gemm_helpers(K, fp8, BM, TOPK)
 
     def _chan_base(lane):
+        if W16:
+            return (lane // 16) * 4
         return ((lane // 16) % 2) * 8 + (lane // 32) * 4
 
     def _store_silu_bf16(
@@ -371,74 +384,125 @@ def compile_a8w4_gemm1(
         lane_group = lane // 16
         wave = tid // 64
         up_lane = (lane % 16) // 8
-        w_voff = fx.Int32(
-            (lane_group // 2) * W_BLOCK_BYTES
-            + (lane_group % 2) * 256
-            + (lane % 8) * 16
-            + up_lane * ((N // 32) * KB * W_BLOCK_BYTES)
-            + wave * (KB * W_BLOCK_BYTES)
-        )
-        d_voff = fx.Int32(
-            (lane_group % 2) * 64
-            + (lane % 8) * 8
-            + up_lane * ((N // 32) * KQ * D_BLOCK_BYTES)
-            + wave * (KQ * D_BLOCK_BYTES)
-        )
+        if const_expr(W16):
+            w_voff = fx.Int32(lane * 16 + wave * (KC * W16_BLOCK_BYTES))
+            d_voff = fx.Int32(lane * 4 + wave * (KD * W16_D_BLOCK_BYTES))
+        else:
+            w_voff = fx.Int32(
+                (lane_group // 2) * W_BLOCK_BYTES
+                + (lane_group % 2) * 256
+                + (lane % 8) * 16
+                + up_lane * ((N // 32) * KB * W_BLOCK_BYTES)
+                + wave * (KB * W_BLOCK_BYTES)
+            )
+            d_voff = fx.Int32(
+                (lane_group % 2) * 64
+                + (lane % 8) * 8
+                + up_lane * ((N // 32) * KQ * D_BLOCK_BYTES)
+                + wave * (KQ * D_BLOCK_BYTES)
+            )
         lut_sel = [fx.Uint32((lane_group // 2 + 2 * v) * 0x01010101) for v in range(2)]
         lut_regs = _rmem(fx.Uint32, 2, 2, _m_reps)
+        # W16: [slot][m][gate / up]
         w_regs = _rmem(fx.Uint32, 4, 2, _m_reps, k_iters)
-        d_regs = _rmem(fx.Uint32, 2, 2, _m_reps)
+        if const_expr(W16):
+            d_regs = _rmem(fx.Uint32, 1, 2, _m_reps, 2)
+        else:
+            d_regs = _rmem(fx.Uint32, 2, 2, _m_reps)
 
         def row_block16(m):
             return blk_n * (contiguous_n // 16) + m * 4
 
         def load_weights(slot, k_tile):
-            kb0 = k_tile * KB_PER_TILE
-            for m in range_constexpr(_m_reps):
-                rb = row_block16(m)
-                for ki in range_constexpr(k_iters):
-                    w_regs[slot][m][ki].store(
-                        load_dwordx4(
-                            w_buf,
-                            w_voff,
-                            fx.Int32(
-                                (rb * KB + kb0 + ki - ki % 2) * W_BLOCK_BYTES
-                                + (ki % 2) * 128
-                            ),
+            if const_expr(W16):
+                for m in range_constexpr(_m_reps):
+                    rb = row_block16(m)
+                    for key in range_constexpr(2):
+                        w_regs[slot][m][key].store(
+                            load_dwordx4(
+                                w_buf,
+                                w_voff,
+                                fx.Int32(
+                                    (rb * KC + k_tile) * W16_BLOCK_BYTES + key * UP16
+                                ),
+                            )
                         )
-                    )
-                if const_expr(KB_PER_TILE == 2 and slot == 1):
-                    d_regs[1][m].store(d_regs[0][m].load())
-                else:
-                    d_regs[slot][m].store(
-                        load_dwordx2(
-                            d_buf,
-                            d_voff,
-                            fx.Int32((rb * KQ + kb0 // 4) * D_BLOCK_BYTES),
+                    # One delta dword per key covers 4 K tiles: read at even tiles, the odd one copies it.
+                    for key in range_constexpr(2):
+                        if const_expr(slot == 1):
+                            d_regs[1][m][key].store(d_regs[0][m][key].load())
+                        else:
+                            d_off = (rb * KD + k_tile // 4) * W16_D_BLOCK_BYTES
+                            d_regs[0][m][key].store(
+                                load_dword(d_buf, d_voff, fx.Int32(d_off + key * UPD16))
+                            )
+            else:
+                kb0 = k_tile * KB_PER_TILE
+                for m in range_constexpr(_m_reps):
+                    rb = row_block16(m)
+                    for ki in range_constexpr(k_iters):
+                        w_regs[slot][m][ki].store(
+                            load_dwordx4(
+                                w_buf,
+                                w_voff,
+                                fx.Int32(
+                                    (rb * KB + kb0 + ki - ki % 2) * W_BLOCK_BYTES
+                                    + (ki % 2) * 128
+                                ),
+                            )
                         )
-                    )
+                    if const_expr(KB_PER_TILE == 2 and slot == 1):
+                        d_regs[1][m].store(d_regs[0][m].load())
+                    else:
+                        d_regs[slot][m].store(
+                            load_dwordx2(
+                                d_buf,
+                                d_voff,
+                                fx.Int32((rb * KQ + kb0 // 4) * D_BLOCK_BYTES),
+                            )
+                        )
 
-        def decode_weights(slot, parity, ki):
-            step_parity = ((parity * KB_PER_TILE + ki) // 2) % 2
-            for m in range_constexpr(_m_reps):
-                if const_expr(ki % 2 == 0):
-                    deltas = d_regs[slot][m].load()
-                    luts = [fp8_lut(deltas[p], lut_sel[step_parity]) for p in range(2)]
+        def decode_weights(slot, parity, ki, tile=0):
+            if const_expr(W16):
+                # The table of K tile `tile`: byte tile % 4 of the dword; MMA (c, ki) takes word 2 ki + c.
+                for m in range_constexpr(_m_reps):
+                    if const_expr(ki % 2 == 0):
+                        sel = fx.Uint32(tile % 4) * fx.Uint32(0x01010101)
+                        for key in range_constexpr(2):
+                            lo, hi = fp8_lut(d_regs[slot][m][key].load()[0], sel)
+                            lut_regs[key][m].store(
+                                Vec.from_elements([lo, hi], fx.Uint32)
+                            )
+                    for key in range_constexpr(2):
+                        held = lut_regs[key][m].load()
+                        raw = w_regs[slot][m][key].load()
+                        for c in range_constexpr(2):
+                            w_frag[key][None, m, (c, ki)].store(
+                                fp4x8_to_fp8(raw[2 * ki + c], (held[0], held[1]))
+                            )
+            else:
+                step_parity = ((parity * KB_PER_TILE + ki) // 2) % 2
+                for m in range_constexpr(_m_reps):
+                    if const_expr(ki % 2 == 0):
+                        deltas = d_regs[slot][m].load()
+                        luts = [
+                            fp8_lut(deltas[p], lut_sel[step_parity]) for p in range(2)
+                        ]
+                        for p in range_constexpr(2):
+                            lut_regs[p][m].store(
+                                Vec.from_elements(list(luts[p]), fx.Uint32)
+                            )
+                    else:
+                        luts = []
+                        for p in range_constexpr(2):
+                            held = lut_regs[p][m].load()
+                            luts.append((held[0], held[1]))
+                    raw = w_regs[slot][m][ki].load()
                     for p in range_constexpr(2):
-                        lut_regs[p][m].store(
-                            Vec.from_elements(list(luts[p]), fx.Uint32)
-                        )
-                else:
-                    luts = []
-                    for p in range_constexpr(2):
-                        held = lut_regs[p][m].load()
-                        luts.append((held[0], held[1]))
-                raw = w_regs[slot][m][ki].load()
-                for p in range_constexpr(2):
-                    for c in range_constexpr(2):
-                        w_frag[p][None, m, (c, ki)].store(
-                            fp4x8_to_fp8(raw[2 * p + c], luts[p])
-                        )
+                        for c in range_constexpr(2):
+                            w_frag[p][None, m, (c, ki)].store(
+                                fp4x8_to_fp8(raw[2 * p + c], luts[p])
+                            )
 
         mfma_per_ki = 4 * _m_reps * _n_reps
         dsrd_per_ki = TILE_M // 16
@@ -451,12 +515,14 @@ def compile_a8w4_gemm1(
             _m_reps * (k_iters + 1),
             _m_reps * (k_iters + int(KB_PER_TILE != 2)),
         ]
+        if const_expr(W16):
+            w_vmem_cnt = [4 * _m_reps, 2 * _m_reps]
         # 64 rows, two A slots: no global loads in a stage's first half (> 128 VGPRs: LLVM reverts it to source order).
         late_vmem = TILE_M == 64 and A_AHEAD == 2
 
         def hot_loop_scheduler(issue_a, has_next, n_w):
             valu = 0x002
-            n_a = a_vmem_cnt * int(issue_a)
+            n_a = a_vmem_cnt * int(issue_a and (late_vmem or not W16))
             n_dswr = a_vmem_cnt * int(has_next)
             last0 = (k_iters - 1) * mfma_per_ki
             if const_expr(late_vmem):
@@ -502,6 +568,9 @@ def compile_a8w4_gemm1(
 
             if const_expr(not late_vmem):
                 load_a()
+                if const_expr(W16):
+                    # A(k + 1) first in the stage: its LDS write ends the stage (else the solver may issue it last).
+                    rocdl.sched_barrier(0)
             for ki in range_constexpr(k_iters):
                 fx.copy(
                     uni_cp_atom,
@@ -532,7 +601,7 @@ def compile_a8w4_gemm1(
                                 c_odd[None, m, n],
                             )
             if const_expr(has_next):
-                decode_weights(write_i, write_i, 0)
+                decode_weights(write_i, write_i, 0, k_next)
                 fx.copy(
                     uni_cp_atom, a_cp_frag_retile[write_i % A_AHEAD], a_lds_w[write_i]
                 )
@@ -593,7 +662,11 @@ def compile_a8w4_gemm1(
         cp_atom_scale = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Float32)
         scale_copy = fx.make_tiled_copy(
             cp_atom_scale,
-            fx.make_layout(((16, (2, 2), 4), 4), ((0, (8, 4), 16), 1)),
+            (
+                fx.make_layout(((16, 4, 4), 4), ((0, 4, 16), 1))
+                if W16
+                else fx.make_layout(((16, (2, 2), 4), 4), ((0, (8, 4), 16), 1))
+            ),
             fx.make_tile(64),
         )
         sg_thr = scale_copy.get_slice(tid).partition_S(scale_gate)
@@ -642,10 +715,13 @@ def compile_a8w4_gemm1(
             (2, [("deq", 2), ("deq", 3), ("silu", 0), ("silu", 1)]),
             (3, [("silu", 2), ("silu", 3)]),
         ):
+            if W16:
+                # Gate and up of a channel share a lane: no select / exchange.
+                _ops = [o for o in _ops if o[0] not in ("send", "pick")]
             PT_EPI_COMP.setdefault(3 * _n + _s, []).extend(
                 (op, _n, ch) for op, ch in _ops
             )
-    PT_EPI_SWAP = {3 * n + 1: n for n in range(4)}
+    PT_EPI_SWAP = {} if W16 else {3 * n + 1: n for n in range(4)}
     PT_EPI_STORE = {3 * n + 5: n for n in range(4)}
     # Metadata units by step (tail T0-T3: -4..-1): VMEM after the tile loads (late), LDS before the reads (pre), VALU.
     PT_META_LATE = {2: ["ids_nxt"], 3: ["e2"], 6: ["ids_all"], 9: ["asc_all"]}
@@ -774,26 +850,35 @@ def compile_a8w4_gemm1(
 
         row_pair = lane % 8
         up_lane = (lane % 16) // 8
-        w_voff = fx.Int32(
-            (lane_group // 2) * W_BLOCK_BYTES
-            + (lane_group % 2) * 256
-            + row_pair * 16
-            + up_lane * ((N // 32) * KB * W_BLOCK_BYTES)
-            + wave * (KB * W_BLOCK_BYTES)
-        )
-        d_voff = fx.Int32(
-            (lane_group % 2) * 64
-            + row_pair * 8
-            + up_lane * ((N // 32) * KQ * D_BLOCK_BYTES)
-            + wave * (KQ * D_BLOCK_BYTES)
-        )
+        if const_expr(W16):
+            w_voff = fx.Int32(lane * 16 + wave * (KC * W16_BLOCK_BYTES))
+            d_voff = fx.Int32(lane * 4 + wave * (KD * W16_D_BLOCK_BYTES))
+        else:
+            w_voff = fx.Int32(
+                (lane_group // 2) * W_BLOCK_BYTES
+                + (lane_group % 2) * 256
+                + row_pair * 16
+                + up_lane * ((N // 32) * KB * W_BLOCK_BYTES)
+                + wave * (KB * W_BLOCK_BYTES)
+            )
+            d_voff = fx.Int32(
+                (lane_group % 2) * 64
+                + row_pair * 8
+                + up_lane * ((N // 32) * KQ * D_BLOCK_BYTES)
+                + wave * (KQ * D_BLOCK_BYTES)
+            )
         chan_lane = wave * 16 + _chan_base(lane)
         is_up = lane >= 32
         partner = fx.Int32((lane ^ 32) * 4)
         lut_sel = [fx.Uint32((lane_group // 2 + 2 * v) * 0x01010101) for v in range(2)]
         lut_regs = _rmem(fx.Uint32, 2, 2)
+        # W16: [slot][gate / up]
         w_regs = _rmem(fx.Uint32, 4, PT_W_SLOTS, k_iters)
-        d_regs = _rmem(fx.Uint32, 2, PT_W_SLOTS)
+        if const_expr(W16):
+            # [loaded, in use][gate / up]: tiles 4j + 1..3 decode with dword j while dword j + 1 loads.
+            d_regs = _rmem(fx.Uint32, 1, 2, 2)
+        else:
+            d_regs = _rmem(fx.Uint32, 2, PT_W_SLOTS)
 
         def load_a_g2r(slot, k_off, voff, packet):
             for j in range_constexpr(A_PASSES):
@@ -802,37 +887,71 @@ def compile_a8w4_gemm1(
                 )
 
         def load_w_g2r(slot, w_base, d_base, k_tile, wb, db):
-            kb0 = k_tile * KB_PER_TILE
-            for ki in range_constexpr(k_iters):
-                w_regs[slot][ki].store(
-                    load_dwordx4(
-                        wb,
-                        w_voff,
-                        w_base + (kb0 + ki - ki % 2) * W_BLOCK_BYTES + (ki % 2) * 128,
+            if const_expr(W16):
+                for key in range_constexpr(2):
+                    w_off = w_base + key * UP16 + k_tile * W16_BLOCK_BYTES
+                    w_regs[slot][key].store(load_dwordx4(wb, w_voff, w_off))
+                # Slot k % 4 (as K tile k % 4): slot 0 starts a delta dword's 4 tiles.
+                if const_expr(slot == 0):
+                    for key in range_constexpr(2):
+                        d_off = d_base + key * UPD16 + (k_tile // 4) * W16_D_BLOCK_BYTES
+                        d_regs[0][key].store(load_dword(db, d_voff, d_off))
+            else:
+                kb0 = k_tile * KB_PER_TILE
+                for ki in range_constexpr(k_iters):
+                    w_regs[slot][ki].store(
+                        load_dwordx4(
+                            wb,
+                            w_voff,
+                            w_base
+                            + (kb0 + ki - ki % 2) * W_BLOCK_BYTES
+                            + (ki % 2) * 128,
+                        )
                     )
-                )
-            if const_expr(slot % 2 == 0):
-                d_regs[slot].store(
-                    load_dwordx2(db, d_voff, d_base + (kb0 // 4) * D_BLOCK_BYTES)
-                )
+                if const_expr(slot % 2 == 0):
+                    d_regs[slot].store(
+                        load_dwordx2(db, d_voff, d_base + (kb0 // 4) * D_BLOCK_BYTES)
+                    )
+
+        def delta16(slot, p):
+            # Slot 0's table reads the dword just loaded and keeps it for slots 1-3.
+            if const_expr(slot == 0):
+                d_regs[1][p].store(d_regs[0][p].load())
+            return d_regs[1][p].load()[0]
+
+        def table16(slot, p):
+            return fp8_lut(delta16(slot, p), fx.Uint32(slot * 0x01010101))
 
         def decode_w(slot, ki):
-            if const_expr(ki % 2 == 0):
-                deltas = d_regs[slot - slot % 2].load()
-                luts = [fp8_lut(deltas[p], lut_sel[slot % 2]) for p in range(2)]
-                for p in range_constexpr(2):
-                    lut_regs[p].store(Vec.from_elements(list(luts[p]), fx.Uint32))
-            else:
-                luts = []
+            if const_expr(W16):
+                if const_expr(ki % 2 == 0):
+                    for p in range_constexpr(2):
+                        lo, hi = table16(slot, p)
+                        lut_regs[p].store(Vec.from_elements([lo, hi], fx.Uint32))
                 for p in range_constexpr(2):
                     held = lut_regs[p].load()
-                    luts.append((held[0], held[1]))
-            raw = w_regs[slot][ki].load()
-            for p in range_constexpr(2):
-                for c in range_constexpr(2):
-                    w_frags[0][p][None, 0, (c, ki)].store(
-                        fp4x8_to_fp8(raw[2 * p + c], luts[p])
-                    )
+                    raw = w_regs[slot][p].load()
+                    for c in range_constexpr(2):
+                        w_frags[0][p][None, 0, (c, ki)].store(
+                            fp4x8_to_fp8(raw[2 * ki + c], (held[0], held[1]))
+                        )
+            else:
+                if const_expr(ki % 2 == 0):
+                    deltas = d_regs[slot - slot % 2].load()
+                    luts = [fp8_lut(deltas[p], lut_sel[slot % 2]) for p in range(2)]
+                    for p in range_constexpr(2):
+                        lut_regs[p].store(Vec.from_elements(list(luts[p]), fx.Uint32))
+                else:
+                    luts = []
+                    for p in range_constexpr(2):
+                        held = lut_regs[p].load()
+                        luts.append((held[0], held[1]))
+                raw = w_regs[slot][ki].load()
+                for p in range_constexpr(2):
+                    for c in range_constexpr(2):
+                        w_frags[0][p][None, 0, (c, ki)].store(
+                            fp4x8_to_fp8(raw[2 * p + c], luts[p])
+                        )
 
         def decode_units(slot, ki, wset):
             units = []
@@ -843,24 +962,33 @@ def compile_a8w4_gemm1(
                 for p in range_constexpr(2):
 
                     def lut(p=p):
-                        deltas = d_regs[slot - slot % 2].load()
-                        lo, hi = fp8_lut(deltas[p], lut_sel[slot % 2])
+                        if const_expr(W16):
+                            lo, hi = table16(slot, p)
+                        else:
+                            deltas = d_regs[slot - slot % 2].load()
+                            lo, hi = fp8_lut(deltas[p], lut_sel[slot % 2])
                         lut_regs[p].store(Vec.from_elements([lo, hi], fx.Uint32))
 
                     units.append((lut, 4))
             for p in range_constexpr(2):
                 for c in range_constexpr(2):
 
+                    def word(p=p, c=c):
+                        # MMA (c, ki): W16 key p's word 2 ki + c, else pair row p's word of half ki.
+                        if const_expr(W16):
+                            return fx.Uint32(w_regs[slot][p].load()[2 * ki + c])
+                        return fx.Uint32(w_regs[slot][ki].load()[2 * p + c])
+
                     def even(p=p, c=c):
                         held = lut_regs[p].load()
-                        raw = fx.Uint32(w_regs[slot][ki].load()[2 * p + c])
+                        raw = word(p, c)
                         half[(p, c)] = ((raw << 4) & sign) | _perm(
                             held[1], held[0], raw & mag
                         )
 
                     def odd(p=p, c=c):
                         held = lut_regs[p].load()
-                        raw = fx.Uint32(w_regs[slot][ki].load()[2 * p + c])
+                        raw = word(p, c)
                         o = (raw & sign) | _perm(held[1], held[0], (raw >> 4) & mag)
                         w_frags[wset][p][None, 0, (c, ki)].store(
                             Vec.from_elements([half[(p, c)], o], fx.Uint32).bitcast(fp8)
@@ -922,6 +1050,7 @@ def compile_a8w4_gemm1(
                 for k in range(num_tiles)
             },
             pt_ahead,
+            W16,
         )
         assert num_tiles >= PT_HEAD + PT_UNROLL and max(PT_EPI_STORE) < PT_HEAD
         assert max(PT_META_LATE) < PT_HEAD - 1
@@ -1016,9 +1145,14 @@ def compile_a8w4_gemm1(
                     def deq(n=n, ch=ch):
                         sg = sc_regs[0].load()
                         su = sc_regs[1].load()
+                        if const_expr(W16):
+                            g0 = c_prev[0][None, 0, n].load()[ch]
+                            u0 = c_prev[1][None, 0, n].load()[ch]
+                        else:
+                            g0, u0 = ep[("g0", n, ch)], ep[("u0", n, ch)]
                         ep[("g", n, ch)], ep[("u", n, ch)] = swiglu_clamp(
-                            ep[("g0", n, ch)] * sg[ch] * ep["a_sc"][n],
-                            ep[("u0", n, ch)] * su[ch] * ep["a_sc"][n],
+                            g0 * sg[ch] * ep["a_sc"][n],
+                            u0 * su[ch] * ep["a_sc"][n],
                             SWIGLU_LIMIT,
                         )
 
@@ -1130,6 +1264,11 @@ def compile_a8w4_gemm1(
 
         def n_offsets(n_tile):
             rb = n_tile * (contiguous_n // 16)
+            if const_expr(W16):
+                return (
+                    fx.Int32(rb * KC * W16_BLOCK_BYTES),
+                    fx.Int32(rb * KD * W16_D_BLOCK_BYTES),
+                )
             return fx.Int32(rb * KB * W_BLOCK_BYTES), fx.Int32(rb * KQ * D_BLOCK_BYTES)
 
         lb0 = q // NT
@@ -1381,15 +1520,23 @@ def compile_a8w4_gemm1(
         rocdl.s_waitcnt(vmcnt=0)
         out_last = _buffer_view(p_output, fx.BFloat16, fx.Int64(oob))
         for n in range_constexpr(_n_reps):
-            epi_units(ep, [("send", n, None)])[0][0]()
-            epi_swap(ep, n)
-            for unit, _ in epi_units(
-                ep,
-                [("pick", n, None)]
-                + [("deq", n, ch) for ch in range(4)]
-                + [("silu", n, ch) for ch in range(4)],
-            ):
-                unit()
+            if const_expr(W16):
+                for unit, _ in epi_units(
+                    ep,
+                    [("deq", n, ch) for ch in range(4)]
+                    + [("silu", n, ch) for ch in range(4)],
+                ):
+                    unit()
+            else:
+                epi_units(ep, [("send", n, None)])[0][0]()
+                epi_swap(ep, n)
+                for unit, _ in epi_units(
+                    ep,
+                    [("pick", n, None)]
+                    + [("deq", n, ch) for ch in range(4)]
+                    + [("silu", n, ch) for ch in range(4)],
+                ):
+                    unit()
             epi_store(ep, out_last, n_last, n)
 
     PT_LDS_GROUP = 2 * a_lds_size  # one group's A ping + pong
@@ -1537,7 +1684,8 @@ def compile_a8w4_gemm1(
                 c_gate_frag, c_up_frag = gemm_1x4(
                     tile_m, BN, blk_n, arg_p_input, w_buf, d_buf, lds
                 )
-                _unpair(c_gate_frag, c_up_frag, tid)
+                if const_expr(not W16):
+                    _unpair(c_gate_frag, c_up_frag, tid)
                 _apply_dequant(
                     c_gate_frag,
                     c_up_frag,

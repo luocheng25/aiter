@@ -189,13 +189,15 @@ def compile_a8w4_gateup_stream(
     ACT_STEPS=1,
     LUT_LDS=True,
     I_REAL=None,
+    W16=False,
 ):
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
     x_scale, M, task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate,
     up) of x FP8 [M, K], K = H (% 64), N = 2I (gate rows first, I % (16 W) == 0), BLOCK_M (16 / 32 / 64)-row sorted
     blocks, w / w_delta in the A8W4 layout, w_scale f32 [E, N], x_scale f32 [M]; the W waves of a workgroup
     share the block's activations through an LDS ring of 2 * SYNC 64-K steps. I_REAL: real I of zero-padded weights
-    (padded channels of out stored as 0)."""
+    (padded channels of out stored as 0). W16: w / w_delta in the 16-byte layout of common.py (K % 128 == 0, an even
+    SYNC, no I_REAL)."""
     I = N // 2
     NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
     PB = I // 16 - NB
@@ -230,6 +232,12 @@ def compile_a8w4_gateup_stream(
     ), f"SYNC={SYNC}: the activations of step k + SYNC must be in flight at step k"
     RING = 2 * SYNC
     ACT_LDS = RING * SLOT + (64 * LOADER if LOADERS < W else 0)
+    if W16:
+        assert K % 128 == 0 and SYNC % 2 == 0 and not PB, (K, SYNC, I_REAL)
+        KC, KD = K // 128, delta_dwords_w16(K)
+        D_BYTES = delta_bytes_w16(N, K)
+        UP16 = UP * KC * W16_BLOCK_BYTES
+        UPD16 = UP * KD * W16_D_BLOCK_BYTES
 
     def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
@@ -251,6 +259,19 @@ def compile_a8w4_gateup_stream(
                 d_off = (rb * KQ + kb // 4) * D_BLOCK_BYTES
                 d = _load(d_rsrc, d_voff, d_off, 2, W_AUX)
             return w, d
+
+        if W16:
+            # Load u (one per 64-K step): 128-K block u // 2 of the gate (u even) or up rows; lane 16g + i: row i,
+            # K 32g..32g + 31 of the block.
+            def load_w(u):
+                kc, key = u // 2, u % 2
+                w_off = (rb * KC + kc) * W16_BLOCK_BYTES + key * UP16
+                w = _load(w_rsrc, lane * 16, w_off, 4, W_AUX)
+                d = None
+                if kc % 4 == 0:
+                    d_off = (rb * KD + kc // 4) * W16_D_BLOCK_BYTES + key * UPD16
+                    d = _load(d_rsrc, lane * 4, d_off, 1, W_AUX)[0]
+                return w, d
 
         if ACT_STEPS > 1:
             span_log2 = (ACT_STEPS * 64).bit_length() - 1
@@ -320,6 +341,22 @@ def compile_a8w4_gateup_stream(
             xs = [_lds_vec(rd_lds + (kb % RING) * SLOT + s * 1024, 4) for s in range(S)]
             return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
 
+        if W16:
+            # Step 2kc + h, lane group g: 16-byte chunk 2(g % 2) + h of ring slot 2kc + g // 2 (K 128kc + 32g + 16h),
+            # MMA c = 2h, 2h + 1; slots 2kc, 2kc + 1 share a barrier interval (SYNC even).
+            rd16 = [
+                act_lds
+                + (lane >> 5) * SLOT
+                + row * 64
+                + (((((lane >> 4) & 1) * 2 + h) ^ ((row >> 1) & 3)) << 4)
+                for h in range(2)
+            ]
+
+            def read_a(kb):
+                base = rd16[kb % 2] + ((kb - kb % 2) % RING) * SLOT
+                xs = [_lds_vec(base + s * 1024, 4) for s in range(S)]
+                return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
+
         # Activations go first in each step: waiting for them never waits for later weights (vmcnt order).
         P = min(PREFETCH, KB)
         if ACT_STEPS > 1:
@@ -344,6 +381,23 @@ def compile_a8w4_gateup_stream(
                 lut = fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
             return _decode_pair(w[2 * p : 2 * p + 2], lut)
 
+        if W16:
+            deltas16, luts16 = [None, None], [None, None]
+
+            # Step 2kc + h of key p: words 2h, 2h + 1 of block kc; one table per key and block, taken at h = 0.
+            def decode(kb, p):
+                kc, h = kb // 2, kb % 2
+                w, d = stages[2 * kc + p]
+                if h == 0:
+                    if d is not None:
+                        deltas16[p] = d
+                    if LUT_LDS:
+                        luts16[p] = _lut_at(lut_lds, deltas16[p], kc % 4)
+                    else:
+                        sel = fx.Uint32((kc % 4) * 0x01010101)
+                        luts16[p] = fp8_lut(deltas16[p], sel)
+                return _decode_pair(w[2 * h : 2 * h + 2], luts16[p])
+
         AHEAD = S == 4
         ahead = None
         for kb in range(KB):
@@ -356,7 +410,7 @@ def compile_a8w4_gateup_stream(
                 acts[kb + P] = load_a(kb + P)
                 stages.append(load_w(kb + P))
             d = stages[kb][1]
-            if d is not None:
+            if d is not None and not W16:
                 deltas = d
             if AHEAD:
                 ops = ahead if kb else [decode(kb, p) for p in range(2)]
@@ -366,12 +420,22 @@ def compile_a8w4_gateup_stream(
             if ACT_STEPS == 1 and kb + SYNC < KB:
                 write_a(kb + SYNC, acts.pop(kb + SYNC))
             b = read_a(kb)
-            for p in range(2):
-                row = ops[p] if AHEAD else decode(kb, p)
+            if W16 and AHEAD:
+                # Sub-block outer: each sub-block's activations die after its 4 MMAs (block 64 at 4 waves / SIMD).
                 for s in range(S):
-                    for c in range(2):
-                        acc[p][s] = _mfma(row[c], b[s][c], acc[p][s])
-            stages[kb] = None
+                    for p in range(2):
+                        for c in range(2):
+                            acc[p][s] = _mfma(ops[p][c], b[s][c], acc[p][s])
+            else:
+                for p in range(2):
+                    row = ops[p] if AHEAD else decode(kb, p)
+                    for s in range(S):
+                        for c in range(2):
+                            acc[p][s] = _mfma(row[c], b[s][c], acc[p][s])
+            if not W16:
+                stages[kb] = None
+            elif kb % 2:
+                stages[kb - 1] = stages[kb] = None
             if ACT_STEPS > 1 and (kb + 1) % ACT_STEPS == 0 and kb + 1 < KB:
                 # The next group goes into the slots of the previous one, read before the last barrier.
                 write_a(kb + 1, acts.pop(kb + 1))
@@ -388,12 +452,19 @@ def compile_a8w4_gateup_stream(
         partner = (lane ^ 32) * 4
         gates, ups = [], []
         for s in range(S):
+            if W16:
+                # Key p's MFMA row 4q + v (lane 16q + t) is channel 4q + v of the gate (p 0) / up block.
+                gates.append([acc[0][s][v] for v in range(4)])
+                ups.append([acc[1][s][v] for v in range(4)])
+                continue
             even, odd = acc[0][s], acc[1][s]
             vals = [x for v in range(4) for x in (even[v], odd[v])]
             gate, up = _swap_halves(vals, is_up, partner)
             gates.append(gate)
             ups.append(up)
         chan_off = ((lane >> 4) & 1) * 8 + (lane >> 5) * 4
+        if W16:
+            chan_off = (lane >> 4) * 4
         ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
         xs_rsrc = _rsrc(_address(p_x_scale), M * 4)
         x_scale = [_f32(_load(xs_rsrc, t * 4, 0, 1)[0]) for t in block.token]

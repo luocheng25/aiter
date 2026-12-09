@@ -87,6 +87,7 @@ class LayerTune:
     decode_w_aux: tuple = (0, 0)  # cache policy bits of the decode Gate/Up's and mixed Down's weight loads
     xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
+    w1_w16: bool = False  # w1 in that layout (Pro's Gate/Up)
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -141,6 +142,7 @@ TUNE = {
         decode_w_aux=(2, 2),
         xcds=8,
         w2_w16=True,
+        w1_w16=True,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -315,7 +317,9 @@ def _stream_block_m(tokens, topk, experts, bounds):
 
 
 @functools.cache
-def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=None):
+def _stream_gateup_kernel(
+    N, K, topk, block_m, experts, limit, device, *, inter=None, w16=False
+):
     W = 4
     steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
     wide = block_m == 64 and K % 128 == 0
@@ -326,6 +330,8 @@ def _stream_gateup_kernel(N, K, topk, block_m, experts, limit, device, *, inter=
         w = next((w for w in range(W, 2 * W + 1) if blocks % w == 0), None)
         if w is not None:
             tile.update(W=w, I_REAL=inter)
+    if w16:
+        tile["W16"] = True
     return stream.compile_a8w4_gateup_stream(
         N=N,
         K=K,
@@ -663,6 +669,7 @@ class MegaMoeTPGfx942:
                 c2,
                 **dict(zip(SHARED_NAMES, shared)),
                 w2_w16=self._tune().w2_w16,
+                w1_w16=self._tune().w1_w16,
             )
         self._shared = has_shared
 
@@ -873,6 +880,8 @@ class MegaMoeTPGfx942:
             paired = M >= DECODE_TP_PREQUANT_MIN_M
             waves = decode._down_pq_waves(cols) if paired else cols
             down = {"WAVES": waves, "K_REAL": unpad}
+        if w.w1_w16:
+            gateup["W16"] = True
         launch = _kernel(
             decode.compile_a8w4_gateup_decode_mixed,
             dev,
@@ -965,7 +974,15 @@ class MegaMoeTPGfx942:
             fold.start(xq, xs, routes[rows:], loc_ids, rows)
         unpad = _unpad_inter(w)
         gateup = _stream_gateup_kernel(
-            2 * I, H, topk, block_m, E, self._limit, dev.index, inter=unpad
+            2 * I,
+            H,
+            topk,
+            block_m,
+            E,
+            self._limit,
+            dev.index,
+            inter=unpad,
+            w16=w.w1_w16,
         )
         mid = torch.empty((M, topk, I), dtype=torch.float32, device=dev)
         args = (xq, w.w1, w.w1_delta, mid, sort[0], sort[2], sort[3], w.w1_scale, xs)
@@ -1056,6 +1073,7 @@ class MegaMoeTPGfx942:
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
         persist = _gateup_persist(H, I, E, M * topk)
         xcds = {} if t.xcds == common.XCDS else {"XCDS": t.xcds}
+        w1_16 = {"W16": True} if w.w1_w16 else {}
         gateup = _kernel(
             compile_a8w4_gemm1,
             dev.index,
@@ -1069,6 +1087,7 @@ class MegaMoeTPGfx942:
             ),
             PERSIST=int(persist),
             **xcds,
+            **w1_16,
         )
         name = "a8w4_gateup_prefill_bm64_bn128_tk128"
         self._launch(

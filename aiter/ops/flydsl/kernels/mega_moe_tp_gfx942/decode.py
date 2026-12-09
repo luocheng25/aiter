@@ -44,6 +44,7 @@ from .common import (
     _load,
     _mfma,
     _pack64,
+    _perm,
     _pick,
     _quantizer,
     _report_timeout,
@@ -669,6 +670,7 @@ def compile_a8w4_gateup_decode_mixed(
     BLOCKS=1,
     I_REAL=None,
     W_AUX=0,
+    W16=False,
 ):
     """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
     [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
@@ -677,7 +679,8 @@ def compile_a8w4_gateup_decode_mixed(
     the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last column, aux0 =
     shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT: x FP8 [M, K]
     with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
-    as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal).
+    as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal). W16 (BLOCKS 1, no I_REAL): w / w_delta in
+    the 16-byte layout of common.py.
     """
     I = N // 2
     assert (
@@ -713,6 +716,19 @@ def compile_a8w4_gateup_decode_mixed(
     S_BLOCK = 2 * W_BLOCK_BYTES  # one 16-row x 64-K FP8 block
     S_UP = NJ * KB * S_BLOCK  # from a gate row's block to the same up row's block
     PREFETCH = PAIRS if PREQUANT else min(PAIRS, GATEUP_PREFETCH_PAIRS)
+    if W16:
+        assert BLOCKS == 1 and not PAD, "the 16-byte layout: one block, no padding"
+        KC = K // 128
+        # 128-K blocks of a routed wave: gate and up rows over its K quarter.
+        KCQ = KC // 4
+        KD = delta_dwords_w16(K)
+        # Delta dwords a wave's K quarter touches; local block i's byte is i % 4 of dword i // 4 once realigned.
+        NDW = max(((w + 1) * KCQ - 1) // 4 - w * KCQ // 4 + 1 for w in range(4))
+        D_BYTES = delta_bytes_w16(N, K)
+        UP16 = NJ * KC * W16_BLOCK_BYTES
+        UPD16 = NJ * KD * W16_D_BLOCK_BYTES
+        # Loads issued before quantizing x in the kernel, the rest of PREFETCH right after (fewer registers there).
+        PRE16 = PREFETCH if PREQUANT else min(PREFETCH, 4)
 
     @fx.struct
     class SharedStorage:
@@ -861,8 +877,32 @@ def compile_a8w4_gateup_decode_mixed(
                     )
             raws.append(_load(w_rsrc, w_voff, w_soff + p * S_BLOCK, 4, W_AUX))
 
-        for p in range_constexpr(PREFETCH):
-            issue(p, raws, deltas)
+        if const_expr(W16):
+            # Routed load u: 128-K block kc0 + u // 2 of the gate (u even) or up rows; shared: as issue().
+            kc0 = w4 * KCQ
+            w16_base = (jb * KC + kc0) * W16_BLOCK_BYTES
+            w_soff_s = (j * KB + wave * PAIRS) * S_BLOCK + half * 128
+            d16_soff = (jb * KD + kc0 // 4) * W16_D_BLOCK_BYTES
+            dws = [[None] * NDW for _ in range_constexpr(2)]
+
+            def issue16(u, raws, either):
+                # Block 4q decodes with delta dwords q and q + 1 (realigned): both issued before its weights.
+                if const_expr(u % 8 == 0):
+                    rocdl.sched_barrier(0)
+                    for q in range_constexpr(u // 8 + int(u > 0), min(u // 8 + 2, NDW)):
+                        for key in range_constexpr(2):
+                            d_off = d16_soff + key * UPD16 + q * W16_D_BLOCK_BYTES
+                            dws[key][q] = _load(d_rsrc, lane * 4, d_off, 1, W_AUX)[0]
+                soff = w16_base + (u % 2) * UP16 + (u // 2) * W16_BLOCK_BYTES
+                if const_expr(either):
+                    soff = shared.select(w_soff_s + u * S_BLOCK, soff)
+                raws.append(_load(w_rsrc, w_voff, soff, 4, W_AUX))
+
+            for u in range_constexpr(PRE16):
+                issue16(u, raws, True)
+        else:
+            for p in range_constexpr(PREFETCH):
+                issue(p, raws, deltas)
         rocdl.sched_barrier(0)
         ws_gate = fx.Float32(0.0)
         ws_up = fx.Float32(0.0)
@@ -908,6 +948,10 @@ def compile_a8w4_gateup_decode_mixed(
             gpu.barrier()
 
         accs = [fx.full(4, 0.0, fx.Float32), fx.full(4, 0.0, fx.Float32)]
+        if const_expr(W16):
+            for u in range_constexpr(PRE16, PREFETCH):
+                issue16(u, raws, True)
+            rocdl.sched_barrier(0)
         if shared:
             g_off = (lane // 16) * 16
             s_raws = list(raws)
@@ -920,6 +964,40 @@ def compile_a8w4_gateup_decode_mixed(
                 weight = Vec.from_elements(s_raws[p], fx.Uint32).bitcast(fx.Int64)
                 for c in range_constexpr(2):
                     accs[0] = _mfma(xop[c], weight[c], accs[0])
+        elif const_expr(W16):
+            # Delta bytes realigned to the wave's first block (kc0 % 4 is wave-uniform): block i = byte i % 4.
+            sel = fx.Uint32(0x03020100) + fx.Uint32(kc0 % 4) * fx.Uint32(0x01010101)
+            # Lane group g: K 128 kc + 32g .. + 31 of the broadcast row (MMA c takes its 8c..8c + 7).
+            x16 = kc0 * 128 + (lane // 16) * 32
+            r_raws = list(raws)
+            for i in range_constexpr(KCQ):
+                if const_expr(0 < i):
+                    for u in range_constexpr(
+                        2 * i + PREFETCH - 2, min(2 * i + PREFETCH, 2 * KCQ)
+                    ):
+                        issue16(u, r_raws, False)
+                if const_expr(i % 4 == 0):
+                    q = i // 4
+                    deltas16 = [
+                        _perm(dws[key][min(q + 1, NDW - 1)], dws[key][q], sel)
+                        for key in range_constexpr(2)
+                    ]
+                halves = [
+                    _lds_load(xq_base, x16 + i * 128 + 16 * h, fx.Int64, 2, 16)
+                    for h in range_constexpr(2)
+                ]
+                ops = []
+                for key in range_constexpr(2):
+                    lut = _lut_at(lut_base, deltas16[key], fx.Uint32(8 * (i % 4)))
+                    raw = r_raws[2 * i + key]
+                    ops.append(
+                        _decode_pair([raw[0], raw[1]], lut)
+                        + _decode_pair([raw[2], raw[3]], lut)
+                    )
+                for c in range_constexpr(4):
+                    for key in range_constexpr(2):
+                        accs[key] = _mfma(halves[c // 2][c % 2], ops[key][c], accs[key])
+                rocdl.sched_barrier(0)
         else:
             x_off = (lane // 32) * 64 + ((lane % 32) // 8) * 16
             d_shift = fx.Uint32((lane // 32) * 8)
@@ -936,6 +1014,11 @@ def compile_a8w4_gateup_decode_mixed(
         if shared:
             if lane < 16:
                 _put_f32(part_base, wave * 16 + lane, Vec(accs[0])[0])
+        elif const_expr(W16):
+            # Row 0 of key k: the gate (k 0) / up partial of channel `lane` over this wave's K quarter.
+            if lane < 16:
+                for key in range_constexpr(2):
+                    _put_f32(part_base, (w4 * 2 + key) * 16 + lane, Vec(accs[key])[0])
         else:
             if (lane < 8) | ((lane >= 40) & (lane < 48)):
                 for h in range_constexpr(2):
@@ -959,6 +1042,22 @@ def compile_a8w4_gateup_decode_mixed(
                     fx.make_layout(I, 1),
                 )
                 out[j * 16 + half * 8 + tid] = _silu_mul(gate, up)
+        elif const_expr(W16):
+            if tid < 16:
+                gate = _tree_sum(
+                    [_get_f32(part_base, w * 32 + tid) for w in range_constexpr(4)]
+                )
+                up = _tree_sum(
+                    [_get_f32(part_base, w * 32 + 16 + tid) for w in range_constexpr(4)]
+                )
+                gate, up = swiglu_clamp(
+                    gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
+                )
+                out = fx.make_view(
+                    fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
+                    fx.make_layout(I, 1),
+                )
+                out[j * 16 + tid] = _silu_mul(gate, up)
         else:
             if tid < 16 * BLOCKS:
                 t, base = tid, 0
