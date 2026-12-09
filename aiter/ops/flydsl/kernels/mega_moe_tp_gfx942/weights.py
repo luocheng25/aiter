@@ -38,6 +38,8 @@ class MoeA8W4PtpcWeight:
     shared_w2_scale: torch.Tensor | None = None
     w2_w16: bool = False
     w1_w16: bool = False
+    shared_w1_s: torch.Tensor | None = None  # shared_stream_w1
+    shared_w2_s: torch.Tensor | None = None  # shared_stream_w2
 
 
 def _codes(scale):
@@ -217,7 +219,7 @@ def _shared_rows(name, w, scale, fmt):
     return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
 
 
-def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False):
+def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False, stream=None):
     from aiter.ops.shuffle import shuffle_weight
 
     w1, s1, w2, s2 = tensors
@@ -238,7 +240,59 @@ def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False):
         shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
         t2.reshape(-1, 1).contiguous(),
     )
-    return (*out, shared_w2_c(q2, t2)) if c_order else out
+    if c_order:
+        out = (*out, shared_w2_c(q2, t2))
+    if stream is not None:
+        out = (*out, shared_stream_w1(q1, stream[0]), shared_stream_w2(q2, stream[1]))
+    return out
+
+
+def _gather(q, ch, kk):
+    return q.view(torch.uint8)[ch, kk].contiguous().view(-1)
+
+
+def shared_stream_w1(q1, w16):
+    """Shared w1 FP8 [2I, H] -> uint8 [I/16, H/64, 2, 64, 16] for the stream Gate/Up's shared blocks
+    (stream.compile_a8w4_gateup_stream SHARED): 16-row block rb, 64-K step kb, chain p, lane 16g + r: the routed
+    layout's decoded operand of that lane. 8-byte: row r is channel 2(r & 7) + p of the gate (r < 8) / up block, K
+    64kb + 16g + (0..15); W16: channel r of the gate (p 0) / up block, K 128(kb // 2) + 32g + 16(kb % 2) + (0..15)."""
+    n, k = q1.shape
+    inter, dev = n // 2, q1.device
+    rb = torch.arange(inter // 16, device=dev).view(-1, 1, 1, 1, 1, 1)
+    kb = torch.arange(k // 64, device=dev).view(1, -1, 1, 1, 1, 1)
+    p = torch.arange(2, device=dev).view(1, 1, -1, 1, 1, 1)
+    g = torch.arange(4, device=dev).view(1, 1, 1, -1, 1, 1)
+    r = torch.arange(16, device=dev).view(1, 1, 1, 1, -1, 1)
+    byte = torch.arange(16, device=dev).view(1, 1, 1, 1, 1, -1)
+    if w16:
+        ch = p * inter + rb * 16 + r
+        kk = 128 * (kb // 2) + 32 * g + 16 * (kb % 2) + byte
+    else:
+        ch = (r >= 8) * inter + rb * 16 + 2 * (r & 7) + p
+        kk = 64 * kb + 16 * g + byte
+    return _gather(q1, ch, kk)
+
+
+def shared_stream_w2(q2, w16):
+    """Shared w2 FP8 [H, K] (K = I padded) -> uint8 [H/32, K/64, 2, 64, 16] for the stream Down's shared blocks
+    (stream.compile_a8w4_down_stream SHARED): 32-row pair P, load kb, half x, lane 16g + r: the routed layout's
+    decoded operand. 8-byte: chain x, row r is channel 32P + 8(r // 4) + 2(r % 4) + x, K 64kb + 16g + (0..15); W16:
+    block kb % 2 of the pair, row r is its channel r, K 128(kb // 2) + 32g + 16x + (0..15)."""
+    n, k = q2.shape
+    dev = q2.device
+    pr = torch.arange(n // 32, device=dev).view(-1, 1, 1, 1, 1, 1)
+    kb = torch.arange(k // 64, device=dev).view(1, -1, 1, 1, 1, 1)
+    x = torch.arange(2, device=dev).view(1, 1, -1, 1, 1, 1)
+    g = torch.arange(4, device=dev).view(1, 1, 1, -1, 1, 1)
+    r = torch.arange(16, device=dev).view(1, 1, 1, 1, -1, 1)
+    byte = torch.arange(16, device=dev).view(1, 1, 1, 1, 1, -1)
+    if w16:
+        ch = 32 * pr + 16 * (kb % 2) + r
+        kk = 128 * (kb // 2) + 32 * g + 16 * x + byte
+    else:
+        ch = 32 * pr + 8 * (r // 4) + 2 * (r % 4) + x
+        kk = 64 * kb + 16 * g + byte
+    return _gather(q2, ch, kk)
 
 
 def shared_w2_c(q2, t2):
@@ -302,6 +356,7 @@ def prepare_moe_a8w4_ptpc_weight(
     w2_w16=False,
     w1_w16=False,
     shared_c=False,
+    shared_stream=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
@@ -320,6 +375,8 @@ def prepare_moe_a8w4_ptpc_weight(
     code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2_w16``: ``w2`` / ``w2_delta`` in the
     16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it. ``shared_c`` (with a
     shared expert and ``w2_w16``): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past E ``shared_w2_c``.
+    ``shared_stream`` (with a shared expert): ``shared_w1_s`` / ``shared_w2_s`` for the fused stream kernels
+    (``shared_stream_w1`` / ``shared_stream_w2`` in the routed layouts).
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -339,11 +396,16 @@ def prepare_moe_a8w4_ptpc_weight(
         q2 = F.pad(q2, (0, pad // 2))
         c2 = F.pad(c2, (0, pad // 32))
     shared_c = shared_c and shared_format is not None and w2_w16
+    stream = (w1_w16, w2_w16) if shared_stream and shared_format is not None else None
     shared = (
         ()
         if shared_format is None
-        else _prepare_shared(shared, shared_format, I, ip, shared_c)
+        else _prepare_shared(shared, shared_format, I, ip, shared_c, stream)
     )
+    stream_s = {}
+    if stream is not None:
+        *shared, s1, s2 = shared
+        stream_s = {"shared_w1_s": s1, "shared_w2_s": s2}
     w1q, w1d, w1s = _convert(
         q1.contiguous(),
         c1.contiguous(),
@@ -359,5 +421,18 @@ def prepare_moe_a8w4_ptpc_weight(
         *shared, tail = shared
         w2s = torch.cat([w2s, tail])
     return MoeA8W4PtpcWeight(
-        w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared, w2_w16=w2_w16, w1_w16=w1_w16
+        w1q,
+        w1d,
+        w1s,
+        w2q,
+        w2d,
+        w2s,
+        E,
+        H,
+        I,
+        ip,
+        *shared,
+        w2_w16=w2_w16,
+        w1_w16=w1_w16,
+        **stream_s,
     )

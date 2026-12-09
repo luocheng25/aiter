@@ -56,6 +56,11 @@ STREAM_DOWN_W_AUX_H5120 = 2
 STREAM_GATEUP_SYNC = 2
 STREAM_GATEUP_PREFETCH = 5
 STREAM_GATEUP_W_AUX = 2
+STREAM_GATEUP_SHARED_WAVES = {16: 7, 32: 5, 64: 4}
+STREAM_SHARED_SPREAD = 0  # fused shared blocks' launch order: 0 first, 1 interleaved, 2 last
+STREAM_SHARED_NT_MAX_BLOCKS = 8  # fused shared weight loads non-temporal up to this many shared blocks, else cached
+STREAM_SHARED_XCD = True  # fused shared blocks' Gate/Up launches taken XCD by XCD (TUNE's xcds): slices share an L2
+STREAM_SHARED_XCD_DOWN = True  # the same for the fused shared blocks of the Down (not Down_tp)
 STREAM_GATEUP_ACT_BYTES_H5120 = 16
 GATEUP_XCD_CHUNK_H5120 = 1
 DOWN_XCD_CHUNK_H5120 = 4
@@ -91,6 +96,9 @@ class LayerTune:
     dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
     dp_entry_wgs: int = 0  # ag_rs past decode: DIRECT quant_ag on <= this many WGs
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
+    # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
+    # the ranks' rows stay bitwise the ar layer's).
+    stream_fused_shared: object = False
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -150,6 +158,7 @@ TUNE = {
         xcds=8,
         dp_shared_local=True,
         dp_entry_wgs=16,
+        stream_fused_shared=((256, True), (512, False), (None, True)),
     ),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     (4, 5120, 128): LayerTune(
@@ -185,6 +194,7 @@ TUNE = {
         dp_shared_local=True,
         dp_entry_wgs=16,
         shared_in_downtp_min_m=8192,
+        stream_fused_shared=((32, False), (256, True), (832, False), (None, True)),
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -358,7 +368,20 @@ def _stream_block_m(tokens, topk, experts, bounds):
 
 @functools.cache
 def _stream_gateup_kernel(
-    N, K, topk, block_m, experts, limit, device, *, inter=None, w16=False
+    N,
+    K,
+    topk,
+    block_m,
+    experts,
+    limit,
+    device,
+    *,
+    inter=None,
+    w16=False,
+    shared=False,
+    spread=False,
+    aux=0,
+    xcds=0,
 ):
     W = 4
     steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
@@ -372,6 +395,15 @@ def _stream_gateup_kernel(
             tile.update(W=w, I_REAL=inter)
     if w16:
         tile["W16"] = True
+    if shared:
+        # The routed-only kernel's occupancy (its registers; LDS at block 64).
+        tile.update(SHARED=True, WAVES_PER_EU=STREAM_GATEUP_SHARED_WAVES[block_m])
+        if spread:
+            tile["SPREAD"] = spread
+        if aux:
+            tile["SHARED_AUX"] = aux
+        if xcds and not spread:
+            tile["XCDS"] = xcds
     return stream.compile_a8w4_gateup_stream(
         N=N,
         K=K,
@@ -400,17 +432,31 @@ def _stream_down_kernel(
     tp,
     xcds=common.XCDS,
     w16=False,
+    shared=False,
+    spread=False,
+    aux=0,
+    xcd=False,
 ):
-    shared, eight, options = _stream_down_params(N, K, block_m, slim)
-    tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared else {}  # noqa: C408
+    shared_lds, eight, options = _stream_down_params(N, K, block_m, slim)
+    tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared_lds else {}  # noqa: C408
     if tp is not None:
         # Down_tp: four waves of 8 row blocks; LDS_ACTS on slim's block 32 only.
-        tile = {"R": 8, "W": 4, "SHARE": shared, "TP": tp}
-        options["LDS_ACTS"] = slim and shared and block_m == 32
+        tile = {"R": 8, "W": 4, "SHARE": shared_lds, "TP": tp}
+        options["LDS_ACTS"] = slim and shared_lds and block_m == 32
         if xcds != common.XCDS:
             options["XCDS"] = xcds
     if w16:
         options["W16"] = True
+    if shared:
+        options["SHARED"] = True
+        if spread:
+            options["SPREAD"] = spread
+        if aux:
+            options["SHARED_AUX"] = aux
+        if xcd and tp is None and not spread:
+            options["SHARED_XCD"] = True
+            if xcds != common.XCDS:
+                options["XCDS"] = xcds
     return stream.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -788,6 +834,7 @@ class MegaMoeTPGfx942:
                 w1_w16=self._tune().w1_w16,
                 shared_c=self.cfg.comm_mode == "ar"
                 and self._tune().shared_in_downtp_min_m > 0,
+                shared_stream=bool(self._tune().stream_fused_shared),
             )
             local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
             if has_shared and local:
@@ -971,13 +1018,19 @@ class MegaMoeTPGfx942:
             return True
         stream = self._streams(M, home is not None)
         fold = local
-        if self._shared and local is None:
+        # The stream tier's fused shared expert: blocks of the routed kernels (no side-stream chain).
+        fused = stream and self._fused_shared(M)
+        if self._shared and local is None and not fused:
             side = _side_stream(self.device) if stream else None
             fold = _SharedFold(self, tw, ids, side)
         if stream:
             return self._stream(x, tw, ids, out, home, xs, fold)
         self._prefill(x, tw, ids, out, home, xs, fold)
         return True
+
+    def _fused_shared(self, M):
+        # Whether an M-row stream-tier batch runs the shared expert fused into the routed kernels (TUNE).
+        return bool(self._shared and _by_batch(self._tune().stream_fused_shared, M))
 
     def _streams(self, M, dp):
         # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
@@ -1067,15 +1120,18 @@ class MegaMoeTPGfx942:
         if shared:
             self._path.append("shared_mixed")
 
-    def _prep(self, x, tw, ids, block_m, out, zero, xs, loc_ids=None):
+    def _prep(self, x, tw, ids, block_m, out, zero, xs, loc_ids=None, fused=False):
         # Sort the routes into blocks of block_m rows and quantize x (xs given: x is FP8 already), zero out
-        # (the atomic Down's); a shared expert's column is never sorted (loc_ids given: nor written, _SharedLocal).
+        # (the atomic Down's); a shared expert's column is never sorted (loc_ids given: nor written, _SharedLocal;
+        # fused: the first ceil(M / block_m) blocks, of expert E).
         w = self._weights
         M, H = x.shape
         cols, E, dev = ids.shape[1], w.experts, self.device
         n_sort, rows, blocks = stream.stream_prep_sizes(M, cols, E, block_m)
         if self._shared:
             _, rows, blocks = stream.stream_prep_sizes(M, cols - 1, E, block_m)
+        if fused:
+            rows, blocks = rows + -(-M // block_m) * block_m, blocks + -(-M // block_m)
         i32 = torch.int32
         sort = (
             torch.empty((rows,), dtype=i32, device=dev),
@@ -1103,6 +1159,7 @@ class MegaMoeTPGfx942:
             SHARED=self._shared,
             QUANT=quant,
             **({"LOCAL_SHARED": True} if local else {}),
+            **({"FUSED": True} if fused else {}),
         )
         name = "a8w4_stream_prep" if quant else "a8w4_stream_sort"
         args = (ids, tw, x, *sort, loc_ids, xq, xs, out, M, n_sort, rows)
@@ -1120,7 +1177,15 @@ class MegaMoeTPGfx942:
         # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable); with a
         # shared expert it writes them by sorted row for the summing kernel, which adds the shared row too.
         atomic = I < STREAM_ROUTES_MIN_I and not self._shared
-        sort, loc_ids, xq, xs = self._prep(x, tw, ids, block_m, out, atomic, xs)
+        # Fused shared expert (TUNE's stream_fused_shared): the last column of mid, blocks of expert E in both kernels.
+        fused = self._fused_shared(M)
+        spread = int(STREAM_SHARED_SPREAD) if fused else 0
+        # Few shared blocks stream their weights like the routed ones; many re-read them from the caches.
+        aux = 2 if fused and -(-M // block_m) <= STREAM_SHARED_NT_MAX_BLOCKS else 0
+        cols = topk + int(fused)
+        sort, loc_ids, xq, xs = self._prep(
+            x, tw, ids, block_m, out, atomic, xs, fused=fused
+        )
         task_num = sort[2].numel()
         rows = task_num * block_m
         routes = None
@@ -1134,20 +1199,28 @@ class MegaMoeTPGfx942:
         gateup = _stream_gateup_kernel(
             2 * I,
             H,
-            topk,
+            cols,
             block_m,
             E,
             self._limit,
             dev.index,
             inter=unpad,
             w16=w.w1_w16,
+            shared=fused,
+            spread=spread,
+            aux=aux,
+            xcds=self._tune().xcds if fused and STREAM_SHARED_XCD else 0,
         )
-        mid = torch.empty((M, topk, I), dtype=torch.float32, device=dev)
+        sh = "_sh" if fused else ""
+        sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
+        sw2 = (w.shared_w2_s, w.shared_w2_scale) if fused else ()
+        mid = torch.empty((M, cols, I), dtype=torch.float32, device=dev)
         args = (xq, w.w1, w.w1_delta, mid, sort[0], sort[2], sort[3], w.w1_scale, xs)
-        self._launch(f"a8w4_gateup_stream_bm{block_m}", gateup, *args, M, task_num)
+        name = f"a8w4_gateup_stream_bm{block_m}{sh}"
+        self._launch(name, gateup, *args, M, *sw1, task_num)
         if fold:
             fold.fork()
-        mq, ms = self._quantize(mid, M * topk, I, "f32")
+        mq, ms = self._quantize(mid, M * cols, I, "f32")
         limit, fuses = self._limit_of(M), self._fuses(M)
         down = (mq, w.w2, w.w2_delta, out if atomic else routes, *sort, w.w2_scale)
         spec = None
@@ -1156,7 +1229,7 @@ class MegaMoeTPGfx942:
         kernel = _stream_down_kernel(
             H,
             I,
-            topk,
+            cols,
             block_m,
             E,
             atomic,
@@ -1166,17 +1239,24 @@ class MegaMoeTPGfx942:
             spec,
             t.xcds,
             w.w2_w16,
+            fused,
+            spread,
+            aux,
+            fused and STREAM_SHARED_XCD_DOWN,
         )
         if spec is not None:
             # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
             if fold:
                 fold.join()
             sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
-            name = spec.down_name("stream", block_m)
-            self._launch(name, kernel, *down, ms, M, loc_ids, out, *sync, task_num)
+            name = spec.down_name("stream", block_m) + sh
+            self._launch(
+                name, kernel, *down, ms, M, loc_ids, out, *sync, *sw2, task_num
+            )
             self._gather(M, spec, out, limit)
             return True
-        self._launch(f"a8w4_down_stream_bm{block_m}", kernel, *down, ms, M, task_num)
+        name = f"a8w4_down_stream_bm{block_m}{sh}"
+        self._launch(name, kernel, *down, ms, M, *sw2, task_num)
         if fold:
             fold.join()
         dest = "ar" if home is None else "dp"
