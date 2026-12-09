@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-08 23:41）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 24 个里程碑（含本提交 M26） · 累计 0.993×（最佳 1.002×） · 下一步：写报告
+> 由 mf 生成（12-09 01:05）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 25 个里程碑（含本提交 M27） · 累计 0.993×（最佳 1.002×） · 下一步：M28 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared GEMM 的 tile 下限按全部 M 核对，资源写进文档；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
 
 <!-- /mf:summary -->
 
@@ -142,7 +142,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 - 对照在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起。
 - 基线与计时：基线冻结于 6857ba24ee（生成块首行）；每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I。
 - 相对冻结基线的已知回退（生成块的累计加速）：Qwen TP2 M8192 / 16384 / 32768 0.948 / 0.918 / 0.897×，因去掉分段 + SDMA（[kernels.md 3.5 D](kernels.md#d-求和藏进-down-的列块)）。
-- 去掉自写 shared Down（3.2）让 DS / MTP 大 M 慢 1–3%（最差 MTP DP M_r 8192 0.970×）；这两项都为省代码，经用户批准。
+- 去掉自写 shared Down（3.2）让 DS / MTP 大 M 慢 1–3%（最差 MTP DP M_r 8192 0.970×，取自下面生成块的累计加速，对冻结基线）；这两项都为省代码，经用户批准。
 - 精度：参考是独立的 FP32 实现（用例的 mid 按路径量化：prefill 先舍入 bf16，其余按行 FP8；bench 一律按行），bench 实测误差 ≤ 3.6%·max|ref|（随输入种子变）。
 
 <!-- mf:perf -->
@@ -337,8 +337,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M23 ✅ 已推送 · 维护 · 文档：kernels.md 16 处任务划分改成表格（变体表 → grid 公… · [提交](https://github.com/luocheng25/aiter/commit/36eb8ae12d3ede67fcb05a638d2ca99171b4a406)
 - M24 ✅ 已推送 · 维护 · 文档：6 节流水线改成主路径 + 改动包，完整流程由 mf doc gen 生… · [提交](https://github.com/luocheng25/aiter/commit/0d58e446c5151b0ad6103106a453a1b771e5dd49)
 - M25 ✅ 已推送 · 维护 · 文档：所有 kernel 的完整流程嵌进任务划分表，去掉「流程」列 · [提交](https://github.com/luocheng25/aiter/commit/85c5a27e059dfdeb8a7af3fee823a4ea128992f3)
-- M26 ✅ 本提交 · 维护 · 文档：补听讲 tb1 的缺口（改动包标题写清改哪段、图例补术语、XCD 与「对…
+- M26 ✅ 已推送 · 维护 · 文档：补听讲 tb1 的缺口（改动包标题写清改哪段、图例补术语、XCD 与「对… · [提交](https://github.com/luocheng25/aiter/commit/a401c5a6eb90ea1b13591006f74e1bcfe5f2b23a)
+- M27 ✅ 本提交 · 维护 · 文档：完整流程行尾 ◀Ⓑ 标出改它的包、主路径图下加记号行，补听讲 tb2 的…
+- M28 ⏳ 承诺 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared …
+- M29 ⏳ 承诺 · 分析 · 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与…
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M28 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared GEMM 的 tile 下限按全部 M 核对，资源写进文档；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
 
 <!-- /mf:roadmap -->
