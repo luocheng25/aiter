@@ -825,6 +825,169 @@ def test_dp_entry_and_sum_order(pool):
         assert sum(r["kept"] for r in rows if r["M"] == m) >= 4 * m - 3, rows
 
 
+# --- 2.6 a CU mask, other processes' kernels on the GPUs: shapes and the benchmark run alone, on every CU ------------
+# kernels.md 2.4: no wait deadlocks as workgroup i runs on XCD i mod 4, each XCD in number order. A fresh pool per case:
+# "mask" sets HSA_CU_MASK before its processes start HIP (bit b: a CU of XCD b mod 4; 0-3 leaves one CU per XCD), "burn"
+# runs matmul loops in other processes on the same GPUs. One PATHS row per cross-rank protocol (the ag_rs entry and the
+# decode exchange, moesum_lamport, reduce_flag, streamed and prefill Down_tp): a checked warm-up call, then STRESS_CALLS
+# calls with the waits cut to STRESS_WAIT_S, each right, or (at most once per row: a GPU shared with another process
+# can stall a rank past the cut) a wait gave up cleanly -- check_errors() raised, reset() made the next call right;
+# the pool's timeout bounds a hang.
+STRESS = {"mask": {"HSA_CU_MASK": "0-63:0-3"}, "burn": {}}
+STRESS_ROWS = [
+    ("ds_dp4", 1),
+    ("ds_layer_tp4", 7),
+    ("tp4", 205),
+    ("tp4", 560),
+    ("ds_layer_tp4", 1537),
+]
+STRESS_CALLS, STRESS_WAIT_S, STRESS_TIMEOUT = 3, 2.0, 300
+
+
+def _burn(gpu, stop, started):
+    """Another process: BF16 matmuls on GPU ``gpu`` until ``stop`` is set (``started`` gets gpu after the first)."""
+    torch.cuda.set_device(gpu)
+    a = torch.randn((8192, 8192), dtype=torch.bfloat16, device=f"cuda:{gpu}")
+    c = torch.mm(a, a)
+    torch.cuda.synchronize(gpu)
+    started.put(gpu)
+    while not stop.is_set():
+        for _ in range(16):
+            torch.mm(a, a, out=c)
+        torch.cuda.synchronize(gpu)
+
+
+def _job_stress_setup(state, rows):
+    """Per (shape, M) of PATHS: a checked forward (compiles; the first call of a batch size waits FIRST_WAIT_S)."""
+    state.stress, out = {}, []
+    for shape, M in rows:
+        full, args = _batch(state, shape, M, 0)
+        y = _layer(state, shape)[0].forward(*args)
+        row, ref = _verify(state, shape, M, full, y)
+        state.stress[shape, M] = args, ref
+        out.append({**row, "shape": shape, "M": M})
+    return out
+
+
+def _job_stress(state, calls, wait):
+    """Collective: ``calls`` forwards of each setup row with the waits cut to ``wait`` s, every rank starting together,
+    each timed and checked; after a timeout on any rank: check_errors, reset, a call."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    rows, saved = [], (mod.WAIT_S, mod.FIRST_WAIT_S)
+    mod.WAIT_S = mod.FIRST_WAIT_S = wait
+    try:
+        for (shape, M), (args, ref) in state.stress.items():
+            layer, s, dev = _layer(state, shape)[0], SHAPES[shape], state.device
+            group, cpu = state.tp[s.world]
+            for i in range(calls):
+                torch.cuda.synchronize(dev)
+                dist.barrier(group=cpu)
+                began = time.perf_counter()
+                y = layer.forward(*args)
+                torch.cuda.synchronize(dev)
+                row = {**check(y, ref), "took": time.perf_counter() - began}
+                row["identical"] = identical(y, group) if s.mode == "ar" else True
+                row |= {"path": ">".join(layer.last_path), "err": layer.poll_errors()}
+                row |= {"shape": shape, "M": M, "call": i, "raised": ""}
+                bits = torch.tensor([row["err"]], dtype=torch.int32)
+                dist.all_reduce(bits, op=dist.ReduceOp.MAX, group=cpu)
+                if bits.item():
+                    try:
+                        layer.check_errors()
+                    except RuntimeError as e:
+                        row["raised"] = str(e)
+                    layer.reset()
+                    y = layer.forward(*args)
+                    row["reset"] = check(y, ref)["ok"] and not layer.poll_errors()
+                rows.append(row)
+    finally:
+        mod.WAIT_S, mod.FIRST_WAIT_S = saved
+    return rows
+
+
+@pytest.mark.parametrize("case", STRESS)
+def test_cu_mask_and_shared_gpu(case, monkeypatch):
+    if torch.cuda.device_count() < POOL_WORLD:
+        pytest.skip(f"needs {POOL_WORLD} GPUs, found {torch.cuda.device_count()}")
+    ctx, p, burners = multiprocessing.get_context("spawn"), Pool(), []
+    stop, started = ctx.Event(), ctx.Queue()
+    for k, v in STRESS[case].items():  # read by HIP in the pool's processes only
+        monkeypatch.setenv(k, v)
+    try:
+        gfx = p.start()
+        monkeypatch.undo()
+        if gfx != "gfx942":
+            pytest.skip(f"MegaMoeTPGfx942 runs on gfx942 only (found {gfx})")
+        setup = p.run("stress_setup", timeout=STRESS_TIMEOUT, rows=STRESS_ROWS)
+        for g in range(POOL_WORLD if case == "burn" else 0):
+            burners.append(ctx.Process(target=_burn, args=(g, stop, started)))
+            burners[-1].start()
+        for _ in burners:
+            started.get(timeout=START_TIMEOUT)
+        kw = {"calls": STRESS_CALLS, "wait": STRESS_WAIT_S}
+        res = p.run("stress", timeout=STRESS_TIMEOUT, **kw)
+    finally:
+        stop.set()
+        for b in burners:
+            b.join(GRACE)
+            b.kill()
+        p.close()
+    for r in _rows(setup, "tp4"):  # all 4-rank shapes
+        assert r["err"] == 0 and r["ok"] and r["identical"], r
+        assert r["path"] == PATH_OF[r["shape"], r["M"]][0], r
+    calls = collections.defaultdict(list)  # (shape, M, call) -> its row on every rank
+    for r in _rows(res, "tp4"):
+        calls[r["shape"], r["M"], r["call"]].append(r)
+    gave_up = collections.Counter()
+    for (shape, M, _), ranks in calls.items():
+        if any(r["err"] for r in ranks):
+            gave_up[shape, M] += 1
+            clean = [("gave up" in r["raised"]) == bool(r["err"]) for r in ranks]
+            assert all(clean) and all(r["reset"] for r in ranks), ranks
+        else:
+            assert all(r["ok"] and r["identical"] for r in ranks), ranks
+            assert all(r["path"] == PATH_OF[shape, M][0] for r in ranks), ranks
+    took = max(r["took"] for rs in calls.values() for r in rs)
+    print(f"{case}: slowest call {took:.3f} s, waits given up {dict(gave_up)}")
+    assert max(gave_up.values(), default=0) <= 1, gave_up
+
+
+# --- 2.7 the folded shared expert's GEMM tiles at every M: shapes and the benchmark run a few M ---------------------
+# CPU only (meta tensors, the launch recorded): for the shared Gate/Up [2I, H] and Down [H, I padded to 128] of each
+# layer of SUPPORTED, _shared_gemm at every launch's row count (1 .. PRESHUFFLE_M_MAX: the Down's row chunks, and the
+# Gate/Up's _shared_chunk at every batch the layer takes) picks a tile whose A tile takes one 16-byte load per thread
+# (the GEMM loads no rows past it, kernels.md 3.6) and that divides K.
+def test_shared_gemm_tiles(monkeypatch):
+    from aiter.ops.flydsl import gemm_kernels
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
+
+    P, gemms, picked = gemm_kernels.PRESHUFFLE_M_MAX, set(), {}
+
+    def launch(xq, wq, x_scale, w_scale, out, *tile):
+        picked.setdefault((*wq.shape, *tile), xq.shape[0])
+
+    monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", launch)
+    for _, H, _, _, I, shared in mod.SUPPORTED:
+        if not shared:
+            continue
+        ip = -(-I // 64) * 64  # padded as the routed experts' I
+        gemms |= {(2 * ip, H), (H, -(-ip // 128) * 128)}
+        rows = range(1, mod._MAX_BYTES // H // 2 + 1)  # every batch: M * H * 2 < 2**31
+        chunks = {mod._shared_chunk(m, H) for m in rows}
+        assert 1 <= min(chunks) <= max(chunks) <= P, (H, chunks)
+    for N, K in sorted(gemms):
+        x, w = torch.empty((P, K), device="meta"), torch.empty((N, K), device="meta")
+        out = torch.empty((P, N), device="meta", dtype=torch.bfloat16)
+        for m in range(1, P + 1):
+            mod._shared_gemm(x[:m], w, x[:m, :1], w[:, :1], out[:m])
+    assert {k[:2] for k in picked} == gemms, picked
+    for (N, K, tile_m, tile_n, tile_k), m in sorted(picked.items()):
+        threads = 128 if tile_n == 32 else 256
+        print(f"N {N} K {K}: tile {tile_m}x{tile_n}x{tile_k} from M {m}")
+        assert tile_m * tile_k >= threads * 16 and K % tile_k == 0, (N, K, m)
+
+
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================
 # Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M6 (14e8de3085) plus this benchmark, frozen by the
 # commit that adds this benchmark; the layer is called as

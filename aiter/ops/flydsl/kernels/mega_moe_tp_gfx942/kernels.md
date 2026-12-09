@@ -390,7 +390,13 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 **为什么不会死锁**（各跨卡 kernel 共用的三条；对方根本不来时由有界等待兜底）：
 - ① 先发后等：每个等待者在等之前已把自己要发的数据发出（decode 交换、`moesum_lamport`、DP 入口的推、`reduce_flag` 的非 owner）。
 - ② 只等「同号」或「编号更小」的 WG：各卡同号 WG 按同序处理相同的单位，`Down_tp` 里被等方在 grid 里排在前面。
-- ③ 按 XCD 编号派发：WG `i` 落在 XCD `i mod 4`，每个 XCD 内按编号从小到大派发上 CU，编号最小的未完成 WG 总在 CU 上跑，等待链必然走到头。这是硬件的派发行为：decode 交换、`moesum_lamport`、`reduce_flag`、`Down_tp`、DP 入口不会死锁的论证都依赖它；没有单独测它的用例；与别的进程共用 GPU 或设了 CU 掩码时是否仍成立没有验证；万一不成立由有界等待兜底。
+- ③ 按 XCD 编号派发：WG `i` 落在 XCD `i mod 4`，每个 XCD 内按编号从小到大派发上 CU，编号最小的未完成 WG 总在 CU 上跑，等待链必然走到头。这是硬件的派发行为：decode 交换、`moesum_lamport`、`reduce_flag`、`Down_tp`、DP 入口不会死锁的论证都依赖它；万一不成立由有界等待兜底。
+  - 设了 CU 掩码、或别的进程在同卡跑 matmul 时仍成立（实测）：一个探测 kernel 记下每个 WG 落在哪个 XCD / CU 与开始时刻，grid 1–16384 下 WG `i` 都在 XCD `i mod 4`，没有例外；XCD 内按编号开始（各 WG 自旋 20–260 µs 不等时，比低编号早开始的最多早 0.48 µs，在时间戳抖动内）。
+  - CU 掩码（`HSA_CU_MASK`）的位 `b` 管 XCD `b mod 4` 的一个 CU；某个 XCD 的位全为 0 时驱动不报错、也不关掉它，照用它的全部 20 个 CU，所以「某个 XCD 一个 CU 都不剩」造不出来。
+  - 用例 `test_cu_mask_and_shared_gpu`：每个 XCD 只留 1 个 CU、或每张卡另起进程连发 matmul 时，5 种跨卡协议各调 3 次（DP 入口 + decode 交换、`moesum_lamport`、`reduce_flag`、流式与 prefill `Down_tp` 各一个 M），等待上限调到 2 s；每次要么算对，要么干净超时、`reset()` 后恢复，不挂住。
+  - 只留 1 个 CU 时都算对、没有错误位，每次调用（最慢的卡，含 host）1.2–33 ms，独占全部 CU 时 0.6–2.3 ms。
+  - 同卡另有 matmul 进程时，压测共约 2.6 万次调用（各轮中位 2.1–25 ms）只有 1 次等待超时：DP `M_r` 1 的 decode 交换，3 张卡等满 2 s、置错误位、`check_errors()` 抛错，`reset()` 后照常，第 4 张卡输出正确。之后约 2.57 万次（其中 2.1 万次用默认的 10 s 上限）没再出现；是某张卡晚到 2 s 以上、还是互等到上限，分不出，原因未定位。
+  - 两个都在 GPU 内自旋等卡的多卡作业同占一组 GPU 时，两边的 WG 会占满对方要用的 CU、互等到上限，所以 GPU 仍建议独占（[README 第 2 节](README.md#2-用法)）。
 
 </details>
 
@@ -875,7 +881,7 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 
 </details>
 
-- **关键设计**：少先发、边用边补，在途读少、寄存器少，每 SIMD 能多驻 wave 掩盖读延迟：DS M1 0.93×（对全部先发，kernel 耗时，probe6）。
+- **关键设计**：少先发、边用边补，在途读少、寄存器少，每 SIMD 能多驻 wave 掩盖读延迟：DS M1 0.93×（对全部先发，kernel 耗时；取自 probe6 = 在里程碑 M19 的代码上重扫三个提前量的一次测量，只测不合入）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
@@ -3304,15 +3310,15 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
-  | `shared_fold_gemm_gateup`（aiter preshuffle GEMM） | #6–#8、#10–#12 中 DS / MTP 的 shared | 64 × 128 的 tile 2，其余依据未记录 | 依据未记录（aiter 的 kernel） | 依据未记录 | 按行数选 16–64 行 × 64–192 列，K 每步 256 / 512；例 64 行 × 128 列、K 每步 256 | 4 | 1 → 64 × 128 的 tile 2，其余依据未记录 | 1×4 | tile 的全部行 × 第 `w`、`w + 4`、… 个 16 列块 |
+  | `shared_fold_gemm_gateup`（aiter preshuffle GEMM） | #6–#8、#10–#12 中 DS / MTP 的 shared | 1–4（LDS） | 96–216 → 2–5 | 16–64 KiB | 按行数选 16–64 行 × 64–192 列，K 每步 256 / 512；例 64 行 × 128 列、K 每步 256 | 4 | 1 → 1–4 | 1×4 | tile 的全部行 × 第 `w`、`w + 4`、… 个 16 列块 |
   | `shared_fold_mid` | 同上 | 8（wave 上限） | 41–60 → 8 | 0 | ≤ 512 行时 4 行 × 640 列（`I` 576 补零后的行宽），更多时 16 行 × 640 列 | 4 | 1 → 8 | 4×1 | ≤ 512 行一个 wave 一行；更多时 4 行，16 个 lane 一行 |
-  | `shared_fold_gemm_down`（同一个 GEMM） | 同上 | 依据未记录 | 依据未记录 | 依据未记录 | 按行数选 16–64 行 × 32–128 列，K 每步 128 | 4（≤ 48 行的 32 列 tile 为 2） | 1 → 依据未记录 | 1×4（32 列 tile 为 1×2） | 同 Gate/Up |
+  | `shared_fold_gemm_down`（同一个 GEMM） | 同上 | 4–16（LDS，小 tile 寄存器也同时到顶） | 40–96 → 5–8 | 4–16 KiB | 按行数选 16–64 行 × 32–128 列，K 每步 128 | 4（≤ 48 行的 32 列 tile 为 2） | 1 → 4–8 | 1×4（32 列 tile 为 1×2） | 同 Gate/Up |
 
   - grid = (⌈行数 / tile 行数⌉, `N` / tile 列数)（GEMM；`N` = 2·`I` = 1152 或 `H` = 5120，行很多时分段发），中间步 grid = ⌈行数 / 每 WG 行数⌉。
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
-  | Gate/Up M1152（48 × 192 的 tile） | (24, 6) | 144 | 1.8 | 依据未记录 |
+  | Gate/Up M1152（48 × 192 的 tile） | (24, 6) | 144 | 1.8 | 1 |
   | 中间步 M256（4 行一个 WG） | (64, 1, 1) | 64 | 0.8 | 1 |
   | 中间步 M1000（16 行一个 WG） | (63, 1, 1) | 63 | 约 0.8 | 1 |
 
@@ -3395,9 +3401,10 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 1. `shared_fold_gemm_gateup`：gfx942 上没有为这些形状调过的 CK 配置，preshuffle GEMM 更快；输入直接复用 routed 的 `xq`、`xs`，出 bf16 的 gate、up；行很多时分段，让每段输入放得进 MALL。
    - tile 按行数自选，多数快过 CK 的默认 kernel：N1152 M256 13.0 对 22.2 µs。
    - 刚过一轮 64 × 128 的 tile 时（N1152 M1152：162 个 tile 对 160 个位置）换 48 行的 tile（N 是 192 的倍数时再加宽到 192 列）：整层 0.98–0.99×。
-   - DS 从 M4096 起另配更宽的 tile：GEMM 本身 0.91–0.97×，逐位相同。
+   - Gate/Up 从 4096 行起另配更宽的 tile（DS 与 MTP 的 shared 形状相同，都用它）：GEMM 本身 0.91–0.97×，逐位相同。
    - 约束：这个 GEMM 每个线程用一次 16 B 的读把 A tile 搬进 LDS（128 或 256 个线程）；A tile 不足「线程数 × 16」字节时会多搬 tile 以外的行，写进另一级 LDS 缓冲，而别的 wave 可能还在读它。
-   - 实测：4 wave、16 行 × 128-K 的 tile 与别的 kernel 共用 CU 时偶发 8 × 16 的输出块出错；所以只选够大的 tile。
+   - 实测：4 wave、16 行 × 128-K 的 tile 与别的 kernel 共用 CU 时偶发 8 × 16 的输出块出错；所以只选够大的 tile：选 tile 处断言 A tile（tile 行数 × K 步）≥ 线程数 × 16 字节，不满足就报错、不发 kernel。
+   - 用例 `test_shared_gemm_tiles`（只用 CPU）对两个 GEMM 一次 launch 可能的全部行数 1–65536（含下面分段后的每段）逐个选 tile，核对都满足这条断言、K 步整除 K；Down 的两个小 tile（16 × 32 × 128、32 × 64 × 128）正好等于下限。
    - 每个 wave 的块：wave `w` 管 tile 的第 `w`、`w + 4`、… 个 16 列块（2 个 wave 的 32 列 tile 隔 2），全部行，即 tile 行数/16 × 自己的块数个 16×16 MFMA 块：64 × 128 的 tile 每个 wave 4 × 2 = 8 个。
    - 分段按字节：每段输入 ≤ 200 MiB（放得进 256 MB 的 MALL），行数 = 200 MiB ÷ `H`（`H` 5120 为 40960 行，7168 为 29257 行），各段等分：`H` 5120 时到 40960 行每 1000 行 26.3 µs，57344 行起 32.2 µs。Down 每段 65536 行（再分小不更快）。
 2. `shared_fold_mid`：≤ 512 行一个 wave 一行（延迟最短），更多时 8 或 16 个 lane 一行（字节相同）；不用 LDS。
@@ -3415,6 +3422,22 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 3. `shared_fold_gemm_down`：同一个 preshuffle GEMM，K 取 `mid` 补零后的行宽（`I` 576 为 640）；tile 按行数自选，没有另调。
    - 试过自写 Down（只读真实的 `I`；每 lane 写 16 B 且与后面列的 MFMA 交叠；大 M 另有常驻乒乓版）：Down 本身是 preshuffle 的 0.84–0.86×（`I` 576 M1024–4096），输出逐位相同。
    - 但折到整层只快 1–3%：≥ 4096 行时用它的整层耗时（里程碑 M5 去掉它时，对前一提交 M4a 的同卡 ABBA 计时）是现在的 0.968–0.990×（MTP，最低是 DP `M_r` 8192）、0.981–0.994×（DS）；为省约 700 行不用。
+
+**两个 GEMM 的资源**（各 tile 编译产物；DS 与 MTP 的 shared 形状相同，`H` 5120、`I` 576）：
+- LDS 只放 A tile 的两级缓冲（`tile 行数 × K 步 × 2` 字节），B 在寄存器里两份轮换，A、B 都提前 1 个 K 步；都没有溢出。
+- 每 CU 几个 WG 几乎都受 LDS 限：Gate/Up 的 tile 都大，每 CU 只放 1–4 个 WG，满载每 SIMD 1–4 个 wave；Down 的 K 只有 640、tile 小，每 CU 4–16 个。
+
+| GEMM（N × K） | tile（行 × 列 × K 步） | 一次 launch 的行数 | 寄存器（VGPR / AGPR → 分配） | SGPR | LDS / WG | 每 WG 几个 wave | 每 SIMD 最多几个 wave（寄存器） | 每 CU 几个 WG（受什么限） | 满载每 SIMD 几个 wave |
+|---|---|---|---|---|---|---|---|---|---|
+| Gate/Up（1152 × 5120） | 16 × 64 × 512 | 1–64 | 92 / 0 → 96 | 34 | 16 KiB | 4 | 5 | 4（LDS） | 4 |
+| Gate/Up | 32 × 64 × 512 | 65–256 | 108 / 0 → 112 | 34 | 32 KiB | 4 | 4 | 2（LDS） | 2 |
+| Gate/Up | 64 × 128 × 512 | 257–512 | 216 / 0 → 216 | 34 | 64 KiB | 4 | 2 | 1（LDS） | 1 |
+| Gate/Up | 64 × 128 × 256 | 513–1024、1153–4095 | 128 / 0 → 128 | 31 | 32 KiB | 4 | 4 | 2（LDS） | 2 |
+| Gate/Up | 48 × 192 × 256 | 1025–1152 | 132 / 0 → 136 | 31 | 24 KiB | 4 | 3 | 2（LDS） | 2 |
+| Gate/Up | 64 × 192 × 256 | 4096–40960（分段后每段最多 40960 行） | 156 / 0 → 160 | 31 | 32 KiB | 4 | 3 | 2（LDS） | 2 |
+| Down（5120 × 640） | 16 × 32 × 128 | 1–48 | 34 / 0 → 40 | 34 | 4 KiB | 2 | 8 | 16（寄存器、LDS 与 WG 上限） | 8 |
+| Down | 32 × 64 × 128 | 49–192 | 40 / 0 → 40 | 34 | 8 KiB | 4 | 8 | 8（寄存器与 LDS） | 8 |
+| Down | 64 × 128 × 128 | 193–65536 | 90 / 0 → 96 | 31 | 16 KiB | 4 | 5 | 4（LDS） | 4 |
 
 </details>
 
@@ -3439,6 +3462,7 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 | ⑤ `moesum_{ar,rs}_lamport` | [3.5 B](#b-路由求和与跨卡求和合一) | 8（wave 上限） | 8 | — |
 | ⑤ `ar_flag` / `moesum_rs_flag` | [3.5 C](#c-down-之后单独规约) | 7（SGPR） | 7 | — |
 | ⑤ `down_ar_gather` / `down_rs_wait` | [3.5 D](#d-求和藏进-down-的列块) | 5–8（寄存器） | 5–8 | — |
+| shared `shared_fold_gemm_gateup` / `shared_fold_gemm_down`（aiter preshuffle GEMM） | [3.6](#36-shared-expert) | Gate/Up 1–4、Down 4–16（LDS） | Gate/Up 1–4；Down 4–8 | A、B 各提前 1 个 K 步（A 两级 LDS 缓冲，B 两份寄存器） |
 | shared `shared_fold_mid` | [3.6](#36-shared-expert) | 8（wave 上限） | 8 | — |
 
 <details><summary>溢出与数据来源</summary>

@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-09 01:05）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 25 个里程碑（含本提交 M27） · 累计 0.993×（最佳 1.002×） · 下一步：M28 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared GEMM 的 tile 下限按全部 M 核对，资源写进文档；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
+> 由 mf 生成（12-09 04:19）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 26 个里程碑（含本提交 M28） · 累计 0.993×（最佳 1.002×） · 下一步：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
 
 <!-- /mf:summary -->
 
@@ -35,7 +35,7 @@ cfg = MegaMoeTPConfig(rank=rank, world_size=4, comm_mode="ar",  # DS 主干 AR�
 layer = MegaMoeTPGfx942(cfg, **weights,  # 本卡 I 切片、不补零的 MXFP4 w1 / w2 与 E8M0 w1_scale / w2_scale（MegaMoeTP 布局）
                         group=tp_group, cpu_group=tp_gloo_group)  # 两个组都可不传（见下）
 layer.set_weights(**next_weights)        # 换同形状另一层的权重（只转换一次）；有无 shared 须与构造时一致
-y = layer.forward(x, topk_weights, topk_ids, out=None)  # AR：x [M, 5120] bf16、路由 [M, 7] → y [M, 5120] bf16
+y = layer.forward(x, topk_weights, topk_ids, out=None)  # AR：x [M, 5120] bf16、路由 [M, 7] → y [M, 5120] bf16；传 out 就写进并返回它
 y_r = dp_layer.forward(x_r, topk_weights_r, topk_ids_r)  # DP（comm_mode="ag_rs" 建的层）：本卡 M_r 行 → [M_r, 5120]
 layer.prepare([1, 2, 4, 8])              # CUDA graph 捕获前：编译并跑一遍这些本卡 token 数的批（见下）
 layer.check_errors()                     # 本卡上次检查后有过等待超时就抛 RuntimeError（错误恢复见下）
@@ -45,15 +45,14 @@ layer.close()                            # 释放权重与本实例占的工作�
 - 集体调用：构造、`forward`、`prepare`、`reset`、`close` 各卡都要调，次数与顺序相同；AR 各卡给相同的 x 与路由。
 - stream：共享工作区的实例（同通信器、H 与批上限）只能在同一条 stream 上按调用顺序串行用：跨调用不串数据靠同一 stream 按序执行（[kernels.md 2.4](kernels.md#24-跨卡同步)）。
 - 进程组：`group` 为 TP 组（默认全体进程）；`cpu_group` 为同组卡的 gloo 组，不传时构造里调 `new_group`（全体进程的集体操作），所以只在 TP 组的卡上构造时要传它。
-- 输出：`forward` 返回 bf16（AR `[M, H]`，DP `[M_r, H]`）；传了 `out`（同形状、连续的 bf16）就写进它并返回它。
 - DS / MTP 另传 FP8 的 `shared_w1` / `shared_w1_scale` / `shared_w2` / `shared_w2_scale`；I 补零到 64 的倍数由层在转换权重时做。
 - 路由：id 为 int32 / int64、权重为浮点；宽度 Qwen `[M, 11]`（末槽是融合的 shared，id 512，调用方填），DS / MTP `[M, topk + 1]`。
 - 路由取值：routed id 取 [0, E) 或 −1（屏蔽），同一 token 里重复的各算一条、都加上，其余非法 id 不检查；DS / MTP 末列为 E 且首个 id ≥ 0 才算 shared（ATOM 约定）。
 - DP：各卡的 M_r 必须相同（不检查）；凑数的 padding 行路由全 −1，输出 0，连 shared 一起丢掉。
 - `prepare(local_tokens)`：AR 编译并跑一遍 ⌈M/W⌉ 落在列表里的全部批（W = 4、列表含 2 时是 M 5–8），DP 是 M_r 在列表里的批；上线前调。
-- GPU 要独占：跨卡 kernel 在 GPU 内自旋等别卡，等超时（10 s；某批大小首次 300 s，别卡可能还在编译）只置本卡的粘滞错误位、不挂住。
+- GPU 建议独占：等别卡是在 GPU 内自旋，超时（10 s；某批大小首次 300 s，别卡可能还在编译）只置本卡的粘滞错误位、不挂住；另有进程同卡跑 matmul 时约 2.6 万次调用超时 1 次（等待上限 2 s），原因未定位。
 - 错误恢复：`check_errors()` 只查本卡，抛错即上次检查后的输出作废；晚到的卡可能没超时、不报错，所以上层要跨卡汇总（如对标志做 all-reduce）、任一卡出错就一起 `reset()`，`prepare` 就这样做。
-- 运行要求：MI308X（gfx942）× 4（TP2 用 2 张）、FlyDSL 0.5.3；进程不设 CU 掩码（不死锁靠 WG 按编号派发，掩码下未验证，[kernels.md 2.4](kernels.md#24-跨卡同步)）。
+- 运行要求：MI308X（gfx942）× 4（TP2 用 2 张）、FlyDSL 0.5.3；可设 CU 掩码（实测每个 XCD 只留 1 个 CU 也算对、不死锁，[kernels.md 2.4](kernels.md#24-跨卡同步)）。
 - 完整契约与报错清单：[mega_moe_tp_gfx942.py](../../mega_moe_tp_gfx942.py) 里 `MegaMoeTPGfx942` 类与各公开方法的 docstring。
 
 ## 3. 设计概要
@@ -276,25 +275,26 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 |---|---|---|
 | 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192 的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320） | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30） | ÷ 对照 0.76–1.001；最高 2.70 TB/s、297 TFLOPS |
 
-| 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，31 例，约 60 s） | 为什么前两类覆盖不了 | 用例 | 结果 |
+| 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，34 例，约 170 s） | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | MTP 层其余 9 条路径行；MTP AR 层用默认组建、再 `set_weights` | 路径同基本功能行；bench 不核路径与区间端点 | test_basic 的 MTP 非 basic 行（9） | 过 |
-| Qwen TP4 块 32 / 64 的起点：路径同 TP2，kernel 按 TP4 的形状另编 | 基本功能每条路径只取 TP2 一例；bench 不核路径与区间端点 | test_basic 的 tp4_m560、m1306 | 过 |
-| TP4 单独的 stream 上限 R56 的交界：M2611 仍走 stream 块 64（2612 起 prefill） | 基本功能这条路径只取 TP2 一例；bench 在 M2053–2611 无 case（冻结），性能只在 bench 外同窗 A/B 测过（[1.4](kernels.md#14-分档边界与确定性)） | test_basic 的 tp4_m2611 | 过 |
+| Qwen TP4 的流式块 32 / 64：起点（路径同 TP2，kernel 按 TP4 的形状另编）与单独的 stream 上限 R56 的交界（M2611 仍走块 64，2612 起 prefill） | 基本功能这几条路径只取 TP2 一例；bench 不核路径与区间端点，在 M2053–2611 无 case（冻结），性能只在 bench 外同窗 A/B 测过（[1.4](kernels.md#14-分档边界与确定性)） | test_basic 的 tp4_m560、m1306、m2611 | 过 |
 | Qwen TP2 大 M 的 #11（M9999）：持久化 Gate/Up；gather 每 WG 4 个 item，末个 WG 与末个 token tile 不满 | 基本功能这条路径只取 M2053（4 wave 版、每 WG 1 个 item）；bench 只有 2 的幂（都整除），不核路径、不比两次调用 | test_basic 的 tp2_m9999 | 过 |
 | 表外形状与非法配置、权重、参数在首个集合操作前报错，之后仍算对 | 只建表内形状、只传合法参数 | test_rejected_arguments（26 种） | 过 |
 | CUDA graph 捕获、两组输入重放：AR 7 个出口、DP 3 例 | 都是 eager | test_cuda_graph（10） | 过 |
 | 晚到 0.5 s 仍对；缺席时超时置错误位、报错，`reset()` 恢复 | 各卡同时启动、不超时 | test_peer_waits_and_timeouts（5） | 过 |
 | bf16 mid 的精度：误差 ≤ 按行量化 f32 的 1.05 倍（TP2 M4096） | 参考与 kernel 同舍入，容差看不出 | test_mid_precision_guard | 过 |
 | DP 的逐位规则：M_r 1 / 4 / 32 与 AR 相同，M_r 385 等于各卡 partial 的 f32 和 | 容差放过别的量化与求和序 | test_dp_entry_and_sum_order | 过 |
+| CU 掩码每个 XCD 只留 1 个 CU、或同卡另有进程连发 matmul 时，5 种跨卡协议（DP 入口 + decode 交换、moesum_lamport、reduce_flag、流式与 prefill Down_tp）每次要么算对，要么干净超时（每种至多 1 次）、`reset()` 后恢复，不挂住 | 前两类都在独占、全部 CU 的 GPU 上跑；掩码要在进程初始化 HIP 前设，只能另起进程池 | test_cu_mask_and_shared_gpu（mask、burn） | 过 |
+| shared 的两个 GEMM 选的 tile：一次 launch 可能的全部行数（1–65536，含 Gate/Up 超过 40960 行、Down 超过 65536 行时分段后的每段）都满足 A tile ≥ 线程数 × 16 B、K 步整除 K；只核选择，分段的 GEMM 没在 GPU 上跑过 | 前两类最多 32768 行、只跑少数 M，逐个 M 上 GPU 太慢 | test_shared_gemm_tiles（只用 CPU） | 过 |
 
 - 未覆盖：不足 4 张 gfx942 时跳过；AR 的 RCCL 回退、DP 入口退回 bf16 all-gather、真实权重精度、多 stream 并发、各卡 M_r 不同、批过 32 位偏移的报错、建工作区出错时的清理都无用例。
-- 未覆盖（bench 与用例最多 32768 行）：shared 的两个 GEMM 超过 40960 行（Gate/Up）、65536 行（Down）时的分段。
 - 只测一部分：分派交界的上侧；graph 不含 reduce_flag 与 DP moesum_lamport 出口；Qwen TP4 的 prefill 档只由 bench 核判据与各卡逐位。
 
 ## 6. 风险与待定
 
 - DS 大 M：Down_tp 里求和 WG 与计算 WG 争 CU 占位，提速只兑现一部分 → 改求和 WG 结构；moesum_lamport 缓冲到 M1024 每卡约 105 MB → 显存紧时调小 `mid_max_m`。
+- 共用 GPU：另有进程同占时偶发等待超时（第 2 节；干净报错、`reset()` 后恢复），另一个也在 GPU 内自旋等卡的多卡作业同占会互等到超时 → 那次输出作废 → 建议独占；查原因、建层时是否检查待定。
 - bench 代表性：路由均匀随机、不重复 expert，偏斜路由下的分档边界与 ÷ 对照没评估 → 拿到真实路由分布后复测；tp2_m32 的对照随运行顺序变约 6% → 单独查。
 - 合入 roofline 的单卡改动：op 已拆进层文件、kernel 文件已按档合并，都不再与单卡的文件一一对应 → 按函数（kernel 函数没改名）手工移植，丢掉落在已删代码的 hunk。
 - FlyDSL 升级：launcher（host 侧发 kernel 的函数）由 common 的工厂生成，依赖 0.5.3 的内部行为（列在工厂的 docstring）→ 升级时逐字核对 ISA 与 launch 参数，不符就退回手写。
@@ -338,10 +338,10 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M24 ✅ 已推送 · 维护 · 文档：6 节流水线改成主路径 + 改动包，完整流程由 mf doc gen 生… · [提交](https://github.com/luocheng25/aiter/commit/0d58e446c5151b0ad6103106a453a1b771e5dd49)
 - M25 ✅ 已推送 · 维护 · 文档：所有 kernel 的完整流程嵌进任务划分表，去掉「流程」列 · [提交](https://github.com/luocheng25/aiter/commit/85c5a27e059dfdeb8a7af3fee823a4ea128992f3)
 - M26 ✅ 已推送 · 维护 · 文档：补听讲 tb1 的缺口（改动包标题写清改哪段、图例补术语、XCD 与「对… · [提交](https://github.com/luocheng25/aiter/commit/a401c5a6eb90ea1b13591006f74e1bcfe5f2b23a)
-- M27 ✅ 本提交 · 维护 · 文档：完整流程行尾 ◀Ⓑ 标出改它的包、主路径图下加记号行，补听讲 tb2 的…
-- M28 ⏳ 承诺 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared …
+- M27 ✅ 已推送 · 维护 · 文档：完整流程行尾 ◀Ⓑ 标出改它的包、主路径图下加记号行，补听讲 tb2 的… · [提交](https://github.com/luocheng25/aiter/commit/4bb90da85f197dcd31b654b5634e3803d60f0650)
+- M28 ✅ 本提交 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared …
 - M29 ⏳ 承诺 · 分析 · 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与…
 
-下一步（本提交的承诺）：M28 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared GEMM 的 tile 下限按全部 M 核对，资源写进文档；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
+下一步（本提交的承诺）：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
 
 <!-- /mf:roadmap -->
