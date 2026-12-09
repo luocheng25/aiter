@@ -434,6 +434,49 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
     return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1))
 
 
+def ag_push(x_rsrc, ids_rsrc, tw_rsrc, inbox, m, rank, lane, wave, H, WIDTH):
+    """One workgroup: this rank's m rows (x BF16, ids / tw [m, WIDTH]) into an inbox (a peer's or its own) as
+    compile_quant_ag's push writes them (not DIRECT): the bytes of compile_stream_prep at row rank * m + r, then the
+    scale, ids and weights."""
+    REC = H + AG_META
+    MW = 1 + 2 * WIDTH
+
+    def push(q):
+        r = q * 4 + wave
+        ok = r < m
+        g = rank * m + r
+        cols = [(c * 1024 + lane * 16, ok) for c in range(H // 1024)]
+        raw = []
+        for col, live in cols:
+            at = r * (2 * H) + col * 2
+            raw.append(_load_if(x_rsrc, live, at, 4) + _load_if(x_rsrc, live, at + 16, 4))
+        id_word = _load_if(
+            ids_rsrc, ok & (lane >= 1) & (lane <= WIDTH), (r * WIDTH + lane - 1) * 4, 1
+        )[0]
+        tw_word = _load_if(
+            tw_rsrc,
+            ok & (lane > WIDTH) & (lane < MW),
+            (r * WIDTH + lane - (1 + WIDTH)) * 4,
+            1,
+        )[0]
+        values = [_f32_pairs(words) for words in raw]
+        peak = _lanes_max(
+            _abs_bits_max([v for chunk in values for v in chunk]), (32, 16, 8, 4, 2, 1)
+        )
+        scale = _row_scale(peak.bitcast(fx.Float32))
+        recip = fx.Float32(1.0) / scale
+        odd = _ag_scale_odd(scale)
+        for (col, live), chunk in zip(cols, values):
+            words = _ag_fp8_words(chunk, scale, recip, odd)
+            _store_if(inbox, words, live, g * REC + col, SYS)
+        meta = (lane == 0).select(
+            scale.bitcast(fx.Uint32), (lane <= WIDTH).select(id_word, tw_word)
+        )
+        _store_if(inbox, [meta], ok & (lane < MW), g * REC + H + lane * 4, SYS)
+
+    _loop(0, (m + 3) // 4, 1, push)
+
+
 AG_NAME = "a8w4_quant_ag"
 AG_NWG_MAX = 256
 AG_META = 128  # inbox row: the FP8 row, then the scale, ids and weights (a word each)
@@ -450,6 +493,15 @@ def ag_flag_words(WORLD):
 
 def ag_grid(m, nwg=AG_NWG_MAX):
     return min(nwg, AG_NWG_MAX, -(-m // 4))
+
+
+def ag_name(PREQ=False):
+    return AG_NAME + ("_pq" if PREQ else "")
+
+
+def ag_decode_flag0(WORLD):
+    # The fused decode entry's flag words (word src: source rank src's rows landed) follow quant_ag's.
+    return ag_flag_words(WORLD)
 
 
 # From this row scale up the one-correction quotient is exact (checked exhaustively); below it IEEE divisions.
@@ -479,7 +531,7 @@ def _ag_fp8_words(values, scale, recip, odd):
 
 
 @functools.cache
-def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
+def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
     [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2, 4 or 8, H % 1024 == 0,
@@ -488,10 +540,12 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
     reduce-scatter exit hearing from every peer (m >= 1). DIRECT: the outputs are this rank's inbox
     (Workspace.entry_views), every rank writes its rows there on every rank and nothing is copied; the next call's
     writes then rely on this call's last reads of them coming before its reduce-scatter sends (not so on the decode
-    tier)."""
+    tier). PREQ (DIRECT; kernel ag_name(True)): this rank's rows are in its slot of xq / xs already (the same bytes,
+    compile_row_quant_fp8) and only sent; x is not read."""
     assert WORLD in (2, 4, 8), WORLD
     assert H % 1024 == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
+    assert DIRECT or not PREQ
     REC = H + AG_META
     CHUNKS = H // 1024
     MW = 1 + 2 * WIDTH
@@ -566,10 +620,14 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
             cols = columns(ok)
             raw = []
             for col, live in cols:
-                at = r * (2 * H) + col * 2
-                raw.append(
-                    _load_if(x_rsrc, live, at, 4) + _load_if(x_rsrc, live, at + 16, 4)
-                )
+                if PREQ:
+                    raw.append(_load_if(xq_rsrc, live, g * H + col, 4))
+                else:
+                    at = r * (2 * H) + col * 2
+                    raw.append(
+                        _load_if(x_rsrc, live, at, 4)
+                        + _load_if(x_rsrc, live, at + 16, 4)
+                    )
             id_word = _load_if(
                 ids_rsrc,
                 ok & (lane >= 1) & (lane <= WIDTH),
@@ -582,21 +640,30 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
                 (r * WIDTH + lane - (1 + WIDTH)) * 4,
                 1,
             )[0]
-            values = [_f32_pairs(words) for words in raw]
-            peak = _lanes_max(
-                _abs_bits_max([v for chunk in values for v in chunk]),
-                (32, 16, 8, 4, 2, 1),
-            )
-            scale = _row_scale(peak.bitcast(fx.Float32))
-            recip = fx.Float32(1.0) / scale
-            odd = _ag_scale_odd(scale)
-            for (col, live), chunk in zip(cols, values):
-                words = _ag_fp8_words(chunk, scale, recip, odd)
-                _store_if(xq_rsrc, words, live, g * H + col)
-                for inbox in peer_inbox:
-                    _store_if(inbox, words, live, g * (H if DIRECT else REC) + col, SYS)
+            if PREQ:
+                for (col, live), words in zip(cols, raw):
+                    for inbox in peer_inbox:
+                        _store_if(inbox, words, live, g * H + col, SYS)
+                scale_bits = _load_if(xs_rsrc, ok & (lane == 0), g * 4, 1)[0]
+            else:
+                values = [_f32_pairs(words) for words in raw]
+                peak = _lanes_max(
+                    _abs_bits_max([v for chunk in values for v in chunk]),
+                    (32, 16, 8, 4, 2, 1),
+                )
+                scale = _row_scale(peak.bitcast(fx.Float32))
+                recip = fx.Float32(1.0) / scale
+                odd = _ag_scale_odd(scale)
+                for (col, live), chunk in zip(cols, values):
+                    words = _ag_fp8_words(chunk, scale, recip, odd)
+                    _store_if(xq_rsrc, words, live, g * H + col)
+                    for inbox in peer_inbox:
+                        _store_if(
+                            inbox, words, live, g * (H if DIRECT else REC) + col, SYS
+                        )
+                scale_bits = scale.bitcast(fx.Uint32)
             meta = (lane == 0).select(
-                scale.bitcast(fx.Uint32), (lane <= WIDTH).select(id_word, tw_word)
+                scale_bits, (lane <= WIDTH).select(id_word, tw_word)
             )
             store_meta(g, ok, meta)
             if DIRECT:
@@ -649,7 +716,7 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
             _loop(w, quads, nwg, copy)
         _store_if(ep_rsrc, [epoch], tid == 0, w * 4)
 
-    @flyc.kernel(name=AG_NAME, known_block_size=[256, 1, 1])
+    @flyc.kernel(name=ag_name(PREQ), known_block_size=[256, 1, 1])
     def kernel(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,

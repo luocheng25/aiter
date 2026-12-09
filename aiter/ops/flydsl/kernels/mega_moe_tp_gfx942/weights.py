@@ -219,7 +219,7 @@ def _shared_rows(name, w, scale, fmt):
     return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
 
 
-def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False, stream=None):
+def _prepare_shared(tensors, fmt, inter, inter_padded, c_w16=None, stream=None):
     from aiter.ops.shuffle import shuffle_weight
 
     w1, s1, w2, s2 = tensors
@@ -240,8 +240,8 @@ def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False, stream=Non
         shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
         t2.reshape(-1, 1).contiguous(),
     )
-    if c_order:
-        out = (*out, shared_w2_c(q2, t2))
+    if c_w16 is not None:
+        out = (*out, shared_w2_c(q2, t2, c_w16))
     if stream is not None:
         out = (*out, shared_stream_w1(q1, stream[0]), shared_stream_w2(q2, stream[1]))
     return out
@@ -295,14 +295,20 @@ def shared_stream_w2(q2, w16):
     return _gather(q2, ch, kk)
 
 
-def shared_w2_c(q2, t2):
-    """Shared w2 FP8 [N, K] (K % 128 == 0) and its float32 [N] factors -> float32 [1 + K / 4, N] rows for w2_scale's
-    end (the prefill Down's C_s, prefill.compile_a8w4_gemm2 SHARED_C): the factors, then the bytes [N/16, K/128, 2,
-    4, 16, 16]: half h of 128-K step j, lane 16g + r of 16-row block R holds K 128j + 32g + 16h .. +15 of row 16R + r.
+def shared_w2_c(q2, t2, w16=True):
+    """Shared w2 FP8 [N, K] and its float32 [N] factors -> float32 [1 + K / 4, N] rows for w2_scale's end (the prefill
+    Down's C_s, prefill.compile_a8w4_gemm2 SHARED_C): the factors, then the bytes. W16 (K % 128 == 0): [N/16, K/128, 2,
+    4, 16, 16], half h of 128-K step j, lane 16g + r of 16-row block R holds K 128j + 32g + 16h .. +15 of row 16R + r;
+    else (K % 64 == 0): [N/16, K/64, 4, 16, 16], lane 16g + r of step j holds K 64j + 16g .. +15 of row 16R + r.
     """
     n, k = q2.shape
-    q = q2.view(torch.uint8).view(n // 16, 16, k // 128, 4, 2, 16)
-    q = q.permute(0, 2, 4, 3, 1, 5).contiguous().view(-1).view(torch.float32)
+    if w16:
+        q = q2.view(torch.uint8).view(n // 16, 16, k // 128, 4, 2, 16)
+        q = q.permute(0, 2, 4, 3, 1, 5)
+    else:
+        q = q2.view(torch.uint8).view(n // 16, 16, k // 64, 4, 16)
+        q = q.permute(0, 2, 3, 1, 4)
+    q = q.contiguous().view(-1).view(torch.float32)
     return torch.cat([t2.reshape(1, n).float(), q.view(-1, n)])
 
 
@@ -374,7 +380,7 @@ def prepare_moe_a8w4_ptpc_weight(
     padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
     code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2_w16``: ``w2`` / ``w2_delta`` in the
     16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it. ``shared_c`` (with a
-    shared expert and ``w2_w16``): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past E ``shared_w2_c``.
+    shared expert): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past E ``shared_w2_c`` in ``w2``'s layout.
     ``shared_stream`` (with a shared expert): ``shared_w1_s`` / ``shared_w2_s`` for the fused stream kernels
     (``shared_stream_w1`` / ``shared_stream_w2`` in the routed layouts).
 
@@ -395,12 +401,13 @@ def prepare_moe_a8w4_ptpc_weight(
         c1 = torch.cat([c1[:, :I], zc, c1[:, I:], zc], 1)
         q2 = F.pad(q2, (0, pad // 2))
         c2 = F.pad(c2, (0, pad // 32))
-    shared_c = shared_c and shared_format is not None and w2_w16
+    shared_c = shared_c and shared_format is not None
     stream = (w1_w16, w2_w16) if shared_stream and shared_format is not None else None
+    c_w16 = w2_w16 if shared_c else None
     shared = (
         ()
         if shared_format is None
-        else _prepare_shared(shared, shared_format, I, ip, shared_c, stream)
+        else _prepare_shared(shared, shared_format, I, ip, c_w16, stream)
     )
     stream_s = {}
     if stream is not None:

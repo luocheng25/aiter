@@ -181,7 +181,9 @@ class Workspace:
         self.epoch2 = torch.zeros(self.slots2, dtype=i32, device=dev)
         self.ctr = torch.zeros(down_tp.NSPLIT_MAX, dtype=i32, device=dev)
         self.dtab = self.heap.p2p_table(self.dinbox).view(torch.int32)
-        self.parity = torch.zeros(decode.MAX_M * (H // 16), dtype=i32, device=dev)
+        self.parity = torch.zeros(
+            decode.epoch_index(H) + 1, dtype=i32, device=dev
+        )
         self.mtab = _table(self.heap, self.minbox, self.mland)
         self.mparity = torch.zeros(self.munits, dtype=i32, device=dev)
 
@@ -214,7 +216,7 @@ class Workspace:
         nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
         if self.qinbox is not None or nbytes >= 2**31:
             return
-        flag_words = (cross_rank.ag_flag_words(self.world),)
+        flag_words = (cross_rank.ag_decode_flag0(self.world) + self.world,)
         heap, (inbox, flags) = self._heap(
             ((nbytes,), torch.uint8, None), (flag_words, torch.int32, None)
         )

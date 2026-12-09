@@ -94,7 +94,12 @@ class LayerTune:
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
     w1_w16: bool = False  # w1 in that layout (Pro's Gate/Up)
     dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
+    # ag_rs prefill with dp_shared_local, by the batch's rows (W * M_r): this rank's rows quantized once, before the
+    # entry (quant_ag PREQ), for both the entry and the shared chain.
+    dp_shared_preq: object = False
     dp_entry_wgs: int = 0  # ag_rs past decode: DIRECT quant_ag on <= this many WGs
+    # ag_rs decode tier (a shared expert): the entry fused into the Gate/Up, no quant_ag (pairs by batch: _by_batch)
+    dp_decode_ag: object = False
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
@@ -157,8 +162,11 @@ TUNE = {
         decode_w_aux=(2, 2),
         xcds=8,
         dp_shared_local=True,
+        dp_shared_preq=((8192, True), (16384, False), (None, True)),
         dp_entry_wgs=16,
-        stream_fused_shared=((256, True), (512, False), (None, True)),
+        shared_in_downtp_min_m=8192,
+        dp_decode_ag=((8, True), (None, False)),
+        stream_fused_shared=True,
     ),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     (4, 5120, 128): LayerTune(
@@ -192,9 +200,11 @@ TUNE = {
         w2_w16=True,
         w1_w16=True,
         dp_shared_local=True,
+        dp_shared_preq=((16384, True), (None, False)),
         dp_entry_wgs=16,
+        dp_decode_ag=True,
         shared_in_downtp_min_m=8192,
-        stream_fused_shared=((32, False), (256, True), (832, False), (None, True)),
+        stream_fused_shared=((256, True), (832, False), (None, True)),
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -564,6 +574,7 @@ class _SharedFold:
             ms = torch.empty((M, 1), dtype=torch.float32, device=dev)
         else:
             mq, ms = self.c_out
+            kp = mq.shape[1]  # Down_tp's K (the GEMM's is padded to 128)
         lanes = (
             64
             if M <= SHARED_MID_WAVE_ROW_MAX_M
@@ -628,6 +639,12 @@ class _SharedLocal:
         self.ready = torch.cuda.Event()
         self.ready.record(self.current)
         self.routes = None
+        self.xq = None  # this rank's rows quantized by the entry (TUNE's dp_shared_preq), else here
+
+    def quantized(self, xq, xs):
+        # This rank's rows as the entry quantized them on the current stream: the chain starts after that.
+        self.xq = (xq, xs)
+        self.ready.record(self.current)
 
     def launch(self, M, block_m):
         layer, (w1, s1, w2, s2) = self.layer, self.layer._shared_full
@@ -640,7 +657,10 @@ class _SharedLocal:
         layer._path.append("shared_local_fork")
         with torch.cuda.stream(self.side):
             loc[:, -1].fill_(-1)
-            xq, xs = layer._quantize(self.x, m, H, "bf16")
+            if self.xq is None:
+                xq, xs = layer._quantize(self.x, m, H, "bf16")
+            else:
+                xq, xs = self.xq
             gate_up = torch.empty((m, w1.shape[0]), dtype=torch.bfloat16, device=dev)
             _shared_gemm(xq, w1, xs.view(m, 1), s1, gate_up, _shared_chunk(m, H))
             layer._path.append("shared_local_gemm_gateup")
@@ -910,14 +930,26 @@ class MegaMoeTPGfx942:
         prefill = M > t.decode_max_m and not self._streams(M, True)
         if self._shared_full is not None and t.dp_shared_local and prefill:
             local = _SharedLocal(self, x_local, ids, tw)
-        if self._ws.qinbox is not None:
-            x, xs, ids, tw = self._quant_gather(M, x_local, ids, tw)
+        # The decode tier's entry fused into its Gate/Up: it takes this rank's rows and gathers every rank's.
+        entry = (
+            self._ws.qinbox is not None
+            and self._shared
+            and M <= t.decode_max_m
+            and bool(_by_batch(t.dp_decode_ag, M))
+        )
+        if entry:
+            x, xs = x_local, None
+        elif self._ws.qinbox is not None:
+            x, xs, ids, tw = self._quant_gather(M, x_local, ids, tw, local)
         else:
             x, ids, tw = self._comm.all_gather(x_local, ids, tw)
             xs = None
             self._path.append(self._comm.last_ag)
         part = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
-        self._run(x, tw, ids, part, home, xs, local)
+        if entry:
+            self._decode(x, tw, ids, part, home, xs, entry=True)
+        else:
+            self._run(x, tw, ids, part, home, xs, local)
         self._seen.add(M)
         self.last_path = tuple(self._path)
         if M > self._tune().decode_max_m:
@@ -1060,15 +1092,19 @@ class MegaMoeTPGfx942:
             self._launch("a8w4_row_quant_fp8", kernel, x, q, s, rows)
         return q, s
 
-    def _decode(self, x, tw, ids, out, home, xs):
+    def _decode(self, x, tw, ids, out, home, xs, entry=False):
+        # entry: x, tw, ids are this rank's rows; the Gate/Up gathers every rank's (quant_ag fused in).
         cfg, w, ws, shared, t = self.cfg, self._weights, self._ws, self._shared, self._tune()
         M, H = x.shape
+        m, M = M, M * cfg.world_size if entry else M
         cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
         dest = "ar" if home is None else "dp"
         mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
+        if entry:
+            size["EPOCH"] = True
         gu_aux, down_aux = t.decode_w_aux
         if shared:
             # The shared expert (the last column) runs as one more route in both kernels.
@@ -1090,6 +1126,8 @@ class MegaMoeTPGfx942:
             down = {"WAVES": waves, "K_REAL": unpad}
         if w.w1_w16:
             gateup["W16"] = True
+        if entry:
+            gateup["AG"] = cfg.world_size
         launch = _kernel(
             decode.compile_a8w4_gateup_decode_mixed,
             dev,
@@ -1100,8 +1138,16 @@ class MegaMoeTPGfx942:
             SHARED=shared,
             **gateup,
         )
-        x_scale = () if xs is None else (xs,)  # PREQUANT only
-        self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
+        if entry:
+            ido = torch.empty((M, cols), dtype=torch.int32, device=self.device)
+            two = torch.empty((M, cols), dtype=torch.float32, device=self.device)
+            sync = (ws.qtab, ws.parity, self._err, m, cfg.rank, self._limit_of(M))
+            args = (x, ids, *w1, mid, *sw1, M, tw, ido, two, *sync)
+            self._launch(decode.GATEUP_AG_NAME, launch, *args)
+            ids, tw = ido, two
+        else:
+            x_scale = () if xs is None else (xs,)  # PREQUANT only
+            self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
         if shared and not paired:
             aux = {"W_AUX": down_aux} if down_aux else {}
             if w.w2_w16:
@@ -1407,12 +1453,14 @@ class MegaMoeTPGfx942:
         grid = -(-items // per_wg)
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
-    def _quant_gather(self, M, x_local, ids, tw):
+    def _quant_gather(self, M, x_local, ids, tw, local=None):
         # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (TUNE's
-        # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs).
+        # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
+        # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too).
         cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
         wgs = t.dp_entry_wgs if M > t.decode_max_m else 0
+        preq = bool(wgs and local is not None and _by_batch(t.dp_shared_preq, M))
         if wgs:
             xq, xs, ido, two = ws.entry_views(M, width)
         else:
@@ -1422,16 +1470,21 @@ class MegaMoeTPGfx942:
             xs = torch.empty((M,), dtype=torch.float32, device=dev)
             ido = torch.empty((M, width), dtype=torch.int32, device=dev)
             two = torch.empty((M, width), dtype=torch.float32, device=dev)
+        if preq:
+            own = slice(cfg.rank * m, (cfg.rank + 1) * m)
+            out = (xq[own], xs[own])
+            local.quantized(*self._quantize(x_local, m, cfg.model_dim, "bf16", out))
         launch = cross_rank.compile_quant_ag(
             WORLD=cfg.world_size,
             H=cfg.model_dim,
             WIDTH=width,
             **({"DIRECT": True} if wgs else {}),
+            **({"PREQ": True} if preq else {}),
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
         grid = cross_rank.ag_grid(m, *([wgs] if wgs else []))
         sync = (cfg.rank, self._limit_of(M), grid)
-        self._launch(cross_rank.AG_NAME, launch, *args, *sync)
+        self._launch(cross_rank.ag_name(preq), launch, *args, *sync)
         return xq, xs, ido, two
 
     def _balanced_batch(self, start, m):

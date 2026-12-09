@@ -19,11 +19,15 @@ from ..communication_ops_utils import (
 )
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from .common import (
+    _DROP,
+    _EPOCH_BITS,
     D_BLOCK_BYTES,
     DESTS,
     ERR_DECODE,
+    ERR_ENTRY,
     LDS_BYTES,
     MAX_DELTA,
+    SYS,
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
@@ -33,7 +37,9 @@ from .common import (
     _buffer_view,
     _decode,
     _decode_pair,
+    _entry,
     _fast_div_ok,
+    _flag_peers,
     _fp8_pair_q,
     _fp8_word_q,
     _fp8_words,
@@ -42,6 +48,7 @@ from .common import (
     _home,
     _keep,
     _load,
+    _load_if,
     _mfma,
     _pack64,
     _perm,
@@ -53,6 +60,8 @@ from .common import (
     _s_load,
     _silu_mul,
     _spin,
+    _store_if,
+    _wave0_wait,
     _wave_max,
     _when,
     delta_bytes,
@@ -69,8 +78,10 @@ from .common import (
     tp_name,
     weight_bytes,
 )
+from .cross_rank import AG_META, ag_decode_flag0, ag_flag_words, ag_push
 
 _LUT_BYTES = 8 * (MAX_DELTA + 1)
+GATEUP_AG_NAME = "a8w4_gateup_decode_ag"
 
 
 GATEUP_PREFETCH_PAIRS = 6
@@ -671,6 +682,7 @@ def compile_a8w4_gateup_decode_mixed(
     I_REAL=None,
     W_AUX=0,
     W16=False,
+    AG=0,
 ):
     """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
     [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
@@ -681,6 +693,13 @@ def compile_a8w4_gateup_decode_mixed(
     with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
     as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal). W16 (BLOCKS 1, no I_REAL): w / w_delta in
     the 16-byte layout of common.py.
+    AG = WORLD (SHARED, not PREQUANT; kernels.md 3.2 A): the ag_rs entry fused in, launcher (x, topk_ids, w, w_delta,
+    w_scale, out, aux0, aux1, M, topk_weight, ids_out, tw_out, tab, parity, err, m, rank, limit, stream): x BF16
+    [m, K] and topk_ids / topk_weight [m, TOPK] are this rank's rows (M = AG m); workgroups x < AG of row 0 push them
+    to rank (rank + x) % AG's quant_ag inbox (compile_quant_ag's bytes, tab = Workspace.qtab) and set its flag word
+    ag_decode_flag0 + rank to parity[epoch_index(K)] + 1 (the "dp" Down with EPOCH counts the calls); every
+    workgroup waits for its token's flag (limit, ERR_ENTRY in err), reads the row from this rank's inbox, and those of
+    slot 0, x 0 store the token's routing into ids_out / tw_out [M, TOPK] for the Down.
     """
     I = N // 2
     assert (
@@ -702,6 +721,15 @@ def compile_a8w4_gateup_decode_mixed(
         not SHARED and I_REAL % (16 * BLOCKS) == 0
     ), f"unsupported real I {I_REAL}"
     NJ_RUN = I_REAL // 16 if PAD else NJ  # the grid's channel blocks
+    assert not AG or (
+        SHARED
+        and not PREQUANT
+        and AG in (2, 4, 8)
+        and K % 1024 == 0
+        and NJ_RUN >= AG
+        and 1 + 2 * TOPK <= AG_META // 4
+    ), f"unsupported fused-entry Gate/Up decode AG={AG} K={K} I={I} TOPK={TOPK}"
+    STAGED = PREQUANT or AG  # x arrives as FP8 rows and scales
     THREADS = 256 * BLOCKS
     X_PAIRS = K // 2  # bf16 pairs of a token row
     X_DWORDS = (
@@ -715,7 +743,7 @@ def compile_a8w4_gateup_decode_mixed(
     D_BYTES = delta_bytes(N, K)
     S_BLOCK = 2 * W_BLOCK_BYTES  # one 16-row x 64-K FP8 block
     S_UP = NJ * KB * S_BLOCK  # from a gate row's block to the same up row's block
-    PREFETCH = PAIRS if PREQUANT else min(PAIRS, GATEUP_PREFETCH_PAIRS)
+    PREFETCH = PAIRS if STAGED else min(PAIRS, GATEUP_PREFETCH_PAIRS)
     if W16:
         assert BLOCKS == 1 and not PAD, "the 16-byte layout: one block, no padding"
         KC = K // 128
@@ -728,7 +756,7 @@ def compile_a8w4_gateup_decode_mixed(
         UP16 = NJ * KC * W16_BLOCK_BYTES
         UPD16 = NJ * KD * W16_D_BLOCK_BYTES
         # Loads issued before quantizing x in the kernel, the rest of PREFETCH right after (fewer registers there).
-        PRE16 = PREFETCH if PREQUANT else min(PREFETCH, 4)
+        PRE16 = PREFETCH if STAGED else min(PREFETCH, 4)
 
     @fx.struct
     class SharedStorage:
@@ -740,8 +768,17 @@ def compile_a8w4_gateup_decode_mixed(
     # Pointers a variant reads come first (one scalar load): the shared weight / scales in p_aux0 / p_aux1,
     # PREQUANT's x_scale after M.
     X_SCALE = fx.Pointer if SHARED and PREQUANT else fx.Constexpr
+    AGP = fx.Pointer if AG else fx.Constexpr
+    AGI = fx.Int32 if AG else fx.Constexpr
+    name = swiglu_kernel_name(GATEUP_AG_NAME if AG else "a8w4_gateup_decode", SWIGLU_LIMIT)
+    if AG:
+        name = name or GATEUP_AG_NAME
+        REC = K + AG_META
+        MW = 1 + 2 * TOPK
+        FLAG_BYTES = (ag_flag_words(AG) + AG) * 4
+        EPOCH_AT = epoch_index(K)
 
-    @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_decode", SWIGLU_LIMIT))
+    @flyc.kernel(name=name)
     def a8w4_gateup_decode(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,
@@ -753,6 +790,15 @@ def compile_a8w4_gateup_decode_mixed(
         p_aux1: fx.Pointer,
         M: fx.Int32,
         p_aux2: X_SCALE = None,
+        p_tw: AGP = None,
+        p_ido: AGP = None,
+        p_two: AGP = None,
+        p_tab: AGP = None,
+        p_epoch: AGP = None,
+        p_err: AGP = None,
+        m: AGI = None,
+        rank: AGI = None,
+        limit: AGI = None,
     ):
         if const_expr(SHARED):
             p_shared, p_shared_scale = p_aux0, p_aux1
@@ -769,6 +815,10 @@ def compile_a8w4_gateup_decode_mixed(
         y = fx.Int32(gpu.block_idx.y)
         token = y // SLOTS
         s = y - token * SLOTS
+        if const_expr(AG):
+            # This rank's tokens first (their rows land first); rank r's rows sit at r * m of the batch and inbox.
+            token = token + rank * m
+            token = (token >= M).select(token - M, token)
         shared = (s >= R) if SHARED else _never()
         half = s - R
         jb, w4 = j, wave
@@ -783,7 +833,81 @@ def compile_a8w4_gateup_decode_mixed(
         lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
         _lut_table_init(lut_base, tid)
 
-        if const_expr(PREQUANT):
+        if const_expr(AG):
+            tid32 = fx.Int32(tid)
+            lane32 = tid32 & 63
+            tab = _rsrc(_address(p_tab), 2 * AG * 8)
+            want = (fx.Int32(_s_load(p_epoch, EPOCH_AT)) + 1) & _EPOCH_BITS
+
+            def push():
+                # Push first, never wait before: every rank's rows go out whatever the peers do.
+                dst = (rank + j) & (AG - 1)
+                ag_push(
+                    _rsrc(_address(p_x), m * (2 * K)),
+                    _rsrc(_address(p_ids), m * (TOPK * 4)),
+                    _rsrc(_address(p_tw), m * (TOPK * 4)),
+                    _rsrc(_entry(tab, AG, 0, dst), M * REC),
+                    m,
+                    rank,
+                    lane32,
+                    wave,
+                    K,
+                    TOPK,
+                )
+                _flag_peers(
+                    [_rsrc(_entry(tab, AG, 1, dst), FLAG_BYTES)],
+                    lambda: [want],
+                    lambda p: (tid32 == 0).select(
+                        (rank + ag_decode_flag0(AG)) * 4, fx.Int32(_DROP)
+                    ),
+                )
+
+            _when((y == 0) & (j < AG), push)
+            own_flags = _rsrc(_entry(tab, AG, 1, rank), FLAG_BYTES)
+            flag_at = (token // m + ag_decode_flag0(AG)) * 4
+
+            def pending():
+                seen = fx.Int32(_load(own_flags, flag_at, 0, 1, aux=SYS)[0])
+                return _ballot_any(seen != want)
+
+            err_rsrc = _rsrc(_address(p_err), 4)
+            _wave0_wait(
+                pending, limit, err_rsrc, p_err, lane32, wave, ERR_ENTRY, gave_up=False
+            )
+            own_inbox = _rsrc(_entry(tab, AG, 0, rank), M * REC)
+            meta = fx.Int32(
+                _load_if(own_inbox, lane32 < MW, token * REC + K + lane32 * 4, 1, aux=SYS)[0]
+            )
+            x_pieces = []
+            for u in range_constexpr(X_LOADS):
+                piece = tid32 + THREADS * u
+                words = _load_if(
+                    own_inbox, piece < X_CHUNKS, token * REC + piece * 16, 4, aux=SYS
+                )
+                x_pieces.append(Vec.from_elements(words, fx.Uint32).bitcast(fx.Int64))
+
+            def meta_word(i):
+                return fx.Int32(
+                    rocdl.readlane(fx.Int32.ir_type, meta.ir_value(), fx.Int32(i).ir_value())
+                )
+
+            scale = meta_word(0).bitcast(fx.Float32)
+            ag_first, ag_last, ag_route = meta_word(1), meta_word(1 + R), meta_word(1 + s)
+            # The token's routing for the Down (slot 0, x 0): lanes 1 .. TOPK ids, then the weights.
+            lead = (j == 0) & (s == 0)
+            _store_if(
+                _rsrc(_address(p_ido), M * (TOPK * 4)),
+                [meta],
+                lead & (lane32 >= 1) & (lane32 <= TOPK),
+                (token * TOPK + lane32 - 1) * 4,
+            )
+            _store_if(
+                _rsrc(_address(p_two), M * (TOPK * 4)),
+                [meta],
+                lead & (lane32 > TOPK) & (lane32 < MW),
+                (token * TOPK + lane32 - (1 + TOPK)) * 4,
+            )
+        elif const_expr(PREQUANT):
             x_prow = _global_ptr(p_x, fx.Int64, 16) + fx.Int64(token) * (K // 8)
             x_pieces = []
             for u in range_constexpr(X_LOADS):
@@ -821,15 +945,22 @@ def compile_a8w4_gateup_decode_mixed(
         f_addr = fx.Int64(0)
         alive = fx.Int32(0)
         if shared:
-            expert = ids[row + R]
-            first = ids[row]
+            if const_expr(AG):
+                expert = ag_last
+                first = ag_first
+            else:
+                expert = ids[row + R]
+                first = ids[row]
             ok = (expert == E) & (first >= 0)
             w_addr = _address(p_shared)
             w_records = ok.select(fx.Int64(N * K), fx.Int64(0))
             f_addr = _address(p_shared_scale) + fx.Int64(j * 16 + half * 8) * 4
             alive = ok.select(fx.Int32(1), fx.Int32(0))
         else:
-            expert = ids[token * TOPK + s]
+            if const_expr(AG):
+                expert = ag_route
+            else:
+                expert = ids[token * TOPK + s]
             ok = expert >= 0
             expert64 = fx.Int64(fx.Uint32(expert))
             w_addr = _address(p_weight) + expert64 * W_BYTES
@@ -912,7 +1043,7 @@ def compile_a8w4_gateup_decode_mixed(
             ws_up = _load(f_rsrc, tid * 4, I * 4, 1)[0].bitcast(fx.Float32)
         rocdl.sched_barrier(0)
 
-        if const_expr(PREQUANT):
+        if const_expr(STAGED):
             for u in range_constexpr(X_LOADS):
                 piece = tid
                 if const_expr(u > 0):
@@ -1398,6 +1529,11 @@ def inbox_words(N, WORLD):
     return 2 * WORLD * MAX_M * N
 
 
+def epoch_index(N):
+    # The fused entry's call counter in the parity array, after the blocks' parities: the "dp" Down with EPOCH adds 1.
+    return MAX_M * (N // 16)
+
+
 def down_name(DEST, PAIRED=False, MIXED=False):
     pq = "_pq" if PAIRED else ""
     return tp_name("a8w4_down_decode" + pq + ("_mixed" if MIXED else ""), DEST)
@@ -1413,7 +1549,7 @@ def _exchange_state(blk, WORLD, p_tab, p_parity, p_err):
 
 def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     p_tab, p_parity, p_err, rank, limit = sync
-    N, NB, BLKS, WORLD, DEST = tail
+    N, NB, BLKS, WORLD, DEST, EPOCH = tail
     # Sources per lane: lane 16 g + c sends to and polls ranks g, g + 4, ...
     R = max(1, WORLD // 4)
     blk = token * NB + jj
@@ -1492,6 +1628,13 @@ def _exchange(partial, lane, jj, token, M, p_out, sync, tail):
     _when(writes, store_out)
     _when(lane == 0, flip)
     _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
+    if EPOCH:
+
+        def bump():
+            counter = fx.recast_iter(fx.Int32, fxh._as_ptr(p_parity))
+            counter[BLKS] = counter[BLKS] + fx.Int32(1)
+
+        _when((blk == 0) & (lane == 0), bump)
 
 
 def _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX=0, W16=False):
@@ -1529,23 +1672,26 @@ def compile_down_decode_tp(
     DEST="ar",
     MIXED=None,
     K_REAL=None,
+    EPOCH=False,
 ):
     """Launcher (mid, mid_scale, topk_ids, topk_weight, w, w_delta, w_scale, out, M, tab, parity, err, rank, limit,
     [shared_w, shared_scale,] stream): the decode Down of M <= MAX_M tokens whose epilogue sums the f32 partials over
     WORLD (2, 4 or 8) ranks into out BF16 [M, N] ("dp": only a token's home rank writes its row). Single-slot: quantizes
     its f32 mid rows itself, one wave per routing column (WAVES == TOPK; mid_scale unread); PAIRED: slot pairs of
     row_quant_decode's mid and mid_scale; MIXED = (E, KP), PAIRED only: the shared expert in the last column and wave
-    (shared_w, shared_scale: MIXED only). K_REAL: real K of a zero-padded K; parity int32 [MAX_M * N / 16].
+    (shared_w, shared_scale: MIXED only). K_REAL: real K of a zero-padded K; parity int32 [MAX_M * N / 16] (EPOCH,
+    "dp" only: one more word, epoch_index(N), counting the calls for the fused entry's Gate/Up).
     """
     assert WORLD in (2, 4, 8), WORLD  # lanes 16 g + c of one wave cover ranks g, g + 4
     assert DEST in DESTS, DEST
+    assert not EPOCH or DEST == "dp", DEST
     assert (
         N % (16 if PAIRED else 32) == 0 and K % 64 == 0
     ), f"unsupported Down decode shape N={N} K={K}"
     assert MIXED is None or PAIRED
     mixed = MIXED is not None
     NB = N // 16
-    tail = (N, NB, MAX_M * NB, WORLD, DEST)
+    tail = (N, NB, MAX_M * NB, WORLD, DEST, EPOCH)
     if PAIRED:
         if mixed:
             assert down_decode_pq_mixed_fits(
@@ -1649,20 +1795,21 @@ def compile_down_decode_tp(
 
 @functools.cache
 def compile_down_decode_mixed_tp(
-    *, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0, W16=False
+    *, N, K, KP, TOPK, E, WORLD, DEST="ar", W_AUX=0, W16=False, EPOCH=False
 ):
     """Launcher (mid, topk_ids, topk_weight, w, w_delta, w_scale, shared_w, shared_scale, out, M, tab, parity, err,
     rank, limit, stream): the mixed decode Down (shared FP8 expert = last TOPK column) with compile_down_decode_tp's
-    exchange; W_AUX: the weight loads' cache policy bits (2: non-temporal); W16: w / w_delta in the 16-byte
-    layout."""
+    exchange (and EPOCH); W_AUX: the weight loads' cache policy bits (2: non-temporal); W16: w / w_delta in the
+    16-byte layout."""
     assert WORLD in (2, 4, 8), WORLD
     assert DEST in DESTS, DEST
+    assert not EPOCH or DEST == "dp", DEST
     assert (
         N % 32 == 0 and KP % 64 == 0 and KP >= K and down_decode_mixed_fits(K, TOPK)
     ), f"unsupported mixed Down decode shape N={N} K={K} KP={KP} TOPK={TOPK}"
     assert not W16 or K % 128 == 0, f"the 16-byte layout needs K % 128 == 0, got {K}"
     NB = N // 16
-    tail = (N, NB, MAX_M * NB, WORLD, DEST)
+    tail = (N, NB, MAX_M * NB, WORLD, DEST, EPOCH)
     _, WAVES = _down_mixed_waves(K, TOPK, True)
     PREFETCH = down_decode_mixed_prefetch(K, True)
     Storage = down_decode_mixed_storage(K, TOPK, True)
