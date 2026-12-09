@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-09 04:19）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 26 个里程碑（含本提交 M28） · 累计 0.993×（最佳 1.002×） · 下一步：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
+> 由 mf 生成（12-09 04:57）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 27 个里程碑（含本提交 M28a） · 累计 0.993×（最佳 1.002×） · 下一步：M28b 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k = …] 每步条件，常量代入；别的模型的常量做成常量包）；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
 
 <!-- /mf:summary -->
 
@@ -66,20 +66,20 @@ layer.close()                            # 释放权重与本实例占的工作�
 
 | 档（路径） | M 区间（Qwen TP2 / TP4、DS / MTP；DP 为 M_r） | 本卡怎么算 | 跨卡怎么求和 | 一个数字 |
 |---|---|---|---|---|
-| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序（路由太少，排序块几乎全是填充）：Gate/Up 每个 WG 管一条路由的 16（或 32）个通道、核内量化 x（DP 用入口量化好的），Down 每个 WG 管一个 token 的一段 H；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对），更小的 M 由 Down 自己量化 | decode 交换 | 不排序：M1 快 2.6–5.8 倍（单卡测量） |
-| stream（#4–#10） | TP2 7–2052、TP4 11–2611；DS 7–1536、MTP 7–1365；DP：DS 2–384、MTP 2–341（上限按 R：默认 44，Qwen TP4 56；H 5120 且路由 ≥ 4096 时 24，MTP 到 M1365 路由不满 4096，仍按 44） | 路由排成 16 / 32 / 64 行的排序块，权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | 按输出字节：一趟往返、reduce_flag 或流式 Down_tp（下表） | Qwen TP2 R44 是 prefill 的 0.93×、R88 1.00×（交叉点在两者之间，没有实测点；TP4 的 56 是实测交叉点） |
-| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | 64 行排序块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid；路由多时换持久化版：4 wave 版每个 WG 只做一块，序言与收尾时 MFMA 空着，改成每 CU 一个常驻 WG、两组 wave 一组算一组搬，MFMA 不断流（Gate/Up 耗时：Qwen TP2 M16384 0.91×、DS 0.94×） | prefill Down_tp | mid 写 bf16：行量化是写 f32 mid 时的 0.66–0.80×（DS M32768 170 → 113 µs） |
+| decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序（路由太少，按 expert 补齐的 M 块几乎全是填充）：Gate/Up 每个 WG 管一条路由的 16（或 32）个通道、核内量化 x（DP 用入口量化好的），Down 每个 WG 管一个 token 的 32（槽对 16）个输出通道；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对），更小的 M 由 Down 自己量化 | decode 交换 | 不排序：M1 快 2.6–5.8 倍（单卡测量） |
+| stream（#4–#10） | TP2 7–2052、TP4 11–2611；DS 7–1536、MTP 7–1365；DP：DS 2–384、MTP 2–341（上限按 R：默认 44，Qwen TP4 56；H 5120 且路由 ≥ 4096 时 24，MTP 到 M1365 路由不满 4096，仍按 44） | 路由排成 M16 / M32 / M64 块（16 / 32 / 64 行），权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | 按输出字节：一趟往返、reduce_flag 或流式 Down_tp（下表） | Qwen TP2 R44 是 prefill 的 0.93×、R88 1.00×（交叉点在两者之间，没有实测点；TP4 的 56 是实测交叉点） |
+| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | M64 块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid；路由多时换持久化版：4 wave 版每个 WG 只做一个 M 块，序言与收尾时 MFMA 空着，改成每 CU 一个常驻 WG、两组 wave 一组算一组搬，MFMA 不断流（Gate/Up 耗时：Qwen TP2 M16384 0.91×、DS 0.94×） | prefill Down_tp | mid 写 bf16：行量化是写 f32 mid 时的 0.66–0.80×（DS M32768 170 → 113 µs） |
 
 | ⑤ 做法 | 怎么做 | 何时用 | Qwen TP2 | Qwen TP4 | DS / MTP AR | DS / MTP DP（M_r） |
 |---|---|---|---|---|---|---|
 | decode 交换（`a8w4_down_decode[_pq][_mixed]_{ar,rs}`） | 融进 decode Down 的末步：各卡交换未舍入的 f32 partial，各自按卡号序相加；是「decode kernel + all-reduce」的 0.90–0.94×（Qwen TP2 M1–4） | decode 档 | 1–6 | 1–10 | 1–6 | 1 |
 | 一趟往返（`custom_all_reduce`；`a8w4_moesum_{ar,rs}_lamport`） | Qwen：原子加的 Down 之后发 aiter 的 custom all-reduce；DS / MTP：`moesum_lamport` 一个 kernel 按 token 加 routes、再跨卡求和（DP 只写 home 卡，即 token 所在的卡），是 all-reduce 的 0.97–0.99× | 输出 M·H·2 < 2 MiB（TP2：all-reduce 到 1.3 MB 都更快、融进 Down 从 2.6 MB 起更快）/ 1 MiB（TP4）；DS / MTP AR 另用到 M1024（1024 行内是融进的 0.98–0.99×） | 7–409 | 11–204 | 7–1024 | 2–25 |
 | reduce_flag（`a8w4_ar_flag` / `a8w4_moesum_rs_flag`） | Down 之后一个 kernel：各卡 partial 送到 tile 的 owner（负责相加这个 tile 的卡，按 tile 编号轮流分）相加、再广播（DP 先按 token 加 routes，只写 home 卡、不广播） | 过了门槛但行少、Down_tp 摊不开：Qwen TP4 M ≤ 384（M256 融进是 1.05×）、DP 的 stream 档（每卡只有 M_r 行） | — | 205–384 | — | DS 26–384、MTP 26–341 |
-| 流式 Down_tp（`a8w4_down_stream_bmB_ar` → `a8w4_down_ar_gather`） | Down 沿 H 等宽分 5 个列块，同 grid 的求和 WG 把上一列块的跨卡和藏在下一列块的计算下；后接 `down_ar_gather`，把别卡 owner 加好的行从 landing（各卡上收 owner 广播结果的对称缓冲）拷进 out | 其余过了门槛的 stream 档 | 410–2052 | 385–2611 | DS 1025–1536、MTP 1025–1365 | — |
-| prefill Down_tp（`a8w4_down_prefill_bm64_{ar,rs}` → `a8w4_down_ar_gather` / `a8w4_down_rs_wait`） | 同上，列块前宽后窄：DS / MTP AR 5 个、DP 4 个；Qwen 5 个等宽，TP4 M > 8192 为 4 个；DP 由 home 卡求和，末个 kernel `down_rs_wait` 只等不拷；Down 后单独求和时通信占 12–33%，这样 M ≥ 4096 藏住其中 28–61% | prefill 档 | ≥ 2053 | ≥ 2612 | DS ≥ 1537、MTP ≥ 1366 | DS ≥ 385、MTP ≥ 342 |
+| 流式 Down_tp（`a8w4_down_stream_bmB_ar` → `a8w4_down_ar_gather`） | Down 沿 H 等宽分 5 个 N 段，同 grid 的求和 WG 把上一个 N 段的跨卡和藏在下一个 N 段的计算下；后接 `down_ar_gather`，把别卡 owner 加好的行从 landing（各卡上收 owner 广播结果的对称缓冲）拷进 out | 其余过了门槛的 stream 档 | 410–2052 | 385–2611 | DS 1025–1536、MTP 1025–1365 | — |
+| prefill Down_tp（`a8w4_down_prefill_bm64_{ar,rs}` → `a8w4_down_ar_gather` / `a8w4_down_rs_wait`） | 同上，N 段前宽后窄：DS / MTP AR 5 个、DP 4 个；Qwen 5 个等宽，TP4 M > 8192 为 4 个；DP 由 home 卡求和，末个 kernel `down_rs_wait` 只等不拷；Down 后单独求和时通信占 12–33%，这样 M ≥ 4096 藏住其中 28–61% | prefill 档 | ≥ 2053 | ≥ 2612 | DS ≥ 1537、MTP ≥ 1366 | DS ≥ 385、MTP ≥ 342 |
 
 - #9–#12 的路由求和在求和 WG：DS / MTP 按槽号在 f32 里加 token 各槽的 routes 行（含 shared 行），Qwen 流式读原子加好的 out，Qwen、DP 的 prefill 加时乘行 scale。
-- 为什么不在 Down 后统一做一次 all-reduce：小批省 launch 与一次舍入，DS / MTP 顺带做路由求和，大批把通信藏进列块（数字见表中各行）。
+- 为什么不在 Down 后统一做一次 all-reduce：小批省 launch 与一次舍入，DS / MTP 顺带做路由求和，大批把通信藏进 N 段（数字见表中各行）。
 - RCCL 只作回退（`rccl_all_reduce`，逐跳 bf16 相加、不能逐位核对）：custom all-reduce 不可用或不接受该张量时才用；按大小（TP2 / TP4 6 / 13 MiB 起）的回退白名单里用不到。
 
 <details><summary>12 条路径（#1–#12）：各形状、各 M 依次调哪些 kernel</summary>
@@ -132,7 +132,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 | Qwen 流式 + all-reduce：TP2 8–256、TP4 16–128 | 0.79–1.001 | 2.32（44%）/ 44.0（7.3%） | 2.31 / 43.9 | 与对照同路径：TP2 持平、TP4 更快；首例对照走 decode |
 | moesum_lamport：DS / MTP 8–1024、DP 2–16 | 0.77–0.99 | 2.70（51%）/ 148（24%） | 2.61 / 135 | 路由求和与跨卡求和合一，一趟往返 |
 | reduce_flag：TP4 256、DP 32–320 | 0.86–0.95 | 2.65（50%）/ 159（26%） | 2.51 / 144 | 求和单独一个 kernel，未与 Down 重叠 |
-| 流式 Down_tp：Qwen 512–2048、DS 1280、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 求和藏在后续列块的计算下 |
+| 流式 Down_tp：Qwen 512–2048、DS 1280、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 求和藏在后续 N 段的计算下 |
 | Qwen prefill：TP2、TP4 ≥ 4096 | 0.83–0.91 | 0.63（12%）/ 231（38%） | 0.52 / 198 | 同上；对照要原子加 Down 再 RCCL all-reduce |
 | DS / MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%） | 1.29 / 254 | 求和融进 Down_tp；DP 入口并进量化 |
 
@@ -140,7 +140,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 - 对照的调用：从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter；与本实现同进程逐次交替、同协议计时。
 - 对照在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起。
 - 基线与计时：基线冻结于 6857ba24ee（生成块首行）；每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；字节与 FLOPs 按本卡 I。
-- 相对冻结基线的已知回退（生成块的累计加速）：Qwen TP2 M8192 / 16384 / 32768 0.948 / 0.918 / 0.897×，因去掉分段 + SDMA（[kernels.md 3.5 D](kernels.md#d-求和藏进-down-的列块)）。
+- 相对冻结基线的已知回退（生成块的累计加速）：Qwen TP2 M8192 / 16384 / 32768 0.948 / 0.918 / 0.897×，因去掉分段 + SDMA（[kernels.md 3.5 D](kernels.md#d-求和藏进-down-的-n-段)）。
 - 去掉自写 shared Down（3.2）让 DS / MTP 大 M 慢 1–3%（最差 MTP DP M_r 8192 0.970×，取自下面生成块的累计加速，对冻结基线）；这两项都为省代码，经用户批准。
 - 精度：参考是独立的 FP32 实现（用例的 mid 按路径量化：prefill 先舍入 bf16，其余按行 FP8；bench 一律按行），bench 实测误差 ≤ 3.6%·max|ref|（随输入种子变）。
 
@@ -265,7 +265,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 基本功能：[test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py) `-m basic`（`commands.correctness`，24 例：22 种 last_path 各一例 + 两个空批，约 60 s） | 用例 | 结果 |
 |---|---|---|
 | decode 档 #1–#3：单槽 / 槽对、混合 / 槽对 + shared wave、DP 入口 | tp2_m1、m3；ds_layer_tp4_m2、m4；ds_dp4_m1；mtp_dp4_m1 | 过 |
-| stream 档 #4–#10：all-reduce、moesum_lamport、reduce_flag、流式 Down_tp，块 16 / 32 / 64 | tp2_m7、m410、m560、m1306；tp4_m205；ds_layer_tp4_m7、m769、m1025；mtp_layer_tp4_m1195；ds_dp4_m2、m26、m193；mtp_dp4_m299 | 过 |
+| stream 档 #4–#10：all-reduce、moesum_lamport、reduce_flag、流式 Down_tp，BM 16 / 32 / 64 | tp2_m7、m410、m560、m1306；tp4_m205；ds_layer_tp4_m7、m769、m1025；mtp_layer_tp4_m1195；ds_dp4_m2、m26、m193；mtp_dp4_m299 | 过 |
 | prefill 档 #11、#12：prefill Down_tp（bf16 mid）；空批不发 kernel | tp2_m2053；ds_layer_tp4_m1537；ds_dp4_m385；空批 tp4_m0、ds_dp4_m0 | 过 |
 
 - 每例调两次：都带 −1 掩码与 padding 行；第二次用 int64 / bf16 的非连续路由视图，写进 NaN 预填的 out（AR 另偏 2 字节）。
@@ -278,7 +278,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，34 例，约 170 s） | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
 | MTP 层其余 9 条路径行；MTP AR 层用默认组建、再 `set_weights` | 路径同基本功能行；bench 不核路径与区间端点 | test_basic 的 MTP 非 basic 行（9） | 过 |
-| Qwen TP4 的流式块 32 / 64：起点（路径同 TP2，kernel 按 TP4 的形状另编）与单独的 stream 上限 R56 的交界（M2611 仍走块 64，2612 起 prefill） | 基本功能这几条路径只取 TP2 一例；bench 不核路径与区间端点，在 M2053–2611 无 case（冻结），性能只在 bench 外同窗 A/B 测过（[1.4](kernels.md#14-分档边界与确定性)） | test_basic 的 tp4_m560、m1306、m2611 | 过 |
+| Qwen TP4 的流式 BM 32 / 64：起点（路径同 TP2，kernel 按 TP4 的形状另编）与单独的 stream 上限 R56 的交界（M2611 仍走 BM 64，2612 起 prefill） | 基本功能这几条路径只取 TP2 一例；bench 不核路径与区间端点，在 M2053–2611 无 case（冻结），性能只在 bench 外同窗 A/B 测过（[1.4](kernels.md#14-分档边界与确定性)） | test_basic 的 tp4_m560、m1306、m2611 | 过 |
 | Qwen TP2 大 M 的 #11（M9999）：持久化 Gate/Up；gather 每 WG 4 个 item，末个 WG 与末个 token tile 不满 | 基本功能这条路径只取 M2053（4 wave 版、每 WG 1 个 item）；bench 只有 2 的幂（都整除），不核路径、不比两次调用 | test_basic 的 tp2_m9999 | 过 |
 | 表外形状与非法配置、权重、参数在首个集合操作前报错，之后仍算对 | 只建表内形状、只传合法参数 | test_rejected_arguments（26 种） | 过 |
 | CUDA graph 捕获、两组输入重放：AR 7 个出口、DP 3 例 | 都是 eager | test_cuda_graph（10） | 过 |
@@ -286,7 +286,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | bf16 mid 的精度：误差 ≤ 按行量化 f32 的 1.05 倍（TP2 M4096） | 参考与 kernel 同舍入，容差看不出 | test_mid_precision_guard | 过 |
 | DP 的逐位规则：M_r 1 / 4 / 32 与 AR 相同，M_r 385 等于各卡 partial 的 f32 和 | 容差放过别的量化与求和序 | test_dp_entry_and_sum_order | 过 |
 | CU 掩码每个 XCD 只留 1 个 CU、或同卡另有进程连发 matmul 时，5 种跨卡协议（DP 入口 + decode 交换、moesum_lamport、reduce_flag、流式与 prefill Down_tp）每次要么算对，要么干净超时（每种至多 1 次）、`reset()` 后恢复，不挂住 | 前两类都在独占、全部 CU 的 GPU 上跑；掩码要在进程初始化 HIP 前设，只能另起进程池 | test_cu_mask_and_shared_gpu（mask、burn） | 过 |
-| shared 的两个 GEMM 选的 tile：一次 launch 可能的全部行数（1–65536，含 Gate/Up 超过 40960 行、Down 超过 65536 行时分段后的每段）都满足 A tile ≥ 线程数 × 16 B、K 步整除 K；只核选择，分段的 GEMM 没在 GPU 上跑过 | 前两类最多 32768 行、只跑少数 M，逐个 M 上 GPU 太慢 | test_shared_gemm_tiles（只用 CPU） | 过 |
+| shared 的两个 GEMM 选的 tile：一次 launch 可能的全部行数（1–65536，含 Gate/Up 超过 40960 行、Down 超过 65536 行时分批后的每批）都满足 A tile ≥ 线程数 × 16 B、K 步整除 K；只核选择，分批的 GEMM 没在 GPU 上跑过 | 前两类最多 32768 行、只跑少数 M，逐个 M 上 GPU 太慢 | test_shared_gemm_tiles（只用 CPU） | 过 |
 
 - 未覆盖：不足 4 张 gfx942 时跳过；AR 的 RCCL 回退、DP 入口退回 bf16 all-gather、真实权重精度、多 stream 并发、各卡 M_r 不同、批过 32 位偏移的报错、建工作区出错时的清理都无用例。
 - 只测一部分：分派交界的上侧；graph 不含 reduce_flag 与 DP moesum_lamport 出口；Qwen TP4 的 prefill 档只由 bench 核判据与各卡逐位。
@@ -339,9 +339,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M25 ✅ 已推送 · 维护 · 文档：所有 kernel 的完整流程嵌进任务划分表，去掉「流程」列 · [提交](https://github.com/luocheng25/aiter/commit/85c5a27e059dfdeb8a7af3fee823a4ea128992f3)
 - M26 ✅ 已推送 · 维护 · 文档：补听讲 tb1 的缺口（改动包标题写清改哪段、图例补术语、XCD 与「对… · [提交](https://github.com/luocheng25/aiter/commit/a401c5a6eb90ea1b13591006f74e1bcfe5f2b23a)
 - M27 ✅ 已推送 · 维护 · 文档：完整流程行尾 ◀Ⓑ 标出改它的包、主路径图下加记号行，补听讲 tb2 的… · [提交](https://github.com/luocheng25/aiter/commit/4bb90da85f197dcd31b654b5634e3803d60f0650)
-- M28 ✅ 本提交 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared …
+- M28 ✅ 已推送 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared … · [提交](https://github.com/luocheng25/aiter/commit/88183572ae94a39820eaa28a0a69e60e0d7d2eea)
 - M29 ⏳ 承诺 · 分析 · 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与…
+- M28a ✅ 本提交 · 维护 · 文档：全文统一用词（按 GEMM 的 M / N / K 分块：N64 块、K…
+- M28b ⏳ 承诺 · 维护 · 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k…
 
-下一步（本提交的承诺）：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
+下一步（本提交的承诺）：M28b 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k = …] 每步条件，常量代入；别的模型的常量做成常量包）；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
 
 <!-- /mf:roadmap -->
