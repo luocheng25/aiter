@@ -577,7 +577,7 @@ pro_layer_tp8  832   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_
 pro_dp8        352   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
 pro_layer_tp8  3584  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 pro_dp8        2048  bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-pro_layer_tp8  16384 bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+pro_layer_tp8  16384 bf16  a8w4_stream_prep>shared_fold_gemm_gateup>shared_fold_mid>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar_sc>a8w4_down_ar_gather
 """
 BASIC = [line.split() for line in PATHS.strip().splitlines()]
 BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]

@@ -217,7 +217,7 @@ def _shared_rows(name, w, scale, fmt):
     return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
 
 
-def _prepare_shared(tensors, fmt, inter, inter_padded):
+def _prepare_shared(tensors, fmt, inter, inter_padded, c_order=False):
     from aiter.ops.shuffle import shuffle_weight
 
     w1, s1, w2, s2 = tensors
@@ -232,12 +232,24 @@ def _prepare_shared(tensors, fmt, inter, inter_padded):
         t1 = torch.cat([t1[:inter], one, t1[inter:], one])
         q2 = F.pad(q2.view(torch.uint8), (0, pad)).view(torch.float8_e4m3fnuz)
     # The (16, 16) shuffle of an FP8 [N, K] (K % 64 == 0) is also the mixed decode kernels' 16-row x 64-K blocks.
-    return (
+    out = (
         shuffle_weight(q1.contiguous(), layout=(16, 16)),
         t1.reshape(-1, 1).contiguous(),
         shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
         t2.reshape(-1, 1).contiguous(),
     )
+    return (*out, shared_w2_c(q2, t2)) if c_order else out
+
+
+def shared_w2_c(q2, t2):
+    """Shared w2 FP8 [N, K] (K % 128 == 0) and its float32 [N] factors -> float32 [1 + K / 4, N] rows for w2_scale's
+    end (the prefill Down's C_s, prefill.compile_a8w4_gemm2 SHARED_C): the factors, then the bytes [N/16, K/128, 2,
+    4, 16, 16]: half h of 128-K step j, lane 16g + r of 16-row block R holds K 128j + 32g + 16h .. +15 of row 16R + r.
+    """
+    n, k = q2.shape
+    q = q2.view(torch.uint8).view(n // 16, 16, k // 128, 4, 2, 16)
+    q = q.permute(0, 2, 4, 3, 1, 5).contiguous().view(-1).view(torch.float32)
+    return torch.cat([t2.reshape(1, n).float(), q.view(-1, n)])
 
 
 def shared_slice_rows(shared_w1, shared_w1_scale, shared_w2, shared_w2_scale):
@@ -289,6 +301,7 @@ def prepare_moe_a8w4_ptpc_weight(
     shared_w2_scale=None,
     w2_w16=False,
     w1_w16=False,
+    shared_c=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
@@ -305,7 +318,8 @@ def prepare_moe_a8w4_ptpc_weight(
     multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
     padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
     code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2_w16``: ``w2`` / ``w2_delta`` in the
-    16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it.
+    16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it. ``shared_c`` (with a
+    shared expert and ``w2_w16``): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past E ``shared_w2_c``.
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -324,8 +338,11 @@ def prepare_moe_a8w4_ptpc_weight(
         c1 = torch.cat([c1[:, :I], zc, c1[:, I:], zc], 1)
         q2 = F.pad(q2, (0, pad // 2))
         c2 = F.pad(c2, (0, pad // 32))
+    shared_c = shared_c and shared_format is not None and w2_w16
     shared = (
-        () if shared_format is None else _prepare_shared(shared, shared_format, I, ip)
+        ()
+        if shared_format is None
+        else _prepare_shared(shared, shared_format, I, ip, shared_c)
     )
     w1q, w1d, w1s = _convert(
         q1.contiguous(),
@@ -338,6 +355,9 @@ def prepare_moe_a8w4_ptpc_weight(
     else:
         w2 = _convert(q2.contiguous(), c2.contiguous())
     w2q, w2d, w2s = w2
+    if shared_c:
+        *shared, tail = shared
+        w2s = torch.cat([w2s, tail])
     return MoeA8W4PtpcWeight(
         w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared, w2_w16=w2_w16, w1_w16=w1_w16
     )

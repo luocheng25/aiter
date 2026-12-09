@@ -1765,7 +1765,17 @@ def _thr_mma_w16(wave_m):
 
 
 def compile_a8w4_gemm2(
-    *, N, K, TOPK, BLOCK_TILE_SIZE_M=64, E, XCD_CHUNK=0, TP, XCDS=XCDS, W16=False
+    *,
+    N,
+    K,
+    TOPK,
+    BLOCK_TILE_SIZE_M=64,
+    E,
+    XCD_CHUNK=0,
+    TP,
+    XCDS=XCDS,
+    W16=False,
+    SHARED_C=False,
 ):
     """Prefill Down launcher with TP's (a DownTP) streamed cross-rank sum. N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
@@ -1773,8 +1783,15 @@ def compile_a8w4_gemm2(
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
     of each valid route; other entries kept), M, out, ctr, tab, epoch, err, rank, tpq, limit, task_num,
     stream. XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w / w_delta in the 16-byte layout
-    (K % 128 == 0, K <= A_TWO_PASS_MIN_K)."""
+    (K % 128 == 0, K <= A_TWO_PASS_MIN_K). SHARED_C (kernels.md 3.6): each column block's compute workgroups past
+    pad(task_num) are C_s tasks, ceil(M / BM) of them (padded likewise): shared block j computes token rows j * BM ..
+    of the folded shared Down from x rows M * TOPK + t (FP8, K zero-padded) with x_scale[M * TOPK + t] (the shared
+    weight included) and B = w_scale's rows past E (row E: the column factors, then the FP8 weight in
+    weights.shared_w2_c's order, read straight), into routes row pad(task_num) * BM + t."""
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
+    # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
+    per = XCDS * max(XCD_CHUNK, 1)
+    assert not SHARED_C or (W16 and not TP.XS), (SHARED_C, W16, TP.XS)
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
     assert (N // 64) % (
@@ -1852,7 +1869,9 @@ def compile_a8w4_gemm2(
         ]
         return Vec.from_elements(words, fx.Uint32).bitcast(fx.BFloat16)
 
-    @flyc.kernel(name=TP.down_name("prefill", BLOCK_TILE_SIZE_M))
+    @flyc.kernel(
+        name=TP.down_name("prefill", BLOCK_TILE_SIZE_M) + ("_sc" if SHARED_C else "")
+    )
     def a8w4_down_prefill(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,
@@ -1890,9 +1909,30 @@ def compile_a8w4_gemm2(
         max_valid_id = fxh.view_as_torch_tensor(p_num_valid_ids, (1,), fx.Int32)[0]
         active = e_idx * BM < max_valid_id
         active = (role == 0) & active  # role 0: compute (down_tp.ROLE_COMPUTE)
+        if const_expr(SHARED_C):
+            s_pad = ((M + (BM - 1)) // BM + (per - 1)) // per * per
+            sj = e_idx - (task_pad - s_pad)
+            shared = (role == 0) & (sj >= 0) & (sj * BM < M)
 
-        if active:
-            arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
+        @fx.union
+        class SharedStorage:
+            A: fx.Array[fp8, BM * max(A_COLS)]
+            C: fx.Array[fx.BFloat16, 2 * BM * 64]
+
+        if const_expr(SHARED_C):
+            lds_sc = fx.SharedAllocator().allocate(SharedStorage)  # one allocator per kernel
+
+        def c_task(cs):
+            # cs: a C_s task (shared block sj); IR objects are not shared between the two tasks' regions.
+            flyobj.clear_all()
+            if const_expr(cs):
+                arg_p_input = fxh.view_as_torch_tensor(
+                    fxh._as_ptr(p_input, fp8)
+                    + (fx.Int64(M) * TOPK + fx.Int64(sj * BM)) * K,
+                    (BM, 1, K),
+                )
+            else:
+                arg_p_input = fxh.view_as_torch_tensor(p_input, (M, TOPK, K), fp8)
             arg_p_output = fxh.view_as_torch_tensor(
                 fxh._as_ptr(p_output, fx.BFloat16) + fx.Int64(e_idx) * (BM * N), (BM, N)
             )
@@ -1902,23 +1942,34 @@ def compile_a8w4_gemm2(
             arg_p_sorted_weights = fxh.view_as_torch_tensor(
                 fxh._as_ptr(p_sorted_weights) + e_idx * BM, (BM,), fx.Float32
             )
-            expert_id = fxh.view_as_torch_tensor(p_sorted_expert_ids, (1,), fx.Int32)[
-                e_idx
-            ]
-            w_buf = expert_bytes(p_weight, expert_id, W_BYTES)
-            d_buf = expert_bytes(p_w_delta, expert_id, D_BYTES)
+            if const_expr(cs):
+                expert_id = fx.Int32(E)
+                w_buf = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fx.recast_iter(fx.Uint8, fxh._as_ptr(p_w_scale))
+                        + fx.Int64((E + 1) * N * 4),
+                        fx.make_layout(N * K, 1),
+                    ),
+                    max_size=False,
+                    num_records_bytes=N * K,
+                )
+                d_buf = None
+            else:
+                expert_id = fxh.view_as_torch_tensor(
+                    p_sorted_expert_ids, (1,), fx.Int32
+                )[e_idx]
+                w_buf = expert_bytes(p_weight, expert_id, W_BYTES)
+                d_buf = expert_bytes(p_w_delta, expert_id, D_BYTES)
             arg_p_output = fx.rocdl.make_buffer_tensor(arg_p_output, max_size=False)
 
             BLOCK_N = 64
             BLOCK_K = BK
             swz = fx.SwizzleType.get(3, 4, 3)
 
-            @fx.union
-            class SharedStorage:
-                A: fx.Array[fp8, BM * max(A_COLS)]
-                C: fx.Array[fx.BFloat16, 2 * BM * BLOCK_N]
-
-            lds = fx.SharedAllocator().allocate(SharedStorage)
+            if const_expr(SHARED_C):
+                lds = lds_sc
+            else:
+                lds = fx.SharedAllocator().allocate(SharedStorage)
 
             def lds_A(cols):
                 return lds.A.peek().view(
@@ -1930,7 +1981,9 @@ def compile_a8w4_gemm2(
             arg_p_input = fx.rocdl.make_buffer_tensor(
                 arg_p_input,
                 max_size=False,
-                num_records_bytes=fx.Int64(M) * (TOPK * K),
+                num_records_bytes=(
+                    fx.Int64(M - sj * BM) * K if cs else fx.Int64(M) * (TOPK * K)
+                ),
             )
             cp_atom = flyobj.get_buffer_copy_atom(arg_p_input.dtype, 128)
 
@@ -1940,21 +1993,23 @@ def compile_a8w4_gemm2(
 
             def gather_A(part, k0):
                 cp_ldsA0 = flatten_A(part)
-                cp_rows = flatten_A(
-                    fxh.make_1d_coord_tensor(part, 0, fx.get_iter(arg_p_sorted_ids))
-                )
+                rows0 = fx.make_int_tuple(0) if cs else fx.get_iter(arg_p_sorted_ids)
+                cp_rows = flatten_A(fxh.make_1d_coord_tensor(part, 0, rows0))
                 cp_cols = flatten_A(
                     fxh.make_1d_coord_tensor(part, 1, fx.make_int_tuple(k0))
                 )
                 for dst, row, col in fxh.all_copy_atoms(
                     cp_ldsA0, cp_rows, cp_cols, atom_bits=128, num_threads=256
                 ):
-                    sorted_id = row[0].bitcast(fx.Uint32)
-                    atom_A = fxh.atom_tensor(
-                        arg_p_input,
-                        (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
-                        128,
-                    )
+                    if const_expr(cs):
+                        atom_A = fxh.atom_tensor(arg_p_input, (row[0], 0, col[0]), 128)
+                    else:
+                        sorted_id = row[0].bitcast(fx.Uint32)
+                        atom_A = fxh.atom_tensor(
+                            arg_p_input,
+                            (sorted_id & 0xFFFFFF, sorted_id >> 24, col[0]),
+                            128,
+                        )
                     fx.copy(cp_atom, atom_A, dst)
                 fx.gpu.barrier()
 
@@ -1974,12 +2029,19 @@ def compile_a8w4_gemm2(
                 (BLOCK_N, 16),
             )
             # Activation scales by route (token * TOPK + slot); padding rows (token >= M) read 0 past the end.
+            a_rows = TOPK + 1 if cs else TOPK
             arg_a_scale_flat = _buffer_view(
-                p_a_scale, fx.Float32, size=M * TOPK, nbytes=fx.Int64(M) * TOPK * 4
+                p_a_scale, fx.Float32, size=M * a_rows, nbytes=fx.Int64(M) * a_rows * 4
             )
 
             def weight_state(ops, mm):
-                if const_expr(W16):
+                if const_expr(cs):
+                    # Step j of 16-row block R: 2 KiB, half h at 1024 h, lane L's 16 bytes at 16 L.
+                    lane, wave = fx.Int32(tid) % 64, fx.Int32(tid) // 64
+                    w_voff = fx.Int32(lane * 16 + wave * (NK * 2 * W16_BLOCK_BYTES))
+                    d_voff = None
+                    w_regs = _rmem(fx.Uint32, 4, 2, 2 * NK)
+                elif const_expr(W16):
                     lane, wave = fx.Int32(tid) % 64, fx.Int32(tid) // 64
                     w_voff = fx.Int32(lane * 16 + wave * (NK * W16_BLOCK_BYTES))
                     d_voff = fx.Int32(lane * 4 + wave * (KQ * W16_D_BLOCK_BYTES))
@@ -1994,7 +2056,20 @@ def compile_a8w4_gemm2(
                     rb = (n0 + n) * (BLOCK_N // 16)
                     for i in range_constexpr(len(loads)):
                         kind, j = loads[i]
-                        if const_expr(kind == "w" and W16):
+                        if const_expr(kind == "w" and cs):
+                            for h in range_constexpr(2):
+                                w_regs[slot][2 * j + h].store(
+                                    load_dwordx4(
+                                        w_buf,
+                                        w_voff,
+                                        fx.Int32(
+                                            ((rb * NK + j) * 2 + h) * W16_BLOCK_BYTES
+                                        ),
+                                    )
+                                )
+                        elif const_expr(kind == "d" and cs):
+                            pass
+                        elif const_expr(kind == "w" and W16):
                             w_regs[slot][j].store(
                                 load_dwordx4(
                                     w_buf,
@@ -2094,12 +2169,17 @@ def compile_a8w4_gemm2(
                     row_scale = []
                     for t in range_constexpr(bm // 16):
                         row = lane % 16 + t * 16
-                        sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
-                        a_sc = arg_a_scale_flat[
-                            fx.Int32(sorted_id & 0xFFFFFF) * TOPK
-                            + fx.Int32(sorted_id >> 24)
-                        ]
-                        row_scale.append(a_sc * arg_p_sorted_weights[row])
+                        if const_expr(cs):
+                            row_scale.append(
+                                arg_a_scale_flat[M * TOPK + sj * BM + row]
+                            )
+                        else:
+                            sorted_id = arg_p_sorted_ids[row].bitcast(fx.Uint32)
+                            a_sc = arg_a_scale_flat[
+                                fx.Int32(sorted_id & 0xFFFFFF) * TOPK
+                                + fx.Int32(sorted_id >> 24)
+                            ]
+                            row_scale.append(a_sc * arg_p_sorted_weights[row])
                     return row_scale
 
                 row_scale = None
@@ -2115,13 +2195,23 @@ def compile_a8w4_gemm2(
                 w_regs, d_regs, frag_pc_scales, load_g2r = weight_state(ops, mm)
 
                 def decode(slot, kb):
-                    lut = fp8_lut(
-                        d_regs[slot][kb // 4].load()[0],
-                        fx.Uint32((kb % 4) * 0x01010101),
-                    )
-                    raw = w_regs[slot][kb].load()
-                    for c in range_constexpr(BLOCK_K // 32):
-                        frag_w[None, 0, c, kb].store(fp4x8_to_fp8(raw[c], lut))
+                    if const_expr(cs):
+                        lo = w_regs[slot][2 * kb].load()
+                        hi = w_regs[slot][2 * kb + 1].load()
+                        words = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+                        for c in range_constexpr(BLOCK_K // 32):
+                            pair = [words[2 * c], words[2 * c + 1]]
+                            frag_w[None, 0, c, kb].store(
+                                Vec.from_elements(pair, fx.Uint32).bitcast(fp8)
+                            )
+                    else:
+                        lut = fp8_lut(
+                            d_regs[slot][kb // 4].load()[0],
+                            fx.Uint32((kb % 4) * 0x01010101),
+                        )
+                        raw = w_regs[slot][kb].load()
+                        for c in range_constexpr(BLOCK_K // 32):
+                            frag_w[None, 0, c, kb].store(fp4x8_to_fp8(raw[c], lut))
 
                 tcopyLDS, cp_ldsc = ops.get_tiled_copy_coalesced_mn(
                     ldsC[None, None, 0], copy_atom_bits=128, num_threads=256
@@ -2186,7 +2276,7 @@ def compile_a8w4_gemm2(
                         num_valu = 0
                         if const_expr(k + 1 < NK):
                             decode(slot, k + 1)
-                            num_valu += DECODE_VALU
+                            num_valu += 0 if cs else DECODE_VALU
                         if const_expr(prev):
                             for i in range_constexpr(len(epi_at[k])):
                                 epilogue_tile(fragC[1 - slot], epi_at[k][i])
@@ -2195,6 +2285,11 @@ def compile_a8w4_gemm2(
                         if const_expr(load_n is not None):
                             load_g2r(load_n, 1 - slot, LOAD_AT[k])
                             num_vmem = len(LOAD_AT[k])
+                            if const_expr(cs):
+                                num_vmem = sum(
+                                    {"w": 2, "d": 0}.get(kind, 1)
+                                    for kind, _ in LOAD_AT[k]
+                                )
                         act = frag_act[A_PART[k]][
                             None, None, None, k - A_K0[A_PART[k]] // BLOCK_K
                         ]
@@ -2241,6 +2336,9 @@ def compile_a8w4_gemm2(
                     fx.gpu.barrier()
                 store_s2g(nBN - 1, 1)
 
+            if const_expr(cs):
+                body(BM, fxh.FlyObjCache())
+                return
             # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice.
             half_id = fx.Int32(rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 2]))
             if (half_id & 0xFFFFFF) >= M:
@@ -2264,6 +2362,12 @@ def compile_a8w4_gemm2(
                 first.select((token < M).select(route, past), past),
                 TP.ROUTE_AUX,
             )
+
+        if active:
+            c_task(False)
+        if const_expr(SHARED_C):
+            if shared:
+                c_task(True)
 
         TP.finish(
             role,
@@ -2294,13 +2398,17 @@ def compile_a8w4_gemm2(
             ),
         )
 
-    # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
-    per = XCDS * max(XCD_CHUNK, 1)
+    def task_pad_of(a):
+        pad = (a["task_num"] + (per - 1)) // per * per
+        if SHARED_C:
+            pad += ((a["M"] + (BM - 1)) // BM + (per - 1)) // per * per
+        return pad
+
     return launcher(
         a8w4_down_prefill,
         lambda a: (TP.grid(a["task_pad"]), 1, 1),
         (256, 1, 1),
         extra=("task_num",),
-        derived={"task_pad": lambda a: (a["task_num"] + (per - 1)) // per * per},
+        derived={"task_pad": task_pad_of},
         packed_fp32=False,
     )

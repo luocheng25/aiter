@@ -92,6 +92,7 @@ class LayerTune:
     w1_w16: bool = False  # w1 in that layout (Pro's Gate/Up)
     dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
     dp_entry_wgs: int = 0  # ag_rs past decode: DIRECT quant_ag on <= this many WGs
+    shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -154,6 +155,7 @@ TUNE = {
         w1_w16=True,
         dp_shared_local=True,
         dp_entry_wgs=16,
+        shared_in_downtp_min_m=16384,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -471,6 +473,7 @@ class _SharedFold:
         self.layer, self.tw, self.ids, self.side = layer, tw, ids, side
         self.current = torch.cuda.current_stream(layer.device)
         self.pending = None
+        self.c_out = None  # (q, scale) views: shared_fold_mid writes there, the Down runs in Down_tp (C_s)
 
     def _chain(self, xq, xs, out, loc, base):
         layer, w = self.layer, self.layer._weights
@@ -483,8 +486,11 @@ class _SharedFold:
         _shared_gemm(*gemm, _shared_chunk(M, H))
         layer._path.append("shared_fold_gemm_gateup")
         kp = w.shared_w2.shape[1]
-        mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=dev)
-        ms = torch.empty((M, 1), dtype=torch.float32, device=dev)
+        if self.c_out is None:
+            mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=dev)
+            ms = torch.empty((M, 1), dtype=torch.float32, device=dev)
+        else:
+            mq, ms = self.c_out
         lanes = (
             64
             if M <= SHARED_MID_WAVE_ROW_MAX_M
@@ -503,6 +509,8 @@ class _SharedFold:
         layer._launch(
             "shared_fold_mid", mid, gate_up, self.ids, self.tw, mq, ms, loc, M, base
         )
+        if self.c_out is not None:
+            return
         _shared_gemm(mq, w.shared_w2, ms, w.shared_w2_scale, out)
         layer._path.append("shared_fold_gemm_down")
 
@@ -748,6 +756,8 @@ class MegaMoeTPGfx942:
                 **dict(zip(SHARED_NAMES, shared)),
                 w2_w16=self._tune().w2_w16,
                 w1_w16=self._tune().w1_w16,
+                shared_c=self.cfg.comm_mode == "ar"
+                and self._tune().shared_in_downtp_min_m > 0,
             )
             local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
             if has_shared and local:
@@ -947,10 +957,15 @@ class MegaMoeTPGfx942:
         rows = _stream_max_rows(self.cfg.model_dim, w.inter_padded, routes, rows)
         return routes <= rows * w.experts
 
-    def _quantize(self, x, rows, cols, dtype=None):
+    def _quantize(self, x, rows, cols, dtype=None, out=None):
         # Per-row FP8 of x [rows, cols]; dtype None: the decode tier's kernel of the f32 intermediate (same bits).
-        q = torch.empty((rows, cols), dtype=torch.float8_e4m3fnuz, device=self.device)
-        s = torch.empty((rows,), dtype=torch.float32, device=self.device)
+        if out is None:
+            q = torch.empty(
+                (rows, cols), dtype=torch.float8_e4m3fnuz, device=self.device
+            )
+            s = torch.empty((rows,), dtype=torch.float32, device=self.device)
+        else:
+            q, s = out
         dev = self.device.index
         if dtype is None:
             kernel = _kernel(decode.compile_a8w4_row_quant, dev, COLS=cols)
@@ -1174,18 +1189,29 @@ class MegaMoeTPGfx942:
         spec = self._down_tp(t.prefill, M, **over)
         limit = self._limit_of(M)
         local = isinstance(fold, _SharedLocal)
+        # C_s: the folded shared Down as more compute tasks of Down_tp (kernels.md 3.6).
+        sc = fold is not None and not local and home is None
+        sc = sc and 0 < t.shared_in_downtp_min_m <= M
         loc_ids = fold.launch(M, 64) if local else None
         sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs, loc_ids)
         grid = sort[2].numel()
         rows = grid * 64
+        chunk = _xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk)
         if local:
             routes = fold.routes
         else:
-            routes = torch.empty(
-                (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
-            )
+            base, extra = rows, (M if fold else 0)
+            if sc:
+                # Shared rows from the padded routed blocks' end, whole blocks (Down_tp's C_s output rows).
+                per = t.xcds * max(chunk, 1)
+                base, extra = -(-grid // per) * per * 64, -(-M // 64) * 64
+                fp8, f32 = torch.float8_e4m3fnuz, torch.float32
+                a2 = torch.empty((M * (topk + 1), I), dtype=fp8, device=dev)
+                s2 = torch.empty((M * (topk + 1),), dtype=f32, device=dev)
+                fold.c_out = (a2[M * topk :], s2[M * topk :])
+            routes = torch.empty((base + extra, H), dtype=torch.bfloat16, device=dev)
             if fold:
-                fold.start(xq, xs, routes[rows:], loc_ids, rows)
+                fold.start(xq, xs, routes[base:], loc_ids, base)
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
         persist = _gateup_persist(H, I, E, M * topk)
         xcds = {} if t.xcds == common.XCDS else {"XCDS": t.xcds}
@@ -1211,10 +1237,14 @@ class MegaMoeTPGfx942:
         )
         if fold:
             fold.fork()
-        mq, ms = self._quantize(mid, M * topk, I, "bf16")
+        quant = (a2[: M * topk], s2[: M * topk]) if sc else None
+        mq, ms = self._quantize(mid, M * topk, I, "bf16", quant)
         if fold:
             fold.join()
         w16 = {"W16": True} if w.w2_w16 else {}
+        if sc:
+            w16["SHARED_C"] = True
+            mq, ms = a2, s2
         launch = _kernel(
             compile_a8w4_gemm2,
             dev.index,
@@ -1222,7 +1252,7 @@ class MegaMoeTPGfx942:
             K=I,
             TOPK=topk,
             E=E,
-            XCD_CHUNK=_xcd_chunk(DOWN_XCD_CHUNK_H5120, H, M * topk),
+            XCD_CHUNK=chunk,
             TP=spec,
             **xcds,
             **w16,
@@ -1230,7 +1260,8 @@ class MegaMoeTPGfx942:
         dst = out if home is None else home
         args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids, M)
         sync = (dst, ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
-        self._launch(spec.down_name("prefill", 64), launch, *args, *sync, grid)
+        name = spec.down_name("prefill", 64) + ("_sc" if sc else "")
+        self._launch(name, launch, *args, *sync, grid)
         self._gather(M, spec, dst, limit)
 
     def _down_tp(self, tiers, M, **over):
