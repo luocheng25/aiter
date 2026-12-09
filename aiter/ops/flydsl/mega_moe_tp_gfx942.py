@@ -62,7 +62,8 @@ DOWN_XCD_CHUNK_H5120 = 4
 XCD_MIN_ROUTES_H5120 = 16384
 GATEUP_PERSIST_MIN_ROUTES = 65536
 GATEUP_FEW_WAVES_MIN_E = 256
-GATEUP_FEW_WAVES_MIN_ROUTES = 98304
+# DS from M12288: the persistent Gate/Up makes the layer 1.6-2.6% faster there (M29 probe).
+GATEUP_FEW_WAVES_MIN_ROUTES = 73728
 GATHER_ITEMS = 4
 GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
@@ -283,7 +284,8 @@ def _stream_max_rows(hidden, inter, routes, rows):
 
 def _stream_block_m(tokens, topk, experts):
     rows = tokens * topk / experts
-    if rows <= 12:
+    # Exactly 12 routes per expert (DS M768, MTP M512) take block 32: ~4% faster than block 16 (M29 probe).
+    if rows < 12:
         return 16
     return 32 if rows <= STREAM_BM32_ROWS else 64
 
