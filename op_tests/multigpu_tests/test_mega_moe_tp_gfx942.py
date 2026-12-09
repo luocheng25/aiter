@@ -509,6 +509,8 @@ def _rows(results, shape):
 # bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics, tolerance), the padding token 0, out returned.
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
+    "AGL": "a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>"
+    "shared_local_gemm_down>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
@@ -563,7 +565,7 @@ pro_dp8        10    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_
 pro_layer_tp8  833   row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 pro_dp8        201   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
 pro_layer_tp8  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
-pro_dp8        353   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+pro_dp8        353   bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 pro_layer_tp8  1793  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 pro_layer_tp8  3585  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
 pro_dp8        2     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
@@ -574,7 +576,7 @@ pro_dp8        200   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_
 pro_layer_tp8  832   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
 pro_dp8        352   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
 pro_layer_tp8  3584  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
-pro_dp8        2048  bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+pro_dp8        2048  bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 pro_layer_tp8  16384 bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
 """
 BASIC = [line.split() for line in PATHS.strip().splitlines()]
@@ -847,11 +849,14 @@ def test_mid_precision_guard(pool):
 # path (its second part, the home ranks sum column blocks) the output is the f32 sum in rank order 0..W-1 of the ranks'
 # partials (the layer with only that rank's weights live, the others zero), rounded to BF16 once. pro_dp8: the same on
 # 8 ranks (the decode exchange's lanes poll two ranks each; M_r 128: its blocks of 32 and reduce_flag against the ar
-# layer's blocks of 64 and streamed Down_tp, the ag_rs layer's own block bounds).
+# layer's blocks of 64 and streamed Down_tp, the ag_rs layer's own block bounds); its prefill row's home rank adds the
+# whole shared expert of its own rows (kernels.md 3.6), so the row and the sum of its live-rank parts pass the
+# acceptance against the FP32 reference instead (DP_LOCAL_SHARED).
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill row's M_r)
     "ds_dp4": ({1: 1, 4: 2, 32: 26}, 385),
     "pro_dp8": ({1: 1, 4: 3, 32: 10, 128: 10}, 353),
 }
+DP_LOCAL_SHARED = {"pro_dp8"}
 
 
 def _hard_rows(x):
@@ -884,7 +889,7 @@ def _job_dp_rule(state, shape):
         keep = torch.isfinite(want).all(1)
         same = torch.equal(y[keep], want[keep])
         rows.append({"M": m, "path": path, "kept": int(keep.sum()), "same": same})
-    args = _batch(state, shape, home, 2)[1]
+    full, args = _batch(state, shape, home, 2)
     y, path = dp.forward(*args).clone(), ">".join(dp.last_path)
     real = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
     zero = {k: t.view(torch.uint8).mul(0).view(t.dtype) for k, t in real.items()}
@@ -896,7 +901,14 @@ def _job_dp_rule(state, shape):
             parts.append(dp.forward(*args).float())
     finally:
         dp.set_weights(**real)
-    same = torch.equal(y, sum(parts[1:], parts[0]).bfloat16())
+    total = sum(parts[1:], parts[0])
+    if shape in DP_LOCAL_SHARED:
+        q = PATH_OF[shape, home][1]
+        ref = group_reference(state, shape, raw, shared, full, q)
+        ref = ref[state.rank * home : (state.rank + 1) * home]
+        same = check(y, ref)["ok"] and check(total, ref)["ok"]
+    else:
+        same = torch.equal(y, total.bfloat16())
     rows.append({"M": home, "path": path, "kept": home, "same": same})
     return [{**r, "err": dp.poll_errors() | ar.poll_errors()} for r in rows]
 

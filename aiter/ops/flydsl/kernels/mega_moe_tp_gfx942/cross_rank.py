@@ -448,8 +448,8 @@ def ag_flag_words(WORLD):
     return AG_NWG_MAX * WORLD
 
 
-def ag_grid(m):
-    return min(AG_NWG_MAX, -(-m // 4))
+def ag_grid(m, nwg=AG_NWG_MAX):
+    return min(nwg, AG_NWG_MAX, -(-m // 4))
 
 
 # From this row scale up the one-correction quotient is exact (checked exhaustively); below it IEEE divisions.
@@ -479,13 +479,16 @@ def _ag_fp8_words(values, scale, recip, odd):
 
 
 @functools.cache
-def compile_quant_ag(*, WORLD, H, WIDTH):
+def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
     [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2, 4 or 8, H % 1024 == 0,
     WORLD * m * (H + AG_META) < 2**31; tab int64 [2, WORLD] (as int32) inbox / flags, epoch int32 [AG_NWG_MAX],
-    nwg = ag_grid(m). Reusing the inbox in the next call relies on this call's reduce-scatter exit hearing from
-    every peer (m >= 1)."""
+    nwg = ag_grid(m) (the same on every rank). Reusing the inbox in the next call relies on this call's
+    reduce-scatter exit hearing from every peer (m >= 1). DIRECT: the outputs are this rank's inbox
+    (Workspace.entry_views), every rank writes its rows there on every rank and nothing is copied; the next call's
+    writes then rely on this call's last reads of them coming before its reduce-scatter sends (not so on the decode
+    tier)."""
     assert WORLD in (2, 4, 8), WORLD
     assert H % 1024 == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
@@ -516,7 +519,7 @@ def compile_quant_ag(*, WORLD, H, WIDTH):
         M = m * WORLD
         quads = (m + 3) // 4
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
-        rec_bytes = M * REC
+        rec_bytes = M * (H + 4 * MW) if DIRECT else M * REC
         flag_bytes = ag_flag_words(WORLD) * 4
         peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
         peer_inbox = [_rsrc(_entry(tab, WORLD, 0, p), rec_bytes) for p in peers]
@@ -591,13 +594,23 @@ def compile_quant_ag(*, WORLD, H, WIDTH):
                 words = _ag_fp8_words(chunk, scale, recip, odd)
                 _store_if(xq_rsrc, words, live, g * H + col)
                 for inbox in peer_inbox:
-                    _store_if(inbox, words, live, g * REC + col, SYS)
+                    _store_if(inbox, words, live, g * (H if DIRECT else REC) + col, SYS)
             meta = (lane == 0).select(
                 scale.bitcast(fx.Uint32), (lane <= WIDTH).select(id_word, tw_word)
             )
             store_meta(g, ok, meta)
+            if DIRECT:
+                xs0 = M * H
+                ido0 = xs0 + M * 4 - 4
+                two0 = ido0 + M * (WIDTH * 4) - WIDTH * 4
+                at = (lane == 0).select(
+                    xs0 + g * 4,
+                    (lane <= WIDTH).select(ido0, two0) + (g * WIDTH + lane) * 4,
+                )
+            else:
+                at = g * REC + H + lane * 4
             for inbox in peer_inbox:
-                _store_if(inbox, [meta], ok & (lane < MW), g * REC + H + lane * 4, SYS)
+                _store_if(inbox, [meta], ok & (lane < MW), at, SYS)
 
         def copy(q):
             r = q * 4 + wave
@@ -632,7 +645,8 @@ def compile_quant_ag(*, WORLD, H, WIDTH):
         _wave0_wait(
             pending, limit, err_rsrc, p_err, lane, wave, ERR_ENTRY, gave_up=False
         )
-        _loop(w, quads, nwg, copy)
+        if not DIRECT:
+            _loop(w, quads, nwg, copy)
         _store_if(ep_rsrc, [epoch], tid == 0, w * 4)
 
     @flyc.kernel(name=AG_NAME, known_block_size=[256, 1, 1])

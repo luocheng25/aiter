@@ -27,6 +27,8 @@ from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
     prepare_moe_a8w4_ptpc_weight,
+    shared_slice_rows,
+    whole_shared,
 )
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
@@ -88,6 +90,8 @@ class LayerTune:
     xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
     w1_w16: bool = False  # w1 in that layout (Pro's Gate/Up)
+    dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
+    dp_entry_wgs: int = 0  # ag_rs past decode: DIRECT quant_ag on <= this many WGs
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -101,8 +105,13 @@ _PREFILL_TP4_LARGE = _down_fields(
     4, 64, 32, 8, UX=1, XS=1, CW=(2, 1, 1, 1), ROUTE_AUX=down_tp.SYS_NT
 )
 _HOME_OWNERS = {"OWNER": common.OWN_HOME}
-# The folded shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing.
-SHARED_GEMM = {(1152, 5120): ((4096, (64, 192, 256)),)}
+# The shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing; Pro's
+# whole shared expert (_SharedLocal) by its N 6144 / 7168.
+SHARED_GEMM = {
+    (1152, 5120): ((4096, (64, 192, 256)),),
+    (6144, 7168): ((1024, (128, 192, 128)),),
+    (7168, 3072): ((1024, (128, 192, 128)),),
+}
 # TUNE[(world size, hidden size)]: a field given as pairs (largest batch or None, value) takes the first one M fits.
 TUNE = {
     (2, 2560): LayerTune(
@@ -143,6 +152,8 @@ TUNE = {
         xcds=8,
         w2_w16=True,
         w1_w16=True,
+        dp_shared_local=True,
+        dp_entry_wgs=16,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -522,6 +533,69 @@ class _SharedFold:
             self.layer._path.append("shared_join")
 
 
+class _SharedLocal:
+    # The ag_rs prefill tier (TUNE's dp_shared_local): the whole shared expert on this rank's M_r rows (kernels.md 3.6),
+    # on a side stream from before the entry on: created before quant_ag (records the dependency), launch -- before the
+    # front end -- allocates routes (the sorted rows, then M_r shared rows) and loc and issues the chain: loc's last
+    # column -1, row quant of x, Gate/Up GEMM, shared_local_mid (loc's last column of this rank's tokens: the
+    # LOCAL_SHARED stream_sort leaves the column alone), Down GEMM; join makes the current stream wait for it (before
+    # the kernel reading it).
+    def __init__(self, layer, x, ids, tw):
+        self.layer, self.x, self.ids, self.tw = layer, x, ids, tw
+        self.current = torch.cuda.current_stream(layer.device)
+        self.side = _side_stream(layer.device)
+        self.ready = torch.cuda.Event()
+        self.ready.record(self.current)
+        self.routes = None
+
+    def launch(self, M, block_m):
+        layer, (w1, s1, w2, s2) = self.layer, self.layer._shared_full
+        (m, H), cols, dev = self.x.shape, self.ids.shape[1], self.x.device
+        E = layer._weights.experts
+        _, rows, _ = stream.stream_prep_sizes(M, cols - 1, E, block_m)
+        self.routes = torch.empty((rows + m, H), dtype=torch.bfloat16, device=dev)
+        loc = torch.empty((M, cols), dtype=torch.int32, device=dev)
+        self.side.wait_event(self.ready)
+        layer._path.append("shared_local_fork")
+        with torch.cuda.stream(self.side):
+            loc[:, -1].fill_(-1)
+            xq, xs = layer._quantize(self.x, m, H, "bf16")
+            gate_up = torch.empty((m, w1.shape[0]), dtype=torch.bfloat16, device=dev)
+            _shared_gemm(xq, w1, xs.view(m, 1), s1, gate_up, _shared_chunk(m, H))
+            layer._path.append("shared_local_gemm_gateup")
+            kp = w2.shape[1]
+            mq = torch.empty((m, kp), dtype=torch.float8_e4m3fnuz, device=dev)
+            ms = torch.empty((m, 1), dtype=torch.float32, device=dev)
+            mid = _kernel(
+                common.compile_shared_mid,
+                dev.index,
+                I=w1.shape[0] // 2,
+                KP=kp,
+                COLS=cols,
+                E=E,
+                SWIGLU_LIMIT=layer._limit,
+                LANES=64,
+            )
+            home = loc[layer.cfg.rank * m :]
+            args = (gate_up, self.ids, self.tw, mq, ms, home, m, rows)
+            layer._launch("shared_local_mid", mid, *args)
+            _shared_gemm(mq, w2, ms, s2, self.routes[rows:])
+            layer._path.append("shared_local_gemm_down")
+        # routes and loc come from the current stream's pool and it waits for the side stream (join) before its
+        # kernels that read them: recording them on the side stream would only hold the large routes block back
+        # from the next call (two of them alive at once).
+        for t in (self.x, self.ids, self.tw):
+            t.record_stream(self.side)
+        return loc
+
+    def fork(self):
+        pass
+
+    def join(self):
+        self.current.wait_stream(self.side)
+        self.layer._path.append("shared_join")
+
+
 class MegaMoeTPGfx942:
     """One rank of a tensor-parallel MoE layer on gfx942 with ``MegaMoeTP``'s interface, for the layers of
     ``SUPPORTED``: every rank holds every expert and its slice of ``inter_dim``; the ranks' partial outputs are summed
@@ -531,7 +605,8 @@ class MegaMoeTPGfx942:
     ``comm_mode="ar"``: every rank passes the same rows and routing and gets the whole output, bitwise the same on
     every rank. ``comm_mode="ag_rs"`` (data-parallel attention in front): every rank passes its own M_r tokens (the
     same M_r on every rank) and gets their output. The constructor, ``forward``, ``prepare``, ``reset`` and ``close``
-    are collectives: every rank calls them the same number of times in the same order.
+    are collectives: every rank calls them the same number of times in the same order; ``set_weights`` too where an
+    ag_rs layer runs its shared expert whole on each rank (TUNE's ``dp_shared_local``: Pro).
     """
 
     def __init__(
@@ -578,7 +653,7 @@ class MegaMoeTPGfx942:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
-        self._weights = self._shared = None
+        self._weights = self._shared = self._comm = None
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
@@ -603,6 +678,8 @@ class MegaMoeTPGfx942:
             )
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
+            if self._shared_rows is not None:
+                self._gather_shared()
         except Exception:
             self.close()
             raise
@@ -631,7 +708,8 @@ class MegaMoeTPGfx942:
         exactly when the layer was constructed with a shared expert: FP8 (``float8_e4m3fn`` or
         ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
         [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
-        of 128), folded to per-row scales. The previous weights are released first.
+        of 128), folded to per-row scales. The previous weights are released first. An ag_rs layer with TUNE's
+        ``dp_shared_local`` (Pro) also gathers every rank's shared slice into the whole shared expert: collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -661,7 +739,7 @@ class MegaMoeTPGfx942:
             c1 = _unshuffle_scale(w1_scale, E, 2 * inter, H // 32)
             q2 = _unshuffle_weight(w2, H, inter // 2)
             c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
-            self._weights = None
+            self._weights = self._shared_full = self._shared_rows = None
             self._weights = prepare_moe_a8w4_ptpc_weight(
                 q1,
                 c1,
@@ -671,7 +749,26 @@ class MegaMoeTPGfx942:
                 w2_w16=self._tune().w2_w16,
                 w1_w16=self._tune().w1_w16,
             )
+            local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
+            if has_shared and local:
+                self._shared_rows = shared_slice_rows(*shared)
         self._shared = has_shared
+        if self._shared_rows is not None and self._comm is not None:
+            self._gather_shared()
+
+    def _gather_shared(self):
+        # Collective: every rank's shared slice, in rank order -> the whole shared expert (TUNE's dp_shared_local).
+        world, group = self.cfg.world_size, self._comm.group
+        rows, self._shared_rows, parts = self._shared_rows, None, []
+        with torch.no_grad():
+            for t in rows:
+                src = t.contiguous().view(torch.uint8).reshape(-1)
+                every = src.new_empty(world * src.numel())
+                dist.all_gather_into_tensor(every, src, group=group)
+                parts.append(
+                    [r.view(t.dtype).view(t.shape) for r in every.chunk(world)]
+                )
+            self._shared_full = whole_shared(list(zip(*parts)))
 
     def forward(
         self,
@@ -721,6 +818,11 @@ class MegaMoeTPGfx942:
             return y if out is None or y is out else out.copy_(y)
         M = cfg.world_size * m
         home = torch.empty_like(x_local) if out is None else out
+        t, local = self._tune(), None
+        # The prefill tier: the whole shared expert of this rank's rows on the side stream, from here on.
+        prefill = M > t.decode_max_m and not self._streams(M, True)
+        if self._shared_full is not None and t.dp_shared_local and prefill:
+            local = _SharedLocal(self, x_local, ids, tw)
         if self._ws.qinbox is not None:
             x, xs, ids, tw = self._quant_gather(M, x_local, ids, tw)
         else:
@@ -728,7 +830,7 @@ class MegaMoeTPGfx942:
             xs = None
             self._path.append(self._comm.last_ag)
         part = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
-        self._run(x, tw, ids, part, home, xs)
+        self._run(x, tw, ids, part, home, xs, local)
         self._seen.add(M)
         self.last_path = tuple(self._path)
         if M > self._tune().decode_max_m:
@@ -817,27 +919,33 @@ class MegaMoeTPGfx942:
         _run_compiled(kernel, *args, current_stream_arg(self.device))
         self._path.append(name)
 
-    def _run(self, x, tw, ids, out, home=None, xs=None):
+    def _run(self, x, tw, ids, out, home=None, xs=None, local=None):
         # This rank's MoE of x (FP8 rows with their scales xs: ag_rs) into out, with the ranks' sum fused into the
-        # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier); False: not summed.
-        w, M, t = self._weights, x.shape[0], self._tune()
+        # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier); False: not summed. local: a
+        # _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded.
+        M, t = x.shape[0], self._tune()
         if M <= t.decode_max_m:
             self._decode(x, tw, ids, out, home, xs)
             return True
-        routes = M * self.cfg.topk
-        rows = t.stream_max_rows
-        if home is not None and t.dp_stream_max_rows is not None:
-            rows = t.dp_stream_max_rows
-        rows = _stream_max_rows(x.shape[1], w.inter_padded, routes, rows)
-        stream = routes <= rows * w.experts
-        fold = None
-        if self._shared:
+        stream = self._streams(M, home is not None)
+        fold = local
+        if self._shared and local is None:
             side = _side_stream(self.device) if stream else None
             fold = _SharedFold(self, tw, ids, side)
         if stream:
             return self._stream(x, tw, ids, out, home, xs, fold)
         self._prefill(x, tw, ids, out, home, xs, fold)
         return True
+
+    def _streams(self, M, dp):
+        # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
+        w, t = self._weights, self._tune()
+        routes = M * self.cfg.topk
+        rows = t.stream_max_rows
+        if dp and t.dp_stream_max_rows is not None:
+            rows = t.dp_stream_max_rows
+        rows = _stream_max_rows(self.cfg.model_dim, w.inter_padded, routes, rows)
+        return routes <= rows * w.experts
 
     def _quantize(self, x, rows, cols, dtype=None):
         # Per-row FP8 of x [rows, cols]; dtype None: the decode tier's kernel of the f32 intermediate (same bits).
@@ -912,9 +1020,9 @@ class MegaMoeTPGfx942:
         if shared:
             self._path.append("shared_mixed")
 
-    def _prep(self, x, tw, ids, block_m, out, zero, xs):
+    def _prep(self, x, tw, ids, block_m, out, zero, xs, loc_ids=None):
         # Sort the routes into blocks of block_m rows and quantize x (xs given: x is FP8 already), zero out
-        # (the atomic Down's); a shared expert's column is never sorted.
+        # (the atomic Down's); a shared expert's column is never sorted (loc_ids given: nor written, _SharedLocal).
         w = self._weights
         M, H = x.shape
         cols, E, dev = ids.shape[1], w.experts, self.device
@@ -928,7 +1036,9 @@ class MegaMoeTPGfx942:
             torch.empty((blocks,), dtype=i32, device=dev),
             torch.empty((2,), dtype=i32, device=dev),
         )
-        loc_ids = torch.empty((M, cols), dtype=i32, device=dev)
+        local = loc_ids is not None
+        if not local:
+            loc_ids = torch.empty((M, cols), dtype=i32, device=dev)
         quant = xs is None
         if quant:
             xq = torch.empty((M, H), dtype=torch.float8_e4m3fnuz, device=dev)
@@ -945,6 +1055,7 @@ class MegaMoeTPGfx942:
             ZERO=zero,
             SHARED=self._shared,
             QUANT=quant,
+            **({"LOCAL_SHARED": True} if local else {}),
         )
         name = "a8w4_stream_prep" if quant else "a8w4_stream_sort"
         args = (ids, tw, x, *sort, loc_ids, xq, xs, out, M, n_sort, rows)
@@ -1062,14 +1173,19 @@ class MegaMoeTPGfx942:
         over = {} if home is None else {**_HOME_OWNERS, **t.dp_prefill}
         spec = self._down_tp(t.prefill, M, **over)
         limit = self._limit_of(M)
-        sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs)
+        local = isinstance(fold, _SharedLocal)
+        loc_ids = fold.launch(M, 64) if local else None
+        sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs, loc_ids)
         grid = sort[2].numel()
         rows = grid * 64
-        routes = torch.empty(
-            (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
-        )
-        if fold:
-            fold.start(xq, xs, routes[rows:], loc_ids, rows)
+        if local:
+            routes = fold.routes
+        else:
+            routes = torch.empty(
+                (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
+            )
+            if fold:
+                fold.start(xq, xs, routes[rows:], loc_ids, rows)
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
         persist = _gateup_persist(H, I, E, M * topk)
         xcds = {} if t.xcds == common.XCDS else {"XCDS": t.xcds}
@@ -1149,18 +1265,29 @@ class MegaMoeTPGfx942:
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
     def _quant_gather(self, M, x_local, ids, tw):
-        # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank.
-        cfg, ws, dev = self.cfg, self._ws, self.device
+        # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (TUNE's
+        # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs).
+        cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
-        xq = torch.empty((M, cfg.model_dim), dtype=torch.float8_e4m3fnuz, device=dev)
-        xs = torch.empty((M,), dtype=torch.float32, device=dev)
-        ido = torch.empty((M, width), dtype=torch.int32, device=dev)
-        two = torch.empty((M, width), dtype=torch.float32, device=dev)
+        wgs = t.dp_entry_wgs if M > t.decode_max_m else 0
+        if wgs:
+            xq, xs, ido, two = ws.entry_views(M, width)
+        else:
+            xq = torch.empty(
+                (M, cfg.model_dim), dtype=torch.float8_e4m3fnuz, device=dev
+            )
+            xs = torch.empty((M,), dtype=torch.float32, device=dev)
+            ido = torch.empty((M, width), dtype=torch.int32, device=dev)
+            two = torch.empty((M, width), dtype=torch.float32, device=dev)
         launch = cross_rank.compile_quant_ag(
-            WORLD=cfg.world_size, H=cfg.model_dim, WIDTH=width
+            WORLD=cfg.world_size,
+            H=cfg.model_dim,
+            WIDTH=width,
+            **({"DIRECT": True} if wgs else {}),
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
-        sync = (cfg.rank, self._limit_of(M), cross_rank.ag_grid(m))
+        grid = cross_rank.ag_grid(m, *([wgs] if wgs else []))
+        sync = (cfg.rank, self._limit_of(M), grid)
         self._launch(cross_rank.AG_NAME, launch, *args, *sync)
         return xq, xs, ido, two
 
@@ -1257,7 +1384,7 @@ class MegaMoeTPGfx942:
 
     def close(self) -> None:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
-        self._weights = None
+        self._weights = self._shared_full = self._shared_rows = None
         if self._ws is not None:
             host.release(self._ws_key)
             self._ws = None

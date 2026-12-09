@@ -177,10 +177,13 @@ def _e4m3fn_to_fnuz(bits):
 
 
 def _fold_blocks(w, codes):
-    # Per row: s = 2**ceil(log2(max|v| / 448)) (1 for an all-zero row), elements RNE(v / s) in E4M3FN.
     factor = torch.exp2(codes.float() - 127)
     factor = factor.repeat_interleave(32, 0).repeat_interleave(32, 1)
-    v = w.float() * factor
+    return _fold_rows(w.float() * factor)
+
+
+def _fold_rows(v):
+    # Per row: s = 2**ceil(log2(max|v| / 448)) (1 for an all-zero row), elements RNE(v / s) in E4M3FN.
     amax = v.abs().amax(dim=1).double()
     a = torch.where(amax > 0, amax, torch.full_like(amax, _E4M3FN_MAX))
     k = torch.ceil(torch.log2(a / _E4M3FN_MAX))
@@ -234,6 +237,43 @@ def _prepare_shared(tensors, fmt, inter, inter_padded):
         t1.reshape(-1, 1).contiguous(),
         shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
         t2.reshape(-1, 1).contiguous(),
+    )
+
+
+def shared_slice_rows(shared_w1, shared_w1_scale, shared_w2, shared_w2_scale):
+    """A rank's (checked) shared expert slice as ``set_weights`` takes it -> E4M3FNUZ rows with float32 per-row
+    scales, unpadded: (w1 [2I, H], s1 [2I], w2 [H, I], s2 [H]), the folding of ``prepare_moe_a8w4_ptpc_weight``.
+    """
+    tensors = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
+    fmt = _shared_inputs(tensors, shared_w1.shape[1], shared_w2.shape[1])
+    q1, t1 = _shared_rows("shared_w1", shared_w1, shared_w1_scale, fmt)
+    q2, t2 = _shared_rows("shared_w2", shared_w2, shared_w2_scale, fmt)
+    return q1, t1, q2, t2
+
+
+def whole_shared(parts):
+    """Every rank's ``shared_slice_rows`` in rank order -> the whole shared expert (I_s = the slices' I summed) as
+    ``prepare_moe_a8w4_ptpc_weight`` lays a slice out: w1 [2 I_s, H] (the ranks' gate rows, then their up rows), w2
+    [H, I_s] (K padded to 128) refolded to one power-of-two scale per row (power-of-two slice scales, as E8M0 blocks
+    fold to: exact but for elements shifted into E4M3FN's subnormals; other per-row float32 ratios round once more),
+    float32 [N, 1] scales."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    inter = parts[0][2].shape[1]
+    gate = [q.view(torch.uint8)[:inter] for q, _, _, _ in parts]
+    up = [q.view(torch.uint8)[inter:] for q, _, _, _ in parts]
+    q1 = torch.cat(gate + up).view(torch.float8_e4m3fnuz)
+    t1 = torch.cat(
+        [t[:inter] for _, t, _, _ in parts] + [t[inter:] for _, t, _, _ in parts]
+    )
+    v = torch.cat([q.float() * t[:, None] for _, _, q, t in parts], dim=1)
+    folded, t2 = _fold_rows(v)
+    q2 = _e4m3fn_to_fnuz(folded.view(torch.uint8))
+    return (
+        shuffle_weight(q1.contiguous(), layout=(16, 16)),
+        t1.reshape(-1, 1).contiguous(),
+        shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
+        (t2 * 2).reshape(-1, 1).contiguous(),
     )
 
 

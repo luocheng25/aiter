@@ -224,6 +224,19 @@ class Workspace:
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
+    def entry_views(self, M, width):
+        """quant_ag DIRECT's outputs in this rank's entry inbox: xq FP8 [M, H], xs f32 [M], ids int32 / weights f32
+        [M, width], one region after the other."""
+        inbox, xs0 = self.qinbox, M * self.H
+        ids0 = xs0 + M * 4
+        tw0 = ids0 + M * width * 4
+        return (
+            inbox[:xs0].view(torch.float8_e4m3fnuz).view(M, self.H),
+            inbox[xs0:ids0].view(torch.float32),
+            inbox[ids0:tw0].view(torch.int32).view(M, width),
+            inbox[tw0 : tw0 + M * width * 4].view(torch.float32).view(M, width),
+        )
+
     def reset(self):
         """Collective: back to the initial flags, epochs, counters, parities and sentinels, between two barriers so
         that no kernel of any rank runs meanwhile."""

@@ -578,17 +578,20 @@ def _lds_inc(address):
     )
 
 
-def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True):
+def compile_stream_prep(
+    *, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True, LOCAL_SHARED=False
+):
     """Launcher of the stream / prefill front end (topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H],
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid int32 [2], loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32
     [M], out BF16 [M, H], M, sorting workgroups, rows, stream; stream_prep_sizes): moe_sorting of BM-row blocks in
     aiter's format (token | slot << 24; every route kept, repeated ids too; experts padded to whole blocks with token
     M, weight 0; num_valid = [padded rows, M]; the order within an expert is not deterministic), x quantized per row
-    (H % 512 == 0), with ZERO out zeroed. SHARED: the last column is never sorted (loc -1).
-    QUANT False: sort only."""
+    (H % 512 == 0), with ZERO out zeroed. SHARED: the last column is never sorted (loc -1; LOCAL_SHARED: loc's last
+    column is left alone, another stream writes it). QUANT False: sort only."""
     assert H % 512 == 0, f"H={H} must be a multiple of 512"
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
     assert QUANT or not ZERO
+    assert SHARED or not LOCAL_SHARED
     chunks = H // 512
     LOG_BM = BM.bit_length() - 1
     EPT = -(-E // 256)  # consecutive experts per thread in the scan
@@ -660,7 +663,10 @@ def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True)
         row = ok.select(pos * 4, fx.Int32(_DROP))
         _store(sid_rsrc, [fx.Uint32(token | ((i - token * TOPK) << 24))], row)
         _store(sw_rsrc, [fx.Uint32(weights)], row)
-        _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], i < R, i * 4)
+        keep = i < R
+        if const_expr(LOCAL_SHARED):
+            keep = keep & (i % TOPK != TOPK - 1)
+        _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], keep, i * 4)
 
     def quant(q, lane, wave, M, p_x, p_xq, p_xs, p_out):
         row = q * 4 + wave
