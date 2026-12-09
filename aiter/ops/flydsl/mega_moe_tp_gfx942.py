@@ -76,7 +76,7 @@ class LayerTune:
     decode_max_m: int  # at most decode.MAX_M
     prefill: object  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them
     stream: object = None  # the ar stream tier's Down_tp fields (None: none)
-    dp_prefill: dict = dataclasses.field(default_factory=dict)
+    dp_prefill: object = dataclasses.field(default_factory=dict)
     mid_max_m: int = 0  # ar: moesum_lamport up to this M
     stream_max_rows: int = STREAM_MAX_ROWS
     stream_bm_rows: tuple = (12, STREAM_BM32_ROWS)  # routes per expert up to which the stream sorts by 16 / 32 rows
@@ -105,10 +105,12 @@ _PREFILL_TP4_LARGE = _down_fields(
 )
 _HOME_OWNERS = {"OWNER": common.OWN_HOME}
 # The shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing; the whole
-# shared experts (_SharedLocal) of Pro by its N 6144 / 7168, of DeepSeek-V4.1 by its Down's K 2304 (not 512-aligned).
+# shared experts (_SharedLocal) of Pro by its N 6144 / 7168, of DeepSeek-V4.1 by its N 4608 / 5120 (its Down's K 2304
+# is not 512-aligned: from 0 rows).
 SHARED_GEMM = {
     (1152, 5120): ((4096, (64, 192, 256)),),
-    (5120, 2304): ((0, (64, 128, 128)),),
+    (4608, 5120): ((1024, (128, 192, 128)),),
+    (5120, 2304): ((0, (64, 128, 128)), (1024, (128, 128, 128))),
     (6144, 7168): ((1024, (128, 192, 128)),),
     (7168, 3072): ((1024, (128, 192, 128)),),
 }
@@ -129,15 +131,21 @@ TUNE = {
     ),
     # DeepSeek-V4.1: fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
     (4, 5120): LayerTune(
-        decode_max_m=12,
-        prefill=_down_fields(10, 32, 16, 4, GX=8, GY=4),
-        stream=_down_fields(5, 16, 8, 8, NXT=128, NYT=64),
-        dp_prefill={"XS": 1, "NSPLIT": 10},
+        decode_max_m=16,
+        prefill=(
+            (8192, _down_fields(10, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
+            (None, _down_fields(10, 32, 16, 4, GX=8, GY=4)),
+        ),
+        stream=_down_fields(10, 16, 8, 8, NXT=128, NYT=64),
+        dp_prefill=(
+            (8192, {"XS": 1, "NSPLIT": 10}),
+            (None, {"XS": 1, "NSPLIT": 10, "NX": 64, "NY": 32}),
+        ),
         mid_max_m=512,
         stream_bm_rows=(1, 13),
         stream_slim=True,
-        decode_mixed_max_work=12 * 6 * 576,
-        dp_stream_bm_rows=(0.75, 25),
+        decode_mixed_max_work=16 * 6 * 576,
+        dp_stream_bm_rows=(1, 25),
         decode_w_aux=(2, 2),
         xcds=8,
         dp_shared_local=True,
@@ -176,7 +184,7 @@ TUNE = {
         w1_w16=True,
         dp_shared_local=True,
         dp_entry_wgs=16,
-        shared_in_downtp_min_m=16384,
+        shared_in_downtp_min_m=8192,
     ),
 }
 # (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
@@ -1209,7 +1217,7 @@ class MegaMoeTPGfx942:
         cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
         M, H = x.shape
         topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
-        over = {} if home is None else {**_HOME_OWNERS, **t.dp_prefill}
+        over = {} if home is None else {**_HOME_OWNERS, **_by_batch(t.dp_prefill, M)}
         spec = self._down_tp(t.prefill, M, **over)
         limit = self._limit_of(M)
         local = isinstance(fold, _SharedLocal)

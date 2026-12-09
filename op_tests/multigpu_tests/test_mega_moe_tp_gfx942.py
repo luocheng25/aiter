@@ -524,14 +524,14 @@ ds_dp4         1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mix
 mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 tp2            3     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_ar
 ds_layer_tp4   4     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
+ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_dp4         4     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 tp2            7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>custom_all_reduce
-ds_layer_tp4   13    row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
+ds_layer_tp4   17    row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
 mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
-ds_dp4         4     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
+ds_dp4         5     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
 mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
-ds_dp4         13    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_lamport
+ds_dp4         17    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_lamport
 tp4            205   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>a8w4_ar_flag
 ds_dp4         26    row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
 mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
@@ -636,7 +636,7 @@ def test_basic(pool, shape, M, path):
 # the last batch of each Pro range (TUNE's bounds are inclusive: the decode's M 22 and mixed Down work, R 0.75 / 13 / 25,
 # the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352; Pro's persistent Gate/Up
 # (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048; DeepSeek-V4.1's decode and
-# stream ends (M 12 / 2816, M_r 3 / 704), its block-64 stream (ds 833, ds_dp4 401) and ds_dp4 193.
+# stream ends (M 16 / 2816, M_r 4 / 704), its block-64 stream (ds 833, ds_dp4 401) and ds_dp4 193.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -720,7 +720,7 @@ def test_rejected_arguments(pool):
 
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
 # One batch per fused exit, captured after prepare() and replayed on two other input groups.
-GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 13)]
+GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 705)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
@@ -765,7 +765,7 @@ def test_cuda_graph(pool, shape, M):
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
 # right sums.
-PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 13): (4, 4), ("tp4", 205): (1, 1)}
+PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
@@ -859,9 +859,11 @@ def test_mid_precision_guard(pool):
 # 8 ranks (the decode exchange's lanes poll two ranks each; M_r 128: its blocks of 32 and reduce_flag against the ar
 # layer's blocks of 64 and streamed Down_tp, the ag_rs layer's own block bounds); its prefill row's home rank (ds_dp4's
 # too: TUNE's dp_shared_local) adds the whole shared expert of its own rows (kernels.md 3.6), so the row and the sum of
-# its live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED).
+# its live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: its prefill
+# row only (its layer folds the shared expert: the rank-order sum, bitwise).
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill row's M_r)
-    "ds_dp4": ({1: 1, 4: 4, 32: 26}, 705),
+    "ds_dp4": ({1: 1, 5: 5, 32: 26}, 705),
+    "mtp_dp4": ({}, 342),
     "pro_dp8": ({1: 1, 4: 3, 32: 10, 128: 10}, 353),
 }
 DP_LOCAL_SHARED = {"pro_dp8", "ds_dp4"}
