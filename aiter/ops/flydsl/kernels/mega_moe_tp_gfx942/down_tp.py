@@ -6,7 +6,6 @@ Design: kernels.md, 3.5 D (Down_tp) and 2.4."""
 
 import functools
 from dataclasses import dataclass
-from typing import ClassVar
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -85,11 +84,12 @@ class DownTP:
     OWNER: int = OWN_TILE
     XS: int = 0
     # Eighths of task_pad before a block's X / Y workgroups: AX <= AY keeps Y(q) after X(q) in every grid.
-    AX: ClassVar[int] = 2
-    AY: ClassVar[int] = 6
+    AX: int = 2
+    AY: int = 6
 
     def __post_init__(self):
         assert self.WORLD in (2, 4, 8), self.WORLD
+        assert 0 <= self.AX <= self.AY <= 8, (self.AX, self.AY)
         if self.CW:
             assert (
                 len(self.CW) == self.NSPLIT

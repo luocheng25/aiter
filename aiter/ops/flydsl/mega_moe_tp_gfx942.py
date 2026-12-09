@@ -49,8 +49,6 @@ DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
 STREAM_ROUTES_MIN_I = 512
 STREAM_MAX_ROWS = 44
 STREAM_BM32_ROWS = 28
-STREAM_MAX_ROWS_H5120 = 24
-STREAM_H5120_MIN_ROUTES = 4096
 STREAM_DOWN_PREFETCH = 4
 STREAM_DOWN_PREFETCH_SMALL = 2
 STREAM_DOWN_W_AUX = 0
@@ -106,14 +104,16 @@ _PREFILL_TP4_LARGE = _down_fields(
     4, 64, 32, 8, UX=1, XS=1, CW=(2, 1, 1, 1), ROUTE_AUX=down_tp.SYS_NT
 )
 _HOME_OWNERS = {"OWNER": common.OWN_HOME}
-# The shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing; Pro's
-# whole shared expert (_SharedLocal) by its N 6144 / 7168.
+# The shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing; the whole
+# shared experts (_SharedLocal) of Pro by its N 6144 / 7168, of DeepSeek-V4.1 by its Down's K 2304 (not 512-aligned).
 SHARED_GEMM = {
     (1152, 5120): ((4096, (64, 192, 256)),),
+    (5120, 2304): ((0, (64, 128, 128)),),
     (6144, 7168): ((1024, (128, 192, 128)),),
     (7168, 3072): ((1024, (128, 192, 128)),),
 }
-# TUNE[(world size, hidden size)]: a field given as pairs (largest batch or None, value) takes the first one M fits.
+# TUNE[(world size, hidden size)], or [(world size, hidden size, experts)] for a layer sharing the first two with
+# another (DeepSeek-V4.1's MTP layer); a field given as pairs (largest batch or None, value) takes the first one M fits.
 TUNE = {
     (2, 2560): LayerTune(
         decode_max_m=6,
@@ -127,21 +127,42 @@ TUNE = {
         stream=((384, None), (None, _STREAM_TIER_TP)),
         stream_max_rows=56,  # the stream -> prefill crossover (routes per expert) of Qwen TP4
     ),
+    # DeepSeek-V4.1: fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
     (4, 5120): LayerTune(
+        decode_max_m=12,
+        prefill=_down_fields(10, 32, 16, 4, GX=8, GY=4),
+        stream=_down_fields(5, 16, 8, 8, NXT=128, NYT=64),
+        dp_prefill={"XS": 1, "NSPLIT": 10},
+        mid_max_m=512,
+        stream_bm_rows=(1, 13),
+        stream_slim=True,
+        decode_mixed_max_work=12 * 6 * 576,
+        dp_stream_bm_rows=(0.75, 25),
+        decode_w_aux=(2, 2),
+        xcds=8,
+        dp_shared_local=True,
+        dp_entry_wgs=16,
+    ),
+    # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
+    (4, 5120, 128): LayerTune(
         decode_max_m=6,
         prefill=_down_fields(5, 32, 16, 4, GX=8, GY=4, CW=(3, 3, 2, 1, 1)),
         stream=_down_fields(5, 16, 8, 8, NXT=128, NYT=64),
         dp_prefill={"XS": 1, "NSPLIT": 4, "CW": (4, 3, 2, 1)},
         mid_max_m=1024,
+        stream_max_rows=32,
         stream_slim=True,
     ),
     # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
     # takes equal widths).
     (8, 7168): LayerTune(
         decode_max_m=22,
-        prefill=_down_fields(14, 32, 16, 4, GX=8, GY=4),
+        prefill=(
+            (8192, _down_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
+            (None, _down_fields(14, 48, 24, 4, GX=8, GY=4)),
+        ),
         stream=_down_fields(7, 32, 16, 8, NXT=256, NYT=128),
-        dp_prefill={"XS": 1, "NSPLIT": 7},
+        dp_prefill={"XS": 1, "NSPLIT": 7, "NX": 64, "NY": 32},
         mid_max_m=832,
         stream_max_rows=56,
         stream_bm_rows=(0.75, 13),
@@ -313,9 +334,7 @@ def _stream_down_params(N, K, block_m, slim):
     return shared, eight, {"PREFETCH": prefetch, "W_AUX": w_aux, "LDS_ACTS": lds_acts}
 
 
-def _stream_max_rows(hidden, inter, routes, rows):
-    if hidden >= 5120 and routes >= STREAM_H5120_MIN_ROUTES and inter >= 512:
-        rows = STREAM_MAX_ROWS_H5120
+def _stream_max_rows(hidden, inter, rows):
     if inter >= 512:
         shared = _stream_down_shared(hidden, inter, 64)
         return min(rows, STREAM_MAX_ROWS if shared else STREAM_BM32_ROWS)
@@ -614,7 +633,7 @@ class MegaMoeTPGfx942:
     every rank. ``comm_mode="ag_rs"`` (data-parallel attention in front): every rank passes its own M_r tokens (the
     same M_r on every rank) and gets their output. The constructor, ``forward``, ``prepare``, ``reset`` and ``close``
     are collectives: every rank calls them the same number of times in the same order; ``set_weights`` too where an
-    ag_rs layer runs its shared expert whole on each rank (TUNE's ``dp_shared_local``: Pro).
+    ag_rs layer runs its shared expert whole on each rank (TUNE's ``dp_shared_local``: Pro, DeepSeek-V4.1).
     """
 
     def __init__(
@@ -678,7 +697,9 @@ class MegaMoeTPGfx942:
         )
         try:
             H, m_max = cfg.model_dim, cfg.max_local_tokens * world
-            mid_m = min(m_max, TUNE[(world, H)].mid_max_m)
+            # The layers of one (world, H) share the workspace: sized for their largest mid_max_m.
+            tunes = [t for k, t in TUNE.items() if k[:2] == (world, H)]
+            mid_m = min(m_max, max(t.mid_max_m for t in tunes))
             self._ws_key = (self._comm_key, H, m_max)
             self._ws = host.acquire(
                 self._ws_key,
@@ -717,7 +738,8 @@ class MegaMoeTPGfx942:
         ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
         [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
         of 128), folded to per-row scales. The previous weights are released first. An ag_rs layer with TUNE's
-        ``dp_shared_local`` (Pro) also gathers every rank's shared slice into the whole shared expert: collective.
+        ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's shared slice into the whole shared expert:
+        collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -908,7 +930,9 @@ class MegaMoeTPGfx942:
         return m
 
     def _tune(self):
-        return TUNE[(self.cfg.world_size, self.cfg.model_dim)]
+        cfg = self.cfg
+        key = (cfg.world_size, cfg.model_dim)
+        return TUNE.get((*key, cfg.experts)) or TUNE[key]
 
     def _width(self):
         return self.cfg.topk + (1 if self._shared else 0)
@@ -954,7 +978,7 @@ class MegaMoeTPGfx942:
         rows = t.stream_max_rows
         if dp and t.dp_stream_max_rows is not None:
             rows = t.dp_stream_max_rows
-        rows = _stream_max_rows(self.cfg.model_dim, w.inter_padded, routes, rows)
+        rows = _stream_max_rows(self.cfg.model_dim, w.inter_padded, rows)
         return routes <= rows * w.experts
 
     def _quantize(self, x, rows, cols, dtype=None, out=None):
