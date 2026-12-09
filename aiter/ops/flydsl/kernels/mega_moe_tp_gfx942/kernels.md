@@ -402,7 +402,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 ## 3. 从前往后：各步的 kernel
 
-按一次调用的先后：3.1 ① 前端 → 3.2 ② Gate/Up → 3.3 ③ 行量化 → 3.4 ④ Down → 3.5 ⑤ 跨卡求和 → 3.6 shared。卡片统一为用在哪 → 输入 → 输出 → 任务划分（变体表 → grid 公式 → 例子表 → 其余）→ 数据放置 → 流水线 → 关键设计，理由与实测在末尾折叠里；流水线是一张「序言 → 稳态 → 收尾」流程图，照代码的发出顺序、调度与数据依赖画，图例在 [3.1 A](#a-dp-入口) 写全。变体表一行一个变体，寄存器取自编译产物；每 SIMD 最多 8 个 wave，「wave / SIMD」写一个 WG 在每个 SIMD 上占几个 wave → CU 放满时每个 SIMD 共几个，每 CU 几个 WG 再受 LDS（每 CU 64 KiB）与 SGPR 限。例子表的「每 CU」= WG 数 ÷ 80，「几轮」= WG 数 ÷（80 × 每 CU 几个）向上取整，1 轮 = 全部 WG 能同时驻留；各 kernel 的总览见[第 4 节](#4-资源与占用一览)，三档各自的思路见 1.1 的折叠。
+按一次调用的先后：3.1 ① 前端 → 3.2 ② Gate/Up → 3.3 ③ 行量化 → 3.4 ④ Down → 3.5 ⑤ 跨卡求和 → 3.6 shared。卡片统一为用在哪 → 输入 → 输出 → 任务划分（变体表 → grid 公式 → 例子表 → 其余）→ 数据放置 → 流水线 → 关键设计，理由与实测在末尾折叠里；流水线是一张「序言 → 循环 → 收尾」流程图，照代码的发出顺序、调度与数据依赖画：首行「常量：」写这张图对应的形状，循环写成带起止的 `for`，只在部分迭代做的事行首写 `[条件]`，常量（K64 步数、N64 块数、每步发哪几个读……）直接代进图里；图例在 [3.1 A](#a-dp-入口) 写全。变体表一行一个变体，寄存器取自编译产物；每 SIMD 最多 8 个 wave，「wave / SIMD」写一个 WG 在每个 SIMD 上占几个 wave → CU 放满时每个 SIMD 共几个，每 CU 几个 WG 再受 LDS（每 CU 64 KiB）与 SGPR 限。例子表的「每 CU」= WG 数 ÷ 80，「几轮」= WG 数 ÷（80 × 每 CU 几个）向上取整，1 轮 = 全部 WG 能同时驻留；各 kernel 的总览见[第 4 节](#4-资源与占用一览)，三档各自的思路见 1.1 的折叠。
 
 ### 3.1 前端
 
@@ -416,18 +416,21 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td><code>quant_ag</code></td><td>DP 的入口（#3、#7、#8、#12）</td><td>4（寄存器）</td><td>104 → 4</td><td>0</td><td>4 行 × <code>H</code>（一组）</td><td>4</td><td>1 → 4</td><td>4×1</td><td>组里的第 <code>i</code> 行（整行 <code>H</code> 个值）</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（DP，#3、#7、#8、#12） · 主路径</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（DP，#3、#7、#8、#12） · 主路径</summary><pre>常量：H = 5120 = 5 段 × 1024 个值（每 lane 每段 16 个）；W = 4 张卡（本卡外 3 张）；一组 = 4 行，wave i 管第 i 行
+      grid = min(256, ⌈M_r/4⌉) 个 WG；共 ⌈M_r/4⌉ 组，WG w 管第 w、w + grid、… 组
+序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
-推：本 WG 的每一组（4 行，wave i 管第 i 行；越界行的读写都作废）
-  发读 x 行 | 发读这一行的路由 id、路由权重
+for q = w, w + grid, … &lt; ⌈M_r/4⌉（推第 q 组；运行时循环，越界行的读写都作废）
+  发读 x 行（5 段 × 每 lane 2 个 16 B）| 发读这一行的路由 id、路由权重
   → 等 x 行 → 行最大值 → scale、倒数（[极端行] 这一行逐值除法）
-  → 逐段：量化 → 写本卡 xq | 写穿其余各卡的 inbox（从本卡 +1 号卡起）
-  → 等路由 → 写本卡 xs、路由 id、路由权重 | 写穿其余各卡 inbox 的行尾
+  → for c = 0 … 4（第 c 段 = 值 1024c … 1024c+1023；编译期展开）
+      量化 → 写本卡 xq | 依次写穿本卡 +1、+2、+3 号卡的 inbox
+  → 等路由 → 写本卡 xs、路由 id、路由权重 | 写穿其余 3 张卡 inbox 的行尾
 发布与等待
-  等写落地 → b → 线程 0 在其余各卡置旗 F[w][本卡] = epoch
-  → wave 0 轮询本卡上其余各卡 s 的 F[w][s] 到 epoch（有界等待，超时置入口错误位）→ b
-拷：本 WG 的每一组
-  发读本卡 inbox 里各卡推来的这一组行（FP8 行 + 行尾，系统级读）→ 等 → 写本卡 xq、xs、路由 id、路由权重
+  等写落地 → b → 线程 0 在其余 3 张卡置旗 F[w][本卡] = epoch
+  → wave 0 轮询本卡上其余 3 张卡 s 的 F[w][s] 到 epoch（有界等待，超时置入口错误位）→ b
+for q = w, w + grid, … &lt; ⌈M_r/4⌉（拷第 q 组；运行时循环）
+  发读本卡 inbox 里其余 3 张卡推来的这一组行（各 5 段 FP8 + 行尾，系统级读）→ 等 → 写本卡 xq、xs、路由 id、路由权重
 收尾
   线程 0 存回 epoch</pre></details></td></tr>
 </tbody>
@@ -444,23 +447,27 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 - **流水线**（epoch 旗；一个 WG 先推完自己的各组，再统一等、拷；`F[w][s]` = 第 `w` 个 WG（WG 号，不是卡号）收来源卡 `s` 的那面旗）：
 
 ```text
+常量：H = 5120 = 5 段 × 1024 个值（每 lane 每段 16 个）；W = 4 张卡（本卡外 3 张）；一组 = 4 行，wave i 管第 i 行
+      grid = min(256, ⌈M_r/4⌉) 个 WG；共 ⌈M_r/4⌉ 组，WG w 管第 w、w + grid、… 组
 序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
-推：本 WG 的每一组（4 行，wave i 管第 i 行；越界行的读写都作废）
-  发读 x 行 | 发读这一行的路由 id、路由权重
+for q = w, w + grid, … < ⌈M_r/4⌉（推第 q 组；运行时循环，越界行的读写都作废）
+  发读 x 行（5 段 × 每 lane 2 个 16 B）| 发读这一行的路由 id、路由权重
   → 等 x 行 → 行最大值 → scale、倒数（[极端行] 这一行逐值除法）
-  → 逐段：量化 → 写本卡 xq | 写穿其余各卡的 inbox（从本卡 +1 号卡起）
-  → 等路由 → 写本卡 xs、路由 id、路由权重 | 写穿其余各卡 inbox 的行尾
+  → for c = 0 … 4（第 c 段 = 值 1024c … 1024c+1023；编译期展开）
+      量化 → 写本卡 xq | 依次写穿本卡 +1、+2、+3 号卡的 inbox
+  → 等路由 → 写本卡 xs、路由 id、路由权重 | 写穿其余 3 张卡 inbox 的行尾
 发布与等待
-  等写落地 → b → 线程 0 在其余各卡置旗 F[w][本卡] = epoch
-  → wave 0 轮询本卡上其余各卡 s 的 F[w][s] 到 epoch（有界等待，超时置入口错误位）→ b
-拷：本 WG 的每一组
-  发读本卡 inbox 里各卡推来的这一组行（FP8 行 + 行尾，系统级读）→ 等 → 写本卡 xq、xs、路由 id、路由权重
+  等写落地 → b → 线程 0 在其余 3 张卡置旗 F[w][本卡] = epoch
+  → wave 0 轮询本卡上其余 3 张卡 s 的 F[w][s] 到 epoch（有界等待，超时置入口错误位）→ b
+for q = w, w + grid, … < ⌈M_r/4⌉（拷第 q 组；运行时循环）
+  发读本卡 inbox 里其余 3 张卡推来的这一组行（各 5 段 FP8 + 行尾，系统级读）→ 等 → 写本卡 xq、xs、路由 id、路由权重
 收尾
   线程 0 存回 epoch
 ```
 
-图例（第 3 节各图通用）：`→` 必要先后；`|` 穿插、不定精确顺序；「等 X」= 用之前等异步读 X 到达（编译器按数据依赖插入的等待也写出来）。
+图例（第 3 节各图通用）：首行「常量：」= 这张图对应的形状取值，图里的数都按它代好；`for x = a … b`（一次迭代做什么）= 循环，x 依次取 a 到 b（含两端），循环体缩进一级；`for x = a, a + s, … < n` = 步长 s、到 n 之前为止；编译期展开的循环注明「编译期展开」，运行时循环写明次数怎么来。
+`→` 必要先后；`|` 穿插、不定精确顺序；「等 X」= 用之前等异步读 X 到达（编译器按数据依赖插入的等待也写出来）。
 `[条件]` = 只在条件成立时做：写在行首（缩进与开头的 `→`、`|` 之后）时管这一行余下的步骤和它缩进更深的续行，写在行中时只管紧跟的一步。
 `b` = WG barrier：各 wave 先等自己的 LDS 读写完成再会合，不等全局读；`b（不等 LDS 写）` = 会合前不等本 wave 的 LDS 写，只用在持久化版的内存阶段末（3.2 D），这次写由同组下一个计算阶段的末尾显式等。
 「等写落地」= 等本 wave 发出的全局读写全部完成（跨卡 / 跨 WG 发布前用；访存计数读写共用、按发出顺序完成，所以连带等掉已发出的预取读）；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」= 轮询间短暂休眠，超时放弃并置错误位，错误位已置时只查一次（2.4）。
@@ -469,8 +476,8 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 钉住 = 插一条空的内联汇编：算出这个值的指令留在它之前、用它的留在它之后，防编译器把 MFMA 链与解码挪过 b。
 跨 16 lane 交换（指数差字）：lane `l` 与 `l^16` 管同样的行、同一半 K，本该读同样的字；改成各读相邻两组（每组管 4 个 K64 步）中的一组（每 lane 8 B）再互换，一次读供两组用。
 交换一半累加器（lane `l` 与 `l^32`）：行成对后 gate 块的行在 lane 0–31、同通道 up 块的行在 lane 32–63；两 lane 互换一半累加器，各自凑齐同 4 个通道的 gate 与 up，再算 SiLU(gate)·up（2.2）。
-越过最后一个迭代的预取 / 解码 / 写入跳过；乒乓 kernel 另配阶段时间线，多角色 kernel 每个角色一张图；缓冲生命周期表（为什么一个 b 够）放在用到它的那节折叠里。
-有几个变体的 kernel 只画一张主路径图（图头写明是哪个变体），其他变体的差别写成改动包（图下的折叠，按字母顺序叠加）；每个变体的完整流程折叠在任务划分表里它那一行下面，行尾 ◀Ⓑ = 与主路径不同、由包 Ⓑ 改的（几个包都改过就写几个字母）。完整流程是主路径按标题里的包依次叠出来的（生成的：改流程只改主路径与改动包，再重新生成）。<!-- 重新生成：mf doc gen kernels.md -->
+越过最后一个迭代的预取 / 解码 / 写入跳过（多数图已用 `[k ≤ …]` 这类条件写明界）；乒乓 kernel 另配阶段时间线，多角色 kernel 每个角色一张图；缓冲生命周期表（为什么一个 b 够）放在用到它的那节折叠里。
+有几个变体的 kernel 只画一张主路径图（图头写明是哪个变体），其他变体的差别写成改动包（图下的折叠，按字母顺序叠加）；别的模型只是取值不同的，做成「常量」包、排在最前（少数常量包改的是某个变体包加进来的行，只能排在它后面），完整流程里就都是代好数的具体流程；每个变体的完整流程折叠在任务划分表里它那一行下面，行尾 ◀Ⓑ = 与主路径不同、由包 Ⓑ 改的（几个包都改过就写几个字母）。完整流程是主路径按标题里的包依次叠出来的（生成的：改流程只改主路径与改动包，再重新生成）。<!-- 重新生成：mf doc gen kernels.md -->
 
 - **关键设计**：各卡只量化自己的行、传 FP8，替代「all-gather bf16 + 各卡再量化全部 `M` 行」：字节减半、不重复量化，DP 约快 6%。
 
@@ -499,77 +506,121 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td><code>stream_prep</code>：Qwen</td><td>#4、#5、#9、#11</td><td>6（寄存器与 LDS）</td><td>75–76 → 6</td><td>9.8 KiB</td><td>量化 WG 4 行 × <code>H</code>；排序 WG 一次一段 256 条路由（计数时一轮读 4096 条）</td><td>4</td><td>1 → 6</td><td>4×1</td><td>量化 WG：一行 <code>x</code>（流式顺带把 <code>out</code> 这一行写 0）；排序 WG：一段里的 64 条路由，每线程一条</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen 流式（#4、#5、#9，TP2 M7–2052、TP4 M11–2611） · 主路径 + Ⓐ 清零 out</summary><pre>排序 WG
+<tr><td colspan="10"><details><summary>完整流程 · Qwen 流式（#4、#5、#9，TP2 M7–2052、TP4 M11–2611） · 主路径 + Ⓒ 清零 out</summary><pre>常量：R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 16 / 32 / 64（按 R）；H = 2560 = 5 段 × 512 个值（每 lane 每段 8 个） ◀Ⓒ
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
 序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]；[本轮有排在本 WG 之前的路由] 同时加 bef[e]
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e]
+前缀和
+  b → 每线程取 3 个 expert（256 线程 × 3 ≥ 513）的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS ◀Ⓒ
   → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
 收尾
   第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M
-量化 WG（其余 WG，每个 wave 一行）
-  发读整行 x → 等 → 行最大值 → scale
-  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq | 这一行的 out 写 0 ◀Ⓐ
-  → lane 0 写 xs</pre></details><details><summary>完整流程 · Qwen prefill（#11，TP2 M2053 起、TP4 M2612 起） · 主路径</summary><pre>排序 WG
+量化 WG（第 q 个管第 4q … 4q+3 行，wave i 管第 4q+i 行）
+  发读整行 x（5 段 × 每 lane 16 B）→ 等 → 行最大值 → scale
+  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）| 这一行的 out 写 0（每段每 lane 16 B） ◀Ⓒ
+  → lane 0 写 xs</pre></details><details><summary>完整流程 · Qwen prefill（#11，TP2 M2053 起、TP4 M2612 起） · 主路径</summary><pre>常量：R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 64；H = 2560 = 5 段 × 512 个值（每 lane 每段 8 个）
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
 序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]；[本轮有排在本 WG 之前的路由] 同时加 bef[e]
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e]
+前缀和
+  b → 每线程取 3 个 expert（256 线程 × 3 ≥ 513）的 cnt、补齐到 BM 64 → wave 内前缀和 → 各 wave 的合计写 LDS
   → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
 收尾
   第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M
-量化 WG（其余 WG，每个 wave 一行）
-  发读整行 x → 等 → 行最大值 → scale
-  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
+量化 WG（第 q 个管第 4q … 4q+3 行，wave i 管第 4q+i 行）
+  发读整行 x（5 段 × 每 lane 16 B）→ 等 → 行最大值 → scale
+  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
   → lane 0 写 xs</pre></details></td></tr>
 <tr><td><code>stream_prep</code>：DS / MTP</td><td>#6、#10、#11</td><td>4（寄存器）</td><td>118 → 4</td><td>6.8 / 3.8 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>4×1</td><td>量化 WG：一行 <code>x</code>；排序 WG：同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#10、#11） · 主路径 + Ⓑ 末槽列不排序</summary><pre>排序 WG
+<tr><td colspan="10"><details><summary>完整流程 · DS（#6、#10、#11） · 主路径 + Ⓐ DS 常量 + Ⓓ 末槽列不排序</summary><pre>常量：R = 7·M 条路由（6 个 routed 槽 + FP8 shared 的末槽，E = 384）；BM 16 / 32 / 64（流式按 R，prefill 64）；H = 5120 = 10 段 × 512 个值（每 lane 每段 8 个） ◀Ⓐ
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
 序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[本轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓑ
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓓ
+前缀和
+  b → 每线程取 2 个 expert（256 线程 × 2 ≥ 384）的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS ◀Ⓐ
   → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓑ
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓓ
 收尾
   第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M
-量化 WG（其余 WG，每个 wave 一行）
-  发读整行 x → 等 → 行最大值 → scale
-  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
+量化 WG（第 q 个管第 4q … 4q+3 行，wave i 管第 4q+i 行）
+  发读整行 x（10 段 × 每 lane 16 B）→ 等 → 行最大值 → scale ◀Ⓐ
+  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
+  → lane 0 写 xs</pre></details><details><summary>完整流程 · MTP（#6、#10、#11） · 主路径 + Ⓑ MTP 常量 + Ⓓ 末槽列不排序</summary><pre>常量：R = 4·M 条路由（3 个 routed 槽 + FP8 shared 的末槽，E = 128）；BM 16 / 32 / 64（流式按 R，prefill 64）；H = 5120 = 10 段 × 512 个值（每 lane 每段 8 个） ◀Ⓑ
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
+序言
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓓ
+前缀和
+  b → 每线程取 1 个 expert（256 线程 ≥ 128）的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS ◀Ⓑ
+  → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓓ
+收尾
+  第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M
+量化 WG（第 q 个管第 4q … 4q+3 行，wave i 管第 4q+i 行）
+  发读整行 x（10 段 × 每 lane 16 B）→ 等 → 行最大值 → scale ◀Ⓑ
+  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
   → lane 0 写 xs</pre></details></td></tr>
 <tr><td><code>stream_sort</code>：DS / MTP</td><td>DP（#7、#8、#12），同一个 kernel 只发排序 WG</td><td>同上</td><td>同上</td><td>同上</td><td>排序 WG 一次一段 256 条路由</td><td>4</td><td>1 → 4</td><td>4×1</td><td>一段里的 64 条路由，每线程一条</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（DP，#7、#8、#12） · 主路径 + Ⓑ 末槽列不排序 + Ⓒ 只发排序 WG</summary><pre>排序 WG
+<tr><td colspan="10"><details><summary>完整流程 · DS（DP，#7、#8、#12） · 主路径 + Ⓐ DS 常量 + Ⓓ 末槽列不排序 + Ⓔ 只发排序 WG</summary><pre>常量：R = 7·M 条路由（M = 4·M_r；6 个 routed 槽 + FP8 shared 的末槽，E = 384）；BM 16 / 32 / 64（流式按 R，prefill 64） ◀ⒶⒺ
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；没有量化 WG ◀Ⓔ
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
 序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[本轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓑ
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓓ
+前缀和
+  b → 每线程取 2 个 expert（256 线程 × 2 ≥ 384）的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS ◀Ⓐ
   → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓑ
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓓ
+收尾
+  第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M</pre></details><details><summary>完整流程 · MTP（DP，#7、#8、#12） · 主路径 + Ⓑ MTP 常量 + Ⓓ 末槽列不排序 + Ⓔ 只发排序 WG</summary><pre>常量：R = 4·M 条路由（M = 4·M_r；3 个 routed 槽 + FP8 shared 的末槽，E = 128）；BM 16 / 32 / 64（流式按 R，prefill 64） ◀ⒷⒺ
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；没有量化 WG ◀Ⓔ
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
+序言
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]（末槽列不计）；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e] ◀Ⓓ
+前缀和
+  b → 每线程取 1 个 expert（256 线程 ≥ 128）的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS ◀Ⓑ
+  → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽与末槽列为 −1） ◀Ⓓ
 收尾
   第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M</pre></details></td></tr>
 </tbody>
@@ -587,41 +638,65 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；WG 之间零通信；排序 WG 各管连续几段，每段 256 条路由、每线程一条。下图是主路径：Qwen 的 prefill（#11），排序 + 量化 `x`，不清零 `out`、没有 shared 槽列；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
-排序 WG
+常量：R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 64；H = 2560 = 5 段 × 512 个值（每 lane 每段 8 个）
+      每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
+排序 WG（第 g 个管第 gS … gS + S − 1 段）
 序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]；[本轮有排在本 WG 之前的路由] 同时加 bef[e]
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
+  发读本 WG 第一段的路由 id、路由权重（每线程一条，落位时用）| cnt、bef 两张表清零（LDS）
+  → b → 发读第 0 轮 4096 条路由 id（每线程 4 个 16 B）
+for r = 0 … ⌈R/4096⌉ − 1（计数第 r 轮；运行时循环，每个排序 WG 都扫全部路由）
+  发读第 r+1 轮的 id
+  | 等第 r 轮 → 逐条 LDS 原子加 cnt[e]；[第 r 轮有排在本 WG 之前的路由] 同时加 bef[e]
+前缀和
+  b → 每线程取 3 个 expert（256 线程 × 3 ≥ 513）的 cnt、补齐到 BM 64 → wave 内前缀和 → 各 wave 的合计写 LDS
   → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
+for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
+  发读第 u+1 段的 id、权重
+  | 等第 u 段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
 收尾
   第 e % n 个排序 WG 写 expert e 的 M 块号与填充行（token = M、权重 0）；WG 0 写总行数与 M
-量化 WG（其余 WG，每个 wave 一行）
-  发读整行 x → 等 → 行最大值 → scale
-  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
+量化 WG（第 q 个管第 4q … 4q+3 行，wave i 管第 4q+i 行）
+  发读整行 x（5 段 × 每 lane 16 B）→ 等 → 行最大值 → scale
+  → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
   → lane 0 写 xs
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做。
+记号：`for x = a … b` 循环、循环体缩进；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 清零 out · Qwen 流式（#4、#5、#9）：Down 用原子加把各路由加进 out，所以量化 WG 顺带把这一行写 0（prefill 的 Down 写 routes，不清零）</summary>
+<details><summary>Ⓐ DS 常量 · DS（AR 的 #6、#10、#11，DP 的 #7、#8、#12）：R = 7·M（6 个 routed 槽 + FP8 shared 的末槽），E 384 每线程 2 个 expert，H 5120 = 10 段，BM 按 R 取 16 / 32 / 64（prefill 64）</summary>
 
 ```diff
--   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
-+   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq | 这一行的 out 写 0
+~ 「R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 64；H = 2560 = 5 段」→「R = 7·M 条路由（6 个 routed 槽 + FP8 shared 的末槽，E = 384）；BM 16 / 32 / 64（流式按 R，prefill 64）；H = 5120 = 10 段」
+~ 「每线程取 3 个 expert（256 线程 × 3 ≥ 513）的 cnt、补齐到 BM 64」→「每线程取 2 个 expert（256 线程 × 2 ≥ 384）的 cnt、补齐到 BM」
+~ 「发读整行 x（5 段」→「发读整行 x（10 段」
 ```
 
 </details>
 
-<details><summary>Ⓑ 末槽列不排序 · DS / MTP：FP8 shared 的末槽列（id = E）像屏蔽的路由一样不计数、不落位，loc 记 −1（shared 折叠时另写，3.6）</summary>
+<details><summary>Ⓑ MTP 常量 · MTP（AR 的 #6、#10、#11，DP 的 #7、#8、#12）：R = 4·M（3 个 routed 槽 + FP8 shared 的末槽），E 128 每线程 1 个 expert，H 5120 = 10 段，BM 按 R 取 16 / 32 / 64（prefill 64）</summary>
+
+```diff
+~ 「R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 64；H = 2560 = 5 段」→「R = 4·M 条路由（3 个 routed 槽 + FP8 shared 的末槽，E = 128）；BM 16 / 32 / 64（流式按 R，prefill 64）；H = 5120 = 10 段」
+~ 「每线程取 3 个 expert（256 线程 × 3 ≥ 513）的 cnt、补齐到 BM 64」→「每线程取 1 个 expert（256 线程 ≥ 128）的 cnt、补齐到 BM」
+~ 「发读整行 x（5 段」→「发读整行 x（10 段」
+```
+
+</details>
+
+<details><summary>Ⓒ 清零 out · Qwen 流式（#4、#5、#9）：M 块按 R 取 BM 16 / 32 / 64；Down 用原子加把各路由加进 out，所以量化 WG 顺带把这一行写 0（prefill 的 Down 写 routes，不清零）</summary>
+
+```diff
+~ 「BM 64；」→「BM 16 / 32 / 64（按 R）；」
+~ 「补齐到 BM 64」→「补齐到 BM」
+-   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
++   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）| 这一行的 out 写 0（每段每 lane 16 B）
+```
+
+</details>
+
+<details><summary>Ⓓ 末槽列不排序 · DS / MTP：FP8 shared 的末槽列（id = E）像屏蔽的路由一样不计数、不落位，loc 记 −1（shared 折叠时另写，3.6）</summary>
 
 ```diff
 ~ 「逐条 LDS 原子加 cnt[e]」→「逐条 LDS 原子加 cnt[e]（末槽列不计）」
@@ -630,12 +705,15 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 </details>
 
-<details><summary>Ⓒ 只发排序 WG · DS / MTP 的 DP（#7、#8、#12，标签 stream_sort）：x 已在入口量化（3.1 A），grid 只有排序 WG</summary>
+<details><summary>Ⓔ 只发排序 WG · DS / MTP 的 DP（#7、#8、#12，标签 stream_sort）：x 已在入口量化（3.1 A），grid 只有排序 WG，去掉量化 WG 那一段</summary>
 
 ```diff
-- 量化 WG（其余 WG，每个 wave 一行）
--   发读整行 x → 等 → 行最大值 → scale
--   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
+~ 「·M 条路由（」→「·M 条路由（M = 4·M_r；」
+~ 「；H = 5120 = 10 段 × 512 个值（每 lane 每段 8 个）」→「」
+~ 「；其余 ⌈M/4⌉ 个是量化 WG」→「；没有量化 WG」
+- 量化 WG…
+-   发读整行 x…
+-   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq…
 -   → lane 0 写 xs
 ```
 
@@ -685,103 +763,124 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen 1 个 N16 块</td><td>#1，<code>B</code> = 1</td><td>6（寄存器）</td><td>76–78 → 6</td><td>3.1 KiB</td><td>1 条路由 × 16 个通道（gate、up 各 16），K 全长</td><td>4</td><td>1 → 6</td><td>2×2：gate / up × K 前后半</td><td>wave 0 / 1：16 个通道的 gate / up 在 K 前半；wave 2 / 3：K 后半</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M1、M3、M4、M6） · 主路径</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M1、M3、M4、M6） · 主路径</summary><pre>常量：K = H = 2560 = 40 个 K64 步 = 20 对；先发 6 对
+      一个 WG = 1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：
+      wave 0 / 1 = gate / up 的 K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
   → [路由没被屏蔽] 发读本 N16 块 gate、up 的通道因子
   → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读各 wave 的最大值 → scale
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 9（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开）
+  [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
   → 线程 &lt; 16：列 n 与 n+8 相加（见 2.2）；gate = wave 0 + wave 2、up = wave 1 + wave 3
-     → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid</pre></details><details><summary>完整流程 · Qwen TP4（#1，M2、M3、M5、M6、M8、M9） · 主路径 + Ⓑ 补零通道写 0</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+     → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid</pre></details><details><summary>完整流程 · Qwen TP4（#1，M2、M3、M5、M6、M8、M9） · 主路径 + Ⓒ 补零通道写 0</summary><pre>常量：K = H = 2560 = 40 个 K64 步 = 20 对；先发 6 对
+      一个 WG = 1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：
+      wave 0 / 1 = gate / up 的 K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
   → [路由没被屏蔽] 发读本 N16 块 gate、up 的通道因子
   → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读各 wave 的最大值 → scale
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 9（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开）
+  [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
   → 线程 &lt; 16：列 n 与 n+8 相加（见 2.2）；gate = wave 0 + wave 2、up = wave 1 + wave 3
      → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
-       | [最后一个真实 N16 块的 WG] 另 32 个线程把这条路由的补零通道（160–191）写 0 ◀Ⓑ</pre></details></td></tr>
+       | [最后一个真实 N16 块的 WG] 另 32 个线程把这条路由的补零通道（160–191）写 0 ◀Ⓒ</pre></details></td></tr>
 <tr><td>Qwen 2 个 N16 块</td><td>#1，⌈N16 块数 / 80⌉ 为偶数时 <code>B</code> = 2</td><td>3（寄存器）</td><td>同上</td><td>3.6 KiB</td><td>1 条路由 × 32 个通道（gate、up 各 32），K 全长</td><td>8</td><td>2 → 6</td><td>2 组，每组 2×2</td><td>每组一个 N16 块，组内同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M2、M5） · 主路径 + Ⓐ 一个 WG 两个 N16 块（B = 2）</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M2、M5） · 主路径 + Ⓑ 一个 WG 两个 N16 块（B = 2）</summary><pre>常量：K = H = 2560 = 40 个 K64 步 = 20 对；先发 6 对
+      一个 WG = 1 条路由 × 2 个 N16 块（gate、up 各 32 个通道），8 个 wave 分两组、各算一个 N16 块，组内： ◀Ⓑ
+      wave 0 / 1 = gate / up 的 K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
-  → [路由没被屏蔽] 发读两个 N16 块（32 个通道）的 gate、up 通道因子 ◀Ⓐ
-  → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读 8 个 wave 的最大值 → scale（两组共用） ◀Ⓐ
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
+  → [路由没被屏蔽] 发读两个 N16 块（32 个通道）的 gate、up 通道因子 ◀Ⓑ
+  → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读 8 个 wave 的最大值 → scale（两组共用） ◀Ⓑ
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 9（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开）
+  [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
-  → 线程 &lt; 32（每组 16 个）：列 n 与 n+8 相加（见 2.2）；gate = 组内 wave 0 + wave 2、up = 组内 wave 1 + wave 3 ◀Ⓐ
-     → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid</pre></details><details><summary>完整流程 · Qwen TP4（#1，M1、M4、M7、M10） · 主路径 + Ⓐ 一个 WG 两个 N16 块（B = 2） + Ⓑ 补零通道写 0</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+  → 线程 &lt; 32（每组 16 个）：列 n 与 n+8 相加（见 2.2）；gate = 组内 wave 0 + wave 2、up = 组内 wave 1 + wave 3 ◀Ⓑ
+     → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid</pre></details><details><summary>完整流程 · Qwen TP4（#1，M1、M4、M7、M10） · 主路径 + Ⓑ 一个 WG 两个 N16 块（B = 2） + Ⓒ 补零通道写 0</summary><pre>常量：K = H = 2560 = 40 个 K64 步 = 20 对；先发 6 对
+      一个 WG = 1 条路由 × 2 个 N16 块（gate、up 各 32 个通道），8 个 wave 分两组、各算一个 N16 块，组内： ◀Ⓑ
+      wave 0 / 1 = gate / up 的 K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
-  → [路由没被屏蔽] 发读两个 N16 块（32 个通道）的 gate、up 通道因子 ◀Ⓐ
-  → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读 8 个 wave 的最大值 → scale（两组共用） ◀Ⓐ
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
+  → [路由没被屏蔽] 发读两个 N16 块（32 个通道）的 gate、up 通道因子 ◀Ⓑ
+  → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读 8 个 wave 的最大值 → scale（两组共用） ◀Ⓑ
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 9（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开）
+  [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
-  → 线程 &lt; 32（每组 16 个）：列 n 与 n+8 相加（见 2.2）；gate = 组内 wave 0 + wave 2、up = 组内 wave 1 + wave 3 ◀Ⓐ
+  → 线程 &lt; 32（每组 16 个）：列 n 与 n+8 相加（见 2.2）；gate = 组内 wave 0 + wave 2、up = 组内 wave 1 + wave 3 ◀Ⓑ
      → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
-       | [最后一个真实 N16 块的 WG] 另 32 个线程把这条路由的补零通道（160–191）写 0 ◀Ⓑ</pre></details></td></tr>
+       | [最后一个真实 N16 块的 WG] 另 32 个线程把这条路由的补零通道（160–191）写 0 ◀Ⓒ</pre></details></td></tr>
 <tr><td>DS / MTP 混合</td><td>#2</td><td>4（寄存器）</td><td>102 → 4</td><td>5.6 KiB</td><td>routed 槽列同 Qwen 1 个 N16 块；shared 槽列 1 条路由 × 8 个通道（gate、up 各 8），K 全长</td><td>4</td><td>1 → 4</td><td>routed 2×2；shared 槽列 1×1、K 分 4 份</td><td>routed 同 Qwen 1 个 N16 块；shared 槽列：8 个通道在 K 的四分之一上的部分和</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#2，M1–6） · 主路径 + Ⓒ shared 槽列的 WG</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#2，M1–6） · 主路径 + Ⓐ 常量 + Ⓓ shared 槽列的 WG</summary><pre>常量：K = H = 5120 = 80 个 K64 步 = 40 对；先发 6 对 ◀Ⓐ
+      一个 WG = 1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：
+      wave 0 / 1 = gate / up 的 K 0–2559，wave 2 / 3 = gate / up 的 K 2560–5119，每个 wave 20 对、10 个指数差字 ◀Ⓐ
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
   → [路由没被屏蔽] 发读本 N16 块 gate、up 的通道因子
   → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读各 wave 的最大值 → scale
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 19（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开） ◀Ⓐ
+  [1 ≤ p ≤ 14] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9 · … · p13 d9 W18 · p14 W19（p 为奇数时先发指数差字） ◀Ⓐ
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
   → 线程 &lt; 16：列 n 与 n+8 相加（见 2.2）；gate = wave 0 + wave 2、up = wave 1 + wave 3
      → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
-shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一）：小表、x 的读与量化同上，其余换成 ◀Ⓒ
-  读末槽列 id 与首个 routed id（不算 shared 时权重读 0 字节、这一行写 0） ◀Ⓒ
-  → 等 id → 发读前 6 个 K64 步的 FP8 权重（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子 ◀Ⓒ
-  稳态：每个 K64 步 p：[p ≥ 1] 补发 K64 步 p+5 → 从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码） ◀Ⓒ
-  收尾：各 wave 把第 0 行（列 0–7 gate、8–15 up）写进 LDS → b ◀Ⓒ
-    → 线程 &lt; 8：4 个 wave 的四分之一相加 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid ◀Ⓒ</pre></details></td></tr>
+shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一：wave w = K 1280w … 1280w+1279）：小表、x 的读与量化同上，其余换成 ◀Ⓓ
+  读末槽列 id 与首个 routed id（不算 shared 时权重读 0 字节、这一行写 0） ◀Ⓓ
+  → 等 id → 发读前 6 个 K64 步的 FP8 权重 W0–W5（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子 ◀Ⓓ
+  for p = 0 … 19（本 wave 的第 p 个 K64 步；编译期展开） ◀Ⓓ
+    [1 ≤ p ≤ 14] 补发 W(p+5) ◀Ⓓ
+    → 从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码） ◀Ⓓ
+  收尾：各 wave 把第 0 行（列 0–7 gate、8–15 up）写进 LDS → b ◀Ⓓ
+    → 线程 &lt; 8：4 个 wave 的四分之一相加 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid ◀Ⓓ</pre></details></td></tr>
 <tr><td>DS / MTP 混合的 DP 版</td><td>#3（<code>x</code> 已在入口量化）</td><td>3（寄存器）</td><td>142 → 3</td><td>5.6 KiB</td><td>同上</td><td>4</td><td>1 → 3</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#3，M_r 1） · 主路径 + Ⓒ shared 槽列的 WG + Ⓓ x 已在入口量化</summary><pre>序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
-  发读 xq 行（FP8，入口已量化，3.1 A）与 xs | 读这条路由的 expert id ◀Ⓓ
-  → 等 id → 发读全部权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对） ◀Ⓓ
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#3，M_r 1） · 主路径 + Ⓐ 常量 + Ⓓ shared 槽列的 WG + Ⓔ x 已在入口量化</summary><pre>常量：K = H = 5120 = 80 个 K64 步 = 40 对；全部先发（20 对） ◀ⒶⒺ
+      一个 WG = 1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：
+      wave 0 / 1 = gate / up 的 K 0–2559，wave 2 / 3 = gate / up 的 K 2560–5119，每个 wave 20 对、10 个指数差字 ◀Ⓐ
+序言
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
+  发读 xq 行（FP8，入口已量化，3.1 A）与 xs | 读这条路由的 expert id ◀Ⓔ
+  → 等 id → 发读全部 20 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · … · d9 W18 W19 ◀Ⓔ
   → [路由没被屏蔽] 发读本 N16 块 gate、up 的通道因子
-  → 等 xq → 写进 LDS → b ◀Ⓓ
-稳态：每对 p（相邻两个 K64 步）
-  从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2） ◀Ⓓ
+  → 等 xq → 写进 LDS → b ◀Ⓔ
+for p = 0 … 19（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开） ◀Ⓐ
+  从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2） ◀Ⓔ
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
   → 线程 &lt; 16：列 n 与 n+8 相加（见 2.2）；gate = wave 0 + wave 2、up = wave 1 + wave 3
      → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
-shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一）：小表、xq 的读与写进 LDS 同上，其余换成 ◀ⒸⒹ
-  读末槽列 id 与首个 routed id（不算 shared 时权重读 0 字节、这一行写 0） ◀Ⓒ
-  → 等 id → 发读全部 K64 步的 FP8 权重（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子 ◀ⒸⒹ
-  稳态：每个 K64 步 p：从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码） ◀ⒸⒹ
-  收尾：各 wave 把第 0 行（列 0–7 gate、8–15 up）写进 LDS → b ◀Ⓒ
-    → 线程 &lt; 8：4 个 wave 的四分之一相加 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid ◀Ⓒ</pre></details></td></tr>
+shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一：wave w = K 1280w … 1280w+1279）：小表、xq 的读与写进 LDS 同上，其余换成 ◀ⒹⒺ
+  读末槽列 id 与首个 routed id（不算 shared 时权重读 0 字节、这一行写 0） ◀Ⓓ
+  → 等 id → 发读全部 20 个 K64 步的 FP8 权重 W0–W19（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子 ◀ⒹⒺ
+  for p = 0 … 19（本 wave 的第 p 个 K64 步；编译期展开） ◀Ⓓ
+    从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码） ◀Ⓔ
+  收尾：各 wave 把第 0 行（列 0–7 gate、8–15 up）写进 LDS → b ◀Ⓓ
+    → 线程 &lt; 8：4 个 wave 的四分之一相加 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid ◀Ⓓ</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -797,18 +896,21 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
   - 混合版（DS / MTP）把 shared 当末槽列一起算；收尾经 LDS 把 K 的两半（shared 是四份）相加、配对 gate 与 up。
   - `B` 一般为 1。decode 没有前端，每个 WG 都要自己读整行 `x` 并量化；`B = 2`（8 个 wave、32 个通道）时这份量化与 WG 开销减半。代价是负载可能不均：总 N16 块数 `T = M·TOPK·(I/16)` 摊到 80 个 CU，最忙的 CU 分到 ⌈`T`/80⌉ 个，偶数时成对不变、奇数时多 1 个，所以只在偶数时成对（Qwen TP2 M2 的 `T` = 440 成对，M1 的 `T` = 220 不成对）；DS / MTP 的混合版保持 `B = 1`。
 - **数据放置**：`x` 行量化后放 LDS 给各 wave 共用（DP 直接搬 `xq`）；routed 权重块成对直读寄存器、不经 LDS（每份权重只服务一条路由，没有复用，经 LDS 只多一次搬运），每 wave 先发 6 对、用掉一对补发一对（DP 版 `x` 已量化，全部先发）；shared 的 FP8 权重直接当 MFMA 操作数。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；各 wave 同步走；一对 = 相邻两个 K64 步，W(p) = 第 p 对的权重。下图是主路径：Qwen TP2、每个 WG 1 个 N16 块（一条路由 × 16 个通道）、`x` 在核内量化；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；各 wave 同步走；一对 = 相邻两个 K64 步，Wp / W(p) = 本 wave 第 p 对的权重，dq = 第 2q、2q+1 对共用的指数差字。下图是主路径：Qwen TP2、每个 WG 1 个 N16 块（一条路由 × 16 个通道）、`x` 在核内量化；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = H = 2560 = 40 个 K64 步 = 20 对；先发 6 对
+      一个 WG = 1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：
+      wave 0 / 1 = gate / up 的 K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字
 序言
-  WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
+  WG 的前 12 个线程各写一张小表进 LDS（指数差 0–11 各一张，全 WG 共用）
   发读 x 行（bf16）| 读这条路由的 expert id
-  → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
+  → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
   → [路由没被屏蔽] 发读本 N16 块 gate、up 的通道因子
   → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读各 wave 的最大值 → scale
   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
-稳态：每对 p（相邻两个 K64 步）
-  [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+for p = 0 … 9（第 p 对 = 本 wave 那半 K 的 K64 步 2p、2p+1；编译期展开）
+  [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 收尾
   各 wave 把第 0 行列 0–7、第 8 行列 8–15（见 2.2）写进 LDS → b
@@ -816,15 +918,28 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
      → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做。
+记号：`for p = 0 … 9` 循环、循环体缩进一级；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做（`[1 ≤ p ≤ 4]` 只在这几次迭代做）。
 
 图中「第 0 行」「列 n」指 MFMA 的行、列（1.2）：A 是广播到 16 行的激活，有用的只有第 0 / 8 行（各管 K16 组 {0, 2} / {1, 3}），列是通道，列 `n` 与 `n+8` 是同一通道在两组 K 上的部分和。「2 行 × 2 条」的「行」是权重行：每个 lane 读两行权重（两条累加链），各 2 条 MFMA。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 一个 WG 两个 N16 块（B = 2）· Qwen：8 个 wave 分两组，各算一个 N16 块，x 的读与量化 8 个 wave 分摊、两组共用</summary>
+<details><summary>Ⓐ 常量 · DS / MTP（#2、#3）：K = H = 5120 = 80 个 K64 步 = 40 对，每个 wave 20 对（p = 0 … 19）、10 个指数差字，p = 1 … 14 补发</summary>
 
 ```diff
+~ 「K = H = 2560 = 40 个 K64 步 = 20 对」→「K = H = 5120 = 80 个 K64 步 = 40 对」
+~ 「K 0–1279，wave 2 / 3 = gate / up 的 K 1280–2559，每个 wave 10 对、5 个指数差字」→「K 0–2559，wave 2 / 3 = gate / up 的 K 2560–5119，每个 wave 20 对、10 个指数差字」
+~ 「for p = 0 … 9（」→「for p = 0 … 19（」
+-   [1 ≤ p ≤ 4] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9
++   [1 ≤ p ≤ 14] 补发第 p+5 对：p1 d3 W6 · p2 W7 · p3 d4 W8 · p4 W9 · … · p13 d9 W18 · p14 W19（p 为奇数时先发指数差字）
+```
+
+</details>
+
+<details><summary>Ⓑ 一个 WG 两个 N16 块（B = 2）· Qwen：8 个 wave 分两组，各算一个 N16 块，x 的读与量化 8 个 wave 分摊、两组共用</summary>
+
+```diff
+~ 「1 条路由 × 1 个 N16 块（gate、up 各 16 个通道），4 个 wave：」→「1 条路由 × 2 个 N16 块（gate、up 各 32 个通道），8 个 wave 分两组、各算一个 N16 块，组内：」
 ~ 「发读本 N16 块 gate、up 的通道因子」→「发读两个 N16 块（32 个通道）的 gate、up 通道因子」
 ~ 「读各 wave 的最大值 → scale」→「读 8 个 wave 的最大值 → scale（两组共用）」
 ~ 「→ 线程 < 16：」→「→ 线程 < 32（每组 16 个）：」
@@ -833,7 +948,7 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 
 </details>
 
-<details><summary>Ⓑ 补零通道写 0 · Qwen TP4：I 160 补零到 192，grid 只发真实的 10 个 N16 块，补零的通道由最后一个真实 N16 块的 WG 写 0（Down 读到的是 0）</summary>
+<details><summary>Ⓒ 补零通道写 0 · Qwen TP4：I 160 补零到 192，grid 只发真实的 10 个 N16 块，补零的通道由最后一个真实 N16 块的 WG 写 0（Down 读到的是 0）</summary>
 
 ```diff
        → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
@@ -842,41 +957,47 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 
 </details>
 
-<details><summary>Ⓒ shared 槽列的 WG · DS / MTP：shared 当末槽列一起算，在 grid 里占每个 token 的末 2 行；这种 WG 各管 8 个通道、4 个 wave 各管 K 的四分之一，序言先发前 6 个 K64 步的 FP8 权重，稳态每步补发 1 个、2 条 MFMA（不解码），收尾 4 个 wave 经 LDS 相加 → SiLU(gate)·up 写 mid（routed 槽列的 WG 照主路径）</summary>
+<details><summary>Ⓓ shared 槽列的 WG · DS / MTP：shared 当末槽列一起算，在 grid 里占每个 token 的末 2 行；这种 WG 各管 8 个通道、4 个 wave 各管 K 的四分之一（20 个 K64 步），序言先发前 6 个 K64 步的 FP8 权重，for 循环每步 2 条 MFMA（不解码）、第 1–14 步各补发 1 个，收尾 4 个 wave 经 LDS 相加 → SiLU(gate)·up 写 mid（routed 槽列的 WG 照主路径）</summary>
 
-它的权重是 FP8，直接当 MFMA 操作数、不解码；什么时候算 shared 见本节折叠。
+它的权重是 FP8，直接当 MFMA 操作数、不解码；什么时候算 shared 见本节折叠。下面的 W(p) 指本 wave 第 p 个 K64 步的 FP8 权重。
 
 ```diff
        → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
-+ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一）：小表、x 的读与量化同上，其余换成
++ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一：wave w = K 1280w … 1280w+1279）：小表、x 的读与量化同上，其余换成
 +   读末槽列 id 与首个 routed id（不算 shared 时权重读 0 字节、这一行写 0）
-+   → 等 id → 发读前 6 个 K64 步的 FP8 权重（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子
-+   稳态：每个 K64 步 p：[p ≥ 1] 补发 K64 步 p+5 → 从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码）
++   → 等 id → 发读前 6 个 K64 步的 FP8 权重 W0–W5（每 lane 16 B）→ [shared 要算] 发读这 8 个通道的 gate、up 因子
++   for p = 0 … 19（本 wave 的第 p 个 K64 步；编译期展开）
++     [1 ≤ p ≤ 14] 补发 W(p+5)
++     → 从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码）
 +   收尾：各 wave 把第 0 行（列 0–7 gate、8–15 up）写进 LDS → b
 +     → 线程 < 8：4 个 wave 的四分之一相加 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid
 ```
 
 </details>
 
-<details><summary>Ⓓ x 已在入口量化 · DS / MTP 的 DP 版（#3）：读入口量化好的 xq、xs，权重全部先发（不用等量化，少先发没有收益）；和 Ⓒ 一起用，最后三行改的是 Ⓒ 加的行</summary>
+<details><summary>Ⓔ x 已在入口量化 · DS / MTP 的 DP 版（#3）：读入口量化好的 xq、xs，权重全部先发（不用等量化，少先发没有收益），循环里不补发；和 Ⓓ 一起用，shared 槽列的 WG 也全部先发（后一段与后两条 ~ 改的是 Ⓓ 加的行）</summary>
 
 ```diff
 -   发读 x 行（bf16）| 读这条路由的 expert id
 +   发读 xq 行（FP8，入口已量化，3.1 A）与 xs | 读这条路由的 expert id
   …
--   → 等 id → 发读前 6 对权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
-+   → 等 id → 发读全部权重：每 2 对先发 1 个指数差字，再发这 2 对（块成对）
+-   → 等 id → 发读前 6 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · d2 W4 W5
++   → 等 id → 发读全部 20 对权重（块成对）：d0 W0 W1 · d1 W2 W3 · … · d9 W18 W19
   …
 -   → 等 x → 本 wave 的 |x| 最大值写 LDS → b → 读各 wave 的最大值 → scale
 -   → 量化（倒数 + 1 次修正；[极端行] 逐值除法）写进 LDS → b
 +   → 等 xq → 写进 LDS → b
   …
--   [p ≥ 1] 补发第 p+5 对（偶数对先发它的指数差字）
+-   [1 ≤ p ≤ 14] 补发第 p+5 对：…
 -   → 从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
 +   从 LDS 读这对的激活（按 K16 组广播）→ 等 W(p) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条，见 2.2）
+  …
+-     [1 ≤ p ≤ 14] 补发 W(p+5)
+-     → 从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码）
++     从 LDS 读激活 → 等 W(p) → 2 条 MFMA（FP8 权重不解码）
+~ 「；先发 6 对」→「；全部先发（20 对）」
 ~ 「小表、x 的读与量化同上」→「小表、xq 的读与写进 LDS 同上」
-~ 「发读前 6 个 K64 步的 FP8 权重」→「发读全部 K64 步的 FP8 权重」
-~ 「：[p ≥ 1] 补发 K64 步 p+5 → 」→「：」
+~ 「发读前 6 个 K64 步的 FP8 权重 W0–W5」→「发读全部 20 个 K64 步的 FP8 权重 W0–W19」
 ```
 
 </details>
@@ -903,7 +1024,7 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 - 屏蔽的路由用 0 字节的缓冲视图去读，硬件越界检查直接返回 0、不访存，没有分支。
 - 补零的通道（Qwen TP4，`I` 160 → 192）不发 WG，最后一个真实 N16 块的 WG 把补零通道写 0。跳过补零的收益：decode M1 / 2 / 4 / 8 0.97 / 0.90 / 0.95 / 0.92×（stream 见 3.2 B；prefill 照算补零）。
 - decode 档不排序的收益：M1 快 2.6–5.8 倍（单卡测量）；代价是多一套 kernel，求和次序与排序档不同。
-- LDS：`x` 行（自然顺序；一个 K16 组的 16 个 lane 读同一地址，是广播读、不冲突）、各 wave 输出的第 0 / 8 行、求最大值的小区、小表。
+- LDS：`x` 行（自然顺序；读同一个 K16 组的 lane（routed 每 8 个、shared 槽列每 16 个）读同一地址，是广播读、不冲突）、各 wave 输出的第 0 / 8 行、求最大值的小区、小表。
 
 </details>
 
@@ -917,111 +1038,140 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>BM 16</td><td><code>R</code> ≤ 12：#4、#5、#7，#6、#8、#9 的小 M</td><td>7（寄存器；DS / MTP 也受 LDS 限）</td><td>65–70 → 7</td><td>Qwen 4.1 KiB / DS、MTP 8.1 KiB</td><td>16 行 × 128 通道（64 gate + 64 up），K 每步 64</td><td>4</td><td>1 → 7</td><td>1×4</td><td>16 行 × (16 gate + 同号 16 up)</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4、#9，M7–559） · 主路径</summary><pre>激活环：4 槽，每槽一个 K64 步
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4、#9，M7–559） · 主路径</summary><pre>常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道）
+      4 个 wave 各管 1 个 N16 块；提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b
+      每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B，每 4 步再读 8 B 指数差字
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
-  → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 为奇数] b
+  → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 A(k+5)，再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重）
+  → [k ≤ 37] 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、37] b
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
-  → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details><details><summary>完整流程 · DS / MTP（#6–#8 的 BM 16） · 主路径 + Ⓐ 分组环 + Ⓑ 每组 4 步</summary><pre>激活环：两组，每组 4 个 K64 步 ◀ⒶⒷ
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
+  → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details><details><summary>完整流程 · DS / MTP（#6–#8 的 BM 16） · 主路径 + Ⓐ 常量 + Ⓑ 分组环 + Ⓒ 每组 4 步</summary><pre>常量：K = H = 5120 = 80 个 K64 步；一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道） ◀ⒶⒸ
+      4 个 wave 各管 1 个 N16 块；权重提前 5 个 K64 步；激活环两组、每组 4 个 K64 步，提前两组发读，每组一次 b ◀ⒷⒸ
+      每 lane 每组读激活 16 B、每步读权重 16 B，每 4 步再读 8 B 指数差字 ◀Ⓑ
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读第 0、1 组激活 | 发读 W(0..4)（每 4 步多一个指数差字）→ 等第 0 组 → 写进环的前一半 → b ◀Ⓐ
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读：[k 是组首] 第 k/4 + 2 组激活；每步 W(k+5)（激活在前） ◀ⒶⒷ
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 是组末] 等第 k/4 + 1 组 → 写进环的另一半（上一组读过的那半）→ b ◀ⒶⒷ
+  → 发读第 0、1 组激活（A0–A7），再发 W0 d0 W1 W2 W3 W4 d1 → 等第 0 组 → 写进环的前一半 → b ◀ⒷⒸ
+for k = 0 … 79（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓐ
+  [k ≤ 74] 发读 [k = 0、4、…、68] 第 k/4 + 2 组激活（A(k+8) … A(k+11)），再发 W(k+5)、[k = 3、7、…、71] d((k+5)/4)（激活在前：等激活不连带等后面的权重） ◀ⒶⒷⒸ
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 3、7、…、75] 等第 (k+1)/4 组 → 写进环的另一半（上一组读过的那半）→ b ◀ⒶⒷⒸ
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details></td></tr>
 <tr><td>BM 16，5 个 wave</td><td>Qwen TP4 的 BM 16（#4、#5、#9）</td><td>5（寄存器）</td><td>69 → 7</td><td>4.4 KiB</td><td>16 行 × 160 通道（80 gate + 80 up），K 每步 64</td><td>5</td><td>2 / 1 / 1 / 1 → 7 / 6 / 6 / 6</td><td>1×5</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#4、#5、#9，M11–559） · 主路径 + Ⓓ 5 个 wave、跳过补零</summary><pre>激活环：4 槽，每槽一个 K64 步
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#4、#5、#9，M11–559） · 主路径 + Ⓔ 5 个 wave、跳过补零</summary><pre>常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 5 个 N16 块（80 gate + 同号 80 up 通道） ◀Ⓔ
+      5 个 wave 各管 1 个 N16 块；提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b ◀Ⓔ
+      每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B，每 4 步再读 8 B 指数差字
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
-  → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号（只有前 4 个 wave 搬：第 5 个的读作废、写进 LDS 末尾的哑区） ◀Ⓓ
-  → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
-  → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 为奇数] b
+  → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号（只有前 4 个 wave 搬：第 5 个的读作废、写进 LDS 末尾的哑区） ◀Ⓔ
+  → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 A(k+5)，再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重）
+  → [k ≤ 37] 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、37] b
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）
-    | [管最后 2 个真实 N16 块的 wave] 顺带把对应的补零 N16 块（通道 160–191）写 0 ◀Ⓓ</pre></details></td></tr>
+    | [N 方向第 2 个 WG 的 wave 3、4（管真实 N16 块 8、9）] 顺带把补零的 N16 块 10、11（通道 160–191）写 0 ◀Ⓔ</pre></details></td></tr>
 <tr><td>BM 32</td><td>12 &lt; <code>R</code> ≤ 28：DS、MTP（#6、#8、#10）/ Qwen TP2（#9）</td><td>5 / 6（寄存器）</td><td>82 → 5 / 78 → 6</td><td>8.1 KiB</td><td>32 行 × 128 通道（64 gate + 64 up），K 每步 64</td><td>4</td><td>1 → 5 / 6</td><td>1×4</td><td>32 行 × (16 gate + 同号 16 up)</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#8、#10 的 BM 32） · 主路径 + Ⓐ 分组环</summary><pre>激活环：两组，每组 2 个 K64 步 ◀Ⓐ
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#8、#10 的 BM 32） · 主路径 + Ⓐ 常量 + Ⓑ 分组环</summary><pre>常量：K = H = 5120 = 80 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道） ◀Ⓐ
+      4 个 wave 各管 1 个 N16 块；权重提前 5 个 K64 步；激活环两组、每组 2 个 K64 步，提前两组发读，每组一次 b ◀Ⓑ
+      每 lane 每组读激活 16 B、每步读权重 16 B，每 4 步再读 8 B 指数差字 ◀Ⓑ
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读第 0、1 组激活 | 发读 W(0..4)（每 4 步多一个指数差字）→ 等第 0 组 → 写进环的前一半 → b ◀Ⓐ
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读：[k 是组首] 第 k/2 + 2 组激活；每步 W(k+5)（激活在前） ◀Ⓐ
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 是组末] 等第 k/2 + 1 组 → 写进环的另一半（上一组读过的那半）→ b ◀Ⓐ
+  → 发读第 0、1 组激活（A0–A3），再发 W0 d0 W1 W2 W3 W4 d1 → 等第 0 组 → 写进环的前一半 → b ◀Ⓑ
+for k = 0 … 79（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓐ
+  [k ≤ 74] 发读 [k = 0、2、4、…] 第 k/2 + 2 组激活（A(k+4)、A(k+5)），再发 W(k+5)、[k = 3、7、…、71] d((k+5)/4)（激活在前：等激活不连带等后面的权重） ◀ⒶⒷ
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、77] 等第 (k+1)/2 组 → 写进环的另一半（上一组读过的那半）→ b ◀ⒶⒷ
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
-  → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details><details><summary>完整流程 · Qwen TP2（#9，M560–1305） · 主路径</summary><pre>激活环：4 槽，每槽一个 K64 步
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
+  → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details><details><summary>完整流程 · Qwen TP2（#9，M560–1305） · 主路径</summary><pre>常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道）
+      4 个 wave 各管 1 个 N16 块；提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b
+      每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B，每 4 步再读 8 B 指数差字
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
-  → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 为奇数] b
+  → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 A(k+5)，再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重）
+  → [k ≤ 37] 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、37] b
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details></td></tr>
 <tr><td>BM 32，5 个 wave</td><td>Qwen TP4 的 BM 32（#9）</td><td>4（寄存器）</td><td>82 → 5</td><td>8.6 KiB</td><td>32 行 × 160 通道（80 gate + 80 up），K 每步 64</td><td>5</td><td>2 / 1 / 1 / 1 → 5 / 5 / 5 / 5</td><td>1×5</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#9，M560–1305） · 主路径 + Ⓓ 5 个 wave、跳过补零</summary><pre>激活环：4 槽，每槽一个 K64 步
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#9，M560–1305） · 主路径 + Ⓔ 5 个 wave、跳过补零</summary><pre>常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 5 个 N16 块（80 gate + 同号 80 up 通道） ◀Ⓔ
+      5 个 wave 各管 1 个 N16 块；提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b ◀Ⓔ
+      每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B，每 4 步再读 8 B 指数差字
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
-  → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号（只有前 4 个 wave 搬：第 5 个的读作废、写进 LDS 末尾的哑区） ◀Ⓓ
-  → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
-  → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 为奇数] b
+  → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号（只有前 4 个 wave 搬：第 5 个的读作废、写进 LDS 末尾的哑区） ◀Ⓔ
+  → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 A(k+5)，再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重）
+  → [k ≤ 37] 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、37] b
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）
-    | [管最后 2 个真实 N16 块的 wave] 顺带把对应的补零 N16 块（通道 160–191）写 0 ◀Ⓓ</pre></details></td></tr>
+    | [N 方向第 2 个 WG 的 wave 3、4（管真实 N16 块 8、9）] 顺带把补零的 N16 块 10、11（通道 160–191）写 0 ◀Ⓔ</pre></details></td></tr>
 <tr><td>BM 64</td><td><code>R</code> &gt; 28：MTP（#8、#10）、Qwen（#9）</td><td>4（寄存器与 LDS）</td><td>126–128 → 4</td><td>16 KiB</td><td>64 行 × 128 通道（64 gate + 64 up），K 每步 64</td><td>4</td><td>1 → 4</td><td>1×4</td><td>64 行 × (16 gate + 同号 16 up)</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · MTP（#8 的 M_r 299–341、#10 的 M1195–1365）、Qwen（#9，TP2 M1306–2052、TP4 M1306–2611） · 主路径 + Ⓐ 分组环 + Ⓒ 小表现算</summary><pre>激活环：两组，每组 2 个 K64 步 ◀Ⓐ
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#8 的 M_r 299–341、#10 的 M1195–1365） · 主路径 + Ⓐ 常量 + Ⓑ 分组环 + Ⓓ BM 64、小表现算</summary><pre>常量：K = H = 5120 = 80 个 K64 步；一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道） ◀ⒶⒹ
+      4 个 wave 各管 1 个 N16 块；权重提前 5 个 K64 步；激活环两组、每组 2 个 K64 步，提前两组发读，每组一次 b ◀Ⓑ
+      每 lane 每组读激活 2 × 16 B、每步读权重 16 B，每 4 步再读 8 B 指数差字 ◀ⒷⒹ
 序言
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读第 0、1 组激活 | 发读 W(0..4)（每 4 步多一个指数差字）→ 等第 0 组 → 写进环的前一半 → b ◀Ⓐ
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读：[k 是组首] 第 k/2 + 2 组激活；每步 W(k+5)（激活在前） ◀Ⓐ
-  → 从环读 A(k) | 等 W(k) → 现算小表、解码 W(k) → 4·S 条 MFMA ◀ⒶⒸ
-  → [k 是组末] 等第 k/2 + 1 组 → 写进环的另一半（上一组读过的那半）→ b ◀Ⓐ
-  [S = 4] 解码提前一步：第 k 步的 16 条 MFMA 用上一步解好的 W(k)，每条 MFMA 后插 3 条 VALU 解 W(k+1)（先等 W(k+1)） ◀Ⓒ
+  → 发读第 0、1 组激活（A0–A3），再发 W0 d0 W1 W2 W3 W4 d1 → 等第 0 组 → 写进环的前一半 → b ◀Ⓑ
+for k = 0 … 79（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓐ
+  [k ≤ 74] 发读 [k = 0、2、4、…] 第 k/2 + 2 组激活（A(k+4)、A(k+5)），再发 W(k+5)、[k = 3、7、…、71] d((k+5)/4)（激活在前：等激活不连带等后面的权重） ◀ⒶⒷ
+  → 从环读 A(k) | 等 W(k) → 现算小表、解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32） ◀Ⓓ
+    [S = 4] 解码提前一步：本步 16 条 MFMA 用上一步解好的 W(k)（k = 0 当步解），每条 MFMA 后插 3 条 VALU：等 W(k+1) → 解码 W(k+1)（最后一步不解） ◀Ⓓ
+  → [k = 1、3、…、77] 等第 (k+1)/2 组 → 写进环的另一半（上一组读过的那半）→ b ◀ⒶⒷ
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
+  → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details><details><summary>完整流程 · Qwen（#9，TP2 M1306–2052、TP4 M1306–2611） · 主路径 + Ⓑ 分组环 + Ⓓ BM 64、小表现算</summary><pre>常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道） ◀Ⓓ
+      4 个 wave 各管 1 个 N16 块；权重提前 5 个 K64 步；激活环两组、每组 2 个 K64 步，提前两组发读，每组一次 b ◀Ⓑ
+      每 lane 每组读激活 2 × 16 B、每步读权重 16 B，每 4 步再读 8 B 指数差字 ◀ⒷⒹ
+序言
+  读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
+  → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
+  → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
+  → 发读第 0、1 组激活（A0–A3），再发 W0 d0 W1 W2 W3 W4 d1 → 等第 0 组 → 写进环的前一半 → b ◀Ⓑ
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 [k = 0、2、4、…] 第 k/2 + 2 组激活（A(k+4)、A(k+5)），再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重） ◀Ⓑ
+  → 从环读 A(k) | 等 W(k) → 现算小表、解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32） ◀Ⓓ
+    [S = 4] 解码提前一步：本步 16 条 MFMA 用上一步解好的 W(k)（k = 0 当步解），每条 MFMA 后插 3 条 VALU：等 W(k+1) → 解码 W(k+1)（最后一步不解） ◀Ⓓ
+  → [k = 1、3、…、37] 等第 (k+1)/2 组 → 写进环的另一半（上一组读过的那半）→ b ◀Ⓑ
+收尾
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）</pre></details></td></tr>
 </tbody>
 </table>
@@ -1035,81 +1185,99 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 
   - 每个 wave 走完整个 K；Qwen TP4 BM 16 / 32 只覆盖真实的 10 个 N16 块（2 个 WG × 5 个 wave），BM 64 照算补零的 12 个（3 个 WG × 4 个 wave）。
 - **数据放置**：权重直读寄存器，提前 5 个 K64 步；激活放 LDS 环：DS / MTP BM 16 为两组、每组 4 个 K64 步，DS / MTP BM 32、MTP 与 Qwen 的 BM 64 为两组、每组 2 个，Qwen BM 16 / 32 为 4 槽、每槽 1 个（逐步搬）。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；A(k)、W(k) = 第 k 个 K64 步的激活、权重。下图是主路径：Qwen TP2 的 BM 16 / 32，4 个 wave、4 槽激活环、小表在 LDS；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；A(k)、W(k) = 第 k 个 K64 步的激活、权重，d(j) = K64 步 4j … 4j+3 共用的指数差字。下图是主路径：Qwen TP2 的 BM 16 / 32，4 个 wave、4 槽激活环、小表在 LDS；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
-激活环：4 槽，每槽一个 K64 步
+常量：K = H = 2560 = 40 个 K64 步；一个 WG = 1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）× 4 个 N16 块（64 gate + 同号 64 up 通道）
+      4 个 wave 各管 1 个 N16 块；提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b
+      每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B，每 4 步再读 8 B 指数差字
 序言
   每个 wave 把整套小表写进 LDS
   读块头：总行数、本 M 块的 expert、各 M16 块的排序行号（每 lane 一个）→ 等
   → 有效 M16 块数 S（尾部全是填充的 M16 块不算；S = 0 退出；每种 S 一份代码）
   → 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号
-  → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-稳态：每个 K64 步 k（全展开，每步一个调度区）
-  发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
-  → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
-  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-  → [k 为奇数] b
+  → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
+for k = 0 … 39（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+  [k ≤ 34] 发读 A(k+5)，再发 W(k+5)、[k = 3、7、…、31] d((k+5)/4)（激活在前：等激活不连带等后面的权重）
+  → [k ≤ 37] 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
+  → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA（2 条累加链 × S 个 M16 块 × 2 个 K32）
+  → [k = 1、3、…、37] b
 收尾
-  发读 xs（每个 M16 块一个 token）与本 wave 16 个通道的 gate / up 通道因子 | 交换一半累加器（lane l 与 l^32）
+  发读 xs（每个 M16 块一个 token）与本 wave 16 个 gate / 16 个 up 通道的通道因子 | 交换一半累加器（lane l 与 l^32）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；调度区 = 编译器只在区内重排；交换一半累加器 = 与 lane l^32 互换，凑齐 gate 与 up。
+记号：`for k = a … b` 循环、循环体缩进一级；`[k ≤ 34]`、`[k = 1、3、…]` 只在这些步做（行首管整行，行中只管紧跟的一步）；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 分组环 · DS / MTP 的各种 BM 与 Qwen BM 64：激活按组搬，环 = 两组，组内读一半、组末写另一半再 b</summary>
-
-`H` 5120 时每 lane 一次读 16 B 激活、覆盖一组（BM 16 为 4 步、BM 32 为 2 步）；BM 64 每次搬两步，一行 128 B 正好一条 cache line。
+<details><summary>Ⓐ 常量 · DS / MTP（#6–#8、#10 的 BM 16 / 32 / 64）：K = H = 5120 = 80 个 K64 步，循环 k = 0 … 79，各步号的界加 40</summary>
 
 ```diff
-- 激活环：4 槽，每槽一个 K64 步
-+ 激活环：两组，每组 2 个 K64 步
-  …
--   → 发读 A(0..4) | 发读 W(0..4)（每 4 步多一个指数差字）→ 等 A(0)、A(1) → 写进环槽 0、1 → b
-+   → 发读第 0、1 组激活 | 发读 W(0..4)（每 4 步多一个指数差字）→ 等第 0 组 → 写进环的前一半 → b
-  …
--   发读 A(k+5)、再发 W(k+5)（激活在前：等激活不连带等后面的权重）
--   → 等 A(k+2) → 写进环槽 (k+2) % 4（k−2 用过的槽）
--   → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
--   → [k 为奇数] b
-+   发读：[k 是组首] 第 k/2 + 2 组激活；每步 W(k+5)（激活在前）
-+   → 从环读 A(k) | 等 W(k) → 查小表解码 W(k) → 4·S 条 MFMA
-+   → [k 是组末] 等第 k/2 + 1 组 → 写进环的另一半（上一组读过的那半）→ b
+~ 「K = H = 2560 = 40 个 K64 步」→「K = H = 5120 = 80 个 K64 步」
+~ 「for k = 0 … 39」→「for k = 0 … 79」
+~ 「[k ≤ 34]」→「[k ≤ 74]」
+~ 「[k = 3、7、…、31]」→「[k = 3、7、…、71]」
+~ 「[k ≤ 37]」→「[k ≤ 77]」
+~ 「[k = 1、3、…、37]」→「[k = 1、3、…、77]」
 ```
 
 </details>
 
-<details><summary>Ⓑ 每组 4 步 · DS / MTP 的 BM 16：激活环每组从 2 个 K64 步改成 4 个（每 4 步一次搬入与 b）</summary>
+<details><summary>Ⓑ 分组环 · DS / MTP 的各种 BM 与 Qwen BM 64：激活按组搬，环 = 两组、每组 2 个 K64 步；组首发读后面第 2 组，组末等下一组、写进另一半再 b</summary>
+
+`H` 5120 时每 lane 一次读 16 B 激活、覆盖一组（BM 16 为 4 步、BM 32 为 2 步）；BM 64 每次搬两步（每 lane 2 × 16 B），一行 128 B 正好一条 cache line。
+组首、组末随 K 走：Qwen BM 64 组首 k = 0、2、…、34，组末 k = 1、3、…、37；DS / MTP 的 BM 32 / 64（叠 Ⓐ 后）组首 0、2、…、74，组末 1、3、…、77（BM 16 见 Ⓒ）。
 
 ```diff
+~ 「提前 5 个 K64 步；激活环 4 槽、每槽 1 个 K64 步，每 2 步一次 b」→「权重提前 5 个 K64 步；激活环两组、每组 2 个 K64 步，提前两组发读，每组一次 b」
+~ 「每 lane 每步读激活 4 / 8 B（BM 16 / 32）、权重 16 B」→「每 lane 每组读激活 16 B、每步读权重 16 B」
+  …
+-   → 发读 A0–A4，再发 W0 d0 W1 W2 W3 W4 d1 → 等 A0、A1 → 写进环槽 0、1 → b
++   → 发读第 0、1 组激活（A0–A3），再发 W0 d0 W1 W2 W3 W4 d1 → 等第 0 组 → 写进环的前一半 → b
+  …
+-   → [k ≤ …
+~ 「发读 A(k+5)，再发」→「发读 [k = 0、2、4、…] 第 k/2 + 2 组激活（A(k+4)、A(k+5)），再发」
+~ 「] b」→「] 等第 (k+1)/2 组 → 写进环的另一半（上一组读过的那半）→ b」
+```
+
+</details>
+
+<details><summary>Ⓒ 每组 4 步 · DS / MTP 的 BM 16：激活环每组从 2 个 K64 步改成 4 个（组首 k = 0、4、…、68 发读，组末 k = 3、7、…、75 搬入与 b）</summary>
+
+```diff
+~ 「BM 16 / 32 = 1 / 2 个 M16 块」→「BM 16 = 1 个 M16 块」
 ~ 「每组 2 个 K64 步」→「每组 4 个 K64 步」
-~ 「第 k/2 + 2 组」→「第 k/4 + 2 组」
-~ 「第 k/2 + 1 组」→「第 k/4 + 1 组」
+~ 「（A0–A3）」→「（A0–A7）」
+~ 「[k = 0、2、4、…] 第 k/2 + 2 组激活（A(k+4)、A(k+5)）」→「[k = 0、4、…、68] 第 k/4 + 2 组激活（A(k+8) … A(k+11)）」
+~ 「[k = 1、3、…、77] 等第 (k+1)/2 组」→「[k = 3、7、…、75] 等第 (k+1)/4 组」
 ```
 
 </details>
 
-<details><summary>Ⓒ 小表现算 · BM 64：不在 LDS 放小表（LDS 恰好 16 KiB，每 CU 4 个 WG），4 个 M16 块都有效时解码提前一步</summary>
+<details><summary>Ⓓ BM 64、小表现算 · MTP 与 Qwen 的 BM 64：4 个 M16 块、每组每 lane 读 2 × 16 B 激活；不在 LDS 放小表（LDS 恰好 16 KiB，每 CU 4 个 WG），4 个 M16 块都有效时解码提前一步</summary>
 
 ```diff
+~ 「1 个 M 块（BM 16 / 32 = 1 / 2 个 M16 块）」→「1 个 M 块（BM 64 = 4 个 M16 块）」
+~ 「每组读激活 16 B」→「每组读激活 2 × 16 B」
   序言
 -   每个 wave 把整套小表写进 LDS
   …
-    → [k 是组末] …
-+   [S = 4] 解码提前一步：第 k 步的 16 条 MFMA 用上一步解好的 W(k)，每条 MFMA 后插 3 条 VALU 解 W(k+1)（先等 W(k+1)）
+    → 从环读 A(k) | …
++     [S = 4] 解码提前一步：本步 16 条 MFMA 用上一步解好的 W(k)（k = 0 当步解），每条 MFMA 后插 3 条 VALU：等 W(k+1) → 解码 W(k+1)（最后一步不解）
 ~ 「查小表解码 W(k)」→「现算小表、解码 W(k)」
 ```
 
 </details>
 
-<details><summary>Ⓓ 5 个 wave、跳过补零 · Qwen TP4 的 BM 16 / 32：I 160 补零到 192，grid 只发真实的 10 个 N16 块（2 个 WG × 5 个 wave），补零的 2 个由管最后 2 个真实 N16 块的 wave 写 0</summary>
+<details><summary>Ⓔ 5 个 wave、跳过补零 · Qwen TP4 的 BM 16 / 32：I 160 补零到 192，grid 只发真实的 10 个 N16 块（2 个 WG × 5 个 wave），补零的 2 个由管最后 2 个真实 N16 块的 wave 写 0</summary>
 
 ```diff
+~ 「× 4 个 N16 块（64 gate + 同号 64 up 通道）」→「× 5 个 N16 块（80 gate + 同号 80 up 通道）」
+~ 「4 个 wave 各管 1 个 N16 块」→「5 个 wave 各管 1 个 N16 块」
 ~ 「→ 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号」→「→ 搬运的 lane 用跨 lane 置换取它要搬的那一行的 token 号（只有前 4 个 wave 搬：第 5 个的读作废、写进 LDS 末尾的哑区）」
     → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 写 f32 mid（填充行写到缓冲外，丢弃）
-+     | [管最后 2 个真实 N16 块的 wave] 顺带把对应的补零 N16 块（通道 160–191）写 0
++     | [N 方向第 2 个 WG 的 wave 3、4（管真实 N16 块 8、9）] 顺带把补零的 N16 块 10、11（通道 160–191）写 0
 ```
 
 </details>
@@ -1145,7 +1313,7 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 - **试过 Gate/Up 收尾直接量化，不用**：收尾经 LDS 汇总整行最大值、直接写 FP8，省掉 ③；为凑齐整行，一个 WG 的 4 个 wave 覆盖全部 `I`，累加器多（寄存器 218–236 个、每 SIMD 2 个 wave）。
   - 适用条件（`BM` > 16、`H < 4096`、累加器 `8·(I/64)·(BM/16)` ≤ 96 个寄存器、补零的 `I` 只从 BM 64 起）只剩 Qwen TP2 BM 32、TP4 BM 64：`H ≥ 4096` 时普通版 + 行量化快（0.8×）；Qwen TP4 BM 32 跳过补零的普通版 + 行量化是它的 0.97–0.99×。
   - 这两处普通版 + 行量化也快 1.6% / 1.9%（M1024 / M2048，提交信息）：省下的行量化抵不过占用的损失（推断）。
-- LDS：激活环两组 × 每组 2 或 g 个 K64 步，按 [M16 块][行][64 B] 排，行内 16 B 块按行号异或换位（换位理由与是否无冲突依据未记录）；小表（BM 64 现算）。
+- LDS：激活环两组 × 每组 2 或 4 个 K64 步，按 [M16 块][行][64 B] 排，行内 16 B 块按行号异或换位（换位理由与是否无冲突依据未记录）；小表（BM 64 现算）。
 
 </details>
 
@@ -1159,57 +1327,64 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen</td><td>#11，路由数低于持久化门槛（M &lt; 5958）</td><td>4（寄存器与 LDS）</td><td>128（编译时限定每 SIMD 4 个 wave）→ 4</td><td>16 KiB</td><td>64 行 × 128 通道（64 gate + 64 up），K 每步 128（一个 K128 步）</td><td>4</td><td>1 → 4</td><td>1×4</td><td>64 行 × (16 gate + 16 up)</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen（#11，TP2 M2053–5957、TP4 M2612–5957） · 主路径</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · Qwen（#11，TP2 M2053–5957、TP4 M2612–5957） · 主路径</summary><pre>常量：K = H = 2560 = 20 个 K128 步（每步两个 K64 半步）；一个 WG = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道）
+      4 个 wave，各管 64 行 × (16 gate + 16 up)；A 两个寄存器槽（激活提前 2 个 K128 步）、W 两个寄存器槽（提前 2 个 K128 步）
+      有效行数 64：每个 K128 步 32 条 MFMA = 2 个 K64 半步 × 4 个 M16 块 × 2 个 K32 × 2 条累加链
+序言
   读总行数（本 M 块越界就整块退出）| 读本 M 块的 expert id
   本 M 块的 64 个排序行号 → LDS → b
   各线程取输出行号（收尾用）与激活行号；按第 16 / 32 / 48 行是否填充定有效行数 16 / 32 / 48 / 64
     → b（这块 LDS 让给激活缓冲）
   发读 A(0)、W(0) → 等齐
   → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 → 发读 A(1)（A 槽 1）
-  → 解码 W(0) 前半 → b
-稳态：每个 K128 步 k（W 槽、A 槽、LDS 缓冲按 k % 2 轮换）；下面按有效行数 64 排，
-     一个 K128 步 32 条 MFMA：前半第 1–16 条、后半第 17–32 条
-  前半（不发全局读）
-    从 LDS 读 A(k,0)
-    → 交错：MFMA(k,0)
+  → 解码 W(0,0) → b
+for k = 0 … 19（K128 步 k = K 128k … 128k+127；每步一个调度区；W 槽、A 槽、LDS 缓冲按 k%2 轮换；
+               运行时循环 9 次、每次 2 个 K128 步，k = 18、19 展开在循环后）
+  前半（K64 半步 0，MFMA 第 1–16 条；不发全局读）
+    从 LDS 缓冲 k%2 读 A(k,0)（4 条）
+    → 交错：16 条 MFMA(k,0)
             | 解码 W(k,1)
-            | 从 LDS 读 A(k,1)（每隔一条 MFMA 读一条：第 2 / 4 / 6 / 8 条后）
-  后半
-    交错：MFMA(k,1)
-        | 第 17、18 条后发读 W(k+2) 进 W(k) 的槽（W(k,1) 已在前半解码完）
-        | 等 W(k+1) → 解码 W(k+1,0)
-        | 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
-        | 等 A(k+1) → 写入另一块 LDS（最后两条 MFMA 旁）
+            | 从 LDS 读 A(k,1)（第 2 / 4 / 6 / 8 条后各 1 条）
+  后半（K64 半步 1，MFMA 第 17–32 条）
+    交错：16 条 MFMA(k,1)
+        | [k ≤ 17] 第 17、18 条后发读 W(k+2) 进 W 槽 k%2（W(k,1) 已在前半解码完）
+        | [k ≤ 18] 等 W(k+1) → 解码 W(k+1,0)
+        | [k ≤ 17] 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
+        | [k ≤ 18] 等 A(k+1) → 写入 LDS 缓冲 (k+1)%2（第 31、32 条旁）
     → b
-  [有效行数 16 / 32 / 48]（一个 K128 步 8 / 16 / 24 条 MFMA）全局读改在：
-    前半开头 1–2 条 MFMA 后发读 A(k+2)；后半开头连着发 W(k+2) 与 [k 偶数] 指数差字
+  [有效行数 16 / 32 / 48]（每步 8 / 16 / 24 条 MFMA，每半 4 / 8 / 12 条）全局读改在：
+    前半第 1 条后发读 A(k+2)（48 行两条：第 1、2 条后）；后半第 1、2 条后发 W(k+2)、[k 偶数] 第 3 条后发指数差字
 收尾
   发读通道因子（gate、up）与各输出行的 xs | 交换一半累加器
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 舍入 bf16 → 按输出行号写 mid</pre></details></td></tr>
 <tr><td>DS / MTP</td><td>#11、#12（DS 低于持久化门槛；MTP 全部）</td><td>同上</td><td>128（编译时限定每 SIMD 4 个 wave，溢出 12 B / lane）→ 4</td><td>同上</td><td>同上</td><td>4</td><td>同上</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#11、#12，DS 低于持久化门槛） · 主路径 + Ⓐ 一个 A 槽</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#11、#12，DS 低于持久化门槛） · 主路径 + Ⓐ 常量 + Ⓑ 一个 A 槽</summary><pre>常量：K = H = 5120 = 40 个 K128 步（每步两个 K64 半步）；一个 WG = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道） ◀Ⓐ
+      4 个 wave，各管 64 行 × (16 gate + 16 up)；A 一个寄存器槽（激活提前 1 个 K128 步）、W 两个寄存器槽（提前 2 个 K128 步） ◀Ⓑ
+      有效行数 64：每个 K128 步 32 条 MFMA = 2 个 K64 半步 × 4 个 M16 块 × 2 个 K32 × 2 条累加链
+序言
   读总行数（本 M 块越界就整块退出）| 读本 M 块的 expert id
   本 M 块的 64 个排序行号 → LDS → b
   各线程取输出行号（收尾用）与激活行号；按第 16 / 32 / 48 行是否填充定有效行数 16 / 32 / 48 / 64
     → b（这块 LDS 让给激活缓冲）
   发读 A(0)、W(0) → 等齐
-  → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 ◀Ⓐ
-  → 解码 W(0) 前半 → b
-稳态：每个 K128 步 k（W 槽、LDS 缓冲按 k % 2 轮换；A 槽只有一个）；下面按有效行数 64 排， ◀Ⓐ
-     一个 K128 步 32 条 MFMA：前半第 1–16 条、后半第 17–32 条
-  前半 ◀Ⓐ
-    从 LDS 读 A(k,0)
-    → 交错：MFMA(k,0)
-            | 第 1、2 条后发读 A(k+1)（进唯一的 A 槽） ◀Ⓐ
+  → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 ◀Ⓑ
+  → 解码 W(0,0) → b
+for k = 0 … 39（K128 步 k = K 128k … 128k+127；每步一个调度区；W 槽、LDS 缓冲按 k%2 轮换； ◀ⒶⒷ
+               运行时循环 19 次、每次 2 个 K128 步，k = 38、39 展开在循环后） ◀Ⓐ
+  前半（K64 半步 0，MFMA 第 1–16 条） ◀Ⓑ
+    从 LDS 缓冲 k%2 读 A(k,0)（4 条）
+    → 交错：16 条 MFMA(k,0)
+            | [k ≤ 38] 第 1、2 条后发读 A(k+1)（进唯一的 A 槽） ◀Ⓑ
             | 解码 W(k,1)
-            | 从 LDS 读 A(k,1)（每隔一条 MFMA 读一条：第 2 / 4 / 6 / 8 条后）
-  后半
-    交错：MFMA(k,1)
-        | 后半开头连着发读 W(k+2) 进 W(k) 的槽与 [k 偶数] 指数差字（W(k,1) 已在前半解码完） ◀Ⓐ
-        | 等 W(k+1) → 解码 W(k+1,0)
-        | 等 A(k+1) → 写入另一块 LDS（最后两条 MFMA 旁）
+            | 从 LDS 读 A(k,1)（第 2 / 4 / 6 / 8 条后各 1 条）
+  后半（K64 半步 1，MFMA 第 17–32 条）
+    交错：16 条 MFMA(k,1)
+        | [k ≤ 37] 第 17、18 条后发读 W(k+2) 进 W 槽 k%2，[k 偶数] 第 19 条后发它的指数差字（W(k,1) 已在前半解码完） ◀Ⓑ
+        | [k ≤ 38] 等 W(k+1) → 解码 W(k+1,0) ◀Ⓐ
+        | [k ≤ 38] 等 A(k+1) → 写入 LDS 缓冲 (k+1)%2（第 31、32 条旁） ◀Ⓐ
     → b
-  [有效行数 16 / 32]（一个 K128 步 8 / 16 条 MFMA）A(k+1) 只有 1 条读，在第 1 条后发 ◀Ⓐ
+  [有效行数 16 / 32 / 48]（每步 8 / 16 / 24 条 MFMA，每半 4 / 8 / 12 条）全局读同样排，条号按每半的条数算： ◀Ⓑ
+    前半第 1 条后发读 A(k+1)（48 行两条：第 1、2 条后）；后半第 1、2 条后发 W(k+2)、[k 偶数] 第 3 条后发指数差字 ◀Ⓑ
 收尾
   发读通道因子（gate、up）与各输出行的 xs | 交换一半累加器
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 舍入 bf16 → 按输出行号写 mid</pre></details></td></tr>
@@ -1225,9 +1400,12 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
 
   - 一个 WG 算一个 M64 块 × 一个 N64 块（64 个 gate 通道与同号的 64 个 up），只算有效行。
 - **数据放置**：激活按 token 号从 `xq` 取进寄存器，再写进 LDS 双缓冲（每次一个 K128 步），提前 2 个 K128 步（`H ≤ 2560`；有效行数 64 时在阶段后半才发）或 1 个；权重 gate 行与同通道 up 行成对直读寄存器，两槽轮换、提前 2 个 K128 步。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；`A(k)`、`W(k)` = 第 `k` 个 K128 步的激活、权重，`A(k,i)`、`W(k,i)` = 它的第 `i` 个 K64 半步。下图是主路径：Qwen（`H` 2560，两个 A 槽、激活提前 2 个 K128 步）；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；`A(k)`、`W(k)` = 第 `k` 个 K128 步的激活、权重，`A(k,i)`、`W(k,i)` = 它的第 `i` 个 K64 半步；一个 K128 步 = 一个阶段（以一次 b 结束，折叠里的「阶段 k」）。下图是主路径：Qwen（`H` 2560，两个 A 槽、激活提前 2 个 K128 步）；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = H = 2560 = 20 个 K128 步（每步两个 K64 半步）；一个 WG = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道）
+      4 个 wave，各管 64 行 × (16 gate + 16 up)；A 两个寄存器槽（激活提前 2 个 K128 步）、W 两个寄存器槽（提前 2 个 K128 步）
+      有效行数 64：每个 K128 步 32 条 MFMA = 2 个 K64 半步 × 4 个 M16 块 × 2 个 K32 × 2 条累加链
 序言
   读总行数（本 M 块越界就整块退出）| 读本 M 块的 expert id
   本 M 块的 64 个排序行号 → LDS → b
@@ -1235,53 +1413,67 @@ shared 槽列的 WG（各管 8 个通道，4 个 wave 各管 K 的四分之一�
     → b（这块 LDS 让给激活缓冲）
   发读 A(0)、W(0) → 等齐
   → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 → 发读 A(1)（A 槽 1）
-  → 解码 W(0) 前半 → b
-稳态：每个 K128 步 k（W 槽、A 槽、LDS 缓冲按 k % 2 轮换）；下面按有效行数 64 排，
-     一个 K128 步 32 条 MFMA：前半第 1–16 条、后半第 17–32 条
-  前半（不发全局读）
-    从 LDS 读 A(k,0)
-    → 交错：MFMA(k,0)
+  → 解码 W(0,0) → b
+for k = 0 … 19（K128 步 k = K 128k … 128k+127；每步一个调度区；W 槽、A 槽、LDS 缓冲按 k%2 轮换；
+               运行时循环 9 次、每次 2 个 K128 步，k = 18、19 展开在循环后）
+  前半（K64 半步 0，MFMA 第 1–16 条；不发全局读）
+    从 LDS 缓冲 k%2 读 A(k,0)（4 条）
+    → 交错：16 条 MFMA(k,0)
             | 解码 W(k,1)
-            | 从 LDS 读 A(k,1)（每隔一条 MFMA 读一条：第 2 / 4 / 6 / 8 条后）
-  后半
-    交错：MFMA(k,1)
-        | 第 17、18 条后发读 W(k+2) 进 W(k) 的槽（W(k,1) 已在前半解码完）
-        | 等 W(k+1) → 解码 W(k+1,0)
-        | 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
-        | 等 A(k+1) → 写入另一块 LDS（最后两条 MFMA 旁）
+            | 从 LDS 读 A(k,1)（第 2 / 4 / 6 / 8 条后各 1 条）
+  后半（K64 半步 1，MFMA 第 17–32 条）
+    交错：16 条 MFMA(k,1)
+        | [k ≤ 17] 第 17、18 条后发读 W(k+2) 进 W 槽 k%2（W(k,1) 已在前半解码完）
+        | [k ≤ 18] 等 W(k+1) → 解码 W(k+1,0)
+        | [k ≤ 17] 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
+        | [k ≤ 18] 等 A(k+1) → 写入 LDS 缓冲 (k+1)%2（第 31、32 条旁）
     → b
-  [有效行数 16 / 32 / 48]（一个 K128 步 8 / 16 / 24 条 MFMA）全局读改在：
-    前半开头 1–2 条 MFMA 后发读 A(k+2)；后半开头连着发 W(k+2) 与 [k 偶数] 指数差字
+  [有效行数 16 / 32 / 48]（每步 8 / 16 / 24 条 MFMA，每半 4 / 8 / 12 条）全局读改在：
+    前半第 1 条后发读 A(k+2)（48 行两条：第 1、2 条后）；后半第 1、2 条后发 W(k+2)、[k 偶数] 第 3 条后发指数差字
 收尾
   发读通道因子（gate、up）与各输出行的 xs | 交换一半累加器
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 舍入 bf16 → 按输出行号写 mid
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做；交换一半累加器 = 与 lane l^32 互换，凑齐 gate 与 up。
+记号：`for k = a … b` 循环、循环体缩进；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[k ≤ 17]` 只在这些 k 做。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 一个 A 槽 · DS / MTP（H 5120）：激活只提前 1 个 K128 步（两个 A 槽在 H 5120 会溢出寄存器），每个阶段开头发读下一个 K128 步、阶段末写进 LDS；任何有效行数都这样排</summary>
+<details><summary>Ⓐ 常量 · DS / MTP（H 5120）：K = 5120 = 40 个 K128 步，循环到 k = 39（运行时 19 次、每次 2 个 K128 步，k = 38、39 展开在循环后），发读与解码的条件跟着改成 k ≤ 37 / 38</summary>
 
 ```diff
+~ 「K = H = 2560 = 20 个 K128 步」→「K = H = 5120 = 40 个 K128 步」
+~ 「for k = 0 … 19」→「for k = 0 … 39」
+~ 「运行时循环 9 次、每次 2 个 K128 步，k = 18、19 展开在循环后」→「运行时循环 19 次、每次 2 个 K128 步，k = 38、39 展开在循环后」
+~ 「[k ≤ 17]」→「[k ≤ 37]」
+~ 「[k ≤ 18]」→「[k ≤ 38]」
+```
+
+</details>
+
+<details><summary>Ⓑ 一个 A 槽 · DS / MTP（H 5120）：激活只提前 1 个 K128 步（两个 A 槽在 H 5120 会溢出寄存器）：A(k+1) 在本步前半第 1、2 条 MFMA 后发、本步末写进 LDS，W(k+2) 与指数差字改在后半开头连着发；任何有效行数都这样排</summary>
+
+```diff
+~ 「A 两个寄存器槽（激活提前 2 个 K128 步）」→「A 一个寄存器槽（激活提前 1 个 K128 步）」
 -   → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0 → 发读 A(1)（A 槽 1）
 +   → 发读 W(1)（W 槽 1）→ A(0) 写入 LDS 缓冲 0
   …
-~ 「（W 槽、A 槽、LDS 缓冲按 k % 2 轮换）」→「（W 槽、LDS 缓冲按 k % 2 轮换；A 槽只有一个）」
--   前半（不发全局读）
-+   前半
-      从 LDS 读 A(k,0)
-      → 交错：MFMA(k,0)
-+             | 第 1、2 条后发读 A(k+1)（进唯一的 A 槽）
+~ 「W 槽、A 槽、LDS 缓冲按 k%2 轮换」→「W 槽、LDS 缓冲按 k%2 轮换」
+-   前半（K64 半步 0，MFMA 第 1–16 条；不发全局读）
++   前半（K64 半步 0，MFMA 第 1–16 条）
+      从 LDS 缓冲 k%2 读 A(k,0)（4 条）
+      → 交错：16 条 MFMA(k,0)
++             | [k ≤ 38] 第 1、2 条后发读 A(k+1)（进唯一的 A 槽）
   …
--         | 第 17、18 条后发读 W(k+2) 进 W(k) 的槽（W(k,1) 已在前半解码完）
-+         | 后半开头连着发读 W(k+2) 进 W(k) 的槽与 [k 偶数] 指数差字（W(k,1) 已在前半解码完）
+-         | [k ≤ 37] 第 17、18 条后发读 W(k+2) 进 W 槽 k%2（W(k,1) 已在前半解码完）
++         | [k ≤ 37] 第 17、18 条后发读 W(k+2) 进 W 槽 k%2，[k 偶数] 第 19 条后发它的指数差字（W(k,1) 已在前半解码完）
   …
--         | 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
+-         | [k ≤ 37] 第 25、26 条后发读 A(k+2) 进 A 槽 k%2（[k 偶数] 第 25 条后先发 W(k+2) 的指数差字）
   …
--   [有效行数 16 / 32 / 48]（一个 K128 步 8 / 16 / 24 条 MFMA）全局读改在：
--     前半开头 1–2 条 MFMA 后发读 A(k+2)；后半开头连着发 W(k+2) 与 [k 偶数] 指数差字
-+   [有效行数 16 / 32]（一个 K128 步 8 / 16 条 MFMA）A(k+1) 只有 1 条读，在第 1 条后发
+-   [有效行数 16 / 32 / 48]（每步 8 / 16 / 24 条 MFMA，每半 4 / 8 / 12 条）全局读改在：
+-     前半第 1 条后发读 A(k+2)（48 行两条：第 1、2 条后）；后半第 1、2 条后发 W(k+2)、[k 偶数] 第 3 条后发指数差字
++   [有效行数 16 / 32 / 48]（每步 8 / 16 / 24 条 MFMA，每半 4 / 8 / 12 条）全局读同样排，条号按每半的条数算：
++     前半第 1 条后发读 A(k+1)（48 行两条：第 1、2 条后）；后半第 1、2 条后发 W(k+2)、[k 偶数] 第 3 条后发指数差字
 ```
 
 </details>
@@ -1337,68 +1529,72 @@ barrier         | b           |             | b           |               | b   
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen</td><td>#11，路由 ≥ 65536（M ≥ 5958）</td><td>1，常驻（寄存器）</td><td>195–201 → 2</td><td>32 KiB（每组 16）</td><td>同时 2 项（每组 1 项）；一项 = 64 行 × 128 通道（64 gate + 64 up），K 每步 128（<code>H</code> 2560 共 20 步）</td><td>8</td><td>2 → 2（两组各 1 个）</td><td>2 组，每组 1×4</td><td>本组当前项的 64 行 × (16 gate + 16 up)</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen（#11，M5958 起） · 主路径 + Ⓐ 一项 20 个 K128 步</summary><pre>每组（4 个 wave）：自己一套 LDS 双缓冲（按 K128 步奇偶轮换）、A 两个寄存器槽、W 四个寄存器槽（按 K128 步 % 4 轮换）、
-累加器两套（本项一套，上一项那套留着收尾）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen（#11，M5958 起） · 主路径 + Ⓐ 常量</summary><pre>常量：K = H = 2560 = 20 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 5 项（TP2：I 320）或 3 项（TP4：I 192） ◀Ⓐ
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
-  读总行数 → 本组的项数（按 XCD 静态分；为 0 的组直接结束）
+  读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 5（TP2）/ 3（TP4）；为 0 的组直接结束） ◀Ⓐ
   → 定本组前两项 → 读这两项的 expert id | 读第一项的排序行号 → 各线程的激活行偏移
   → 发读 A(0)、W(0) → 等齐 → A(0) 写入 LDS 缓冲 0
   → 发读第一项的通道因子（给「上一项」的收尾占位）→ 发读 A(1)（A 槽 1）、W(1)（W 槽 1）
-  → 解码 W(0) 前半 → 等 LDS 写 → b
+  → 解码 W(0,0) → 等 LDS 写 → b
   [组 1] 再过一次 b：从此比组 0 晚一个阶段
-稳态：每一项（上一项的收尾摊进本项的头 16 个 K128 步）→ 每个 K128 步 k（共 20 个：头 16 个展开、尾 4 个展开，没有中间的循环） ◀Ⓐ
-  内存阶段（优先级 0，不发 VALU）
-    [k = 3n+1] 交换上一项 M16 块 n 的半个累加器
-    [尾部头两个 K128 步] 跨 lane 广播本项的行号（第一个）、xs（第二个）
-    从 LDS 缓冲 k%2 读 A(k)
-    → 等 A(k+1)、W(k+1)（按发出顺序算好的计数：之后发的元数据读、写出不等）
-    → A(k+1) 写入 LDS 缓冲 (k+1)%2
-      | [k 是本项最后一个] 发读本项的通道因子（下一项收尾用）
-      | 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4
-        （本项最后两个 K128 步改发下一项的 A(0) / A(1)、W(0) / W(1)；没有下一项时读 0 字节视图）
-      | [k = 2、3、6、9 与尾部第一个 K128 步] 元数据（排在 tile 读之后）：下一项的行号与缓冲、再下一项的 expert、本项的行号与 xs
-      | [k = 3n+5] 写出上一项 M16 块 n
-    → b（不等 LDS 写）
-  计算阶段（优先级 3）
-    等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
-    → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条先按 K32 分两半、每个 K32 内按 M16 块排 ◀Ⓐ
-      其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
-        → [k ≤ 12] 上一项收尾的小段
-        → [k = 8、12 与尾部头两个 K128 步] 元数据计算
-    → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
+for j = 0 … 本组项数 − 1（项 j = 本 XCD 的第 q + 40j 项；运行时循环；j = 0 时「上一项」的写出落进 0 字节视图、被丢掉）
+  for k = 0 … 19（K128 步 k = 两个阶段、各一个调度区；k 0–19 全部编译期展开（头 16 个 + 尾 4 个），没有中间的循环） ◀Ⓐ
+    内存阶段（优先级 0，不发 VALU）
+      [k = 1、4、7、10] 交换上一项 M16 块 (k−1)/3 的半个累加器
+      [k = 16、17] 跨 lane 广播本项的行号（k16）、xs（k17） ◀Ⓐ
+      从 LDS 缓冲 k%2 读 A(k)
+      → 等 A(k+1)、W(k+1)（k19：下一项的 A(0)、W(0)；按发出顺序算好的计数：之后发的元数据读、写出不等） ◀Ⓐ
+      → A(k+1) 写入 LDS 缓冲 (k+1)%2
+        | [k = 19] 发读本项的通道因子（下一项收尾用） ◀Ⓐ
+        | [k ≤ 17] 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4 ◀Ⓐ
+        | [k = 18、19] 改发下一项的 A(0) / A(1)、W(0) / W(1)，槽同上（没有下一项时读 0 字节视图） ◀Ⓐ
+        | [k = 2、3、6、9、16] 元数据（排在 tile 读之后）：k2 下一项的行号 · k3 再下一项的 expert · k6 本项的行号 · k9 本项的 xs · k16 下一项的缓冲 ◀Ⓐ
+        | [k = 5、8、11、14] 写出上一项 M16 块 (k−5)/3（每 lane 8 B）
+      → b（不等 LDS 写）
+    计算阶段（优先级 3）
+      等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
+      → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条先按 K32 分两半、每个 K32 内按 M16 块排 ◀Ⓐ
+        其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
+          → [k ≤ 12] 上一项收尾的小段：k0 S0 · k1 P0 · k2 Q0 · k3 R0 S1 · k4 P1 · k5 Q1 · k6 R1 S2 · k7 P2 · k8 Q2 · k9 R2 S3 · k10 P3 · k11 Q3 · k12 R3
+          → [k = 8、12、16、17] 元数据计算：k8 xs 的地址 · k12 下一项的激活行偏移 · k16 M16 块 0、1 的输出行 · k17 M16 块 2、3 的输出行 ◀Ⓐ
+      → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
 收尾
   [组 0] 补一次 b（配组 1 序言多的那次）
   → 等全部读写 → 最后一项的收尾不再摊，逐个 M16 块：选数 → 交换 → 拼 gate / up → × 通道因子 × xs →（限幅）→ SiLU·up → bf16 → 写出</pre></details></td></tr>
 <tr><td>DS</td><td>#11 M ≥ 16384、#12 <code>M_r</code> ≥ 4096</td><td>同上</td><td>同上</td><td>同上</td><td>同上，<code>H</code> 5120 共 40 步</td><td>8</td><td>同上</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS（#11 的 M16384 起、#12 的 M_r 4096 起） · 主路径</summary><pre>每组（4 个 wave）：自己一套 LDS 双缓冲（按 K128 步奇偶轮换）、A 两个寄存器槽、W 四个寄存器槽（按 K128 步 % 4 轮换）、
-累加器两套（本项一套，上一项那套留着收尾）
+<tr><td colspan="10"><details><summary>完整流程 · DS（#11 的 M16384 起、#12 的 M_r 4096 起） · 主路径</summary><pre>常量：K = H = 5120 = 40 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 9 项（I 576 = 9 个 N64 块）
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
-  读总行数 → 本组的项数（按 XCD 静态分；为 0 的组直接结束）
+  读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 9；为 0 的组直接结束）
   → 定本组前两项 → 读这两项的 expert id | 读第一项的排序行号 → 各线程的激活行偏移
   → 发读 A(0)、W(0) → 等齐 → A(0) 写入 LDS 缓冲 0
   → 发读第一项的通道因子（给「上一项」的收尾占位）→ 发读 A(1)（A 槽 1）、W(1)（W 槽 1）
-  → 解码 W(0) 前半 → 等 LDS 写 → b
+  → 解码 W(0,0) → 等 LDS 写 → b
   [组 1] 再过一次 b：从此比组 0 晚一个阶段
-稳态：每一项（上一项的收尾摊进本项的头 16 个 K128 步）→ 每个 K128 步 k（共 40 个：头 16 个展开、中间每 4 个一轮循环、尾 4 个展开）
-  内存阶段（优先级 0，不发 VALU）
-    [k = 3n+1] 交换上一项 M16 块 n 的半个累加器
-    [尾部头两个 K128 步] 跨 lane 广播本项的行号（第一个）、xs（第二个）
-    从 LDS 缓冲 k%2 读 A(k)
-    → 等 A(k+1)、W(k+1)（按发出顺序算好的计数：之后发的元数据读、写出不等）
-    → A(k+1) 写入 LDS 缓冲 (k+1)%2
-      | [k 是本项最后一个] 发读本项的通道因子（下一项收尾用）
-      | 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4
-        （本项最后两个 K128 步改发下一项的 A(0) / A(1)、W(0) / W(1)；没有下一项时读 0 字节视图）
-      | [k = 2、3、6、9 与尾部第一个 K128 步] 元数据（排在 tile 读之后）：下一项的行号与缓冲、再下一项的 expert、本项的行号与 xs
-      | [k = 3n+5] 写出上一项 M16 块 n
-    → b（不等 LDS 写）
-  计算阶段（优先级 3）
-    等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
-    → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条按 M16 块排（一个 M16 块的两个 K32 连着发）
-      其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
-        → [k ≤ 12] 上一项收尾的小段
-        → [k = 8、12 与尾部头两个 K128 步] 元数据计算
-    → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
+for j = 0 … 本组项数 − 1（项 j = 本 XCD 的第 q + 40j 项；运行时循环；j = 0 时「上一项」的写出落进 0 字节视图、被丢掉）
+  for k = 0 … 39（K128 步 k = 两个阶段、各一个调度区；k 0–15 编译期展开，16–35 运行时循环 5 次、每次 4 个 K128 步，36–39 编译期展开）
+    内存阶段（优先级 0，不发 VALU）
+      [k = 1、4、7、10] 交换上一项 M16 块 (k−1)/3 的半个累加器
+      [k = 36、37] 跨 lane 广播本项的行号（k36）、xs（k37）
+      从 LDS 缓冲 k%2 读 A(k)
+      → 等 A(k+1)、W(k+1)（k39：下一项的 A(0)、W(0)；按发出顺序算好的计数：之后发的元数据读、写出不等）
+      → A(k+1) 写入 LDS 缓冲 (k+1)%2
+        | [k = 39] 发读本项的通道因子（下一项收尾用）
+        | [k ≤ 37] 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4
+        | [k = 38、39] 改发下一项的 A(0) / A(1)、W(0) / W(1)，槽同上（没有下一项时读 0 字节视图）
+        | [k = 2、3、6、9、36] 元数据（排在 tile 读之后）：k2 下一项的行号 · k3 再下一项的 expert · k6 本项的行号 · k9 本项的 xs · k36 下一项的缓冲
+        | [k = 5、8、11、14] 写出上一项 M16 块 (k−5)/3（每 lane 8 B）
+      → b（不等 LDS 写）
+    计算阶段（优先级 3）
+      等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
+      → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条按 M16 块排（一个 M16 块的两个 K32 连着发）
+        其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
+          → [k ≤ 12] 上一项收尾的小段：k0 S0 · k1 P0 · k2 Q0 · k3 R0 S1 · k4 P1 · k5 Q1 · k6 R1 S2 · k7 P2 · k8 Q2 · k9 R2 S3 · k10 P3 · k11 Q3 · k12 R3
+          → [k = 8、12、36、37] 元数据计算：k8 xs 的地址 · k12 下一项的激活行偏移 · k36 M16 块 0、1 的输出行 · k37 M16 块 2、3 的输出行
+      → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
 收尾
   [组 0] 补一次 b（配组 1 序言多的那次）
   → 等全部读写 → 最后一项的收尾不再摊，逐个 M16 块：选数 → 交换 → 拼 gate / up → × 通道因子 × xs →（限幅）→ SiLU·up → bf16 → 写出</pre></details></td></tr>
@@ -1414,44 +1610,46 @@ barrier         | b           |             | b           |               | b   
 
   - wave 0–3 = 组 0、4–7 = 组 1，8 个 wave 不切同一项；两组错开一个阶段，一组在算、一组在搬。
 - **数据放置**：累加器两套（当前项一套，上一项那套留着收尾）；激活与权重都提前 2 个 K128 步，而且跨项提前。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；每个 K128 步两个阶段，各以一次 WG 级 b 结束；下图是一个组的视角；上一项的收尾按 4 个 M16 块分（M16 块 `n` = 0..3），选数、交换、乘、SiLU、写出在头 16 个 K128 步里的位置见折叠的排布表。下图是主路径：DS（`H` 5120，一项 40 个 K128 步）；其他变体 = 主路径 + 改动包（阶段时间线下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；每个 K128 步两个阶段，各以一次 WG 级 b 结束；下图是一个组的视角；上一项的收尾按 4 个 M16 块分（M16 块 `n` = 0..3），每块分 S 选数 → 交换 → P / Q / R（拼 gate / up、乘、SiLU、舍入）→ 写出几段，图里按 K128 步列出（S0 = M16 块 0 的 S；各段的内容与排布表见折叠）。下图是主路径：DS（`H` 5120，一项 40 个 K128 步）；其他变体 = 主路径 + 改动包（阶段时间线下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
-每组（4 个 wave）：自己一套 LDS 双缓冲（按 K128 步奇偶轮换）、A 两个寄存器槽、W 四个寄存器槽（按 K128 步 % 4 轮换）、
-累加器两套（本项一套，上一项那套留着收尾）
+常量：K = H = 5120 = 40 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 9 项（I 576 = 9 个 N64 块）
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
-  读总行数 → 本组的项数（按 XCD 静态分；为 0 的组直接结束）
+  读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 9；为 0 的组直接结束）
   → 定本组前两项 → 读这两项的 expert id | 读第一项的排序行号 → 各线程的激活行偏移
   → 发读 A(0)、W(0) → 等齐 → A(0) 写入 LDS 缓冲 0
   → 发读第一项的通道因子（给「上一项」的收尾占位）→ 发读 A(1)（A 槽 1）、W(1)（W 槽 1）
-  → 解码 W(0) 前半 → 等 LDS 写 → b
+  → 解码 W(0,0) → 等 LDS 写 → b
   [组 1] 再过一次 b：从此比组 0 晚一个阶段
-稳态：每一项（上一项的收尾摊进本项的头 16 个 K128 步）→ 每个 K128 步 k（共 40 个：头 16 个展开、中间每 4 个一轮循环、尾 4 个展开）
-  内存阶段（优先级 0，不发 VALU）
-    [k = 3n+1] 交换上一项 M16 块 n 的半个累加器
-    [尾部头两个 K128 步] 跨 lane 广播本项的行号（第一个）、xs（第二个）
-    从 LDS 缓冲 k%2 读 A(k)
-    → 等 A(k+1)、W(k+1)（按发出顺序算好的计数：之后发的元数据读、写出不等）
-    → A(k+1) 写入 LDS 缓冲 (k+1)%2
-      | [k 是本项最后一个] 发读本项的通道因子（下一项收尾用）
-      | 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4
-        （本项最后两个 K128 步改发下一项的 A(0) / A(1)、W(0) / W(1)；没有下一项时读 0 字节视图）
-      | [k = 2、3、6、9 与尾部第一个 K128 步] 元数据（排在 tile 读之后）：下一项的行号与缓冲、再下一项的 expert、本项的行号与 xs
-      | [k = 3n+5] 写出上一项 M16 块 n
-    → b（不等 LDS 写）
-  计算阶段（优先级 3）
-    等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
-    → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条按 M16 块排（一个 M16 块的两个 K32 连着发）
-      其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
-        → [k ≤ 12] 上一项收尾的小段
-        → [k = 8、12 与尾部头两个 K128 步] 元数据计算
-    → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
+for j = 0 … 本组项数 − 1（项 j = 本 XCD 的第 q + 40j 项；运行时循环；j = 0 时「上一项」的写出落进 0 字节视图、被丢掉）
+  for k = 0 … 39（K128 步 k = 两个阶段、各一个调度区；k 0–15 编译期展开，16–35 运行时循环 5 次、每次 4 个 K128 步，36–39 编译期展开）
+    内存阶段（优先级 0，不发 VALU）
+      [k = 1、4、7、10] 交换上一项 M16 块 (k−1)/3 的半个累加器
+      [k = 36、37] 跨 lane 广播本项的行号（k36）、xs（k37）
+      从 LDS 缓冲 k%2 读 A(k)
+      → 等 A(k+1)、W(k+1)（k39：下一项的 A(0)、W(0)；按发出顺序算好的计数：之后发的元数据读、写出不等）
+      → A(k+1) 写入 LDS 缓冲 (k+1)%2
+        | [k = 39] 发读本项的通道因子（下一项收尾用）
+        | [k ≤ 37] 发读 A(k+2) 进 A 槽 k%2、W(k+2) 进 W 槽 (k+2)%4
+        | [k = 38、39] 改发下一项的 A(0) / A(1)、W(0) / W(1)，槽同上（没有下一项时读 0 字节视图）
+        | [k = 2、3、6、9、36] 元数据（排在 tile 读之后）：k2 下一项的行号 · k3 再下一项的 expert · k6 本项的行号 · k9 本项的 xs · k36 下一项的缓冲
+        | [k = 5、8、11、14] 写出上一项 M16 块 (k−5)/3（每 lane 8 B）
+      → b（不等 LDS 写）
+    计算阶段（优先级 3）
+      等 LDS 读 A(k)（与交换）到达（A(k+1) 的 LDS 写不等）
+      → 32 条 MFMA：前半 C += W(k,0)·A(k,0)（上一阶段解好的）、后半 C += W(k,1)·A(k,1)；每半 16 条按 M16 块排（一个 M16 块的两个 K32 连着发）
+        其间按 VALU 条数均匀插入：解码 W(k,1)（排在后半之前）→ 解码 W(k+1,0)
+          → [k ≤ 12] 上一项收尾的小段：k0 S0 · k1 P0 · k2 Q0 · k3 R0 S1 · k4 P1 · k5 Q1 · k6 R1 S2 · k7 P2 · k8 Q2 · k9 R2 S3 · k10 P3 · k11 Q3 · k12 R3
+          → [k = 8、12、36、37] 元数据计算：k8 xs 的地址 · k12 下一项的激活行偏移 · k36 M16 块 0、1 的输出行 · k37 M16 块 2、3 的输出行
+      → 钉住累加器与 W(k+1,0) → 等 A(k+1) 的 LDS 写落地 → 优先级 0 → b
 收尾
   [组 0] 补一次 b（配组 1 序言多的那次）
   → 等全部读写 → 最后一项的收尾不再摊，逐个 M16 块：选数 → 交换 → 拼 gate / up → × 通道因子 × xs →（限幅）→ SiLU·up → bf16 → 写出
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`[条件]` 成立才做；`b` WG barrier，`b（不等 LDS 写）` 会合前不等 LDS 写；优先级 0 / 3 = 发射优先级（3 最高）。
+记号：`for k = a … b` 循环、循环体缩进；`→` 必要先后；`|` 穿插、不定顺序；`[k = 1、4、7、10]` 只在这些 k 做；`b` WG barrier，`b（不等 LDS 写）` 会合前不等 LDS 写；优先级 0 / 3 = 发射优先级（3 最高）。
 
 阶段时间线（每个 b 把组 0 的一个阶段与组 1 的一个阶段配成一对）：
 
@@ -1467,10 +1665,22 @@ barrier          b          b          b          b          b
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 一项 20 个 K128 步 · Qwen（H 2560）：只有头 16 个与尾 4 个，没有中间的循环；MFMA 在每半里先按 K32 分两半（快约 1%）</summary>
+<details><summary>Ⓐ 常量 · Qwen（H 2560）：一项 20 个 K128 步 = 头 16 个 + 尾 4 个，没有中间的循环；每个 M64 块 5 项（TP2）/ 3 项（TP4）；尾部的条件跟着改成 k = 16–19；MFMA 在每半里先按 K32 分两半（快约 1%）</summary>
 
 ```diff
-~ 「共 40 个：头 16 个展开、中间每 4 个一轮循环、尾 4 个展开」→「共 20 个：头 16 个展开、尾 4 个展开，没有中间的循环」
+~ 「K = H = 5120 = 40 个 K128 步」→「K = H = 2560 = 20 个 K128 步」
+~ 「每个 M64 块 9 项（I 576 = 9 个 N64 块）」→「每个 M64 块 5 项（TP2：I 320）或 3 项（TP4：I 192）」
+~ 「它的 M 块数 × 9」→「它的 M 块数 × 5（TP2）/ 3（TP4）」
+-   for k = 0 … 39（K128 步 k = 两个阶段、各一个调度区；k 0–15 编译期展开，16–35 运行时循环 5 次、每次 4 个 K128 步，36–39 编译期展开）
++   for k = 0 … 19（K128 步 k = 两个阶段、各一个调度区；k 0–19 全部编译期展开（头 16 个 + 尾 4 个），没有中间的循环）
+~ 「36、37」→「16、17」
+~ 「k36」→「k16」
+~ 「k37」→「k17」
+~ 「k39」→「k19」
+~ 「[k = 39]」→「[k = 19]」
+~ 「[k ≤ 37]」→「[k ≤ 17]」
+~ 「[k = 38、39]」→「[k = 18、19]」
+~ 「9、36]」→「9、16]」
 ~ 「每半 16 条按 M16 块排（一个 M16 块的两个 K32 连着发）」→「每半 16 条先按 K32 分两半、每个 K32 内按 M16 块排」
 ```
 
@@ -1539,7 +1749,7 @@ K128 步    0    1    2    3    4    5    6    7    8    9    10   11   12   13 
   - VALU 按条数均匀插在 MFMA 之间（每条 MFMA 后 2–3 条）；权重 lane 排布同 C（不用交换的排布慢 5%）。
   - 插 VALU 的分组提示按「VALU 或超越函数指令」计数，指数与倒数也算在内，否则 SiLU 那几段扎堆。
   - MFMA 原地累加，结果写回输入累加器的寄存器；让输入累加器活过本条 MFMA，每条都要写新寄存器，慢 4–5%。
-  - 各累加器之间的 MFMA 顺序：`H` 2560（一项 20 个 K128 步，没有循环体）时 K 半步在外，否则行在外，各快约 1%。
+  - 各累加器之间的 MFMA 顺序（每个 K64 半步内）：`H` 2560（一项 20 个 K128 步，没有循环体）时 K32 在外、M16 块在内，否则 M16 块在外，各快约 1%。
   - 元数据：每个内存阶段最多 2 条额外的读、排在 tile 的读之后；每项一条 token 号、一条 `xs` 的读，经跨 lane 置换广播到收尾的行。
   - 额外的读只改后两个阶段的等待计数，所以循环体每 4 个 K128 步重复一次（有断言核对）。
 - 寄存器 195–201 个、每 SIMD 2 个 wave，不溢出到内存。
@@ -1556,20 +1766,87 @@ K128 步    0    1    2    3    4    5    6    7    8    9    10   11   12   13 
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td><code>row_quant_fp8</code>：f32 <code>mid</code></td><td>stream（#4–#10）</td><td>8（wave 上限）</td><td>29–45 → 8</td><td>0</td><td>256/L 行 × <code>I</code>：<code>I</code> 192 为 32 行，320 / 576 为 16 行</td><td>4</td><td>1 → 8</td><td>4×1</td><td>64/L 行，相邻 L 个 lane 一行</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · stream（#4–#10） · 主路径</summary><pre>row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16，按行宽取；一个 WG 256/L 行）
-  发读本行的 16 B 块（每块 4 个 f32；lane l 取第 l、l+L、… 块）→ 等 → |值| 最大
-  → L 个 lane 间逐步取最大 → scale（全零行取 1）→ 每行第 0 个 lane 写 scale
-  → 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 4 B</pre></details></td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4、#9） · 主路径</summary><pre>常量：I = 320 = 每 lane 5 块 × 16 个 lane × 4 个 f32（一块 16 B）
+      一个 WG 4 个 wave × 每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15
+for c = 0 … 4（lane l 的第 c 块 = 本行第 l + 16c 块；编译期展开）
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 本 lane 各值的 |值| 最大
+→ 16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 4（编译期展开）
+  第 c 块：4 个商 → 打包 FP8 → 写回 4 B</pre></details><details><summary>完整流程 · Qwen TP4（#4、#5、#9） · 主路径 + Ⓐ Qwen TP4 常量</summary><pre>常量：I = 192（160 补零）= 每 lane 6 块 × 8 个 lane × 4 个 f32（一块 16 B） ◀Ⓐ
+      一个 WG 4 个 wave × 每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7 ◀Ⓐ
+for c = 0 … 5（lane l 的第 c 块 = 本行第 l + 8c 块；编译期展开） ◀Ⓐ
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 本 lane 各值的 |值| 最大
+→ 8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale ◀Ⓐ
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 5（编译期展开） ◀Ⓐ
+  第 c 块：4 个商 → 打包 FP8 → 写回 4 B</pre></details><details><summary>完整流程 · DS / MTP（#6–#8、#10） · 主路径 + Ⓑ DS / MTP 常量</summary><pre>常量：I = 576 = 每 lane 9 块 × 16 个 lane × 4 个 f32（一块 16 B） ◀Ⓑ
+      一个 WG 4 个 wave × 每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15
+for c = 0 … 8（lane l 的第 c 块 = 本行第 l + 16c 块；编译期展开） ◀Ⓑ
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 本 lane 各值的 |值| 最大
+→ 16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 8（编译期展开） ◀Ⓑ
+  第 c 块：4 个商 → 打包 FP8 → 写回 4 B</pre></details></td></tr>
 <tr><td><code>row_quant_fp8</code>：bf16 <code>mid</code></td><td>prefill（#11、#12）</td><td>Qwen 8（wave 上限）/ DS、MTP 5（寄存器）</td><td>52–61 → 8 / 88 → 5</td><td>0</td><td>256/L 行 × <code>I</code>：<code>I</code> 192 为 64 行，320 / 576 为 32 行</td><td>4</td><td>1 → 8 / 5</td><td>4×1</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · prefill（#11、#12） · 主路径 + Ⓐ bf16 输入</summary><pre>row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 4 / 8，按行宽取；一个 WG 256/L 行） ◀Ⓐ
-  发读本行的 16 B 块（每块 8 个 bf16；lane l 取第 l、l+L、… 块）→ 等 → |值| 最大 ◀Ⓐ
-  → L 个 lane 间逐步取最大 → scale（全零行取 1）→ 每行第 0 个 lane 写 scale
-  → 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 8 B ◀Ⓐ</pre></details></td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#11） · 主路径 + Ⓒ bf16 输入</summary><pre>常量：I = 320 = 每 lane 5 块 × 8 个 lane × 8 个 bf16（一块 16 B） ◀Ⓒ
+      一个 WG 4 个 wave × 每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7 ◀Ⓒ
+for c = 0 … 4（lane l 的第 c 块 = 本行第 l + 8c 块；编译期展开） ◀Ⓒ
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 展开成 f32 → 本 lane 各值的 |值| 最大 ◀Ⓒ
+→ 8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale ◀Ⓒ
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 4（编译期展开）
+  第 c 块：8 个商 → 打包 FP8 → 写回 8 B ◀Ⓒ</pre></details><details><summary>完整流程 · Qwen TP4（#11） · 主路径 + Ⓐ Qwen TP4 常量 + Ⓓ Qwen TP4 bf16 输入</summary><pre>常量：I = 192（160 补零）= 每 lane 6 块 × 4 个 lane × 8 个 bf16（一块 16 B） ◀ⒶⒹ
+      一个 WG 4 个 wave × 每 wave 16 行 = 64 行；一行占 4 个相邻 lane，l = 行内序号 0–3 ◀ⒶⒹ
+for c = 0 … 5（lane l 的第 c 块 = 本行第 l + 4c 块；编译期展开） ◀ⒶⒹ
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 展开成 f32 → 本 lane 各值的 |值| 最大 ◀Ⓓ
+→ 4 个 lane 间 2 轮交换取最大（lane 号异或 2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale ◀ⒶⒹ
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 5（编译期展开） ◀Ⓐ
+  第 c 块：8 个商 → 打包 FP8 → 写回 8 B ◀Ⓓ</pre></details><details><summary>完整流程 · DS / MTP（#11、#12） · 主路径 + Ⓑ DS / MTP 常量 + Ⓒ bf16 输入</summary><pre>常量：I = 576 = 每 lane 9 块 × 8 个 lane × 8 个 bf16（一块 16 B） ◀ⒷⒸ
+      一个 WG 4 个 wave × 每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7 ◀Ⓒ
+for c = 0 … 8（lane l 的第 c 块 = 本行第 l + 8c 块；编译期展开） ◀ⒷⒸ
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 展开成 f32 → 本 lane 各值的 |值| 最大 ◀Ⓒ
+→ 8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale ◀Ⓒ
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 8（编译期展开） ◀Ⓑ
+  第 c 块：8 个商 → 打包 FP8 → 写回 8 B ◀Ⓒ</pre></details></td></tr>
 <tr><td><code>row_quant_decode</code></td><td>decode 槽对（Qwen M ≥ 3、DS M4–6）</td><td>8（wave 上限）</td><td>16–25 → 8</td><td>0</td><td>4 行 × <code>I</code></td><td>4</td><td>1 → 8</td><td>4×1</td><td>一行</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · decode 槽对（#1–#3，Qwen M ≥ 3、DS M ≥ 4） · 主路径 + Ⓑ 一个 wave 一行</summary><pre>row_quant_decode（一个 wave 一行，即 L = 64；一个 WG 4 行） ◀Ⓑ
-  发读本行的 16 B 块（每块 4 个 f32；lane l 取第 l、l+L、… 块）→ 等 → |值| 最大
-  → wave 内取最大 → scale（全零行取 1） ◀Ⓑ
-  → 商：[行最大值在快路径范围] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 4 B → lane 0 写 scale ◀Ⓑ</pre></details></td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M3–6） · 主路径 + Ⓔ 一个 wave 一行</summary><pre>常量：I = 320 = 80 块 × 4 个 f32（一块 16 B） ◀Ⓔ
+      一个 WG 4 个 wave = 4 行；一个 wave 一行，l = lane 号 0–63 ◀Ⓔ
+[本行越界] 整个 wave 跳过下面全部 ◀Ⓔ
+for c = 0 … 1（lane l 的第 c 块 = 本行第 l + 64c 块，c = 1 只有 l &lt; 16 的有；编译期展开） ◀Ⓔ
+  发读这一块（没有块的 lane 重读第 79 块，不改最大值） ◀Ⓔ
+→ 等 → 本 lane 各值的 |值| 最大
+→ wave 内取最大 → scale = 最大值 / 240（全零行取 1） ◀Ⓔ
+→ 商：[行最大值 = 0 或 2^-60 ≤ 行最大值 &lt; 2^127] 倒数 + 2 次修正，否则逐值除法 ◀Ⓔ
+for c = 0 … 1（编译期展开） ◀Ⓔ
+  [l + 64c ≤ 79] 第 c 块：4 个商 → 打包 FP8 → 写回 4 B ◀Ⓔ
+→ lane 0 写 scale ◀Ⓔ</pre></details><details><summary>完整流程 · Qwen TP4（#1，M3–10） · 主路径 + Ⓔ 一个 wave 一行 + Ⓕ Qwen TP4 decode 常量</summary><pre>常量：I = 192（160 补零）= 48 块 × 4 个 f32（一块 16 B） ◀ⒺⒻ
+      一个 WG 4 个 wave = 4 行；一个 wave 一行，l = lane 号 0–63 ◀Ⓔ
+[本行越界] 整个 wave 跳过下面全部 ◀Ⓔ
+发读本行第 l 块（只有 l &lt; 48 的有；没有块的 lane 重读第 47 块，不改最大值） ◀Ⓕ
+→ 等 → 本 lane 各值的 |值| 最大
+→ wave 内取最大 → scale = 最大值 / 240（全零行取 1） ◀Ⓔ
+→ 商：[行最大值 = 0 或 2^-60 ≤ 行最大值 &lt; 2^127] 倒数 + 2 次修正，否则逐值除法 ◀Ⓔ
+[l ≤ 47] 4 个商 → 打包 FP8 → 写回 4 B ◀Ⓕ
+→ lane 0 写 scale ◀Ⓔ</pre></details><details><summary>完整流程 · DS（#2 M4–6、#3 M_r 1） · 主路径 + Ⓔ 一个 wave 一行 + Ⓖ DS decode 常量</summary><pre>常量：I = 576 = 144 块 × 4 个 f32（一块 16 B） ◀ⒺⒼ
+      一个 WG 4 个 wave = 4 行；一个 wave 一行，l = lane 号 0–63 ◀Ⓔ
+[本行越界] 整个 wave 跳过下面全部 ◀Ⓔ
+for c = 0 … 2（lane l 的第 c 块 = 本行第 l + 64c 块，c = 2 只有 l &lt; 16 的有；编译期展开） ◀ⒺⒼ
+  发读这一块（没有块的 lane 重读第 143 块，不改最大值） ◀ⒺⒼ
+→ 等 → 本 lane 各值的 |值| 最大
+→ wave 内取最大 → scale = 最大值 / 240（全零行取 1） ◀Ⓔ
+→ 商：[行最大值 = 0 或 2^-60 ≤ 行最大值 &lt; 2^127] 倒数 + 2 次修正，否则逐值除法 ◀Ⓔ
+for c = 0 … 2（编译期展开） ◀ⒺⒼ
+  [l + 64c ≤ 143] 第 c 块：4 个商 → 打包 FP8 → 写回 4 B ◀ⒺⒼ
+→ lane 0 写 scale ◀Ⓔ</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -1582,39 +1859,120 @@ K128 步    0    1    2    3    4    5    6    7    8    9    10   11   12   13 
 
   - `row_quant_fp8` 一行由相邻 L 个 lane 分摊；L 按行宽取，每 lane 至少 4 个 16 B 块：bf16 `mid`（`I` 192）为 4，bf16 `mid`（`I` 320 / 576）与 f32 `mid`（`I` 192）为 8，f32 `mid`（`I` 320 / 576）为 16。`row_quant_decode` 一个 wave 一行。
 - **数据放置**：整行在寄存器里，不用 LDS、没有 barrier。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；只有「读 → 等 → 归约 → 写」。下图是主路径：`row_quant_fp8` 读 f32 `mid`（stream）；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；只有「读 → 等 → 归约 → 写」。下图是主路径：`row_quant_fp8` 读 f32 `mid`、Qwen TP2（stream #4、#9，`I` 320；一行的 lane 数、每 WG 行数与 DS / MTP 相同，只差每 lane 读几块）；其他模型、变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各自的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
-row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16，按行宽取；一个 WG 256/L 行）
-  发读本行的 16 B 块（每块 4 个 f32；lane l 取第 l、l+L、… 块）→ 等 → |值| 最大
-  → L 个 lane 间逐步取最大 → scale（全零行取 1）→ 每行第 0 个 lane 写 scale
-  → 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 4 B
+常量：I = 320 = 每 lane 5 块 × 16 个 lane × 4 个 f32（一块 16 B）
+      一个 WG 4 个 wave × 每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15
+for c = 0 … 4（lane l 的第 c 块 = 本行第 l + 16c 块；编译期展开）
+  发读这一块（越界的行读得 0，后面的写也作废）
+→ 等 → 本 lane 各值的 |值| 最大
+→ 16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale
+→ 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+for c = 0 … 4（编译期展开）
+  第 c 块：4 个商 → 打包 FP8 → 写回 4 B
 ```
 
-记号：`→` 必要先后；「等 X」用前等读 X 到达；`[条件]` 成立才做。
+记号：`for c = 0 … 4` 循环、循环体缩进；`→` 必要先后；「等 X」用前等读 X 到达；`[条件]` 成立才做；块 = 一行里连续的 16 B。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ bf16 输入 · prefill（#11、#12）：同一个 kernel 读 bf16 mid，每个 16 B 块 8 个值，L 减半</summary>
+<details><summary>Ⓐ Qwen TP4 常量 · stream（#4、#5、#9）与 prefill（#11）的 Qwen TP4：I = 192（160 补零）= 每 lane 6 块 × 8 个 lane，一个 WG 32 行，3 轮取最大</summary>
 
 ```diff
-~ 「L = 8 / 16，按行宽取」→「L = 4 / 8，按行宽取」
-~ 「每块 4 个 f32」→「每块 8 个 bf16」
-~ 「每块写回 4 B」→「每块写回 8 B」
+~ 「I = 320 = 每 lane 5 块 × 16 个 lane」→「I = 192（160 补零）= 每 lane 6 块 × 8 个 lane」
+~ 「每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15」→「每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7」
+~ 「for c = 0 … 4」→「for c = 0 … 5」
+~ 「l + 16c」→「l + 8c」
+~ 「16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）」→「8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）」
 ```
 
 </details>
 
-<details><summary>Ⓑ 一个 wave 一行 · decode 槽对（标签 row_quant_decode）：另一个 kernel，整个 wave 管一行；快路径按行最大值判，scale 在写完 FP8 后写，字节与 row_quant_fp8 相同</summary>
+<details><summary>Ⓑ DS / MTP 常量 · stream（#6–#8、#10）与 prefill（#11、#12）的 DS / MTP：I = 576 = 每 lane 9 块（一行的 lane 数、每 WG 行数同主路径）</summary>
 
 ```diff
-- row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16，按行宽取；一个 WG 256/L 行）
-+ row_quant_decode（一个 wave 一行，即 L = 64；一个 WG 4 行）
+~ 「I = 320 = 每 lane 5 块」→「I = 576 = 每 lane 9 块」
+~ 「for c = 0 … 4」→「for c = 0 … 8」
+```
+
+</details>
+
+<details><summary>Ⓒ bf16 输入 · prefill（#11、#12）的 Qwen TP2、DS / MTP：同一个 kernel 读 bf16 mid，每块 8 个值：一行 8 个 lane、一个 WG 32 行，每块写回 8 B</summary>
+
+```diff
+~ 「16 个 lane × 4 个 f32」→「8 个 lane × 8 个 bf16」
+~ 「每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15」→「每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7」
+~ 「l + 16c」→「l + 8c」
+~ 「→ 等 → 本 lane 各值」→「→ 等 → 展开成 f32 → 本 lane 各值」
+~ 「16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）」→「8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）」
+~ 「4 个商 → 打包 FP8 → 写回 4 B」→「8 个商 → 打包 FP8 → 写回 8 B」
+```
+
+</details>
+
+<details><summary>Ⓓ Qwen TP4 bf16 输入 · prefill（#11）的 Qwen TP4（叠在 Ⓐ 上）：同 Ⓒ，但一行 4 个 lane、一个 WG 64 行，2 轮取最大</summary>
+
+```diff
+~ 「8 个 lane × 4 个 f32」→「4 个 lane × 8 个 bf16」
+~ 「每 wave 8 行 = 32 行；一行占 8 个相邻 lane，l = 行内序号 0–7」→「每 wave 16 行 = 64 行；一行占 4 个相邻 lane，l = 行内序号 0–3」
+~ 「l + 8c」→「l + 4c」
+~ 「→ 等 → 本 lane 各值」→「→ 等 → 展开成 f32 → 本 lane 各值」
+~ 「8 个 lane 间 3 轮交换取最大（lane 号异或 4、2、1）」→「4 个 lane 间 2 轮交换取最大（lane 号异或 2、1）」
+~ 「4 个商 → 打包 FP8 → 写回 4 B」→「8 个商 → 打包 FP8 → 写回 8 B」
+```
+
+</details>
+
+<details><summary>Ⓔ 一个 wave 一行 · decode 槽对（标签 row_quant_decode；数是 Qwen TP2 的）：另一个 kernel，一个 wave 一行、一个 WG 4 行，每 lane 2 块（第 2 块只有 l < 16 的有）；快路径按行最大值判，scale 在写完 FP8 后写，字节与 row_quant_fp8 相同</summary>
+
+```diff
+- 常量：I = 320 = 每 lane 5 块 × 16 个 lane × 4 个 f32（一块 16 B）
+-       一个 WG 4 个 wave × 每 wave 4 行 = 16 行；一行占 16 个相邻 lane，l = 行内序号 0–15
+- for c = 0 … 4（lane l 的第 c 块 = 本行第 l + 16c 块；编译期展开）
+-   发读这一块（越界的行读得 0，后面的写也作废）
++ 常量：I = 320 = 80 块 × 4 个 f32（一块 16 B）
++       一个 WG 4 个 wave = 4 行；一个 wave 一行，l = lane 号 0–63
++ [本行越界] 整个 wave 跳过下面全部
++ for c = 0 … 1（lane l 的第 c 块 = 本行第 l + 64c 块，c = 1 只有 l < 16 的有；编译期展开）
++   发读这一块（没有块的 lane 重读第 79 块，不改最大值）
   …
--   → L 个 lane 间逐步取最大 → scale（全零行取 1）→ 每行第 0 个 lane 写 scale
--   → 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 4 B
-+   → wave 内取最大 → scale（全零行取 1）
-+   → 商：[行最大值在快路径范围] 倒数 + 2 次修正，否则逐值除法 → 打包 FP8 → 每块写回 4 B → lane 0 写 scale
+- → 16 个 lane 间 4 轮交换取最大（lane 号异或 8、4、2、1）→ scale = 最大值 / 240（全零行取 1）→ l = 0 的 lane 写 scale
+- → 商：[scale ≥ 2^-64] 倒数 + 2 次修正，否则逐值除法
+- for c = 0 … 4（编译期展开）
+-   第 c 块：4 个商 → 打包 FP8 → 写回 4 B
++ → wave 内取最大 → scale = 最大值 / 240（全零行取 1）
++ → 商：[行最大值 = 0 或 2^-60 ≤ 行最大值 < 2^127] 倒数 + 2 次修正，否则逐值除法
++ for c = 0 … 1（编译期展开）
++   [l + 64c ≤ 79] 第 c 块：4 个商 → 打包 FP8 → 写回 4 B
++ → lane 0 写 scale
+```
+
+</details>
+
+<details><summary>Ⓕ Qwen TP4 decode 常量 · decode 槽对的 Qwen TP4（叠在 Ⓔ 上）：I = 192（160 补零）= 48 块，每 lane 1 块（l ≥ 48 的 lane 没有块），不循环</summary>
+
+```diff
+~ 「I = 320 = 80 块」→「I = 192（160 补零）= 48 块」
+- for c = 0 … 1（lane l 的第 c 块 = 本行第 l + 64c 块，c = 1 只有 l < 16 的有；编译期展开）
+-   发读这一块（没有块的 lane 重读第 79 块，不改最大值）
++ 发读本行第 l 块（只有 l < 48 的有；没有块的 lane 重读第 47 块，不改最大值）
+  …
+- for c = 0 … 1（编译期展开）
+-   [l + 64c ≤ 79] 第 c 块：4 个商 → 打包 FP8 → 写回 4 B
++ [l ≤ 47] 4 个商 → 打包 FP8 → 写回 4 B
+```
+
+</details>
+
+<details><summary>Ⓖ DS decode 常量 · decode 槽对的 DS（叠在 Ⓔ 上）：I = 576 = 144 块，每 lane 3 块（第 3 块只有 l < 16 的有）</summary>
+
+```diff
+~ 「I = 320 = 80 块」→「I = 576 = 144 块」
+~ 「for c = 0 … 1」→「for c = 0 … 2」
+~ 「c = 1 只有 l < 16 的有」→「c = 2 只有 l < 16 的有」
+~ 「重读第 79 块」→「重读第 143 块」
+~ 「l + 64c ≤ 79」→「l + 64c ≤ 143」
 ```
 
 </details>
@@ -1641,62 +1999,76 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16，按行宽取；
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen 单槽 <code>down_decode_ar</code></td><td>#1，M ≤ 2</td><td>2（wave 上限）</td><td>50–60 → 8</td><td>4.5–5.8 KiB</td><td>1 个 token × 32 通道，K 全长</td><td>11</td><td>3 / 3 / 3 / 2 → 6 / 6 / 6 / 4</td><td>1×1，按槽列分</td><td>一个槽列（10 routed + 融合 shared）× 32 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M1–2） · 主路径</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M1–2） · 主路径</summary><pre>常量：K = I = 320 = 5 个 K64 步；先发 3 个 K64 步；指数差字 d0 管步 0–3，d1 管步 4
+      一个 WG = 1 个 token × 32 个通道（两个 N16 块），K 全长
+      11 个 wave：wave s 管槽列 s（槽列 0–9 routed，槽列 10 是融合进来的 shared、按 routed 算）
+序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
-  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行
-  → 等 id → 发读前 3 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字
+  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行（K 0–319，每 lane 5 个）
+  → 等 id → 发读前 3 个 K64 步的权重：d0 W0 W1 W2
   → 发读这两个 N16 块的通道因子
   → 等 mid 行 → wave 内 |值| 最大 → scale → 量化（倒数 + 2 次修正；[极端行] 逐值除法）写进本 wave 的 LDS 段
     （每个 wave 只读自己写的，不要 b）
-稳态：每个 K64 步 i
-  [i ≥ 1 且 W(i+2) 还没发] 补发 W(i+2)（i+2 是 4 的倍数时先发指数差字）
+for i = 0 … 4（K64 步 i = K 64i … 64i+63；编译期展开）
+  [1 ≤ i ≤ 2] 补发 W(i+2)：i1 W3 · i2 d1 W4
   → 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区
-  → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）</pre></details><details><summary>完整流程 · Qwen TP4（#1，M1–2） · 主路径 + Ⓐ 补零的最后一步</summary><pre>序言（每个 wave）
+  → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）</pre></details><details><summary>完整流程 · Qwen TP4（#1，M1–2） · 主路径 + Ⓐ Qwen TP4 常量 + Ⓓ 补零的最后一步</summary><pre>常量：K = I = 192（160 补零到 192）= 3 个 K64 步；先发 3 个 = 全部；指数差字只有 d0（管步 0–2） ◀Ⓐ
+      一个 WG = 1 个 token × 32 个通道（两个 N16 块），K 全长
+      11 个 wave：wave s 管槽列 s（槽列 0–9 routed，槽列 10 是融合进来的 shared、按 routed 算）
+序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
-  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行
-  → 等 id → 发读全部 3 个 K64 步的权重（K 只有 3 步，不用补发）：每 4 个 K64 步先发 1 个指数差字 ◀Ⓐ
+  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行（K 0–191，每 lane 3 个；160–191 是 Gate/Up 写的 0） ◀Ⓐ
+  → 等 id → 发读全部 3 个 K64 步的权重：d0 W0 W1 W2 ◀Ⓐ
   → 发读这两个 N16 块的通道因子
   → 等 mid 行 → wave 内 |值| 最大 → scale → 量化（倒数 + 2 次修正；[极端行] 逐值除法）写进本 wave 的 LDS 段
     （每个 wave 只读自己写的，不要 b）
-稳态：每个 K64 步 i
-  第 0、1 步：从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓐ
-  → 第 2 步：从 LDS 只读前 32 个 K 的激活 → 等 W(2) → 每行只解、只算前一半（高 32 个 lane 用低 32 个 lane 的指数差字）→ 2 条 MFMA ◀Ⓐ
+for i = 0 … 2（K64 步 i = K 64i … 64i+63；编译期展开） ◀Ⓐ
+  [i ≤ 1] 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓓ
+  [i = 2] 从 LDS 只读前 32 个 K 的激活 → 等 W(2) → 每行只解、只算前一半（高 32 个 lane 用低 32 个 lane 的指数差字）→ 2 条 MFMA ◀Ⓓ
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）</pre></details></td></tr>
 <tr><td>DS 混合 <code>down_decode_mixed_ar</code></td><td>#2，M ≤ 3</td><td>2（寄存器）</td><td>86 → 5</td><td>6.1 KiB</td><td>同上</td><td>8</td><td>2 → 4</td><td>1×1，按槽列分</td><td>wave 0–5：一个 routed 槽列 × 32 通道；wave 6 / 7：shared 的通道 0–15 / 16–31</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS（#2，M1–3） · 主路径 + Ⓑ 全部先发 + Ⓒ shared wave + Ⓓ shared 拆给两个 wave</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · DS（#2，M1–3） · 主路径 + Ⓑ DS 常量 + Ⓔ 全部先发 + Ⓕ shared wave + Ⓖ shared 拆给两个 wave</summary><pre>常量：K = I = 576 = 9 个 K64 步；9 个 K64 步全部先发；指数差字 d0 管步 0–3，d1 管步 4–7，d2 管步 8 ◀ⒷⒺ
+      一个 WG = 1 个 token × 32 个通道（两个 N16 块），K 全长
+      8 个 wave：wave s 管 routed 槽列 s（s = 0–5），wave 6 / 7 管 FP8 shared 的末槽列 6（各 16 个通道） ◀Ⓑ
+序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
-  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行
-  → 等 id → 发读全部 9 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字 ◀Ⓑ
+  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行（K 0–575，每 lane 9 个） ◀Ⓑ
+  → 等 id → 发读全部 9 个 K64 步的权重：d0 W0 W1 W2 W3 · d1 W4 W5 W6 W7 · d2 W8 ◀Ⓔ
   → 发读这两个 N16 块的通道因子
   → 等 mid 行 → wave 内 |值| 最大 → scale → 量化（倒数 + 2 次修正；[极端行] 逐值除法）写进本 wave 的 LDS 段
     （每个 wave 只读自己写的，不要 b）
-稳态：每个 K64 步 i
-  从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓑ
-shared wave（末槽列；拆给两个 wave，各管一个 N16 块）：小表、mid 行的读与量化同上（读 shared 那一行），其余换成 ◀ⒸⒹ
-  读末槽列的 expert id、路由权重与首个 routed id（不算 shared 时权重读 0 字节、partial 选 0） ◀Ⓒ
-  → 等 id → 发读本 wave 各 N16 块全部 K64 步的 FP8 权重（没有指数差字）→ 发读各 N16 块的通道因子 ◀Ⓒ
-  稳态：每个 K64 步 i：从 LDS 读激活 → 等 W(i) → 每个 N16 块 2 条 MFMA（FP8 权重不解码） ◀Ⓒ
+for i = 0 … 8（K64 步 i = K 64i … 64i+63；编译期展开） ◀Ⓑ
+  从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓔ
+shared wave（末槽列；拆给两个 wave，各管一个 N16 块）：小表、mid 行的读与量化同上（读 shared 那一行），其余换成 ◀ⒻⒼ
+  读末槽列的 expert id、路由权重与首个 routed id（不算 shared 时权重读 0 字节、partial 选 0） ◀Ⓕ
+  → 等 id → 发读本 wave 那个 N16 块全部 9 个 K64 步的 FP8 权重（没有指数差字）→ 发读它的通道因子 ◀ⒻⒼ
+  for i = 0 … 8（K64 步 i；编译期展开） ◀Ⓕ
+    从 LDS 读激活 → 等 W(i) → 2 条 MFMA（FP8 权重不解码） ◀ⒻⒼ
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）</pre></details></td></tr>
 <tr><td>MTP 混合 <code>down_decode_mixed_{ar,rs}</code></td><td>#2、#3</td><td>4（寄存器）</td><td>104 → 4</td><td>3.1 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>1×1，按槽列分</td><td>wave 0–2：一个 routed 槽列 × 32 通道；wave 3：shared × 32 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · MTP（#2 的 M1–6、#3 的 M_r 1） · 主路径 + Ⓑ 全部先发 + Ⓒ shared wave</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#2 的 M1–6、#3 的 M_r 1） · 主路径 + Ⓒ MTP 常量 + Ⓔ 全部先发 + Ⓕ shared wave</summary><pre>常量：K = I = 576 = 9 个 K64 步；9 个 K64 步全部先发；指数差字 d0 管步 0–3，d1 管步 4–7，d2 管步 8 ◀ⒸⒺ
+      一个 WG = 1 个 token × 32 个通道（两个 N16 块），K 全长
+      4 个 wave：wave s 管 routed 槽列 s（s = 0–2），wave 3 管 FP8 shared 的末槽列 3（32 个通道） ◀Ⓒ
+序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
-  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行
-  → 等 id → 发读全部 9 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字 ◀Ⓑ
+  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行（K 0–575，每 lane 9 个） ◀Ⓒ
+  → 等 id → 发读全部 9 个 K64 步的权重：d0 W0 W1 W2 W3 · d1 W4 W5 W6 W7 · d2 W8 ◀Ⓔ
   → 发读这两个 N16 块的通道因子
   → 等 mid 行 → wave 内 |值| 最大 → scale → 量化（倒数 + 2 次修正；[极端行] 逐值除法）写进本 wave 的 LDS 段
     （每个 wave 只读自己写的，不要 b）
-稳态：每个 K64 步 i
-  从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓑ
-shared wave（末槽列；一个 wave 管两个 N16 块）：小表、mid 行的读与量化同上（读 shared 那一行），其余换成 ◀Ⓒ
-  读末槽列的 expert id、路由权重与首个 routed id（不算 shared 时权重读 0 字节、partial 选 0） ◀Ⓒ
-  → 等 id → 发读本 wave 各 N16 块全部 K64 步的 FP8 权重（没有指数差字）→ 发读各 N16 块的通道因子 ◀Ⓒ
-  稳态：每个 K64 步 i：从 LDS 读激活 → 等 W(i) → 每个 N16 块 2 条 MFMA（FP8 权重不解码） ◀Ⓒ
+for i = 0 … 8（K64 步 i = K 64i … 64i+63；编译期展开） ◀Ⓒ
+  从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条） ◀Ⓔ
+shared wave（末槽列；一个 wave 管两个 N16 块）：小表、mid 行的读与量化同上（读 shared 那一行），其余换成 ◀Ⓕ
+  读末槽列的 expert id、路由权重与首个 routed id（不算 shared 时权重读 0 字节、partial 选 0） ◀Ⓕ
+  → 等 id → 发读两个 N16 块全部 9 个 K64 步的 FP8 权重（每步两块各一个读，没有指数差字）→ 发读两个 N16 块的通道因子 ◀Ⓕ
+  for i = 0 … 8（K64 步 i；编译期展开） ◀Ⓕ
+    从 LDS 读激活 → 等 W(i) → 两个 N16 块各 2 条 MFMA（FP8 权重不解码） ◀Ⓕ
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）</pre></details></td></tr>
@@ -1714,71 +2086,118 @@ shared wave（末槽列；一个 wave 管两个 N16 块）：小表、mid 行的
 
   - 每个 wave 读本路由的 f32 `mid` 行、自己量化成 FP8（不另起行量化 kernel）→ 读这条路由 expert 的 32 行 Down 权重（两个 N16 块成对读）→ 每 K64 步 4 条 MFMA → × 通道因子 × 行 scale × 路由权重，32 个 f32 写进 LDS；b 之后 wave 0、1 各管 16 个通道，按固定二叉树把各槽列相加，再跨卡交换（3.5 A）。
 - **数据放置**：每个 wave 把自己那条路由的 `mid` 行量化后放进 LDS 自己的一段；权重直读寄存器，单槽版先发 3 个 K64 步的权重，混合版全部先发。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；每个 wave 独立走，到最后才汇合；W(i) = 第 i 个 K64 步的权重。下图是主路径：Qwen TP2 的单槽版，每个 wave 一个 routed 槽列；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；每个 wave 独立走，到最后才汇合；Wi / W(i) = 第 i 个 K64 步的权重，dq = 指数差字（每 4 个 K64 步一个）。下图是主路径：Qwen TP2 的单槽版，每个 wave 一个 routed 槽列；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = I = 320 = 5 个 K64 步；先发 3 个 K64 步；指数差字 d0 管步 0–3，d1 管步 4
+      一个 WG = 1 个 token × 32 个通道（两个 N16 块），K 全长
+      11 个 wave：wave s 管槽列 s（槽列 0–9 routed，槽列 10 是融合进来的 shared、按 routed 算）
 序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
-  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行
-  → 等 id → 发读前 3 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字
+  读本槽列的 expert id、路由权重 | 发读本路由的 f32 mid 行（K 0–319，每 lane 5 个）
+  → 等 id → 发读前 3 个 K64 步的权重：d0 W0 W1 W2
   → 发读这两个 N16 块的通道因子
   → 等 mid 行 → wave 内 |值| 最大 → scale → 量化（倒数 + 2 次修正；[极端行] 逐值除法）写进本 wave 的 LDS 段
     （每个 wave 只读自己写的，不要 b）
-稳态：每个 K64 步 i
-  [i ≥ 1 且 W(i+2) 还没发] 补发 W(i+2)（i+2 是 4 的倍数时先发指数差字）
+for i = 0 … 4（K64 步 i = K 64i … 64i+63；编译期展开）
+  [1 ≤ i ≤ 2] 补发 W(i+2)：i1 W3 · i2 d1 W4
   → 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane < 16 写进 LDS 的 partial 区
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 N16 块）
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做。
+记号：`for i = 0 … 4` 循环、循环体缩进一级；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做（`[1 ≤ i ≤ 2]` 只在这几次迭代做）。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 补零的最后一步 · Qwen TP4：I 160 补零到 192，K 只有 3 个 K64 步，最后一步的后 32 个 K 全是补零</summary>
+<details><summary>Ⓐ Qwen TP4 常量 · Qwen TP4（#1，M1–2）：K = I = 192（160 补零到 192）= 3 个 K64 步，只有 d0；先发的 3 个就是全部、不补发；mid 行每 lane 3 个</summary>
 
 ```diff
--   [i ≥ 1 且 W(i+2) 还没发] 补发 W(i+2)（i+2 是 4 的倍数时先发指数差字）
--   → 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
-+   第 0、1 步：从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
-+   → 第 2 步：从 LDS 只读前 32 个 K 的激活 → 等 W(2) → 每行只解、只算前一半（高 32 个 lane 用低 32 个 lane 的指数差字）→ 2 条 MFMA
-~ 「发读前 3 个 K64 步的权重」→「发读全部 3 个 K64 步的权重（K 只有 3 步，不用补发）」
-```
-
-</details>
-
-<details><summary>Ⓑ 全部先发 · DS / MTP 的混合版：每个 wave 的权重全部先发（只先发 3 个 K64 步是它的 1.00–1.03×，单卡 op 的测量）</summary>
-
-```diff
--   → 等 id → 发读前 3 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字
-+   → 等 id → 发读全部 9 个 K64 步的权重：每 4 个 K64 步先发 1 个指数差字
-  …
--   [i ≥ 1 且 W(i+2) 还没发] 补发 W(i+2)（i+2 是 4 的倍数时先发指数差字）
+~ 「K = I = 320 = 5 个 K64 步；先发 3 个 K64 步；指数差字 d0 管步 0–3，d1 管步 4」→「K = I = 192（160 补零到 192）= 3 个 K64 步；先发 3 个 = 全部；指数差字只有 d0（管步 0–2）」
+~ 「（K 0–319，每 lane 5 个）」→「（K 0–191，每 lane 3 个；160–191 是 Gate/Up 写的 0）」
+~ 「发读前 3 个 K64 步的权重：d0 W0 W1 W2」→「发读全部 3 个 K64 步的权重：d0 W0 W1 W2」
+~ 「for i = 0 … 4（」→「for i = 0 … 2（」
+-   [1 ≤ i ≤ 2] 补发 W(i+2)：i1 W3 · i2 d1 W4
 -   → 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
 +   从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
 ```
 
 </details>
 
-<details><summary>Ⓒ shared wave · DS / MTP：shared 当末槽列，由最后的 wave 算；序言全部先发 FP8 权重（没有指数差字），稳态每个 K64 步每个 N16 块 2 条 MFMA、不解码，收尾同 routed wave</summary>
+<details><summary>Ⓑ DS 常量 · DS（#2，M1–3）：K = I = 576 = 9 个 K64 步（d0–d2），8 个 wave：wave 0–5 各管一个 routed 槽列，wave 6 / 7 管 shared 的末槽列；mid 行每 lane 9 个</summary>
+
+```diff
+~ 「K = I = 320 = 5 个 K64 步；」→「K = I = 576 = 9 个 K64 步；」
+~ 「d0 管步 0–3，d1 管步 4」→「d0 管步 0–3，d1 管步 4–7，d2 管步 8」
+-       11 个 wave：wave s 管槽列 s（槽列 0–9 routed，槽列 10 是融合进来的 shared、按 routed 算）
++       8 个 wave：wave s 管 routed 槽列 s（s = 0–5），wave 6 / 7 管 FP8 shared 的末槽列 6（各 16 个通道）
+~ 「（K 0–319，每 lane 5 个）」→「（K 0–575，每 lane 9 个）」
+~ 「for i = 0 … 4（」→「for i = 0 … 8（」
+~ 「[1 ≤ i ≤ 2] 补发 W(i+2)：i1 W3 · i2 d1 W4」→「[1 ≤ i ≤ 6] 补发 W(i+2)：i1 W3 · i2 d1 W4 · i3 W5 · i4 W6 · i5 W7 · i6 d2 W8」
+```
+
+</details>
+
+<details><summary>Ⓒ MTP 常量 · MTP（#2 的 M1–6、#3 的 M_r 1）：K = I = 576 = 9 个 K64 步（d0–d2），4 个 wave：wave 0–2 各管一个 routed 槽列，wave 3 管 shared 的末槽列；mid 行每 lane 9 个</summary>
+
+```diff
+~ 「K = I = 320 = 5 个 K64 步；」→「K = I = 576 = 9 个 K64 步；」
+~ 「d0 管步 0–3，d1 管步 4」→「d0 管步 0–3，d1 管步 4–7，d2 管步 8」
+-       11 个 wave：wave s 管槽列 s（槽列 0–9 routed，槽列 10 是融合进来的 shared、按 routed 算）
++       4 个 wave：wave s 管 routed 槽列 s（s = 0–2），wave 3 管 FP8 shared 的末槽列 3（32 个通道）
+~ 「（K 0–319，每 lane 5 个）」→「（K 0–575，每 lane 9 个）」
+~ 「for i = 0 … 4（」→「for i = 0 … 8（」
+~ 「[1 ≤ i ≤ 2] 补发 W(i+2)：i1 W3 · i2 d1 W4」→「[1 ≤ i ≤ 6] 补发 W(i+2)：i1 W3 · i2 d1 W4 · i3 W5 · i4 W6 · i5 W7 · i6 d2 W8」
+```
+
+</details>
+
+<details><summary>Ⓓ 补零的最后一步 · Qwen TP4：最后一个 K64 步（i = 2，K 128–191）的后 32 个 K 全是补零，只读、只算前 32 个 K（2 条 MFMA）</summary>
+
+```diff
+-   从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
++   [i ≤ 1] 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
++   [i = 2] 从 LDS 只读前 32 个 K 的激活 → 等 W(2) → 每行只解、只算前一半（高 32 个 lane 用低 32 个 lane 的指数差字）→ 2 条 MFMA
+```
+
+</details>
+
+<details><summary>Ⓔ 全部先发 · DS / MTP 的混合版：每个 wave 的 9 个 K64 步全部先发，循环里不补发（只先发 3 个 K64 步是它的 1.00–1.03×，单卡 op 的测量）</summary>
+
+```diff
+~ 「先发 3 个 K64 步；」→「9 个 K64 步全部先发；」
+-   → 等 id → 发读前 3 个 K64 步的权重：d0 W0 W1 W2
++   → 等 id → 发读全部 9 个 K64 步的权重：d0 W0 W1 W2 W3 · d1 W4 W5 W6 W7 · d2 W8
+  …
+-   [1 ≤ i ≤ 6] 补发 W(i+2)：…
+-   → 从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
++   从 LDS 读激活 → 等 W(i) → 查 LDS 小表解码 → 4 条 MFMA（2 行 × 2 条）
+```
+
+</details>
+
+<details><summary>Ⓕ shared wave · DS / MTP：shared 当末槽列，由最后的 wave 算；序言全部先发 9 个 K64 步的 FP8 权重（没有指数差字），for 循环每个 K64 步每个 N16 块 2 条 MFMA、不解码，收尾同 routed wave</summary>
 
 shared 只在 token 的末槽列是 `E` 且首个 routed id ≥ 0 时算；它的权重是 FP8，直接当 MFMA 操作数、不解码，全部先发。
 
 ```diff
 + shared wave（末槽列；一个 wave 管两个 N16 块）：小表、mid 行的读与量化同上（读 shared 那一行），其余换成
 +   读末槽列的 expert id、路由权重与首个 routed id（不算 shared 时权重读 0 字节、partial 选 0）
-+   → 等 id → 发读本 wave 各 N16 块全部 K64 步的 FP8 权重（没有指数差字）→ 发读各 N16 块的通道因子
-+   稳态：每个 K64 步 i：从 LDS 读激活 → 等 W(i) → 每个 N16 块 2 条 MFMA（FP8 权重不解码）
++   → 等 id → 发读两个 N16 块全部 9 个 K64 步的 FP8 权重（每步两块各一个读，没有指数差字）→ 发读两个 N16 块的通道因子
++   for i = 0 … 8（K64 步 i；编译期展开）
++     从 LDS 读激活 → 等 W(i) → 两个 N16 块各 2 条 MFMA（FP8 权重不解码）
   收尾
 ```
 
 </details>
 
-<details><summary>Ⓓ shared 拆给两个 wave · DS：FP8 权重字节是 routed 的两倍，一个 wave 会拖住整个 WG 的求和，拆后共 8 个 wave、每个 SIMD 一样多；改的是 Ⓒ 加的行</summary>
+<details><summary>Ⓖ shared 拆给两个 wave · DS：FP8 权重字节是 routed 的两倍，一个 wave 会拖住整个 WG 的求和，拆后共 8 个 wave、每个 SIMD 一样多；改的是 Ⓕ 加的行</summary>
 
 ```diff
 ~ 「一个 wave 管两个 N16 块」→「拆给两个 wave，各管一个 N16 块」
+~ 「发读两个 N16 块全部 9 个 K64 步的 FP8 权重（每步两块各一个读，没有指数差字）→ 发读两个 N16 块的通道因子」→「发读本 wave 那个 N16 块全部 9 个 K64 步的 FP8 权重（没有指数差字）→ 发读它的通道因子」
+~ 「两个 N16 块各 2 条 MFMA」→「2 条 MFMA」
 ```
 
 </details>
@@ -1808,56 +2227,69 @@ shared 只在 token 的末槽列是 `E` 且首个 routed id ≥ 0 时算；它�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen TP2</td><td>#1，M ≥ 3</td><td>9（寄存器）</td><td>70 → 7</td><td>4.5 KiB</td><td>1 个 token × 16 通道，K 全长</td><td>3</td><td>1 / 1 / 1 / 0 → 7 / 7 / 7 / 6</td><td>1×1，按槽对分</td><td>一个槽对（槽 <code>2p</code>、<code>2p+1</code>）× 16 通道，6 对分两轮</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M3–6） · 主路径</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#1，M3–6） · 主路径</summary><pre>常量：K = I = 320 = 5 个 K64 步；11 个槽 = 6 个槽对（槽对 5 = 槽 10、11，槽 11 不存在）
+      一个 WG = 1 个 token × 16 个通道（一个 N16 块），K 全长；3 个 wave，wave w 第 r 轮算槽对 w + 3r，共 2 轮
+      每个 wave 2 × 5 = 10 步，连续编号 t = 5r + i；先发 6 步；每轮两个指数差字（管步 0–3、步 4）
+序言（每个 wave）
   把一套小表（lane 0–11 各写一张）和一行全 0 写进 LDS（各 wave 把同样的字节写到同一处，只读自己写的）
-  读各轮两个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
-  | 发读各轮的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms
-  → 等 id → 按轮次顺序发读前 6 个 K64 步的权重（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字）
-  → 发读各轮两个槽的通道因子
+  读 2 轮 × 2 个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
+  | 发读 2 轮的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms
+  → 等 id → 按轮次顺序发读前 6 步的权重（块成对：一条 16 B 读取两个槽的同一步）：d0 W0 W1 W2 W3 d1 W4 · d2 W5
+  → 发读 2 轮 × 2 个槽的通道因子
   → 等 mq 行 → 写进本 wave 的 LDS 段（不要 b）
-稳态：每轮 r、每个 K64 步（各轮的步连续编号）
-  [步号 ≥ 1 且还有没发的] 补发第「步号 + 5」步的权重
-  → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA
-  每轮末：低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
+for r = 0 … 1（第 r 轮：槽对 w + 3r；编译期展开）
+  for i = 0 … 4（K64 步 i，t = 5r + i；编译期展开）
+    [1 ≤ t ≤ 4] 补发 W(t+5)：t1 W6 · t2 W7 · t3 W8 · t4 d3 W9
+    → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
+  → 低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
 收尾
   lane 0–7 与 40–47 把第 0 / 8 行写进 LDS → b
   → wave 0：每个 wave 的列 n 与 n+8 相加 → 各 wave 相加 → decode 交换（3.5 A）</pre></details></td></tr>
 <tr><td>Qwen TP4</td><td>同上</td><td>10（wave 上限）</td><td>62 → 8</td><td>2.9 KiB</td><td>同上</td><td>3</td><td>1 / 1 / 1 / 0 → 8 / 8 / 7 / 7</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#1，M3–10） · 主路径 + Ⓐ 补零的最后一步</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#1，M3–10） · 主路径 + Ⓐ Qwen TP4 常量 + Ⓒ 补零的最后一步</summary><pre>常量：K = I = 192（160 补零到 192）= 3 个 K64 步；11 个槽 = 6 个槽对（槽对 5 = 槽 10、11，槽 11 不存在） ◀Ⓐ
+      一个 WG = 1 个 token × 16 个通道（一个 N16 块），K 全长；3 个 wave，wave w 第 r 轮算槽对 w + 3r，共 2 轮
+      每个 wave 2 × 3 = 6 步，连续编号 t = 3r + i；先发 6 步 = 全部；每轮一个指数差字 ◀Ⓐ
+序言（每个 wave）
   把一套小表（lane 0–11 各写一张）和一行全 0 写进 LDS（各 wave 把同样的字节写到同一处，只读自己写的）
-  读各轮两个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
-  | 发读各轮的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms
-  → 等 id → 按轮次顺序发读全部 6 个 K64 步的权重，不用补发（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字） ◀Ⓐ
-  → 发读各轮两个槽的通道因子
+  读 2 轮 × 2 个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
+  | 发读 2 轮的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms
+  → 等 id → 按轮次顺序发读全部 6 步的权重（块成对：一条 16 B 读取两个槽的同一步）：d0 W0 W1 W2 · d1 W3 W4 W5 ◀Ⓐ
+  → 发读 2 轮 × 2 个槽的通道因子
   → 等 mq 行 → 写进本 wave 的 LDS 段（不要 b）
-稳态：每轮 r、每个 K64 步（各轮的步连续编号）
-  每轮第 0、1 步：从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA ◀Ⓐ
-  → 每轮第 2 步：从 LDS 只读前 32 个 K 的激活 → 等这一步的权重 → 每行只解、只算前 32 个 K（K16 组号 g 为奇数的 lane 用 lane ^ 16 的指数差字）→ 2 条 MFMA ◀Ⓐ
-  每轮末：低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
+for r = 0 … 1（第 r 轮：槽对 w + 3r；编译期展开）
+  for i = 0 … 2（K64 步 i，t = 3r + i；编译期展开） ◀Ⓐ
+    [i ≤ 1] 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA ◀Ⓒ
+    [i = 2] 从 LDS 只读前 32 个 K 的激活 → 等 W(t) → 每行只解、只算前 32 个 K（K16 组号 g 为奇数的 lane 用 lane ^ 16 的指数差字）→ 2 条 MFMA ◀Ⓒ
+  → 低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
 收尾
   lane 0–7 与 40–47 把第 0 / 8 行写进 LDS → b
   → wave 0：每个 wave 的列 n 与 n+8 相加 → 各 wave 相加 → decode 交换（3.5 A）</pre></details></td></tr>
 <tr><td>DS 槽对 + shared wave</td><td>#2 M4–6、#3</td><td>8（wave 上限）</td><td>62 → 8</td><td>5.1 KiB</td><td>同上</td><td>4</td><td>1 → 8</td><td>同上</td><td>wave 0–2：一个槽对 × 16 通道（3 对一轮）；wave 3：shared × 16 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS（#2 的 M4–6、#3 的 M_r 1） · 主路径 + Ⓑ shared wave</summary><pre>序言（每个 wave）
+<tr><td colspan="10"><details><summary>完整流程 · DS（#2 的 M4–6、#3 的 M_r 1） · 主路径 + Ⓑ DS 常量 + Ⓓ shared wave</summary><pre>常量：K = I = 576 = 9 个 K64 步；6 个 routed 槽 = 3 个槽对（末槽列 6 是 shared） ◀Ⓑ
+      一个 WG = 1 个 token × 16 个通道（一个 N16 块），K 全长；4 个 wave：wave w（0–2）算槽对 w，wave 3 算 shared 的末槽列，只有 1 轮 ◀ⒷⒹ
+      每个 wave 1 × 9 = 9 步，t = i；先发 6 步；三个指数差字（管步 0–3、4–7、8） ◀Ⓑ
+序言（每个 wave）
   把一套小表（lane 0–11 各写一张）和一行全 0 写进 LDS（各 wave 把同样的字节写到同一处，只读自己写的）
-  读各轮两个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
-  | 发读各轮的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms
-  → 等 id → 按轮次顺序发读前 6 个 K64 步的权重（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字）
-  → 发读各轮两个槽的通道因子
+  读 2 个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉） ◀Ⓑ
+  | 发读两个槽的 mq 行（lane &lt; 32 低槽、≥ 32 高槽）与两个槽的 ms ◀Ⓑ
+  → 等 id → 发读前 6 步的权重（块成对：一条 16 B 读取两个槽的同一步）：d0 W0 W1 W2 W3 d1 W4 W5 ◀Ⓑ
+  → 发读 2 个槽的通道因子 ◀Ⓑ
   → 等 mq 行 → 写进本 wave 的 LDS 段（不要 b）
-稳态：每轮 r、每个 K64 步（各轮的步连续编号）
-  [步号 ≥ 1 且还有没发的] 补发第「步号 + 5」步的权重
-  → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA
-  每轮末：低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
-shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余换成 ◀Ⓑ
-  发读 shared 的 mq 行 → 发读全部 K64 步的 FP8 权重（本 WG 的 16 个通道）→ 发读通道因子 ◀Ⓑ
-  | 读末槽列的 expert id、首个 routed id、路由权重与 ms ◀Ⓑ
-  → 等 mq 行 → 写进 LDS（全 0 行之后） ◀Ⓑ
-  稳态：每个 K64 步：从 LDS 读激活 → 等这一步的权重 → 2 条 MFMA（FP8 权重不解码） ◀Ⓑ
-  → × 通道因子 × ms × 路由权重（不算 shared 的 token 选 0）→ lane &lt; 16 把第 0 行写进 LDS 的 partial 区 ◀Ⓑ
+for r = 0 … 0（只有 1 轮：槽对 w；编译期展开） ◀Ⓑ
+  for i = 0 … 8（K64 步 i，t = i；编译期展开） ◀Ⓑ
+    [1 ≤ t ≤ 3] 补发 W(t+5)：t1 W6 · t2 W7 · t3 d2 W8 ◀Ⓑ
+    → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
+  → 低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
+shared wave（wave 3，末槽列 6）：小表与全 0 行同上，其余换成 ◀Ⓓ
+  发读 shared 的 mq 行 → 发读全部 9 个 K64 步的 FP8 权重（本 WG 的 16 个通道）→ 发读通道因子 ◀Ⓓ
+  | 读末槽列的 expert id、首个 routed id、路由权重与 ms ◀Ⓓ
+  → 等 mq 行 → 写进 LDS（全 0 行之后） ◀Ⓓ
+  for i = 0 … 8（K64 步 i；编译期展开） ◀Ⓓ
+    从 LDS 读激活 → 等 W(i) → 2 条 MFMA（FP8 权重不解码） ◀Ⓓ
+  → × 通道因子 × ms × 路由权重（不算 shared 的 token 选 0）→ lane &lt; 16 把第 0 行写进 LDS 的 partial 区 ◀Ⓓ
 收尾
   lane 0–7 与 40–47 把第 0 / 8 行写进 LDS → b
-  → wave 0：每个 wave 的列 n 与 n+8 相加 → 各个算槽对的 wave 相加 → 再加 shared → decode 交换（3.5 A） ◀Ⓑ</pre></details></td></tr>
+  → wave 0：每个 wave 的列 n 与 n+8 相加 → 各个算槽对的 wave 相加 → 再加 shared → decode 交换（3.5 A） ◀Ⓓ</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -1870,53 +2302,90 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 
   - 算槽对的 wave 数 = min(槽对数, 3)，DS 再加一个 shared wave；槽对多时分轮；收尾 wave 0 把各 wave 的和相加。
 - **数据放置**：每个 wave 把各轮的 `mq` 行与一行全 0 放进 LDS（只读自己写的）；先发 6 个 K64 步的权重，用掉一个补发一个。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)。下图是主路径：Qwen TP2，3 个 wave 各管一个槽对、6 对分两轮，没有 shared；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；每个 wave 独立走，到最后才汇合；Wt / W(t) = 本 wave 第 t 步（两个槽的同一个 K64 步）的权重，dq = 按发出顺序编号的指数差字（每轮每 4 个 K64 步一个）。下图是主路径：Qwen TP2，3 个 wave 各管一个槽对、6 对分两轮，没有 shared；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = I = 320 = 5 个 K64 步；11 个槽 = 6 个槽对（槽对 5 = 槽 10、11，槽 11 不存在）
+      一个 WG = 1 个 token × 16 个通道（一个 N16 块），K 全长；3 个 wave，wave w 第 r 轮算槽对 w + 3r，共 2 轮
+      每个 wave 2 × 5 = 10 步，连续编号 t = 5r + i；先发 6 步；每轮两个指数差字（管步 0–3、步 4）
 序言（每个 wave）
   把一套小表（lane 0–11 各写一张）和一行全 0 写进 LDS（各 wave 把同样的字节写到同一处，只读自己写的）
-  读各轮两个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
-  | 发读各轮的 mq 行（lane < 32 低槽、≥ 32 高槽）与两个槽的 ms
-  → 等 id → 按轮次顺序发读前 6 个 K64 步的权重（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字）
-  → 发读各轮两个槽的通道因子
+  读 2 轮 × 2 个槽的 expert id、路由权重（越界的槽改指最后一个真实槽，结果之后丢掉）
+  | 发读 2 轮的 mq 行（lane < 32 低槽、≥ 32 高槽）与两个槽的 ms
+  → 等 id → 按轮次顺序发读前 6 步的权重（块成对：一条 16 B 读取两个槽的同一步）：d0 W0 W1 W2 W3 d1 W4 · d2 W5
+  → 发读 2 轮 × 2 个槽的通道因子
   → 等 mq 行 → 写进本 wave 的 LDS 段（不要 b）
-稳态：每轮 r、每个 K64 步（各轮的步连续编号）
-  [步号 ≥ 1 且还有没发的] 补发第「步号 + 5」步的权重
-  → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA
-  每轮末：低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
+for r = 0 … 1（第 r 轮：槽对 w + 3r；编译期展开）
+  for i = 0 … 4（K64 步 i，t = 5r + i；编译期展开）
+    [1 ≤ t ≤ 4] 补发 W(t+5)：t1 W6 · t2 W7 · t3 W8 · t4 d3 W9
+    → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
+  → 低槽取第 0 / 8 行、高槽取第 1 / 9 行，× 各自的通道因子 × ms × 路由权重（屏蔽的选 0）→ 加进本 wave 的和
 收尾
   lane 0–7 与 40–47 把第 0 / 8 行写进 LDS → b
   → wave 0：每个 wave 的列 n 与 n+8 相加 → 各 wave 相加 → decode 交换（3.5 A）
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做。
+记号：`for r = 0 … 1` 循环、循环体缩进一级；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；`[条件]` 成立才做（`[1 ≤ t ≤ 4]` 只在这几步做）。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 补零的最后一步 · Qwen TP4：I 160 补零到 192，每轮只有 3 个 K64 步，最后一步的后 32 个 K 全是补零；两轮共 6 个 K64 步，先发的 6 个就是全部</summary>
+<details><summary>Ⓐ Qwen TP4 常量 · Qwen TP4（#1，M3–10）：K = I = 192（160 补零到 192）= 3 个 K64 步，每轮 3 步、两轮共 6 步，先发的 6 步就是全部、不补发；每轮一个指数差字</summary>
 
 ```diff
--   → 等 id → 按轮次顺序发读前 6 个 K64 步的权重（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字）
-+   → 等 id → 按轮次顺序发读全部 6 个 K64 步的权重，不用补发（块成对：一条 16 B 读取两个槽的同一步；每 4 步先发指数差字）
-  …
--   [步号 ≥ 1 且还有没发的] 补发第「步号 + 5」步的权重
--   → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA
-+   每轮第 0、1 步：从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等这一步的权重 → 解码 → 4 条 MFMA
-+   → 每轮第 2 步：从 LDS 只读前 32 个 K 的激活 → 等这一步的权重 → 每行只解、只算前 32 个 K（K16 组号 g 为奇数的 lane 用 lane ^ 16 的指数差字）→ 2 条 MFMA
+~ 「K = I = 320 = 5 个 K64 步；」→「K = I = 192（160 补零到 192）= 3 个 K64 步；」
+~ 「每个 wave 2 × 5 = 10 步，连续编号 t = 5r + i；先发 6 步；每轮两个指数差字（管步 0–3、步 4）」→「每个 wave 2 × 3 = 6 步，连续编号 t = 3r + i；先发 6 步 = 全部；每轮一个指数差字」
+~ 「按轮次顺序发读前 6 步的权重」→「按轮次顺序发读全部 6 步的权重」
+~ 「d0 W0 W1 W2 W3 d1 W4 · d2 W5」→「d0 W0 W1 W2 · d1 W3 W4 W5」
+~ 「for i = 0 … 4（K64 步 i，t = 5r + i；」→「for i = 0 … 2（K64 步 i，t = 3r + i；」
+-     [1 ≤ t ≤ 4] 补发 W(t+5)：t1 W6 · t2 W7 · t3 W8 · t4 d3 W9
+-     → 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
++     从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
 ```
 
 </details>
 
-<details><summary>Ⓑ shared wave · DS（#2 的 M4–6、#3）：第 4 个 wave 算末槽列的 shared；序言发读 shared 的 mq 行与全部 FP8 权重、mq 写进 LDS，稳态每步 2 条 MFMA（FP8 直接当操作数、不解码），× 通道因子 × ms × 路由权重写进 LDS 的 partial 区，收尾各槽对 wave 相加后再加 shared</summary>
+<details><summary>Ⓑ DS 常量 · DS（#2 的 M4–6、#3 的 M_r 1）：K = I = 576 = 9 个 K64 步；6 个 routed 槽 = 3 个槽对，3 个 wave 各一对、只有 1 轮（9 步）；先发 6 步，t = 1 … 3 补发</summary>
 
 ```diff
-+ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余换成
-+   发读 shared 的 mq 行 → 发读全部 K64 步的 FP8 权重（本 WG 的 16 个通道）→ 发读通道因子
+~ 「K = I = 320 = 5 个 K64 步；11 个槽 = 6 个槽对（槽对 5 = 槽 10、11，槽 11 不存在）」→「K = I = 576 = 9 个 K64 步；6 个 routed 槽 = 3 个槽对（末槽列 6 是 shared）」
+~ 「3 个 wave，wave w 第 r 轮算槽对 w + 3r，共 2 轮」→「3 个 wave，wave w 算槽对 w，只有 1 轮」
+~ 「每个 wave 2 × 5 = 10 步，连续编号 t = 5r + i；先发 6 步；每轮两个指数差字（管步 0–3、步 4）」→「每个 wave 1 × 9 = 9 步，t = i；先发 6 步；三个指数差字（管步 0–3、4–7、8）」
+~ 「读 2 轮 × 2 个槽的」→「读 2 个槽的」
+~ 「发读 2 轮的 mq 行」→「发读两个槽的 mq 行」
+~ 「按轮次顺序发读前 6 步的权重」→「发读前 6 步的权重」
+~ 「d0 W0 W1 W2 W3 d1 W4 · d2 W5」→「d0 W0 W1 W2 W3 d1 W4 W5」
+~ 「for r = 0 … 1（第 r 轮：槽对 w + 3r；」→「for r = 0 … 0（只有 1 轮：槽对 w；」
+~ 「for i = 0 … 4（K64 步 i，t = 5r + i；」→「for i = 0 … 8（K64 步 i，t = i；」
+-     [1 ≤ t ≤ 4] 补发 W(t+5)：t1 W6 · t2 W7 · t3 W8 · t4 d3 W9
++     [1 ≤ t ≤ 3] 补发 W(t+5)：t1 W6 · t2 W7 · t3 d2 W8
+```
+
+</details>
+
+<details><summary>Ⓒ 补零的最后一步 · Qwen TP4：每轮最后一个 K64 步（i = 2，K 128–191）的后 32 个 K 全是补零，只读、只算前 32 个 K（2 条 MFMA）</summary>
+
+```diff
+-     从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
++     [i ≤ 1] 从 LDS 读激活（第 m 行只在本槽对应的 K16 组放 mq，其余读全 0 行）→ 等 W(t) → 解码 → 4 条 MFMA
++     [i = 2] 从 LDS 只读前 32 个 K 的激活 → 等 W(t) → 每行只解、只算前 32 个 K（K16 组号 g 为奇数的 lane 用 lane ^ 16 的指数差字）→ 2 条 MFMA
+```
+
+</details>
+
+<details><summary>Ⓓ shared wave · DS（#2 的 M4–6、#3）：第 4 个 wave（wave 3）算末槽列的 shared；序言发读 shared 的 mq 行与全部 9 个 K64 步的 FP8 权重、mq 写进 LDS，for 循环每步 2 条 MFMA（FP8 直接当操作数、不解码），× 通道因子 × ms × 路由权重写进 LDS 的 partial 区，收尾各槽对 wave 相加后再加 shared</summary>
+
+下面的 W(i) 指 shared 第 i 个 K64 步的 FP8 权重。
+
+```diff
++ shared wave（wave 3，末槽列 6）：小表与全 0 行同上，其余换成
++   发读 shared 的 mq 行 → 发读全部 9 个 K64 步的 FP8 权重（本 WG 的 16 个通道）→ 发读通道因子
 +   | 读末槽列的 expert id、首个 routed id、路由权重与 ms
 +   → 等 mq 行 → 写进 LDS（全 0 行之后）
-+   稳态：每个 K64 步：从 LDS 读激活 → 等这一步的权重 → 2 条 MFMA（FP8 权重不解码）
++   for i = 0 … 8（K64 步 i；编译期展开）
++     从 LDS 读激活 → 等 W(i) → 2 条 MFMA（FP8 权重不解码）
 +   → × 通道因子 × ms × 路由权重（不算 shared 的 token 选 0）→ lane < 16 把第 0 行写进 LDS 的 partial 区
   收尾
+~ 「3 个 wave，wave w 算槽对 w」→「4 个 wave：wave w（0–2）算槽对 w，wave 3 算 shared 的末槽列」
 ~ 「→ 各 wave 相加 →」→「→ 各个算槽对的 wave 相加 → 再加 shared →」
 ```
 
@@ -1947,202 +2416,262 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>BM 16，单 wave</td><td>#4–#8 的 BM 16</td><td>Qwen 20 / DS、MTP 16（寄存器）</td><td>88 → 5 / 116 → 4</td><td>1.1 KiB</td><td>16 行 × 256 通道，K 走完</td><td>1</td><td>1 → Qwen 5 / DS、MTP 4</td><td>1×1</td><td>16 行 × 256 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4，M7–409） · 主路径 + Ⓑ 不共享（BM 16） + Ⓒ 原子加 + Ⓙ 每个 wave 8 对</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4，M7–409） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓛ 每个 wave 8 对</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
+      一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 256 通道；1 个 wave 管 256 通道 = 16 个 N16 块 = 8 对；权重提前 1 对 ◀ⒹⓁ
+序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 4)，再发第 0 对的指数差字 ◀Ⓐ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b） ◀Ⓑ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
+  → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻 ◀Ⓓ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 7 ◀Ⓙ
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓑ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
-  → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details><details><summary>完整流程 · Qwen TP4（#4、#5，M11–384） · 主路径 + Ⓑ 不共享（BM 16） + Ⓒ 原子加 + Ⓕ 补零的最后一步 + Ⓙ 每个 wave 8 对</summary><pre>序言
+for u = 0 … 7（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区） ◀Ⓛ
+  [u ≤ 6] 发读第 u+1 对的指数差字 ◀Ⓛ
+  → [u ≤ 6] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对） ◀Ⓛ
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓐ
+    用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀Ⓓ
+    | [u ≤ 6] 发读 W(u+1, k) ◀Ⓛ
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
+  → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details><details><summary>完整流程 · Qwen TP4（#4、#5，M11–384） · 主路径 + Ⓑ Qwen TP4 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓗ 补零的最后一步 + Ⓛ 每个 wave 8 对</summary><pre>常量：K = I = 192 = 3 个 K64 步（I 160 补零到 192）；每对的指数差字 1 个（d0 管 K64 步 0–2），1 个读 ◀Ⓑ
+      一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 256 通道；1 个 wave 管 256 通道 = 16 个 N16 块 = 8 对；权重提前 1 对 ◀ⒹⓁ
+序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 2)，再发第 0 对的指数差字 ◀Ⓑ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b） ◀Ⓑ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
-  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓕ
-稳态：第 u 对，u = 0 … 7 ◀Ⓙ
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 32 lane 换出最后一步用的那份 ◀Ⓕ
-  → 第 0、1 个 K64 步：发读下一对的这一步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓕ
-  → 第 2 个 K64 步：发读下一对的这一步权重 | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA ◀Ⓕ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
-  → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details><details><summary>完整流程 · DS / MTP（#6–#8 的 BM 16） · 主路径 + Ⓑ 不共享（BM 16） + Ⓔ 交换推到本对 MFMA 之后 + Ⓙ 每个 wave 8 对</summary><pre>序言
+  → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻（最后一个 K64 步只取前 32 个 K：每 lane 8 B） ◀ⒹⒽ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
+  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓗ
+for u = 0 … 7（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区） ◀Ⓛ
+  [u ≤ 6] 发读第 u+1 对的指数差字 ◀Ⓛ
+  → [u ≤ 6] 等第 u+1 对的指数差字 → 跨 32 lane 换出最后一步用的那份（提前一对） ◀ⒽⓁ
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓑ
+    [k ≤ 1] 用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀ⒹⒽ
+    [k = 2] 用寄存器里 A(2) 的前 32 个 K | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA（2 × S 个 16×16 输出块 × 1 个 K32） ◀Ⓗ
+    | [u ≤ 6] 发读 W(u+1, k) ◀Ⓛ
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
+  → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details><details><summary>完整流程 · DS / MTP（#6–#8 的 BM 16） · 主路径 + Ⓓ 不共享（BM 16） + Ⓖ 交换推到本对 MFMA 之后 + Ⓛ 每个 wave 8 对</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 256 通道；1 个 wave 管 256 通道 = 16 个 N16 块 = 8 对；权重提前 1 对 ◀ⒹⓁ
+序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 8)，再发第 0 对的指数差字
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b） ◀Ⓑ
+  → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻 ◀Ⓓ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 7 ◀Ⓙ
-  发读下一对的指数差字
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓑ
-  → 等下一对的指数差字 → 跨 16 lane 交换（推到本对 MFMA 之后：K 576 换来的 6 个字不跨 MFMA 占寄存器） ◀Ⓔ
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
+for u = 0 … 7（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区） ◀Ⓛ
+  [u ≤ 6] 发读第 u+1 对的指数差字 ◀Ⓛ
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀Ⓓ
+    | [u ≤ 6] 发读 W(u+1, k) ◀Ⓛ
+  → [u ≤ 6] 等第 u+1 对的指数差字 → 跨 16 lane 交换（推到本对 MFMA 之后：K 576 换来的 6 个字不跨 MFMA 占寄存器） ◀ⒼⓁ
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
 <tr><td>BM 32</td><td>#6、#8 的 DS / MTP BM 32</td><td>3（LDS）</td><td>118 → 4</td><td>20.6 KiB</td><td>32 行 × 512 通道，K 走完</td><td>4</td><td>1 → 3</td><td>1×4</td><td>32 行 × 128 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#8） · 主路径</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#8） · 主路径</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
+序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 576 B = 36 个 16 B 读；排在权重读之前）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 8)，再发第 0 对的指数差字
   → 等通道因子 → 写进本 wave 的 LDS 区
   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32）
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
 <tr><td>BM 64，<code>I</code> ≥ 512</td><td>#8 的 MTP</td><td>1（寄存器与 LDS）</td><td>184 → 2</td><td>39.1 KiB</td><td>64 行 × 512 通道，K 走完</td><td>8</td><td>2 → 2</td><td>1×8</td><td>64 行 × 64 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · MTP（#8，M_r 299–341） · 主路径 + Ⓚ 每个 wave 2 对</summary><pre>序言
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#8，M_r 299–341） · 主路径 + Ⓜ 每个 wave 2 对</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；8 个 wave 各管 64 通道 = 4 个 N16 块 = 2 对；权重提前 1 对 ◀Ⓜ
+序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 576 B = 36 个 16 B 读；排在权重读之前）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 8)，再发第 0 对的指数差字
   → 等通道因子 → 写进本 wave 的 LDS 区
   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 1 ◀Ⓚ
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
+for u = 0 … 1（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区） ◀Ⓜ
+  [u = 0] 发读第 u+1 对的指数差字 ◀Ⓜ
+  → [u = 0] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对） ◀Ⓜ
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32）
+    | [u = 0] 发读 W(u+1, k) ◀Ⓜ
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
 <tr><td><code>Down_tp</code> BM 16</td><td>#9 Qwen</td><td>5（寄存器）</td><td>87–91 → 5</td><td>4.1 KiB</td><td>16 行 × 512 通道，K 走完</td><td>4</td><td>1 → 5</td><td>1×4</td><td>16 行 × 128 通道（各 wave 自己读激活）</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M410–559） · 主路径 + Ⓑ 不共享（BM 16） + Ⓒ 原子加 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M410–559） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
+      一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对 ◀Ⓓ
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 4)，再发第 0 对的指数差字 ◀Ⓐ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b） ◀Ⓑ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
+  → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻 ◀Ⓓ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓑ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓐ
+    用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀Ⓓ
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details><details><summary>完整流程 · Qwen TP4（M385–559） · 主路径 + Ⓑ 不共享（BM 16） + Ⓒ 原子加 + Ⓕ 补零的最后一步 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details><details><summary>完整流程 · Qwen TP4（M385–559） · 主路径 + Ⓑ Qwen TP4 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓗ 补零的最后一步 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 192 = 3 个 K64 步（I 160 补零到 192）；每对的指数差字 1 个（d0 管 K64 步 0–2），1 个读 ◀Ⓑ
+      一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对 ◀Ⓓ
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 2)，再发第 0 对的指数差字 ◀Ⓑ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b） ◀Ⓑ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
-  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓕ
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 32 lane 换出最后一步用的那份 ◀Ⓕ
-  → 第 0、1 个 K64 步：发读下一对的这一步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓕ
-  → 第 2 个 K64 步：发读下一对的这一步权重 | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA ◀Ⓕ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
+  → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻（最后一个 K64 步只取前 32 个 K：每 lane 8 B） ◀ⒹⒽ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
+  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓗ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 32 lane 换出最后一步用的那份（提前一对） ◀Ⓗ
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓑ
+    [k ≤ 1] 用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀ⒹⒽ
+    [k = 2] 用寄存器里 A(2) 的前 32 个 K | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA（2 × S 个 16×16 输出块 × 1 个 K32） ◀Ⓗ
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details></td></tr>
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details></td></tr>
 <tr><td><code>Down_tp</code> BM 32</td><td>#9 Qwen TP4 / TP2；#10 DS / MTP</td><td>4（寄存器）/ 4（寄存器与 LDS）/ 3（寄存器与 LDS）/ 3（LDS）</td><td>104 / 112 / 161 / 119 → 4 / 4 / 3 / 4</td><td>8.6 / 12.6 / 20.6 / 20.6 KiB</td><td>32 行 × 512 通道，K 走完</td><td>4</td><td>1 → 4 / 4 / 3 / 3</td><td>1×4</td><td>32 行 × 128 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M560–1305） · 主路径 + Ⓒ 原子加 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M560–1305） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓔ 原子加 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
+      一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 320 B = 20 个 16 B 读；排在权重读之前） ◀Ⓐ
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 4)，再发第 0 对的指数差字 ◀Ⓐ
   → 等通道因子 → 写进本 wave 的 LDS 区
   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓐ
+    从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32）
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details><details><summary>完整流程 · Qwen TP4（M560–1305） · 主路径 + Ⓐ 激活常驻寄存器 + Ⓒ 原子加 + Ⓕ 补零的最后一步 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details><details><summary>完整流程 · Qwen TP4（M560–1305） · 主路径 + Ⓑ Qwen TP4 常量 + Ⓒ 激活常驻寄存器 + Ⓔ 原子加 + Ⓗ 补零的最后一步 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 192 = 3 个 K64 步（I 160 补零到 192）；每对的指数差字 1 个（d0 管 K64 步 0–2），1 个读 ◀Ⓑ
+      一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行只读前 160 B = 10 个 16 B 读；排在权重读之前） ◀Ⓑ
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 2)，再发第 0 对的指数差字 ◀Ⓑ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻 ◀Ⓐ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
-  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓕ
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 32 lane 换出最后一步用的那份 ◀Ⓕ
-  → 第 0、1 个 K64 步：发读下一对的这一步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀Ⓕ
-  → 第 2 个 K64 步：发读下一对的这一步权重 | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA ◀Ⓕ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
+  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻（最后一个 K64 步只取前 32 个 K：每 lane 8 B） ◀ⒸⒽ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
+  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓗ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 32 lane 换出最后一步用的那份（提前一对） ◀Ⓗ
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓑ
+    [k ≤ 1] 用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀ⒸⒽ
+    [k = 2] 用寄存器里 A(2) 的前 32 个 K | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA（2 × S 个 16×16 输出块 × 1 个 K32） ◀Ⓗ
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details><details><summary>完整流程 · DS / MTP（#10，DS M1025–1536、MTP M1025–1194） · 主路径 + Ⓗ Down_tp 的计算 WG + Ⓘ 写 routes 时写穿</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details><details><summary>完整流程 · DS / MTP（#10，DS M1025–1536、MTP M1025–1194） · 主路径 + Ⓙ Down_tp 的计算 WG + Ⓚ 写 routes 时写穿</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 576 B = 36 个 16 B 读；排在权重读之前）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 8)，再发第 0 对的指数差字
   → 等通道因子 → 写进本 wave 的 LDS 区
   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes，写穿（填充行不写） ◀Ⓘ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32）
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes，写穿（填充行不写） ◀Ⓚ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details></td></tr>
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details></td></tr>
 <tr><td><code>Down_tp</code> BM 64</td><td>#9 Qwen TP2 / TP4；#10 MTP</td><td>3（寄存器与 LDS）/ 2（寄存器）/ 1（寄存器与 LDS）</td><td>156 / 187 / 341 → 3 / 2 / 1</td><td>18.4 / 15.1 / 39.1 KiB</td><td>64 行 × 512 通道，K 走完</td><td>4</td><td>1 → 3 / 2 / 1</td><td>1×4</td><td>64 行 × 128 通道</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M1306–2052） · 主路径 + Ⓒ 原子加 + Ⓓ 拆分布局 + Ⓖ 权重提前 2 对 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读前 3 个 M16 块的 mq 行（排在权重读之前） ◀Ⓓ
-  → [S = 4] 第 4 个 M16 块：各 lane 直接发读自己那行的 mq 进寄存器、常驻 ◀Ⓓ
-  → 发读每行的 ms、排序权重 → 等 → 每行在 out 里的偏移与行 scale 写进 LDS 表 ◀Ⓓ
-  → 发读本 wave 的通道因子 → 发读第 0、1 对的全部权重块与指数差字 ◀Ⓖ
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M1306–2052） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓔ 原子加 + Ⓕ 拆分布局 + Ⓘ 权重提前 2 对 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
+      一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 2 对 ◀Ⓘ
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读前 3 个 M16 块（S &lt; 4 时前 S 个）的 mq（每行 320 B = 20 个 16 B 读；排在权重读之前） ◀Ⓕ
+  → [S = 4] 第 4 个 M16 块：各 lane 直接发读自己那行的 mq 进寄存器、常驻（每 lane 每个 K64 步 16 B） ◀Ⓕ
+  → 发读每行的 ms、排序权重 → 等 → 每行在 out 里的偏移与行 scale 写进 LDS 表 ◀Ⓕ
+  → 发读本 wave 的通道因子 → 发读第 0、1 对的权重 W(0, 0) … W(1, 4)，再发第 0、1 对的指数差字 ◀ⒶⒾ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 等 mq → 写进 LDS → b（前 3 个 M16 块留在 LDS，每步现读） ◀Ⓓ
-  → 记下每个 M16 块是否全有效 ◀Ⓓ
+  → 等 mq → 写进 LDS → b（前 3 个 M16 块留在 LDS，每步现读） ◀Ⓕ
+  → 记下每个 M16 块是否全有效 ◀Ⓕ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读第 u+2 对的指数差字 ◀Ⓖ
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读第 u+2 对的第 k 步权重 | 前 3 个 M16 块从 LDS 读 A(k)，第 4 个用寄存器里的 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA ◀ⒹⒼ
-  → 收尾：从 LDS 表读每行的偏移与行 scale，从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓓ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 1] 发读第 u+2 对的指数差字 ◀Ⓘ
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓐ
+    前 3 个 M16 块从 LDS 读 A(k)、第 4 个用寄存器里的 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀Ⓕ
+    | [u ≤ 1] 发读 W(u+2, k) ◀Ⓘ
+  → 收尾第 u 对：从 LDS 表读每行的偏移与行 scale，从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀ⒺⒻ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details><details><summary>完整流程 · Qwen TP4（M1306–2611） · 主路径 + Ⓐ 激活常驻寄存器 + Ⓒ 原子加 + Ⓕ 补零的最后一步 + Ⓖ 权重提前 2 对 + Ⓗ Down_tp 的计算 WG</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details><details><summary>完整流程 · Qwen TP4（M1306–2611） · 主路径 + Ⓑ Qwen TP4 常量 + Ⓒ 激活常驻寄存器 + Ⓔ 原子加 + Ⓗ 补零的最后一步 + Ⓘ 权重提前 2 对 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 192 = 3 个 K64 步（I 160 补零到 192）；每对的指数差字 1 个（d0 管 K64 步 0–2），1 个读 ◀Ⓑ
+      一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 2 对 ◀Ⓘ
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行只读前 160 B = 10 个 16 B 读；排在权重读之前） ◀Ⓑ
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0、1 对的全部权重块与指数差字 ◀Ⓖ
+  → 发读本 wave 的通道因子 → 发读第 0、1 对的权重 W(0, 0) … W(1, 2)，再发第 0、1 对的指数差字 ◀ⒷⒾ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻 ◀Ⓐ
-  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓒ
-  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓕ
-稳态：第 u 对，u = 0 … 3
-  发读第 u+2 对的指数差字 ◀Ⓖ
-  → 等下一对的指数差字 → 跨 32 lane 换出最后一步用的那份 ◀Ⓕ
-  → 第 0、1 个 K64 步：发读第 u+2 对的这一步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀ⒻⒼ
-  → 第 2 个 K64 步：发读第 u+2 对的这一步权重 | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA ◀ⒻⒼ
-  → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓒ
+  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻（最后一个 K64 步只取前 32 个 K：每 lane 8 B） ◀ⒸⒽ
+  → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效 ◀Ⓔ
+  → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换） ◀Ⓗ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 1] 发读第 u+2 对的指数差字 ◀Ⓘ
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 32 lane 换出最后一步用的那份（提前一对） ◀Ⓗ
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开） ◀Ⓑ
+    [k ≤ 1] 用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀ⒸⒽ
+    [k = 2] 用寄存器里 A(2) 的前 32 个 K | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA（2 × S 个 16×16 输出块 × 1 个 K32） ◀Ⓗ
+    | [u ≤ 1] 发读 W(u+2, k) ◀Ⓘ
+  → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断） ◀Ⓔ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details><details><summary>完整流程 · MTP（#10，M1195–1365） · 主路径 + Ⓐ 激活常驻寄存器 + Ⓖ 权重提前 2 对 + Ⓗ Down_tp 的计算 WG + Ⓘ 写 routes 时写穿</summary><pre>序言
-  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓗ
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details><details><summary>完整流程 · MTP（#10，M1195–1365） · 主路径 + Ⓒ 激活常驻寄存器 + Ⓘ 权重提前 2 对 + Ⓙ Down_tp 的计算 WG + Ⓚ 写 routes 时写穿</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 2 对 ◀Ⓘ
+序言
+  每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0） ◀Ⓙ
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 576 B = 36 个 16 B 读；排在权重读之前）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0、1 对的全部权重块与指数差字 ◀Ⓖ
+  → 发读本 wave 的通道因子 → 发读第 0、1 对的权重 W(0, 0) … W(1, 8)，再发第 0、1 对的指数差字 ◀Ⓘ
   → 等通道因子 → 写进本 wave 的 LDS 区
-  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻 ◀Ⓐ
+  → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻 ◀Ⓒ
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读第 u+2 对的指数差字 ◀Ⓖ
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读第 u+2 对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里） ◀ⒶⒼ
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes，写穿（填充行不写） ◀Ⓘ
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 1] 发读第 u+2 对的指数差字 ◀Ⓘ
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    用寄存器里的 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32） ◀Ⓒ
+    | [u ≤ 1] 发读 W(u+2, k) ◀Ⓘ
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes，写穿（填充行不写） ◀Ⓚ
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
-结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D） ◀Ⓗ</pre></details></td></tr>
+收尾 ◀Ⓙ
+  等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -2159,73 +2688,96 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
   - BM 16：各 wave 自己读进寄存器、常驻（不带求和的 Down 一个 WG 一个 wave；`Down_tp` 的 4 个 wave 不共享）；
   - BM 32：全 WG 读进 LDS，Qwen TP2 与 DS / MTP 每步现读，Qwen TP4 再读进各 wave 的寄存器、常驻；
   - BM 64：只有 #8 的 MTP（8 wave 版）留在 LDS 每步现读；Qwen TP2（`I` 320）拆分布局，最后一个 M16 块常驻寄存器、其余每步从 LDS 读；Qwen TP4 与 #10 的 MTP 读进寄存器、常驻。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；一对 = 相邻两个 N16 块，一条 16 B 读取同时拿到两块同一个 K64 步的权重；u = 正在算第几对；k = 第几个 K64 步；S = 有效 M16 块数；越过最后一对的发读与交换跳过。下图是主路径：DS / MTP 的 BM 32；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；一对 = 相邻两个 N16 块；W(u, k) = 第 u 对第 k 个 K64 步的权重（一条 16 B 读同时拿到两块）；A(k) = 第 k 个 K64 步的激活；S = 有效 M16 块数。下图是主路径：DS / MTP 的 BM 32；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
+      一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
 序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
-  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+  → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 576 B = 36 个 16 B 读；排在权重读之前）
   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
-  → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
+  → 发读本 wave 的通道因子 → 发读第 0 对的权重 W(0, 0) … W(0, 8)，再发第 0 对的指数差字
   → 等通道因子 → 写进本 wave 的 LDS 区
   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
   → 等第 0 对的指数差字 → 跨 16 lane 交换
-稳态：第 u 对，u = 0 … 3
-  发读下一对的指数差字
-  → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-  → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
+for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开，每对一个调度区）
+  [u ≤ 2] 发读第 u+1 对的指数差字
+  → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开）
+    从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（2 × S 个 16×16 输出块 × 2 个 K32）
+    | [u ≤ 2] 发读 W(u+1, k)
+  → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；调度屏障 = 编译器不把指令挪过它；跨 16 lane 交换 = 指数差字一次读供两组用。
+记号：`for u = a … b` 循环、循环体缩进一级；`[u ≤ 2]` 只在这些对做（行首管整行，行中只管紧跟的一步）；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 激活常驻寄存器 · Qwen TP4 的 Down_tp BM 32 / 64、#10 MTP BM 64：序言各 wave 把本 M 块的激活从 LDS 全部读进寄存器，稳态不再读 LDS</summary>
+<details><summary>Ⓐ Qwen TP2 常量 · Qwen TP2（#4、#9）：K = I = 320 = 5 个 K64 步，每对 2 个指数差字（一个读），mq 每行 320 B</summary>
+
+```diff
+~ 「K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读」→「K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读」
+~ 「每行 576 B = 36 个 16 B 读」→「每行 320 B = 20 个 16 B 读」
+~ 「W(0, 0) … W(0, 8)」→「W(0, 0) … W(0, 4)」
+~ 「for k = 0 … 8」→「for k = 0 … 4」
+```
+
+</details>
+
+<details><summary>Ⓑ Qwen TP4 常量 · Qwen TP4（#4、#5、#9）：K = I = 192 = 3 个 K64 步（I 160 补零到 192），每对 1 个指数差字，mq 每行只读前 160 B</summary>
+
+```diff
+~ 「K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读」→「K = I = 192 = 3 个 K64 步（I 160 补零到 192）；每对的指数差字 1 个（d0 管 K64 步 0–2），1 个读」
+~ 「每行 576 B = 36 个 16 B 读」→「每行只读前 160 B = 10 个 16 B 读」
+~ 「W(0, 0) … W(0, 8)」→「W(0, 0) … W(0, 2)」
+~ 「for k = 0 … 8」→「for k = 0 … 2」
+```
+
+</details>
+
+<details><summary>Ⓒ 激活常驻寄存器 · Qwen TP4 的 Down_tp BM 32 / 64、#10 MTP BM 64：序言各 wave 把本 M 块的激活从 LDS 全部读进寄存器，循环里不再读 LDS</summary>
 
 ```diff
 -   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
 +   → 等 mq → 写进 LDS → b → 各 wave 把本 M 块的激活全部从 LDS 读进寄存器、常驻
-  …
--   → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-+   → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里）
+~ 「从 LDS 读 A(k) |」→「用寄存器里的 A(k) |」
 ```
 
 </details>
 
-<details><summary>Ⓑ 不共享（BM 16）· #4–#8 的 BM 16（一个 WG 一个 wave）、#9 Qwen Down_tp BM 16（4 个 wave 各读一遍）：序言各 wave 自己把 16 行 mq 读进寄存器（不经 LDS、没有 b），稳态不读 LDS</summary>
+<details><summary>Ⓓ 不共享（BM 16）· #4–#8 的 BM 16（一个 WG 一个 wave）、#9 Qwen Down_tp BM 16（4 个 wave 各读一遍）：序言各 wave 自己把 16 行 mq 读进寄存器（不经 LDS、没有 b），循环里不读 LDS</summary>
 
 ```diff
--   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
+~ 「1 个 M 块（BM 32 = 2 个 M16 块）」→「1 个 M 块（BM 16 = 1 个 M16 块）」
+-   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 …
   …
 -   → 等 mq → 写进 LDS → b（激活留在 LDS，每步现读）
-+   → 发读本 M 块的 16 行 mq 进寄存器、常驻（各 wave 自己读，不经 LDS，没有 b）
-  …
--   → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-+   → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里）
++   → 各 wave 自己发读本 M 块 16 行的 mq（每 lane 每个 K64 步 16 B；不经 LDS，没有 b）进寄存器、常驻
+~ 「从 LDS 读 A(k) |」→「用寄存器里的 A(k) |」
 ```
 
 </details>
 
-<details><summary>Ⓒ 原子加 · 全部 Qwen：序言多算每行在 out 里的偏移与行 scale，收尾不写 routes，相邻两通道拼成 bf16×2 原子加进 out</summary>
+<details><summary>Ⓔ 原子加 · 全部 Qwen：序言多算每行在 out 里的偏移与行 scale，每对的收尾不写 routes，相邻两通道拼成 bf16×2 原子加进 out</summary>
 
 ```diff
 +   → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效
-    → 等第 0 对的指数差字 → 跨 16 lane 交换
+    → 等第 0 对的指数差字 → …
   …
--   → 收尾：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
-+   → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断）
+-   → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
++   → 收尾第 u 对：从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断）
 ```
 
 </details>
 
-<details><summary>Ⓓ 拆分布局 · Qwen TP2 Down_tp BM 64：第 4 个 M16 块的激活各 lane 直接读进寄存器常驻（前 3 个留 LDS），每行的 out 偏移与行 scale 先写进 LDS 表；和 Ⓒ 一起用，第二段与最后一段改的是 Ⓒ 加的行</summary>
+<details><summary>Ⓕ 拆分布局 · Qwen TP2 Down_tp BM 64：第 4 个 M16 块的激活各 lane 直接读进寄存器常驻（前 3 个留 LDS），每行的 out 偏移与行 scale 先写进 LDS 表；和 Ⓔ 一起用，第二段与最后一条改的是 Ⓔ 加 / 改的行</summary>
 
 ```diff
--   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 mq 行（排在权重读之前）
-+   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读前 3 个 M16 块的 mq 行（排在权重读之前）
-+   → [S = 4] 第 4 个 M16 块：各 lane 直接发读自己那行的 mq 进寄存器、常驻
+-   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读 S·16 行 mq（每行 320 B = 20 个 16 B 读；排在权重读之前）
++   → 跨 lane 置换取每行的路由号 → 全 WG 分工发读前 3 个 M16 块（S < 4 时前 S 个）的 mq（每行 320 B = 20 个 16 B 读；排在权重读之前）
++   → [S = 4] 第 4 个 M16 块：各 lane 直接发读自己那行的 mq 进寄存器、常驻（每 lane 每个 K64 步 16 B）
 -   → 发读每行的 ms、排序权重（行 scale = ms × 路由权重，用到时等）
 +   → 发读每行的 ms、排序权重 → 等 → 每行在 out 里的偏移与行 scale 写进 LDS 表
   …
@@ -2233,66 +2785,64 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 +   → 等 mq → 写进 LDS → b（前 3 个 M16 块留在 LDS，每步现读）
 -   → 跨 lane 置换算出每行在 out 里的偏移与行 scale；记下每个 M16 块是否全有效
 +   → 记下每个 M16 块是否全有效
-  …
--   → 每个 K64 步 k：发读下一对的第 k 步权重 | 从 LDS 读 A(k) | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-+   → 每个 K64 步 k：发读下一对的第 k 步权重 | 前 3 个 M16 块从 LDS 读 A(k)，第 4 个用寄存器里的 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA
-  …
--   → 收尾：从 LDS 读本 lane 两个相邻通道的通道因子 → …
-+   → 收尾：从 LDS 表读每行的偏移与行 scale，从 LDS 读本 lane 两个相邻通道的通道因子 → × 通道因子 × 行 scale → 拼成 bf16×2 → 原子加进 out（M16 块全有效时直接加，否则逐行判断）
+~ 「从 LDS 读 A(k) |」→「前 3 个 M16 块从 LDS 读 A(k)、第 4 个用寄存器里的 |」
+~ 「收尾第 u 对：从 LDS 读本 lane」→「收尾第 u 对：从 LDS 表读每行的偏移与行 scale，从 LDS 读本 lane」
 ```
 
 </details>
 
-<details><summary>Ⓔ 交换推到本对 MFMA 之后 · BM 16 的 DS / MTP：K 576 换来的 6 个字不跨 MFMA 占寄存器</summary>
+<details><summary>Ⓖ 交换推到本对 MFMA 之后 · BM 16 的 DS / MTP：K 576 换来的 6 个字不跨 MFMA 占寄存器</summary>
 
 ```diff
--   → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-    → 每个 K64 步 k：…
-+   → 等下一对的指数差字 → 跨 16 lane 交换（推到本对 MFMA 之后：K 576 换来的 6 个字不跨 MFMA 占寄存器）
-```
-
-</details>
-
-<details><summary>Ⓕ 补零的最后一步 · Qwen TP4：I 160 补零到 192，K 走 3 个 K64 步，最后一步只有前 32 个 K 是真数据</summary>
-
-激活也只取前 32 个 K：共享时每行 mq 只读前 160 B，BM 16 时最后一步只读前 32 个 K。
-
-```diff
--   → 等第 0 对的指数差字 → 跨 16 lane 交换
-+   → 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换）
+-   → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（提前一对）
+    for k = 0 … …
   …
--   → 等下一对的指数差字 → 跨 16 lane 交换（提前一对）
-+   → 等下一对的指数差字 → 跨 32 lane 换出最后一步用的那份
--   → 每个 K64 步 k：发读下一对的第 k 步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里）
-+   → 第 0、1 个 K64 步：发读下一对的这一步权重 | 等 W(u, k) → 查小表解码 → 4·S 条 MFMA（A(k) 在寄存器里）
-+   → 第 2 个 K64 步：发读下一对的这一步权重 | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA
++   → [u ≤ 2] 等第 u+1 对的指数差字 → 跨 16 lane 交换（推到本对 MFMA 之后：K 576 换来的 6 个字不跨 MFMA 占寄存器）
+    → 收尾第 u 对：…
 ```
 
 </details>
 
-<details><summary>Ⓖ 权重提前 2 对 · Down_tp BM 64：序言先发前两对的权重，稳态发第 u+2 对（主路径提前 1 对）</summary>
+<details><summary>Ⓗ 补零的最后一步 · Qwen TP4：I 160 补零到 192，K 走 3 个 K64 步，最后一步（k = 2）只有前 32 个 K 是真数据</summary>
+
+激活也只取前 32 个 K：共享时每行 mq 只读前 160 B（Ⓑ），最后一步每 lane 只读 8 B（BM 16 从 mq 读，BM 32 / 64 从 LDS 读）。
 
 ```diff
--   → 发读本 wave 的通道因子 → 发读第 0 对的全部权重块与指数差字
-+   → 发读本 wave 的通道因子 → 发读第 0、1 对的全部权重块与指数差字
-~ 「发读下一对的」→「发读第 u+2 对的」
+~ 「→ 等第 0 对的指数差字 → 跨 16 lane 交换」→「→ 等第 0 对的指数差字 → 跨 32 lane 换出最后一步用的那份（一个字就装下一行半边的全部 K，不用 16 lane 交换）」
+~ 「跨 16 lane 交换（提前一对）」→「跨 32 lane 换出最后一步用的那份（提前一对）」
+~ 「进寄存器、常驻」→「进寄存器、常驻（最后一个 K64 步只取前 32 个 K：每 lane 8 B）」
+      用寄存器里的 A(k) | …
++     [k = 2] 用寄存器里 A(2) 的前 32 个 K | 等 W(u, 2) → 只解前 32 个 K → 2·S 条 MFMA（2 × S 个 16×16 输出块 × 1 个 K32）
+~ 「用寄存器里的 A(k) |」→「[k ≤ 1] 用寄存器里的 A(k) |」
 ```
 
 </details>
 
-<details><summary>Ⓗ Down_tp 的计算 WG · #9、#10：计算 WG 与求和 WG 在同一个 grid 里（3.5 D）；结束时等写落地 → b → 本 N 段的完成计数 +1</summary>
+<details><summary>Ⓘ 权重提前 2 对 · Down_tp BM 64（4 个 M16 块）：序言先发第 0、1 对的权重与指数差字，循环里发第 u+2 对（主路径提前 1 对）</summary>
 
 ```diff
--   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算）
-+   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各 M16 块排序行号）→ 等 → 有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0）
-  …
+~ 「1 个 M 块（BM 32 = 2 个 M16 块）」→「1 个 M 块（BM 64 = 4 个 M16 块）」
+~ 「权重提前 1 对」→「权重提前 2 对」
+~ 「发读第 0 对的权重 W(0, 0) … W(0, 」→「发读第 0、1 对的权重 W(0, 0) … W(1, 」
+~ 「再发第 0 对的指数差字」→「再发第 0、1 对的指数差字」
+~ 「[u ≤ 2] 发读第 u+1 对的指数差字」→「[u ≤ 1] 发读第 u+2 对的指数差字」
+~ 「[u ≤ 2] 发读 W(u+1, k)」→「[u ≤ 1] 发读 W(u+2, k)」
+```
+
+</details>
+
+<details><summary>Ⓙ Down_tp 的计算 WG · #9、#10：计算 WG 与求和 WG 在同一个 grid 里（3.5 D）；收尾等写落地 → b → 本 N 段的完成计数 +1</summary>
+
+```diff
+~ 「有效 M16 块数 S（S = 0 跳过计算）」→「有效 M16 块数 S（S = 0 跳过计算；非计算 WG 的 S 也记 0）」
     → 调度屏障：…
-+ 结束：等写落地 → b → 线程 0 给本 N 段的计数加 1（求和 WG 等它，见 3.5 D）
++ 收尾
++   等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D）
 ```
 
 </details>
 
-<details><summary>Ⓘ 写 routes 时写穿 · #10 的 DS / MTP：收尾写 routes 用写穿（求和 WG 可能在别的 XCD 上读，2.4）</summary>
+<details><summary>Ⓚ 写 routes 时写穿 · #10 的 DS / MTP：收尾写 routes 用写穿（求和 WG 可能在别的 XCD 上读，2.4）</summary>
 
 ```diff
 ~ 「按排序行写 routes（」→「按排序行写 routes，写穿（」
@@ -2300,18 +2850,22 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 
 </details>
 
-<details><summary>Ⓙ 每个 wave 8 对 · BM 16 单 wave：一个 wave 管 256 通道 = 16 个 N16 块</summary>
+<details><summary>Ⓛ 每个 wave 8 对 · BM 16 单 wave：一个 WG 一个 wave，管 256 通道 = 16 个 N16 块 = 8 对</summary>
 
 ```diff
-~ 「u = 0 … 3」→「u = 0 … 7」
+~ 「× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对」→「× 256 通道；1 个 wave 管 256 通道 = 16 个 N16 块 = 8 对」
+~ 「for u = 0 … 3」→「for u = 0 … 7」
+~ 「[u ≤ 2]」→「[u ≤ 6]」
 ```
 
 </details>
 
-<details><summary>Ⓚ 每个 wave 2 对 · #8 的 MTP 8 wave 版：一个 wave 管 64 通道 = 4 个 N16 块</summary>
+<details><summary>Ⓜ 每个 wave 2 对 · #8 的 MTP 8 wave 版：BM 64（4 个 M16 块），8 个 wave 各管 64 通道 = 4 个 N16 块 = 2 对</summary>
 
 ```diff
-~ 「u = 0 … 3」→「u = 0 … 1」
+~ 「1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对」→「1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；8 个 wave 各管 64 通道 = 4 个 N16 块 = 2 对」
+~ 「for u = 0 … 3」→「for u = 0 … 1」
+~ 「[u ≤ 2]」→「[u = 0]」
 ```
 
 </details>
@@ -2378,126 +2932,118 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>Qwen TP4</td><td>#11</td><td>4（寄存器与 LDS）</td><td>98–102 → 4</td><td>16 KiB</td><td>64 行 × 64 通道（一个 N64 块），K 每步 64</td><td>4</td><td>1 → 4</td><td>1×4</td><td>64 行 × 16 通道（后一半全是填充时 32 行）</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#11，M2612–8192） · 主路径</summary><pre>序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读本 M 块各行的整行 mq → 等 → 写进 LDS → b
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-  → 收尾(0) → LDS 缓冲 0 → b
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  从 LDS 读 N64 块 n−1 → 写穿 routes → 算 N64 块 n → 收尾(n) → LDS 缓冲 n%2 → b
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= bf16（平局远离 0；行 scale 留给 X 在求和时乘）→ 写进 LDS 缓冲 n%2
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#11，M2612–8192） · 主路径 + Ⓐ Qwen TP4 常量</summary><pre>常量：K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块 ◀Ⓐ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
+序言
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 整行（K 0–191）→ 等 → 写 LDS → b ◀Ⓐ
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
+  发读 N64 块 0 的 5 个读：d0 W0 W1 W2 通道因子 ◀Ⓐ
+for n = 0 … 7（N64 块 n = 本段通道 64n … 64n+63；n = 1 … 6 是运行时循环 3 次、每次两个 N64 块，n = 0、7 展开在循环外）
+  [n ≥ 1] 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1）
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓐ
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 1] 等 W(n,k+1) → 解码 W(n,k+1) ◀Ⓐ
+    | [n ≤ 6] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 W1 · k2 W2 通道因子 ◀Ⓐ
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → 收尾 N64 块 n：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 n%2 → b
 收尾
-  从 LDS 读最后一个 N64 块 → 写穿 routes
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）</pre></details><details><summary>完整流程 · Qwen TP4（#11，M8193 起） · 主路径 + Ⓓ routes 加非临时位</summary><pre>序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读本 M 块各行的整行 mq → 等 → 写进 LDS → b
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-  → 收尾(0) → LDS 缓冲 0 → b
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  从 LDS 读 N64 块 n−1 → 写穿 routes（加非临时位） → 算 N64 块 n → 收尾(n) → LDS 缓冲 n%2 → b ◀Ⓓ
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= bf16（平局远离 0；行 scale 留给 X 在求和时乘）→ 写进 LDS 缓冲 n%2
+  读 LDS 缓冲 1 → 写穿 routes（N64 块 7）
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details><details><summary>完整流程 · Qwen TP4（#11，M8193 起） · 主路径 + Ⓐ Qwen TP4 常量 + Ⓖ 大批 N 段与非临时位</summary><pre>常量：K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步；H 2560 分 4 个 N 段 1024 / 512 / 512 / 512 通道 = 本段 NB 个 N64 块（16 / 8 / 8 / 8） ◀ⒶⒼ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓖ
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
+序言
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 整行（K 0–191）→ 等 → 写 LDS → b ◀Ⓐ
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
+  发读 N64 块 0 的 5 个读：d0 W0 W1 W2 通道因子 ◀Ⓐ
+for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−2 是运行时循环 (NB−2)/2 次、每次两个 N64 块，n = 0、NB−1 展开在循环外） ◀Ⓖ
+  [n ≥ 1] 读 LDS 缓冲 (n−1)%2 → 写穿 routes（加非临时位；N64 块 n−1） ◀Ⓖ
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 2（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓐ
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 1] 等 W(n,k+1) → 解码 W(n,k+1) ◀Ⓐ
+    | [n ≤ NB−2] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 W1 · k2 W2 通道因子 ◀ⒶⒼ
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → 收尾 N64 块 n：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 n%2 → b
 收尾
-  从 LDS 读最后一个 N64 块 → 写穿 routes（加非临时位） ◀Ⓓ
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（加非临时位；与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它） ◀Ⓓ
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）</pre></details></td></tr>
+  读 LDS 缓冲 1 → 写穿 routes（加非临时位；N64 块 NB−1） ◀Ⓖ
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc（加非临时位） → 等写落地 → b → 本段完成计数 +1 ◀Ⓖ</pre></details></td></tr>
 <tr><td>Qwen TP2</td><td>#11</td><td>3（寄存器与 LDS）</td><td>133 → 3</td><td>20 KiB</td><td>同上</td><td>4</td><td>1 → 3</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#11，M2053 起） · 主路径</summary><pre>序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读本 M 块各行的整行 mq → 等 → 写进 LDS → b
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-  → 收尾(0) → LDS 缓冲 0 → b
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  从 LDS 读 N64 块 n−1 → 写穿 routes → 算 N64 块 n → 收尾(n) → LDS 缓冲 n%2 → b
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= bf16（平局远离 0；行 scale 留给 X 在求和时乘）→ 写进 LDS 缓冲 n%2
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#11，M2053 起） · 主路径</summary><pre>常量：K = I = 320 = 5 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
+序言
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 整行（K 0–319）→ 等 → 写 LDS → b
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
+  发读 N64 块 0 的 8 个读：d0 W0 W1 W2 W3 d1 W4 通道因子
+for n = 0 … 7（N64 块 n = 本段通道 64n … 64n+63；n = 1 … 6 是运行时循环 3 次、每次两个 N64 块，n = 0、7 展开在循环外）
+  [n ≥ 1] 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1）
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 3] 等 W(n,k+1) → 解码 W(n,k+1)
+    | [n ≤ 6] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 W1 · k2 W2 · k3 W3 d1 · k4 W4 通道因子
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → 收尾 N64 块 n：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 n%2 → b
 收尾
-  从 LDS 读最后一个 N64 块 → 写穿 routes
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）</pre></details></td></tr>
+  读 LDS 缓冲 1 → 写穿 routes（N64 块 7）
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details></td></tr>
 <tr><td>DS / MTP</td><td>#11、#12</td><td>2（寄存器）</td><td>225–229 → 2</td><td>20 KiB</td><td>同上</td><td>4</td><td>1 → 2</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP AR（#11，DS M1537 起、MTP M1366 起） · 主路径 + Ⓐ 激活分两次取 + Ⓑ 收尾延后 + Ⓒ 行 scale 在这里乘</summary><pre>序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读各行 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写进 LDS → b ◀Ⓐ
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-     b → 读排序行号 → 发读各行 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写进 LDS → b → 读进寄存器 ◀Ⓐ
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读各行 ms 与排序权重 → 行 scale ◀Ⓒ
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  算 N64 块 n（其间夹 N64 块 n−1 各 M16 块的收尾）→ b → 从 LDS 读 N64 块 n−1 → 写穿 routes ◀Ⓑ
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-         | N64 块 n−1 一个 M16 块的收尾；最后一个 M16 块收尾的下一步把 bf16 写进 LDS 缓冲 (n−1)%2 ◀Ⓑ
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= × 行 scale → bf16（平局远离 0）→ 写进 LDS 缓冲 n%2 ◀Ⓒ
+<tr><td colspan="10"><details><summary>完整流程 · DS / MTP AR（#11，DS M1537 起、MTP M1366 起） · 主路径 + Ⓑ DS / MTP 常量 + Ⓓ 激活分两次取 + Ⓔ 收尾延后 + Ⓕ 行 scale 在这里乘</summary><pre>常量：K = I = 576 = 9 个 K64 步；H 5120 分 5 个 N 段 1536 / 1536 / 1024 / 512 / 512 通道 = 本段 NB 个 N64 块（24 / 24 / 16 / 8 / 8） ◀Ⓑ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓑ
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
+序言
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写 LDS → b ◀Ⓓ
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b → 读排序行号 → 发读 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写 LDS → b → 读进寄存器 ◀Ⓓ
+  → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道） ◀Ⓓ
+  发读各行 ms 与排序权重 → 行 scale（每个 M16 块一个寄存器） ◀Ⓕ
+  发读 N64 块 0 的 13 个读：d0 W0 W1 W2 W3 d1 W4 W5 W6 W7 d2 W8 通道因子 ◀Ⓑ
+for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−2 是运行时循环 (NB−2)/2 次、每次两个 N64 块，n = 0、NB−1 展开在循环外） ◀Ⓑ
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓑ
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 7] 等 W(n,k+1) → 解码 W(n,k+1) ◀Ⓑ
+    | [n ≤ NB−2] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 · k2 W1 W2 · k3 W3 · k4 d1 W4 · k5 W5 · k6 W6 W7 · k7 d2 · k8 W8 通道因子 ◀Ⓑ
+    | [n ≥ 1，k = 0、2、4、6] 收尾 N64 块 n−1 的第 k/2 个 M16 块（只算 32 行时 2 个：k = 0、4）：乘行 scale、舍入成 bf16（平局远离 0） ◀ⒺⒻ
+    | [n ≥ 1，k = 7] N64 块 n−1 的 bf16 写进 LDS 缓冲 (n−1)%2（只算 32 行时 k = 5） ◀Ⓔ
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → [n ≥ 1] b → 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1） ◀Ⓔ
 收尾
-  收尾(最后一个 N64 块) → LDS → b ◀Ⓑ
-  → 从 LDS 读最后一个 N64 块 → 写穿 routes ◀Ⓑ
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）</pre></details><details><summary>完整流程 · DS / MTP DP（#12，DS M_r 385 起、MTP M_r 342 起） · 主路径 + Ⓐ 激活分两次取 + Ⓑ 收尾延后</summary><pre>序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读各行 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写进 LDS → b ◀Ⓐ
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-     b → 读排序行号 → 发读各行 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写进 LDS → b → 读进寄存器 ◀Ⓐ
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  算 N64 块 n（其间夹 N64 块 n−1 各 M16 块的收尾）→ b → 从 LDS 读 N64 块 n−1 → 写穿 routes ◀Ⓑ
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-         | N64 块 n−1 一个 M16 块的收尾；最后一个 M16 块收尾的下一步把 bf16 写进 LDS 缓冲 (n−1)%2 ◀Ⓑ
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= bf16（平局远离 0；行 scale 留给 X 在求和时乘）→ 写进 LDS 缓冲 n%2
+  收尾 N64 块 NB−1：4 个 M16 块乘行 scale、舍入成 bf16（平局远离 0）→ 写 LDS 缓冲 1 → b ◀ⒺⒻ
+  → 读 LDS 缓冲 1 → 写穿 routes（N64 块 NB−1） ◀Ⓔ
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details><details><summary>完整流程 · DS / MTP DP（#12，DS M_r 385 起、MTP M_r 342 起） · 主路径 + Ⓑ DS / MTP 常量 + Ⓒ DP 的 N 段 + Ⓓ 激活分两次取 + Ⓔ 收尾延后</summary><pre>常量：K = I = 576 = 9 个 K64 步；H 5120 分 4 个 N 段 2048 / 1536 / 1024 / 512 通道 = 本段 NB 个 N64 块（32 / 24 / 16 / 8） ◀ⒷⒸ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓑ
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
+序言
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写 LDS → b ◀Ⓓ
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b → 读排序行号 → 发读 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写 LDS → b → 读进寄存器 ◀Ⓓ
+  → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道） ◀Ⓓ
+  发读 N64 块 0 的 13 个读：d0 W0 W1 W2 W3 d1 W4 W5 W6 W7 d2 W8 通道因子 ◀Ⓑ
+for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−2 是运行时循环 (NB−2)/2 次、每次两个 N64 块，n = 0、NB−1 展开在循环外） ◀Ⓑ
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 8（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区） ◀Ⓑ
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 7] 等 W(n,k+1) → 解码 W(n,k+1) ◀Ⓑ
+    | [n ≤ NB−2] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 · k2 W1 W2 · k3 W3 · k4 d1 W4 · k5 W5 · k6 W6 W7 · k7 d2 · k8 W8 通道因子 ◀Ⓑ
+    | [n ≥ 1，k = 0、2、4、6] 收尾 N64 块 n−1 的第 k/2 个 M16 块（只算 32 行时 2 个：k = 0、4）：舍入成 bf16（平局远离 0；行 scale 留给 X） ◀Ⓔ
+    | [n ≥ 1，k = 7] N64 块 n−1 的 bf16 写进 LDS 缓冲 (n−1)%2（只算 32 行时 k = 5） ◀Ⓔ
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → [n ≥ 1] b → 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1） ◀Ⓔ
 收尾
-  收尾(最后一个 N64 块) → LDS → b ◀Ⓑ
-  → 从 LDS 读最后一个 N64 块 → 写穿 routes ◀Ⓑ
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）</pre></details></td></tr>
+  收尾 N64 块 NB−1：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 1 → b ◀Ⓔ
+  → 读 LDS 缓冲 1 → 写穿 routes（N64 块 NB−1） ◀Ⓔ
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -2509,85 +3055,134 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
   | DS M2048 | (3436, 1, 1) | 3436 = 5 × 572 个计算 + 576 个求和 | 约 43 | 约 22 |
 
 - **数据放置**：`mq` 一次取进 LDS，读进寄存器常驻，之后 LDS 改当 bf16 输出双缓冲；权重不成对、两槽轮换，提前 1 个 N64 块，读均摊在当前 N64 块的各 K64 步里发。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；N64 块 `n` = 本 N 段的通道 64n … 64n+63；W(n,k) = N64 块 n 第 k 个 K64 步的权重。下图是主路径：Qwen TP2（`I` 320：激活一次取完、收尾不延后、行 scale 留给求和的 X 乘）；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；N64 块 `n` = 本 N 段的通道 64n … 64n+63；W(n,k) = N64 块 n 第 k 个 K64 步的权重；发读清单里 `dj` = 第 j 个指数差字（管 K64 步 4j … 4j+3），`Wk` = 第 k 个 K64 步的权重（不成对，每 lane 8 B），通道因子每 lane 16 B。下图是主路径：Qwen TP2（`I` 320：激活一次取完、收尾不延后、行 scale 留给求和的 X 乘）；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：K = I = 320 = 5 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
-  解出角色（3.5 D：不是计算角色的 WG 转去做 X / Y，不走下面）；读总行数 → [本 M 块越界] 直接到收尾的完成计数
-  读本 M 块的 expert id
-  读排序行号 → 发读本 M 块各行的整行 mq → 等 → 写进 LDS → b
-  读第 32 行的排序行号：后一半全是填充就只算前 32 行（下面的「行」都按它）
-  → 从 LDS 读进寄存器常驻
-  → b（LDS 改作 bf16 输出的双缓冲）
-  发读 N64 块 0 的全部读：每 4 个 K64 步先 1 个指数差字，权重每块 8 B（不成对），通道因子最后
-  → 算 N64 块 0（同时均摊发 N64 块 1 的读）
-  → 收尾(0) → LDS 缓冲 0 → b
-稳态：N64 块 n = 1 … 最后一个 N64 块（输出缓冲 n % 2）
-  从 LDS 读 N64 块 n−1 → 写穿 routes → 算 N64 块 n → 收尾(n) → LDS 缓冲 n%2 → b
-  「算 N64 块 n」
-    优先级 3 → 等 W(n,0) → 解码 W(n,0)
-    → 每个 K64 步 k（一个调度区）：交错 MFMA(n,k)
-         | 等 W(n,k+1) → 解码 W(n,k+1)
-         | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-    → 等通道因子 → × 通道因子 → 优先级 0
-  「收尾(n)」= bf16（平局远离 0；行 scale 留给 X 在求和时乘）→ 写进 LDS 缓冲 n%2
+  解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
+  读本块 expert id；读排序行号 → 发读 mq 整行（K 0–319）→ 等 → 写 LDS → b
+  读第 32 行的排序行号：后 32 行全是填充就只算前 32 行（下面 4 个 M16 块变 2 个）
+  → 从 LDS 读进寄存器常驻 → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
+  发读 N64 块 0 的 8 个读：d0 W0 W1 W2 W3 d1 W4 通道因子
+for n = 0 … 7（N64 块 n = 本段通道 64n … 64n+63；n = 1 … 6 是运行时循环 3 次、每次两个 N64 块，n = 0、7 展开在循环外）
+  [n ≥ 1] 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1）
+  优先级 3 → 等 W(n,0) → 解码 W(n,0)
+  for k = 0 … 4（K64 步 k = K 64k … 64k+63；编译期展开，每步一个调度区）
+    8 条 MFMA(n,k)（4 个 M16 块 × 2 个 K32）
+    | [k ≤ 3] 等 W(n,k+1) → 解码 W(n,k+1)
+    | [n ≤ 6] 发读 N64 块 n+1 的第 k 份：k0 d0 · k1 W0 W1 · k2 W2 · k3 W3 d1 · k4 W4 通道因子
+  → 等通道因子 → × 通道因子 → 优先级 0
+  → 收尾 N64 块 n：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 n%2 → b
 收尾
-  从 LDS 读最后一个 N64 块 → 写穿 routes
-  → [N 段 0] 本 M 块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
-  → 等写落地 → b → 线程 0 给本 N 段的完成计数原子加 1（3.5 D 的 C）
+  读 LDS 缓冲 1 → 写穿 routes（N64 块 7）
+  → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；写穿 = 绕过 cache 直达内存；优先级 0 / 3 = wave 发射优先级（3 最高）。
+记号：`for n = a … b` 循环、循环体缩进；`→` 必要先后；`|` 穿插、不定顺序；`[n ≥ 1]`、`[k ≤ 3]` 只在这些迭代做；`b` WG barrier（不等全局读）；写穿 = 绕过 cache 直达内存。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 激活分两次取 · DS / MTP（I 576）：整行要 36 KiB LDS，分两次取（K 0–319、K 320–575，即前 5 个、后 4 个 K64 步）只要 20 KiB</summary>
+<details><summary>Ⓐ Qwen TP4 常量 · Qwen TP4（#11）：K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步，每个 N64 块 5 个读：k0 d0 · k1 W0 W1 · k2 W2 通道因子</summary>
 
 ```diff
--   读排序行号 → 发读本 M 块各行的整行 mq → 等 → 写进 LDS → b
-+   读排序行号 → 发读各行 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写进 LDS → b
-  …
-    → 从 LDS 读进寄存器常驻
-+      b → 读排序行号 → 发读各行 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写进 LDS → b → 读进寄存器
+~ 「K = I = 320 = 5 个 K64 步」→「K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步」
+~ 「发读 mq 整行（K 0–319）」→「发读 mq 整行（K 0–191）」
+~ 「发读 N64 块 0 的 8 个读：d0 W0 W1 W2 W3 d1 W4 通道因子」→「发读 N64 块 0 的 5 个读：d0 W0 W1 W2 通道因子」
+~ 「for k = 0 … 4（」→「for k = 0 … 2（」
+~ 「[k ≤ 3]」→「[k ≤ 1]」
+~ 「k0 d0 · k1 W0 W1 · k2 W2 · k3 W3 d1 · k4 W4 通道因子」→「k0 d0 · k1 W0 W1 · k2 W2 通道因子」
 ```
 
 </details>
 
-<details><summary>Ⓑ 收尾延后 · DS / MTP（I ≥ 512）：上一个 N64 块的收尾按 M16 块拆开，夹进本 N64 块的各 K64 步里做（快 10–12%，多占 15–21 个寄存器）</summary>
+<details><summary>Ⓑ DS / MTP 常量 · DS / MTP（#11、#12）：K = I = 576 = 9 个 K64 步，每个 N64 块 13 个读；H 5120 分 5 个 N 段 1536 / 1536 / 1024 / 512 / 512 通道（本段 NB = 24 / 24 / 16 / 8 / 8 个 N64 块），循环到 NB−1</summary>
 
 ```diff
--   → 收尾(0) → LDS 缓冲 0 → b
+- 常量：K = I = 320 = 5 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块
++ 常量：K = I = 576 = 9 个 K64 步；H 5120 分 5 个 N 段 1536 / 1536 / 1024 / 512 / 512 通道 = 本段 NB 个 N64 块（24 / 24 / 16 / 8 / 8）
+~ 「× 本段 8 个 N64 块」→「× 本段 NB 个 N64 块」
+~ 「发读 mq 整行（K 0–319）」→「发读 mq 整行（K 0–575）」
+~ 「发读 N64 块 0 的 8 个读：d0 W0 W1 W2 W3 d1 W4 通道因子」→「发读 N64 块 0 的 13 个读：d0 W0 W1 W2 W3 d1 W4 W5 W6 W7 d2 W8 通道因子」
+~ 「for n = 0 … 7（」→「for n = 0 … NB−1（」
+~ 「n = 1 … 6 是运行时循环 3 次」→「n = 1 … NB−2 是运行时循环 (NB−2)/2 次」
+~ 「n = 0、7 展开在循环外」→「n = 0、NB−1 展开在循环外」
+~ 「for k = 0 … 4（」→「for k = 0 … 8（」
+~ 「[k ≤ 3]」→「[k ≤ 7]」
+~ 「[n ≤ 6]」→「[n ≤ NB−2]」
+~ 「k0 d0 · k1 W0 W1 · k2 W2 · k3 W3 d1 · k4 W4 通道因子」→「k0 d0 · k1 W0 · k2 W1 W2 · k3 W3 · k4 d1 W4 · k5 W5 · k6 W6 W7 · k7 d2 · k8 W8 通道因子」
+~ 「（N64 块 7）」→「（N64 块 NB−1）」
+```
+
+</details>
+
+<details><summary>Ⓒ DP 的 N 段 · DS / MTP 的 DP（#12）：H 5120 只分 4 个 N 段 2048 / 1536 / 1024 / 512 通道（本段 NB = 32 / 24 / 16 / 8 个 N64 块）</summary>
+
+```diff
+~ 「分 5 个 N 段 1536 / 1536 / 1024 / 512 / 512 通道 = 本段 NB 个 N64 块（24 / 24 / 16 / 8 / 8）」→「分 4 个 N 段 2048 / 1536 / 1024 / 512 通道 = 本段 NB 个 N64 块（32 / 24 / 16 / 8）」
+```
+
+</details>
+
+<details><summary>Ⓓ 激活分两次取 · DS / MTP（I 576）：整行要 36 KiB LDS，分两次取（K 0–319、K 320–575，即前 5 个、后 4 个 K64 步）只要 20 KiB：第一次取完读进寄存器后，b、再取第二次</summary>
+
+```diff
+-   读本块 expert id；读排序行号 → 发读 mq 整行（K 0–575）→ 等 → 写 LDS → b
++   读本块 expert id；读排序行号 → 发读 mq 的 K 0–319（前 5 个 K64 步）→ 等 → 写 LDS → b
   …
--   从 LDS 读 N64 块 n−1 → 写穿 routes → 算 N64 块 n → 收尾(n) → LDS 缓冲 n%2 → b
-+   算 N64 块 n（其间夹 N64 块 n−1 各 M16 块的收尾）→ b → 从 LDS 读 N64 块 n−1 → 写穿 routes
+-   → 从 LDS 读进寄存器常驻 → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
++   → 从 LDS 读进寄存器常驻 → b → 读排序行号 → 发读 mq 的 K 320–575（后 4 个 K64 步）→ 等 → 写 LDS → b → 读进寄存器
++   → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
+```
+
+</details>
+
+<details><summary>Ⓔ 收尾延后 · DS / MTP（I ≥ 512）：上一个 N64 块的收尾按 M16 块拆开，夹进本 N64 块的 k = 0、2、4、6，k = 7 把 bf16 写进 LDS；写穿 routes 挪到本 N64 块的 b 之后，最后一个 N64 块的收尾留到循环后（快 10–12%，多占 15–21 个寄存器）</summary>
+
+```diff
+  for n = 0 … NB−1（…
+-   [n ≥ 1] 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1）
+    优先级 3 → 等 W(n,0) → 解码 W(n,0)
   …
-           | 发读 N64 块 n+1 的一份读（按上面的顺序均摊）
-+          | N64 块 n−1 一个 M16 块的收尾；最后一个 M16 块收尾的下一步把 bf16 写进 LDS 缓冲 (n−1)%2
-  …
+      | [n ≤ NB−2] 发读 N64 块 n+1 的第 k 份：…
++     | [n ≥ 1，k = 0、2、4、6] 收尾 N64 块 n−1 的第 k/2 个 M16 块（只算 32 行时 2 个：k = 0、4）：舍入成 bf16（平局远离 0；行 scale 留给 X）
++     | [n ≥ 1，k = 7] N64 块 n−1 的 bf16 写进 LDS 缓冲 (n−1)%2（只算 32 行时 k = 5）
+    → 等通道因子 → × 通道因子 → 优先级 0
+-   → 收尾 N64 块 n：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 n%2 → b
++   → [n ≥ 1] b → 读 LDS 缓冲 (n−1)%2 → 写穿 routes（N64 块 n−1）
   收尾
--   从 LDS 读最后一个 N64 块 → 写穿 routes
-+   收尾(最后一个 N64 块) → LDS → b
-+   → 从 LDS 读最后一个 N64 块 → 写穿 routes
+-   读 LDS 缓冲 1 → 写穿 routes（N64 块 NB−1）
++   收尾 N64 块 NB−1：4 个 M16 块舍入成 bf16（平局远离 0；行 scale 留给 X）→ 写 LDS 缓冲 1 → b
++   → 读 LDS 缓冲 1 → 写穿 routes（N64 块 NB−1）
 ```
 
 </details>
 
-<details><summary>Ⓒ 行 scale 在这里乘 · DS / MTP 的 AR（#11）：收尾先乘行 scale 再舍入（Qwen 与 DP 留给求和的 X 乘，3.5 D）</summary>
+<details><summary>Ⓕ 行 scale 在这里乘 · DS / MTP 的 AR（#11）：激活进寄存器后发读各行 ms 与排序权重算行 scale，收尾先乘行 scale 再舍入（Qwen 与 DP 留给求和的 X 乘，3.5 D）</summary>
 
 ```diff
-    → b（LDS 改作 bf16 输出的双缓冲）
-+   发读各行 ms 与排序权重 → 行 scale
+    → b（LDS 改作 bf16 输出双缓冲：2 × 64 行 × 64 通道）
++   发读各行 ms 与排序权重 → 行 scale（每个 M16 块一个寄存器）
   …
-~ 「bf16（平局远离 0；行 scale 留给 X 在求和时乘）」→「× 行 scale → bf16（平局远离 0）」
+~ 「舍入成 bf16（平局远离 0；行 scale 留给 X）」→「乘行 scale、舍入成 bf16（平局远离 0）」
 ```
 
 </details>
 
-<details><summary>Ⓓ routes 加非临时位 · Qwen TP4 M > 8192：routes 与 loc 的写再加非临时位，单个 Down 快 5.6%（X 读时 miss 更多，只在大批上划算，3.5 D）</summary>
+<details><summary>Ⓖ 大批 N 段与非临时位 · Qwen TP4 M > 8192：Down_tp 改成 4 个 N 段 1024 / 512 / 512 / 512 通道（本段 NB = 16 / 8 / 8 / 8 个 N64 块，循环到 NB−1）；routes 与 loc 的写再加非临时位，单个 Down 快 5.6%（X 读时 miss 更多，只在大批上划算，3.5 D）</summary>
 
 ```diff
-~ 「→ 写穿 routes」→「→ 写穿 routes（加非临时位）」
-~ 「写进 loc（」→「写进 loc（加非临时位；」
+~ 「H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块」→「H 2560 分 4 个 N 段 1024 / 512 / 512 / 512 通道 = 本段 NB 个 N64 块（16 / 8 / 8 / 8）」
+~ 「× 本段 8 个 N64 块」→「× 本段 NB 个 N64 块」
+~ 「for n = 0 … 7（」→「for n = 0 … NB−1（」
+~ 「n = 1 … 6 是运行时循环 3 次」→「n = 1 … NB−2 是运行时循环 (NB−2)/2 次」
+~ 「n = 0、7 展开在循环外」→「n = 0、NB−1 展开在循环外」
+~ 「[n ≤ 6]」→「[n ≤ NB−2]」
+~ 「（N64 块 7）」→「（N64 块 NB−1）」
+~ 「写穿 routes（N64 块」→「写穿 routes（加非临时位；N64 块」
+~ 「写进 loc」→「写进 loc（加非临时位）」
 ```
 
 </details>
@@ -2655,44 +3250,74 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>单槽 / 混合版的交换</td><td>#1 Qwen M ≤ 2；#2 DS M ≤ 3、MTP；#3 MTP</td><td>同 3.4 A：Qwen 2 / DS 2 / MTP 4</td><td>同 3.4 A</td><td>同 3.4 A</td><td>1 个 token × 32 通道（按 N16 块交换）</td><td>Qwen 11 / DS 8 / MTP 4（交换只用 wave 0、1）</td><td>同 3.4 A</td><td>1×2</td><td>wave 0、1 各换一个 N16 块，lane <code>16s + c</code> 管第 <code>s</code> 张卡的通道 <code>c</code></td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · AR（#1 的 Qwen M1–2、#2 的 DS M1–3 与 MTP M1–6） · 主路径</summary><pre>b（各 wave 的 partial 已写进 LDS）
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2 的 AR（#1 的 M1–2） · 主路径</summary><pre>常量：W = 2 张卡；一个 WG = 1 个 token × 32 个通道（2 个 N16 块），wave 0、1 各交换一个
+      lane 16s + c（s = 0、1，c = 0–15）管第 s 号卡的通道 c；lane 32–63 不收不发
+b（各 wave 的 partial 已写进 LDS）
 → 交换的 wave：wave 0、1 各一个 N16 块
-   读本 N16 块的奇偶位、错误位与各卡 inbox 地址
+   读本 N16 块的奇偶位、错误位与 2 张卡的 inbox 地址
    | 读 LDS 里各 wave 的 partial，按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial
 → [值恰好是哨兵] 换成另一个 NaN
-→ lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（本卡不发）
-→ 轮询本卡 inbox 里各卡发来的格（系统级读）到都不是哨兵（有界等待）
+→ [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（只发给另一张卡）
+→ 轮询本卡 inbox 里另一张卡发来的 16 格（系统级读）到都不是哨兵（有界等待）
 → 收到的格写回哨兵
-→ W 份按卡号序 f32 相加（本卡那份在寄存器，其余从对应 lane 取）→ 舍入 bf16 → lane &lt; 16 写 out
-→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · DP（#3 的 MTP） · 主路径 + Ⓑ 只送到 home 卡</summary><pre>b（各 wave 的 partial 已写进 LDS）
+→ 2 份按卡号序 f32 相加（本卡那份在寄存器，另一份从 lane 16s + c 取）→ 舍入 bf16 → lane &lt; 16 写 out
+→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · 4 张卡的 AR（#1 的 Qwen TP4 M1–2、#2 的 DS M1–3 与 MTP M1–6） · 主路径 + Ⓐ 常量</summary><pre>常量：W = 4 张卡；一个 WG = 1 个 token × 32 个通道（2 个 N16 块），wave 0、1 各交换一个 ◀Ⓐ
+      lane 16s + c（s = 0–3，c = 0–15）管第 s 号卡的通道 c，64 个 lane 都用上 ◀Ⓐ
+b（各 wave 的 partial 已写进 LDS）
 → 交换的 wave：wave 0、1 各一个 N16 块
-   读本 N16 块的奇偶位、错误位与各卡 inbox 地址
+   读本 N16 块的奇偶位、错误位与 4 张卡的 inbox 地址 ◀Ⓐ
    | 读 LDS 里各 wave 的 partial，按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial
 → [值恰好是哨兵] 换成另一个 NaN
-→ lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（只发给 token 的 home 卡，home 卡自己不发） ◀Ⓑ
-→ [本卡是 home] 轮询本卡 inbox 里各卡发来的格（系统级读）到都不是哨兵（有界等待） ◀Ⓑ
-→ [本卡是 home] 收到的格写回哨兵 ◀Ⓑ
-→ W 份按卡号序 f32 相加（本卡那份在寄存器，其余从对应 lane 取）→ 舍入 bf16 → [本卡是 home] lane &lt; 16 写 out ◀Ⓑ
+→ [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（发给另 3 张卡） ◀Ⓐ
+→ 轮询本卡 inbox 里另 3 张卡发来的 48 格（系统级读）到都不是哨兵（有界等待） ◀Ⓐ
+→ 收到的格写回哨兵
+→ 4 份按卡号序 f32 相加（本卡那份在寄存器，另 3 份从 lane 16s + c 取）→ 舍入 bf16 → lane &lt; 16 写 out ◀Ⓐ
+→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · DP（#3 的 MTP） · 主路径 + Ⓐ 常量 + Ⓒ 只送到 home 卡</summary><pre>常量：W = 4 张卡；一个 WG = 1 个 token × 32 个通道（2 个 N16 块），wave 0、1 各交换一个 ◀Ⓐ
+      lane 16s + c（s = 0–3，c = 0–15）管第 s 号卡的通道 c，64 个 lane 都用上 ◀Ⓐ
+b（各 wave 的 partial 已写进 LDS）
+→ 交换的 wave：wave 0、1 各一个 N16 块
+   读本 N16 块的奇偶位、错误位与 4 张卡的 inbox 地址 ◀Ⓐ
+   | 读 LDS 里各 wave 的 partial，按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial
+→ [值恰好是哨兵] 换成另一个 NaN
+→ [s 是 token 的 home 卡、本卡不是] lane 16s + c 把通道 c 写穿到 home 卡 inbox 里「本卡」的格（home 卡自己不发） ◀Ⓒ
+→ [本卡是 home] 轮询本卡 inbox 里另 3 张卡发来的 48 格（系统级读）到都不是哨兵（有界等待） ◀ⒶⒸ
+→ [本卡是 home] 收到的格写回哨兵 ◀Ⓒ
+→ 4 份按卡号序 f32 相加（本卡那份在寄存器，另 3 份从 lane 16s + c 取）→ 舍入 bf16 → [本卡是 home] lane &lt; 16 写 out ◀ⒶⒸ
 → lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details></td></tr>
 <tr><td>槽对版的交换</td><td>#1 Qwen M ≥ 3；#2 DS M4–6；#3 DS</td><td>同 3.4 B：Qwen TP2 9 / TP4 10 / DS 8</td><td>同 3.4 B</td><td>同 3.4 B</td><td>1 个 token × 16 通道</td><td>Qwen 3 / DS 4（交换只用 wave 0）</td><td>同 3.4 B</td><td>1×1</td><td>wave 0 换这个 N16 块，lane 分工同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · AR（#1 的 Qwen M ≥ 3、#2 的 DS M4–6） · 主路径 + Ⓐ 槽对版</summary><pre>b（各 wave 的 partial 已写进 LDS）
-→ 交换的 wave：wave 0（本 WG 只有一个 N16 块） ◀Ⓐ
-   读本 N16 块的奇偶位、错误位与各卡 inbox 地址
-   | 读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial ◀Ⓐ
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP2 的 AR（#1 的 M3–6） · 主路径 + Ⓑ 槽对版</summary><pre>常量：W = 2 张卡；一个 WG = 1 个 token × 16 个通道（1 个 N16 块），wave 0 交换 ◀Ⓑ
+      lane 16s + c（s = 0、1，c = 0–15）管第 s 号卡的通道 c；lane 32–63 不收不发
+b（各 wave 的 partial 已写进 LDS）
+→ 交换的 wave：wave 0（本 WG 只有一个 N16 块） ◀Ⓑ
+   读本 N16 块的奇偶位、错误位与 2 张卡的 inbox 地址
+   | 读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial ◀Ⓑ
 → [值恰好是哨兵] 换成另一个 NaN
-→ lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（本卡不发）
-→ 轮询本卡 inbox 里各卡发来的格（系统级读）到都不是哨兵（有界等待）
+→ [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（只发给另一张卡）
+→ 轮询本卡 inbox 里另一张卡发来的 16 格（系统级读）到都不是哨兵（有界等待）
 → 收到的格写回哨兵
-→ W 份按卡号序 f32 相加（本卡那份在寄存器，其余从对应 lane 取）→ 舍入 bf16 → lane &lt; 16 写 out
-→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · DP（#3 的 DS） · 主路径 + Ⓐ 槽对版 + Ⓑ 只送到 home 卡</summary><pre>b（各 wave 的 partial 已写进 LDS）
-→ 交换的 wave：wave 0（本 WG 只有一个 N16 块） ◀Ⓐ
-   读本 N16 块的奇偶位、错误位与各卡 inbox 地址
-   | 读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial ◀Ⓐ
+→ 2 份按卡号序 f32 相加（本卡那份在寄存器，另一份从 lane 16s + c 取）→ 舍入 bf16 → lane &lt; 16 写 out
+→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · 4 张卡的 AR（#1 的 Qwen TP4 M3–10、#2 的 DS M4–6） · 主路径 + Ⓐ 常量 + Ⓑ 槽对版</summary><pre>常量：W = 4 张卡；一个 WG = 1 个 token × 16 个通道（1 个 N16 块），wave 0 交换 ◀ⒶⒷ
+      lane 16s + c（s = 0–3，c = 0–15）管第 s 号卡的通道 c，64 个 lane 都用上 ◀Ⓐ
+b（各 wave 的 partial 已写进 LDS）
+→ 交换的 wave：wave 0（本 WG 只有一个 N16 块） ◀Ⓑ
+   读本 N16 块的奇偶位、错误位与 4 张卡的 inbox 地址 ◀Ⓐ
+   | 读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial ◀Ⓑ
 → [值恰好是哨兵] 换成另一个 NaN
-→ lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（只发给 token 的 home 卡，home 卡自己不发） ◀Ⓑ
-→ [本卡是 home] 轮询本卡 inbox 里各卡发来的格（系统级读）到都不是哨兵（有界等待） ◀Ⓑ
-→ [本卡是 home] 收到的格写回哨兵 ◀Ⓑ
-→ W 份按卡号序 f32 相加（本卡那份在寄存器，其余从对应 lane 取）→ 舍入 bf16 → [本卡是 home] lane &lt; 16 写 out ◀Ⓑ
+→ [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（发给另 3 张卡） ◀Ⓐ
+→ 轮询本卡 inbox 里另 3 张卡发来的 48 格（系统级读）到都不是哨兵（有界等待） ◀Ⓐ
+→ 收到的格写回哨兵
+→ 4 份按卡号序 f32 相加（本卡那份在寄存器，另 3 份从 lane 16s + c 取）→ 舍入 bf16 → lane &lt; 16 写 out ◀Ⓐ
+→ lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details><details><summary>完整流程 · DP（#3 的 DS） · 主路径 + Ⓐ 常量 + Ⓑ 槽对版 + Ⓒ 只送到 home 卡</summary><pre>常量：W = 4 张卡；一个 WG = 1 个 token × 16 个通道（1 个 N16 块），wave 0 交换 ◀ⒶⒷ
+      lane 16s + c（s = 0–3，c = 0–15）管第 s 号卡的通道 c，64 个 lane 都用上 ◀Ⓐ
+b（各 wave 的 partial 已写进 LDS）
+→ 交换的 wave：wave 0（本 WG 只有一个 N16 块） ◀Ⓑ
+   读本 N16 块的奇偶位、错误位与 4 张卡的 inbox 地址 ◀Ⓐ
+   | 读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial ◀Ⓑ
+→ [值恰好是哨兵] 换成另一个 NaN
+→ [s 是 token 的 home 卡、本卡不是] lane 16s + c 把通道 c 写穿到 home 卡 inbox 里「本卡」的格（home 卡自己不发） ◀Ⓒ
+→ [本卡是 home] 轮询本卡 inbox 里另 3 张卡发来的 48 格（系统级读）到都不是哨兵（有界等待） ◀ⒶⒸ
+→ [本卡是 home] 收到的格写回哨兵 ◀Ⓒ
+→ 4 份按卡号序 f32 相加（本卡那份在寄存器，另 3 份从 lane 16s + c 取）→ 舍入 bf16 → [本卡是 home] lane &lt; 16 写 out ◀ⒶⒸ
 → lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位</pre></details></td></tr>
 </tbody>
 </table>
@@ -2706,18 +3331,20 @@ shared wave（第 4 个 wave，末槽列）：小表与全 0 行同上，其余�
 
   - 交换单位是一个 token 的一个 N16 块（16 个通道）；其余 wave 只在交换前算 partial。
 - **数据放置**：每卡一个 f32 `inbox`（发送的卡 × N16 块 × 16 个 f32，两套，每个 N16 块一个奇偶位，数据即旗），按最多 32 行开。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)。下图是主路径：单槽 / 混合版的 AR，每张卡收齐各卡的 partial 自己加；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)。下图是主路径：Qwen TP2 单槽版的 AR（2 张卡），每张卡收齐各卡的 partial 自己加；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
+常量：W = 2 张卡；一个 WG = 1 个 token × 32 个通道（2 个 N16 块），wave 0、1 各交换一个
+      lane 16s + c（s = 0、1，c = 0–15）管第 s 号卡的通道 c；lane 32–63 不收不发
 b（各 wave 的 partial 已写进 LDS）
 → 交换的 wave：wave 0、1 各一个 N16 块
-   读本 N16 块的奇偶位、错误位与各卡 inbox 地址
+   读本 N16 块的奇偶位、错误位与 2 张卡的 inbox 地址
    | 读 LDS 里各 wave 的 partial，按固定顺序（有 shared 时它最后）加成本卡这个 N16 块的 f32 partial
 → [值恰好是哨兵] 换成另一个 NaN
-→ lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（本卡不发）
-→ 轮询本卡 inbox 里各卡发来的格（系统级读）到都不是哨兵（有界等待）
+→ [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（只发给另一张卡）
+→ 轮询本卡 inbox 里另一张卡发来的 16 格（系统级读）到都不是哨兵（有界等待）
 → 收到的格写回哨兵
-→ W 份按卡号序 f32 相加（本卡那份在寄存器，其余从对应 lane 取）→ 舍入 bf16 → lane < 16 写 out
+→ 2 份按卡号序 f32 相加（本卡那份在寄存器，另一份从 lane 16s + c 取）→ 舍入 bf16 → lane < 16 写 out
 → lane 0 翻转本 N16 块的奇偶位 → [超时] lane 0 置 decode 错误位
 ```
 
@@ -2725,19 +3352,34 @@ b（各 wave 的 partial 已写进 LDS）
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 槽对版 · 槽对 Down（3.4 B）的末步：一个 WG 只有一个 N16 块，由 wave 0 交换；每个 wave 的 partial 先把列 n 与 n+8 相加</summary>
+<details><summary>Ⓐ 常量 · 4 张卡（Qwen TP4、DS、MTP，含 DP）：W = 4，lane 16s + c 的 s = 0–3、64 个 lane 都用上；发给另 3 张卡、轮询另 3 张卡的 48 格、4 份相加</summary>
 
 ```diff
+~ 「W = 2 张卡；」→「W = 4 张卡；」
+~ 「（s = 0、1，c = 0–15）管第 s 号卡的通道 c；lane 32–63 不收不发」→「（s = 0–3，c = 0–15）管第 s 号卡的通道 c，64 个 lane 都用上」
+~ 「与 2 张卡的 inbox 地址」→「与 4 张卡的 inbox 地址」
+~ 「（只发给另一张卡）」→「（发给另 3 张卡）」
+~ 「另一张卡发来的 16 格」→「另 3 张卡发来的 48 格」
+~ 「2 份按卡号序 f32 相加（本卡那份在寄存器，另一份从 lane 16s + c 取）」→「4 份按卡号序 f32 相加（本卡那份在寄存器，另 3 份从 lane 16s + c 取）」
+```
+
+</details>
+
+<details><summary>Ⓑ 槽对版 · 槽对 Down（3.4 B）的末步：一个 WG 只有一个 N16 块（16 个通道），由 wave 0 交换；每个 wave 的 partial 先把列 n 与 n+8 相加</summary>
+
+```diff
+~ 「一个 WG = 1 个 token × 32 个通道（2 个 N16 块），wave 0、1 各交换一个」→「一个 WG = 1 个 token × 16 个通道（1 个 N16 块），wave 0 交换」
 ~ 「→ 交换的 wave：wave 0、1 各一个 N16 块」→「→ 交换的 wave：wave 0（本 WG 只有一个 N16 块）」
 ~ 「读 LDS 里各 wave 的 partial，」→「读 LDS 里各 wave 的 partial，每个 wave 先把列 n 与 n+8 相加，再」
 ```
 
 </details>
 
-<details><summary>Ⓑ 只送到 home 卡 · DP（#3）：非 home 卡只把 partial 写穿到 token 的 home 卡，不收、不写；home 卡收齐后相加、写 out</summary>
+<details><summary>Ⓒ 只送到 home 卡 · DP（#3，4 张卡）：非 home 卡只把 partial 写穿到 token 的 home 卡，不收、不写；home 卡收齐另 3 张卡的后相加、写 out</summary>
 
 ```diff
-~ 「（本卡不发）」→「（只发给 token 的 home 卡，home 卡自己不发）」
+- → [s ≠ 本卡] lane 16s + c 把通道 c 写穿到第 s 号卡 inbox 里「本卡」的格（发给另 3 张卡）
++ → [s 是 token 的 home 卡、本卡不是] lane 16s + c 把通道 c 写穿到 home 卡 inbox 里「本卡」的格（home 卡自己不发）
 ~ 「→ 轮询本卡 inbox」→「→ [本卡是 home] 轮询本卡 inbox」
 ~ 「→ 收到的格写回哨兵」→「→ [本卡是 home] 收到的格写回哨兵」
 ~ 「→ 舍入 bf16 → lane < 16 写 out」→「→ 舍入 bf16 → [本卡是 home] lane < 16 写 out」
@@ -2767,27 +3409,67 @@ b（各 wave 的 partial 已写进 LDS）
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td><code>moesum_{ar,rs}_lamport</code></td><td>#6（DS / MTP 的 AR，M ≤ 1024）、#7（DP，<code>M_r</code> 2–25）</td><td>8（wave 上限）</td><td>40–41 → 8</td><td>0</td><td>编号连续的 4 个单元，多为 1 个 token × 2048 通道</td><td>4</td><td>1 → 8</td><td>1×4</td><td>一个单元 = 一个 token 的 512 个通道（wave <code>i</code> 管第 <code>i</code> 个），每 lane 8 个</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · AR（#6，M7–1024） · 主路径</summary><pre>读本单元的奇偶位、错误位、各卡 inbox / landing 地址
-| 读 loc 这一行（lane k 读槽 k）→ 等 → 逐槽取行号、发读各槽的 routes 行（全部在途）
-→ 等 → 按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
-owner（单元号 % W 号卡）
-  轮询本卡 inbox 里各卡的格（系统级读）到没有哨兵半字（有界等待）
+<tr><td colspan="10"><details><summary>完整流程 · DS AR（#6，M7–1024） · 主路径</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 7（6 个 routed + shared）
+      一个 WG 4 个 wave 管单元 4b … 4b+3（b = WG 号）：wave i 管单元 u = 4b + i，即 token t = ⌊u/10⌋ 的第 u − 10t 段；grid = ⌈10M/4⌉，不循环
+      inbox、landing 各两套，parity[u] 选本次用哪套
+[u ≥ 10M] 整个 wave 跳过下面全部
+读 parity[u]、错误位、4 张卡的 inbox 与 landing 地址 | 读 loc 第 t 行（lane k 读槽 k）→ 等 loc
+for k = 0 … 6（槽 k；编译期展开）
+  取槽 k 的 routes 行号 → [行号 ≥ 0] 发读这一行本单元的 16 B / lane（7 个读一起在途）
+→ 等 → 7 个槽按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
+owner（u % 4 号卡）
+  轮询本卡 inbox 里其余 3 张卡的格（系统级读）到没有哨兵半字（有界等待）
   → 写回哨兵 → [超时] lane 0 置求和错误位
-  → W 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out
-  → 写穿其余各卡的 landing
+  → 4 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out
+  → 写穿其余 3 张卡的 landing
 非 owner
   写穿 owner 的 inbox 里「本卡」的格
   → 轮询本卡 landing 到没有哨兵（有界等待）→ 写回哨兵 → 写本卡 out → [超时] 置错误位
-→ lane 0 翻转本单元的奇偶位</pre></details><details><summary>完整流程 · DP（#7，M_r 2–25） · 主路径 + Ⓐ 只送到 home 卡</summary><pre>读本单元的奇偶位、错误位、各卡 inbox 地址 ◀Ⓐ
-| 读 loc 这一行（lane k 读槽 k）→ 等 → 逐槽取行号、发读各槽的 routes 行（全部在途）
-→ 等 → 按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
-owner（token 的 home 卡） ◀Ⓐ
-  轮询本卡 inbox 里各卡的格（系统级读）到没有哨兵半字（有界等待）
+→ lane 0 翻转 parity[u]</pre></details><details><summary>完整流程 · MTP AR（#6，M7–1024） · 主路径 + Ⓐ MTP 常量</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 4（3 个 routed + shared） ◀Ⓐ
+      一个 WG 4 个 wave 管单元 4b … 4b+3（b = WG 号）：wave i 管单元 u = 4b + i，即 token t = ⌊u/10⌋ 的第 u − 10t 段；grid = ⌈10M/4⌉，不循环
+      inbox、landing 各两套，parity[u] 选本次用哪套
+[u ≥ 10M] 整个 wave 跳过下面全部
+读 parity[u]、错误位、4 张卡的 inbox 与 landing 地址 | 读 loc 第 t 行（lane k 读槽 k）→ 等 loc
+for k = 0 … 3（槽 k；编译期展开） ◀Ⓐ
+  取槽 k 的 routes 行号 → [行号 ≥ 0] 发读这一行本单元的 16 B / lane（4 个读一起在途） ◀Ⓐ
+→ 等 → 4 个槽按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份） ◀Ⓐ
+owner（u % 4 号卡）
+  轮询本卡 inbox 里其余 3 张卡的格（系统级读）到没有哨兵半字（有界等待）
   → 写回哨兵 → [超时] lane 0 置求和错误位
-  → W 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 写本卡 out 里这个 token 的行 ◀Ⓐ
+  → 4 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out
+  → 写穿其余 3 张卡的 landing
 非 owner
   写穿 owner 的 inbox 里「本卡」的格
-→ lane 0 翻转本单元的奇偶位</pre></details></td></tr>
+  → 轮询本卡 landing 到没有哨兵（有界等待）→ 写回哨兵 → 写本卡 out → [超时] 置错误位
+→ lane 0 翻转 parity[u]</pre></details><details><summary>完整流程 · DS DP（#7，M_r 2–25） · 主路径 + Ⓑ 只送到 home 卡</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 7（6 个 routed + shared）
+      一个 WG 4 个 wave 管单元 4b … 4b+3（b = WG 号）：wave i 管单元 u = 4b + i，即 token t = ⌊u/10⌋ 的第 u − 10t 段；grid = ⌈10M/4⌉ = 10·M_r（M = 4·M_r），不循环 ◀Ⓑ
+      inbox 两套（不用 landing），parity[u] 选本次用哪套 ◀Ⓑ
+[u ≥ 10M] 整个 wave 跳过下面全部
+读 parity[u]、错误位、4 张卡的 inbox 地址 | 读 loc 第 t 行（lane k 读槽 k）→ 等 loc ◀Ⓑ
+for k = 0 … 6（槽 k；编译期展开）
+  取槽 k 的 routes 行号 → [行号 ≥ 0] 发读这一行本单元的 16 B / lane（7 个读一起在途）
+→ 等 → 7 个槽按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
+owner（token 的 home 卡，即 ⌊t / M_r⌋ 号卡） ◀Ⓑ
+  轮询本卡 inbox 里其余 3 张卡的格（系统级读）到没有哨兵半字（有界等待）
+  → 写回哨兵 → [超时] lane 0 置求和错误位
+  → 4 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 写本卡 out 里这个 token 的行（第 t − 卡号·M_r 行） ◀Ⓑ
+非 owner
+  写穿 owner 的 inbox 里「本卡」的格
+→ lane 0 翻转 parity[u]</pre></details><details><summary>完整流程 · MTP DP（#7，M_r 2–25） · 主路径 + Ⓐ MTP 常量 + Ⓑ 只送到 home 卡</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 4（3 个 routed + shared） ◀Ⓐ
+      一个 WG 4 个 wave 管单元 4b … 4b+3（b = WG 号）：wave i 管单元 u = 4b + i，即 token t = ⌊u/10⌋ 的第 u − 10t 段；grid = ⌈10M/4⌉ = 10·M_r（M = 4·M_r），不循环 ◀Ⓑ
+      inbox 两套（不用 landing），parity[u] 选本次用哪套 ◀Ⓑ
+[u ≥ 10M] 整个 wave 跳过下面全部
+读 parity[u]、错误位、4 张卡的 inbox 地址 | 读 loc 第 t 行（lane k 读槽 k）→ 等 loc ◀Ⓑ
+for k = 0 … 3（槽 k；编译期展开） ◀Ⓐ
+  取槽 k 的 routes 行号 → [行号 ≥ 0] 发读这一行本单元的 16 B / lane（4 个读一起在途） ◀Ⓐ
+→ 等 → 4 个槽按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份） ◀Ⓐ
+owner（token 的 home 卡，即 ⌊t / M_r⌋ 号卡） ◀Ⓑ
+  轮询本卡 inbox 里其余 3 张卡的格（系统级读）到没有哨兵半字（有界等待）
+  → 写回哨兵 → [超时] lane 0 置求和错误位
+  → 4 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 写本卡 out 里这个 token 的行（第 t − 卡号·M_r 行） ◀Ⓑ
+非 owner
+  写穿 owner 的 inbox 里「本卡」的格
+→ lane 0 翻转 parity[u]</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -2800,34 +3482,52 @@ owner（token 的 home 卡） ◀Ⓐ
 
   - 单元按 token 主序编号（每个 token `H`/512 个），跨过 token 边界时一个 WG 的后几个单元属于下一个 token；单元按编号轮流分给各卡当 owner（DP 为 home 卡）。
 - **数据放置**：bf16 的 `inbox` 与 `landing`，都是两套、数据即旗，每个单元一个奇偶位；不用 LDS、没有 barrier。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；一个 wave 管一个单元：一个 token 的 512 个通道，每 lane 8 个。下图是主路径：AR（#6），各卡的和由 owner 加好再广播；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；一个 wave 管一个单元：一个 token 的 512 个通道，每 lane 8 个。下图是主路径：DS 的 AR（#6，槽列 7），各卡的和由 owner 加好再广播；其他模型、变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各自的完整流程嵌在任务划分表里它那一行下面）：
 
 ```text
-读本单元的奇偶位、错误位、各卡 inbox / landing 地址
-| 读 loc 这一行（lane k 读槽 k）→ 等 → 逐槽取行号、发读各槽的 routes 行（全部在途）
-→ 等 → 按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
-owner（单元号 % W 号卡）
-  轮询本卡 inbox 里各卡的格（系统级读）到没有哨兵半字（有界等待）
+常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 7（6 个 routed + shared）
+      一个 WG 4 个 wave 管单元 4b … 4b+3（b = WG 号）：wave i 管单元 u = 4b + i，即 token t = ⌊u/10⌋ 的第 u − 10t 段；grid = ⌈10M/4⌉，不循环
+      inbox、landing 各两套，parity[u] 选本次用哪套
+[u ≥ 10M] 整个 wave 跳过下面全部
+读 parity[u]、错误位、4 张卡的 inbox 与 landing 地址 | 读 loc 第 t 行（lane k 读槽 k）→ 等 loc
+for k = 0 … 6（槽 k；编译期展开）
+  取槽 k 的 routes 行号 → [行号 ≥ 0] 发读这一行本单元的 16 B / lane（7 个读一起在途）
+→ 等 → 7 个槽按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
+owner（u % 4 号卡）
+  轮询本卡 inbox 里其余 3 张卡的格（系统级读）到没有哨兵半字（有界等待）
   → 写回哨兵 → [超时] lane 0 置求和错误位
-  → W 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out
-  → 写穿其余各卡的 landing
+  → 4 份按卡号序 f32 相加（本卡那份在寄存器）→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out
+  → 写穿其余 3 张卡的 landing
 非 owner
   写穿 owner 的 inbox 里「本卡」的格
   → 轮询本卡 landing 到没有哨兵（有界等待）→ 写回哨兵 → 写本卡 out → [超时] 置错误位
-→ lane 0 翻转本单元的奇偶位
+→ lane 0 翻转 parity[u]
 ```
 
-记号：`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`[条件]` 成立才做；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
+记号：`for k = 0 … 6` 循环、循环体缩进；`→` 必要先后；`|` 穿插、不定顺序；「等 X」用前等读 X 到达；`[条件]` 成立才做；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 只送到 home 卡 · DP（#7）：owner 是 token 的 home 卡，只写自己的 out、不广播；非 owner 只发、不收</summary>
+<details><summary>Ⓐ MTP 常量 · MTP（#6、#7）：槽列 4（3 个 routed + shared），每个单元 4 个 routes 读</summary>
 
 ```diff
-~ 「各卡 inbox / landing 地址」→「各卡 inbox 地址」
-~ 「owner（单元号 % W 号卡）」→「owner（token 的 home 卡）」
-~ 「→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out」→「→ 舍入 bf16 → 写本卡 out 里这个 token 的行」
--   → 写穿其余各卡的 landing
+~ 「槽列 7（6 个 routed + shared）」→「槽列 4（3 个 routed + shared）」
+~ 「for k = 0 … 6」→「for k = 0 … 3」
+~ 「7 个读一起在途」→「4 个读一起在途」
+~ 「→ 等 → 7 个槽」→「→ 等 → 4 个槽」
+```
+
+</details>
+
+<details><summary>Ⓑ 只送到 home 卡 · DP（#7）：owner 是 token 的 home 卡，只写自己的 out、不广播；非 owner 只发、不收</summary>
+
+```diff
+~ 「grid = ⌈10M/4⌉」→「grid = ⌈10M/4⌉ = 10·M_r（M = 4·M_r）」
+~ 「inbox、landing 各两套」→「inbox 两套（不用 landing）」
+~ 「4 张卡的 inbox 与 landing 地址」→「4 张卡的 inbox 地址」
+~ 「owner（u % 4 号卡）」→「owner（token 的 home 卡，即 ⌊t / M_r⌋ 号卡）」
+~ 「→ 舍入 bf16 → 再换掉哨兵半字 → 写本卡 out」→「→ 舍入 bf16 → 写本卡 out 里这个 token 的行（第 t − 卡号·M_r 行）」
+-   → 写穿其余 3 张卡的 landing
   …
 -   → 轮询本卡 landing 到没有哨兵（有界等待）→ 写回哨兵 → 写本卡 out → [超时] 置错误位
 ```
@@ -2852,38 +3552,78 @@ owner（单元号 % W 号卡）
 
 - **用在哪**：#5（Qwen TP4 M205–384）的 ⑤ 用 `a8w4_ar_flag`；#8（DP stream 档、输出 ≥ 1 MiB）的 ⑤ 用 `a8w4_moesum_rs_flag`。
 - **输入 → 输出**：#5：Down 已原子加好的本卡 bf16 `out`；#8：bf16 `routes`、`loc` → bf16 `out`（#5 各卡全部行；#8 home 卡自己的 `[M_r, H]`）。
-- **任务划分**（每个变体行下面是它各模型的完整流程，点开看；标题写在流水线主路径上叠了哪些改动包；两个 kernel 共用一行，各一个完整流程）：
+- **任务划分**（每个变体行下面是它各模型的完整流程，点开看；标题写在流水线主路径上叠了哪些改动包；两个 kernel 共用一行，各模型一个完整流程）：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td><code>ar_flag</code> / <code>moesum_rs_flag</code></td><td>#5（Qwen TP4 M205–384）/ #8（DP stream 档，输出 ≥ 1 MiB）</td><td>7（SGPR）</td><td>54–56 → 8（SGPR 106 → 7）</td><td>0</td><td>一个 tile = 1 个 token × <code>H</code>（白名单的 tile 都是 1 个 token）</td><td>4</td><td>1 → 7</td><td>1×4</td><td>轮流取 tile 里的单元（wave <code>i</code> 取第 <code>i</code>、<code>i + 4</code>、… 个；单元 = 一个 token 的 512 个通道）</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · ar_flag（#5，Qwen TP4 M205–384） · 主路径</summary><pre>第一遍：tile = 本 WG 号起，每次加 grid 大小
+<tr><td colspan="10"><details><summary>完整流程 · Qwen TP4 的 ar_flag（#5，M205–384） · 主路径</summary><pre>常量：H = 2560 = 每个 token 5 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4
+      tile = 1 个 token（M &lt; 1024）= 5 个单元；tile 数 = M，tile 的 owner = tile % 4 号卡；grid = tile 数，b = WG 号
+      4 个 wave 分一个 tile 的 5 个单元：wave w 管单元 w、w + 4（单元 4 只在 wave 0）
+for tile = b … M − 1，每次加 grid（运行时循环；grid = M，所以每个 WG 只做 tile b）
   读本 tile 的 epoch（本次值 = 存的 + 1）
-  → 每个单元：发读本卡 out 的这一行（Down 已原子加好的本卡 partial；各单元的读都在途，用到时才等）
-  owner
-    wave 0 轮询本卡旗里各卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
-    → 每个单元：系统级读本卡 inbox 里各卡送来的行（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16 → 写本卡 out
-         → 写穿其余各卡 landing
-    → 等写落地 → b → 线程 0 在其余各卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
+  for j = 0 … 1（单元 w + 4j；编译期展开，之间有调度屏障）
+    [w + 4j ≤ 4] 发读本卡 out 里这一单元（Down 已原子加好的本卡 partial；读都在途，用到时才等）
+  owner（tile % 4 = 本卡）
+    wave 0 轮询本卡旗里其余 3 张卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    for j = 0 … 1
+      [w + 4j ≤ 4] 系统级读本卡 inbox 里其余 3 张卡送来的这一单元（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16
+        → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 等写落地 → b → 线程 0 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
   非 owner
-    写穿 owner 的 inbox → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
-第二遍：同样逐 tile，只做不归本卡的
-  读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-  → 先发读 landing 的全部行（系统级）→ 再全部写进 out
-  → 线程 0 存回 epoch</pre></details><details><summary>完整流程 · moesum_rs_flag（#8，DS M_r 26–384、MTP M_r 26–341） · 主路径 + Ⓐ 先按 loc 加 routes + Ⓑ home 卡求和</summary><pre>第一遍：tile = 本 WG 号起，每次加 grid 大小
+    for j = 0 … 1
+      [w + 4j ≤ 4] 写穿 owner 的 inbox 里「本卡」的格
+    → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
+for tile = b … M − 1，每次加 grid（第二遍，同样只做 tile b）
+  [owner 不是本卡] 读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    for j = 0 … 1
+      [w + 4j ≤ 4] 发读 landing 的这一单元（系统级）
+    → 再全部写进 out → 线程 0 存回 epoch</pre></details><details><summary>完整流程 · DS 的 moesum_rs_flag（#8，M_r 26–384） · 主路径 + Ⓐ DS / MTP 常量 + Ⓑ 先按 loc 加 routes + Ⓒ home 卡求和</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 7（6 个 routed + shared） ◀ⒶⒷ
+      tile = 1 个 token（H 5120 时总是 1 个）= 10 个单元；tile 数 = M = 4·M_r，tile 管 token (tile % 4)·M_r + ⌊tile/4⌋，owner = tile % 4 号卡 = 它的 home 卡；grid = tile 数，b = WG 号 ◀ⒶⒸ
+      4 个 wave 分一个 tile 的 10 个单元：wave w 管单元 w、w + 4、w + 8（单元 8、9 只在 wave 0、1） ◀Ⓐ
+for tile = b … M − 1，每次加 grid（运行时循环；grid = M，所以每个 WG 只做 tile b）
   读本 tile 的 epoch（本次值 = 存的 + 1）
-  → 每个单元：读 loc 这一行 → 等 → 发读各槽 routes 行（一起在途）→ 等 → 按槽号序相加、舍入 bf16 ◀Ⓐ
-     （单元之间有调度屏障，不交叠） ◀Ⓐ
-  owner
-    wave 0 轮询本卡旗里各卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
-    → 每个单元：系统级读本卡 inbox 里各卡送来的行（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16 → 写本卡 out（home 卡自己的 [M_r, H] 行） ◀Ⓑ
-    → 等写落地 → b → 线程 0 在其余各卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
+  for j = 0 … 2（单元 w + 4j；编译期展开，之间有调度屏障） ◀Ⓐ
+    [w + 4j ≤ 9] 读 loc 里这个 token 的一行（lane k 读槽 k）→ 等 ◀Ⓑ
+      for k = 0 … 6（槽 k；编译期展开） ◀Ⓑ
+        [行号 ≥ 0] 发读槽 k 的 routes 行的这一单元（7 个一起在途） ◀Ⓑ
+      → 等 → 按槽号序 f32 相加 → 舍入 bf16 ◀Ⓑ
+  owner（tile % 4 = 本卡）
+    wave 0 轮询本卡旗里其余 3 张卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    for j = 0 … 2 ◀Ⓐ
+      [w + 4j ≤ 9] 系统级读本卡 inbox 里其余 3 张卡送来的这一单元（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16 ◀Ⓐ
+        → 写本卡 out 的第 token − 卡号·M_r 行（home 卡自己的 [M_r, H]） ◀Ⓒ
+    → 等写落地 → b → 线程 0 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
   非 owner
-    写穿 owner 的 inbox → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
-第二遍：同样逐 tile，只做不归本卡的，只等、不拷 ◀Ⓑ
-  读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-  → 线程 0 存回 epoch</pre></details></td></tr>
+    for j = 0 … 2 ◀Ⓐ
+      [w + 4j ≤ 9] 写穿 owner 的 inbox 里「本卡」的格 ◀Ⓐ
+    → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
+for tile = b … M − 1，每次加 grid（第二遍，同样只做 tile b；只等、不拷） ◀Ⓒ
+  [owner 不是本卡] 读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 线程 0 存回 epoch ◀Ⓒ</pre></details><details><summary>完整流程 · MTP 的 moesum_rs_flag（#8，M_r 26–341） · 主路径 + Ⓐ DS / MTP 常量 + Ⓑ 先按 loc 加 routes + Ⓒ home 卡求和 + Ⓓ MTP 常量</summary><pre>常量：H = 5120 = 每个 token 10 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4；槽列 4（3 个 routed + shared） ◀ⒶⒷⒹ
+      tile = 1 个 token（H 5120 时总是 1 个）= 10 个单元；tile 数 = M = 4·M_r，tile 管 token (tile % 4)·M_r + ⌊tile/4⌋，owner = tile % 4 号卡 = 它的 home 卡；grid = tile 数，b = WG 号 ◀ⒶⒸ
+      4 个 wave 分一个 tile 的 10 个单元：wave w 管单元 w、w + 4、w + 8（单元 8、9 只在 wave 0、1） ◀Ⓐ
+for tile = b … M − 1，每次加 grid（运行时循环；grid = M，所以每个 WG 只做 tile b）
+  读本 tile 的 epoch（本次值 = 存的 + 1）
+  for j = 0 … 2（单元 w + 4j；编译期展开，之间有调度屏障） ◀Ⓐ
+    [w + 4j ≤ 9] 读 loc 里这个 token 的一行（lane k 读槽 k）→ 等 ◀Ⓑ
+      for k = 0 … 3（槽 k；编译期展开） ◀ⒷⒹ
+        [行号 ≥ 0] 发读槽 k 的 routes 行的这一单元（4 个一起在途） ◀ⒷⒹ
+      → 等 → 按槽号序 f32 相加 → 舍入 bf16 ◀Ⓑ
+  owner（tile % 4 = 本卡）
+    wave 0 轮询本卡旗里其余 3 张卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    for j = 0 … 2 ◀Ⓐ
+      [w + 4j ≤ 9] 系统级读本卡 inbox 里其余 3 张卡送来的这一单元（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16 ◀Ⓐ
+        → 写本卡 out 的第 token − 卡号·M_r 行（home 卡自己的 [M_r, H]） ◀Ⓒ
+    → 等写落地 → b → 线程 0 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
+  非 owner
+    for j = 0 … 2 ◀Ⓐ
+      [w + 4j ≤ 9] 写穿 owner 的 inbox 里「本卡」的格 ◀Ⓐ
+    → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
+for tile = b … M − 1，每次加 grid（第二遍，同样只做 tile b；只等、不拷） ◀Ⓒ
+  [owner 不是本卡] 读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 线程 0 存回 epoch ◀Ⓒ</pre></details></td></tr>
 </tbody>
 </table>
 
@@ -2896,47 +3636,84 @@ owner（单元号 % W 号卡）
 
   - 各卡把 partial（#8 先按 `loc` 加 `routes`）送到 owner → owner 相加 → 广播（DP 不广播）；tile 按编号轮流分给各卡当 owner（DP 归 home）；`H` 2560 的 tile 有 5 个单元，wave 0 取两个。
 - **数据放置**：不用 LDS；每个 tile 两面 epoch 旗：RS = 某卡的 partial 已进 owner 的 `inbox`，AG = owner 的和已进各卡 `landing`。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；一个 WG 一次一个 tile，4 个 wave 分摊 tile 里「token × 512 通道」的单元；owner = tile % `W`，DP 为 home 卡。下图是主路径：#5 的 `ar_flag`（AR，Down 已原子加进本卡 `out`）；#8 的 `moesum_rs_flag` = 主路径 + 改动包（图下的折叠，按字母顺序叠加），两者的完整流程嵌在任务划分表里它们那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；一个 WG 一次一个 tile，4 个 wave 分摊 tile 里「token × 512 通道」的单元。下图是主路径：#5 的 `ar_flag`（Qwen TP4 AR，Down 已原子加进本卡 `out`）；#8 的 `moesum_rs_flag` = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各自的完整流程嵌在任务划分表里那一行下面）：
 
 ```text
-第一遍：tile = 本 WG 号起，每次加 grid 大小
+常量：H = 2560 = 每个 token 5 个单元 × 512 通道（lane l 管单元里的通道 8l … 8l+7，16 B）；W = 4
+      tile = 1 个 token（M < 1024）= 5 个单元；tile 数 = M，tile 的 owner = tile % 4 号卡；grid = tile 数，b = WG 号
+      4 个 wave 分一个 tile 的 5 个单元：wave w 管单元 w、w + 4（单元 4 只在 wave 0）
+for tile = b … M − 1，每次加 grid（运行时循环；grid = M，所以每个 WG 只做 tile b）
   读本 tile 的 epoch（本次值 = 存的 + 1）
-  → 每个单元：发读本卡 out 的这一行（Down 已原子加好的本卡 partial；各单元的读都在途，用到时才等）
-  owner
-    wave 0 轮询本卡旗里各卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
-    → 每个单元：系统级读本卡 inbox 里各卡送来的行（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16 → 写本卡 out
-         → 写穿其余各卡 landing
-    → 等写落地 → b → 线程 0 在其余各卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
+  for j = 0 … 1（单元 w + 4j；编译期展开，之间有调度屏障）
+    [w + 4j ≤ 4] 发读本卡 out 里这一单元（Down 已原子加好的本卡 partial；读都在途，用到时才等）
+  owner（tile % 4 = 本卡）
+    wave 0 轮询本卡旗里其余 3 张卡的 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    for j = 0 … 1
+      [w + 4j ≤ 4] 系统级读本卡 inbox 里其余 3 张卡送来的这一单元（本卡那份在寄存器）→ 按卡号序 f32 相加 → 舍入 bf16
+        → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 等写落地 → b → 线程 0 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 线程 0 存回 epoch
   非 owner
-    写穿 owner 的 inbox → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
-第二遍：同样逐 tile，只做不归本卡的
-  读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-  → 先发读 landing 的全部行（系统级）→ 再全部写进 out
-  → 线程 0 存回 epoch
+    for j = 0 … 1
+      [w + 4j ≤ 4] 写穿 owner 的 inbox 里「本卡」的格
+    → 等写落地 → b → 线程 0 在 owner 置 RS = epoch（epoch 第二遍才存回）
+for tile = b … M − 1，每次加 grid（第二遍，同样只做 tile b）
+  [owner 不是本卡] 读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    for j = 0 … 1
+      [w + 4j ≤ 4] 发读 landing 的这一单元（系统级）
+    → 再全部写进 out → 线程 0 存回 epoch
 ```
 
-记号：`→` 必要先后；`b` WG barrier（不等全局读）；「等写落地」等本 wave 的全局读写全部完成；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
+记号：`for j = 0 … 1` 循环、循环体缩进；`→` 必要先后；`[条件]` 成立才做；`b` WG barrier（不等全局读）；「等写落地」等本 wave 的全局读写全部完成；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 先按 loc 加 routes · #8 的 moesum_rs_flag：DS / MTP 的 Down 按排序行写 routes，本卡的 partial 要先把 token 各槽的 routes 行加起来</summary>
+<details><summary>Ⓐ DS / MTP 常量 · #8 的 DS / MTP：H = 5120 = 每个 token 10 个单元，tile 仍是 1 个 token；wave w 管单元 w、w + 4、w + 8（单元 8、9 只在 wave 0、1）</summary>
 
 ```diff
--   → 每个单元：发读本卡 out 的这一行（Down 已原子加好的本卡 partial；各单元的读都在途，用到时才等）
-+   → 每个单元：读 loc 这一行 → 等 → 发读各槽 routes 行（一起在途）→ 等 → 按槽号序相加、舍入 bf16
-+      （单元之间有调度屏障，不交叠）
+~ 「H = 2560 = 每个 token 5 个单元」→「H = 5120 = 每个 token 10 个单元」
+~ 「tile = 1 个 token（M < 1024）= 5 个单元」→「tile = 1 个 token（H 5120 时总是 1 个）= 10 个单元」
+~ 「4 个 wave 分一个 tile 的 5 个单元：wave w 管单元 w、w + 4（单元 4 只在 wave 0）」→「4 个 wave 分一个 tile 的 10 个单元：wave w 管单元 w、w + 4、w + 8（单元 8、9 只在 wave 0、1）」
+~ 「for j = 0 … 1」→「for j = 0 … 2」
+~ 「[w + 4j ≤ 4]」→「[w + 4j ≤ 9]」
 ```
 
 </details>
 
-<details><summary>Ⓑ home 卡求和 · DP（#8）：tile 的 owner 是 token 的 home 卡，只写 home 卡自己的行、不写 landing；AG 照发（告诉送出方 partial 已读完，下次调用才能覆盖），第二遍只等、不拷</summary>
+<details><summary>Ⓑ 先按 loc 加 routes · #8 的 moesum_rs_flag（数是 DS 的）：Down 按排序行写 routes，本卡的 partial 要先把 token 各槽（7 个）的 routes 行加起来；各单元之间有调度屏障，不交叠</summary>
 
 ```diff
--          → 写穿其余各卡 landing
+~ 「16 B）；W = 4」→「16 B）；W = 4；槽列 7（6 个 routed + shared）」
+-     [w + 4j ≤ 9] 发读本卡 out 里这一单元（Down 已原子加好的本卡 partial；读都在途，用到时才等）
++     [w + 4j ≤ 9] 读 loc 里这个 token 的一行（lane k 读槽 k）→ 等
++       for k = 0 … 6（槽 k；编译期展开）
++         [行号 ≥ 0] 发读槽 k 的 routes 行的这一单元（7 个一起在途）
++       → 等 → 按槽号序 f32 相加 → 舍入 bf16
+```
+
+</details>
+
+<details><summary>Ⓒ home 卡求和 · DP（#8）：tile 的 owner 是 token 的 home 卡，只写 home 卡自己的行、不写 landing；AG 照发（告诉送出方 partial 已读完，下次调用才能覆盖），第二遍只等、不拷</summary>
+
+```diff
+~ 「tile 数 = M，tile 的 owner = tile % 4 号卡」→「tile 数 = M = 4·M_r，tile 管 token (tile % 4)·M_r + ⌊tile/4⌋，owner = tile % 4 号卡 = 它的 home 卡」
+-         → 写本卡 out → 写穿其余 3 张卡的 landing
++         → 写本卡 out 的第 token − 卡号·M_r 行（home 卡自己的 [M_r, H]）
   …
--   → 先发读 landing 的全部行（系统级）→ 再全部写进 out
-~ 「→ 写本卡 out」→「→ 写本卡 out（home 卡自己的 [M_r, H] 行）」
-~ 「只做不归本卡的」→「只做不归本卡的，只等、不拷」
+~ 「（第二遍，同样只做 tile b）」→「（第二遍，同样只做 tile b；只等、不拷）」
+-     for j = 0 … 2
+-       [w + 4j ≤ 9] 发读 landing 的这一单元（系统级）
+-     → 再全部写进 out → 线程 0 存回 epoch
++     → 线程 0 存回 epoch
+```
+
+</details>
+
+<details><summary>Ⓓ MTP 常量 · #8 的 MTP（叠在 Ⓑ 上）：槽列 4（3 个 routed + shared），每个单元 4 个 routes 读</summary>
+
+```diff
+~ 「槽列 7（6 个 routed + shared）」→「槽列 4（3 个 routed + shared）」
+~ 「for k = 0 … 6」→「for k = 0 … 3」
+~ 「7 个一起在途」→「4 个一起在途」
 ```
 
 </details>
@@ -2980,42 +3757,49 @@ owner（单元号 % W 号卡）
   - tile：每 `TT` 个 token 一个（DS / MTP 的 prefill 4，其余 8），轮流分给各卡当 owner（DP 归 home）；X 每做完 `G_X` 个 tile 置一次 RS，Y 每次等 `G_Y` 个 tile 的 RS（DS / MTP 的 prefill 8 / 4，其余 4 / 2）。
   - gather：这样的 item 共 ≥ 2048 个时一个 WG 一次 4 个，否则 1 个。
 - **数据放置**：`routes`、`loc` 在本卡，但 C 与 X 可能在不同 XCD 上，所以也写穿；各卡的 partial 都写进 owner 的 `inbox`；X、Y、gather 不用 LDS。
-- **流水线**（图例见 [3.1 A](#a-dp-入口)；图里依次是四种角色，epoch 旗分 RS / AG 两面；`n_X`、`n_Y`、`G_X`、`G_Y`、`TT` 的取值见上面的任务划分。下图是主路径：DS / MTP 的 AR 版（#10 流式、#11 prefill）；其他变体 = 主路径 + 改动包（变体表下的折叠，按字母顺序叠加），各变体的完整流程嵌在下面变体表里它那一行下面）：
+- **流水线**（图例见 [3.1 A](#a-dp-入口)；图里依次是四种角色，epoch 旗分 RS / AG 两面；`n_C`、`n_X`、`n_Y` = 本 N 段的 C、X、Y 个数，`U` = 本 N 段每个 wave 在一个 tile 里管几个单元，取值在图头「常量：」那几行。下图是主路径：DS 的 AR prefill（#11）；MTP、#10 流式、Qwen、DP = 主路径 + 改动包（变体表下的折叠，按字母顺序叠加，常量包在前），各变体的完整流程嵌在下面变体表里它那一行下面）：
 
 ```text
-C（计算）
-  3.4 C / D 的计算体（流式见 3.4 C，prefill 见 3.4 D；空的 M 块不计算，也照样往下走）
+常量：4 张卡；H 5120 分 5 个 N 段：1536 / 1536 / 1024 / 512 / 512 通道
+      tile = 4 个 token（tiles = ⌈M / 4⌉ 个，tile t 归卡 t % 4）；每个 token 7 个槽（6 条路由 + shared）
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 12 / 12 / 8 / 4 / 4 个，4 个 wave 轮流取，每个 wave U = 3 / 3 / 2 / 1 / 1 个
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(6M + 384 × 63) / 64⌋，取整到 4 的倍数（路由数 6M ≥ 16384 时按 XCD 分块，取整到 16）
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 24 / 24 / 16 / 8 / 8 个 N64 块（空的 M 块不计算，也照样往下走）
   → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
-X（送出：N 段 q 的第 j 个，取 tile j、j + n_X、…；4 个 wave 轮流取单元 = 一个 token 的 512 个通道）
-  wave 0 轮询完成计数：N 段 0 与 N 段 q 都达到每个 N 段的计算 WG 数（系统级读；有界等待）→ b
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
     （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
-  → 读 tile 0 的 loc（系统级）→ 等 → 逐槽取行号、发读 tile 0 第一步的 routes 行（系统级）
-     | 读 tile 1 的 loc
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 7 行）
+     | 读第 1 个 tile 的 loc
   → 等全部读（进循环时不留在途）
-  每个 tile i
-    每一步（整个 tile 一步：各 wave 的全部单元）
-      等本步的行 → 按槽号序 f32 相加 → 舍入 bf16
-      → 发读下一 tile 第一步的行 | 读再下一 tile 的 loc
-      → 写穿 owner 的 inbox
-    → [每 G_X 个 tile，及最后一个] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
-       → 线程 t < G_X 在第 t 个 tile 的 owner 置 RS = epoch
-Y（相加：N 段 q 的第 j 个；只管归本卡的 tile，每 G_Y 个一组，取第 j、j + n_Y、… 组）
-  读这组的 epoch（每 lane 一个（tile, 来源卡））
-  → wave 0 轮询本卡旗里这组 W·G_Y 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
-  → 发读第一个 tile 的 W 份 partial（本卡 inbox，系统级）
-  → 每个 tile：等 → 按卡号序 f32 相加 → 舍入 bf16 → [还有下一个] 发读它的 W 份 → 写本卡 out → 写穿其余各卡 landing
-  → 读 epoch → 等写落地 → b → 线程 t < G_Y 在其余各卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
-gather（第二个 kernel）
-  WG 0 先把各 N 段的完成计数清零（系统级写）
-  每个 item（N 段, tile），跳过归本卡的；item ≥ 2048 个时每 4 个一组，一起等、一起拷
-    读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-    → 先发读 landing 的全部行（系统级）→ 再全部写进 out
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的行 → 每个单元：7 行按槽号序 f32 相加 → 舍入 bf16
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+    → 写穿 owner 的 inbox（每个 wave U 个单元）
+    → [i % 8 = 7 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 4 个一组）
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 4j) / (4 n_Y)⌉；第 j + n_Y·g 组）
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 3（组里第 k 个 tile；编译期展开）
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k ≤ 2] 发读第 k+1 个 tile 的 4 份
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 1636）时 1 个）
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
     → 存回 epoch
 ```
 
-记号：`→` 必要先后；「等 X」用前等读 X 到达；`b` WG barrier（不等全局读）；「等写落地」等本 wave 的全局读写全部完成；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
+记号：`for x = a … b` 循环、循环体缩进；`[条件]` 只在条件成立时做（如 `[i % 8 = 7 或 i = n − 1]`）；`b` WG barrier（不等全局读）；「等写落地」等本 wave 的全局读写全部完成；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」超时放弃并置错误位。
 
-grid 排列与阶段时间线（`X(q)`、`Y(q)` 插在 `C(q+1)` 的 2/8、6/8 处）：
+grid 排列与阶段时间线（`S` 个 N 段，主路径 5 个；`X(q)`、`Y(q)` 插在 `C(q+1)` 的 2/8、6/8 处，即它的前 ⌊n_C / 16⌋ × 4 个、前 ⌊3 n_C / 16⌋ × 4 个 C 之后）：
 
 ```text
 grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S−1)中 Y(S−2) C(S−1)后 | X(S−1) Y(S−1)
@@ -3031,188 +3815,606 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
 <tr><td>DS / MTP，AR</td><td>#10 流式、#11 prefill</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP，AR · 主路径</summary><pre>C（计算）
-  3.4 C / D 的计算体（流式见 3.4 C，prefill 见 3.4 D；空的 M 块不计算，也照样往下走）
+<tr><td colspan="2"><details><summary>完整流程 · DS，AR prefill（#11，M1537 起） · 主路径</summary><pre>常量：4 张卡；H 5120 分 5 个 N 段：1536 / 1536 / 1024 / 512 / 512 通道
+      tile = 4 个 token（tiles = ⌈M / 4⌉ 个，tile t 归卡 t % 4）；每个 token 7 个槽（6 条路由 + shared）
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 12 / 12 / 8 / 4 / 4 个，4 个 wave 轮流取，每个 wave U = 3 / 3 / 2 / 1 / 1 个
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(6M + 384 × 63) / 64⌋，取整到 4 的倍数（路由数 6M ≥ 16384 时按 XCD 分块，取整到 16）
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 24 / 24 / 16 / 8 / 8 个 N64 块（空的 M 块不计算，也照样往下走）
   → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
-X（送出：N 段 q 的第 j 个，取 tile j、j + n_X、…；4 个 wave 轮流取单元 = 一个 token 的 512 个通道）
-  wave 0 轮询完成计数：N 段 0 与 N 段 q 都达到每个 N 段的计算 WG 数（系统级读；有界等待）→ b
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
     （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
-  → 读 tile 0 的 loc（系统级）→ 等 → 逐槽取行号、发读 tile 0 第一步的 routes 行（系统级）
-     | 读 tile 1 的 loc
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 7 行）
+     | 读第 1 个 tile 的 loc
   → 等全部读（进循环时不留在途）
-  每个 tile i
-    每一步（整个 tile 一步：各 wave 的全部单元）
-      等本步的行 → 按槽号序 f32 相加 → 舍入 bf16
-      → 发读下一 tile 第一步的行 | 读再下一 tile 的 loc
-      → 写穿 owner 的 inbox
-    → [每 G_X 个 tile，及最后一个] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
-       → 线程 t &lt; G_X 在第 t 个 tile 的 owner 置 RS = epoch
-Y（相加：N 段 q 的第 j 个；只管归本卡的 tile，每 G_Y 个一组，取第 j、j + n_Y、… 组）
-  读这组的 epoch（每 lane 一个（tile, 来源卡））
-  → wave 0 轮询本卡旗里这组 W·G_Y 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
-  → 发读第一个 tile 的 W 份 partial（本卡 inbox，系统级）
-  → 每个 tile：等 → 按卡号序 f32 相加 → 舍入 bf16 → [还有下一个] 发读它的 W 份 → 写本卡 out → 写穿其余各卡 landing
-  → 读 epoch → 等写落地 → b → 线程 t &lt; G_Y 在其余各卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
-gather（第二个 kernel）
-  WG 0 先把各 N 段的完成计数清零（系统级写）
-  每个 item（N 段, tile），跳过归本卡的；item ≥ 2048 个时每 4 个一组，一起等、一起拷
-    读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-    → 先发读 landing 的全部行（系统级）→ 再全部写进 out
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的行 → 每个单元：7 行按槽号序 f32 相加 → 舍入 bf16
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+    → 写穿 owner 的 inbox（每个 wave U 个单元）
+    → [i % 8 = 7 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 4 个一组）
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 4j) / (4 n_Y)⌉；第 j + n_Y·g 组）
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 3（组里第 k 个 tile；编译期展开）
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k ≤ 2] 发读第 k+1 个 tile 的 4 份
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 1636）时 1 个）
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · MTP，AR prefill（#11，M1366 起） · 主路径 + Ⓒ MTP 常量</summary><pre>常量：4 张卡；H 5120 分 5 个 N 段：1536 / 1536 / 1024 / 512 / 512 通道
+      tile = 4 个 token（tiles = ⌈M / 4⌉ 个，tile t 归卡 t % 4）；每个 token 4 个槽（3 条路由 + shared） ◀Ⓒ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 12 / 12 / 8 / 4 / 4 个，4 个 wave 轮流取，每个 wave U = 3 / 3 / 2 / 1 / 1 个
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(3M + 128 × 63) / 64⌋，取整到 4 的倍数（路由数 3M ≥ 16384 时按 XCD 分块，取整到 16） ◀Ⓒ
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 24 / 24 / 16 / 8 / 8 个 N64 块（空的 M 块不计算，也照样往下走）
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 4 行） ◀Ⓒ
+     | 读第 1 个 tile 的 loc
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的行 → 每个单元：4 行按槽号序 f32 相加 → 舍入 bf16 ◀Ⓒ
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+    → 写穿 owner 的 inbox（每个 wave U 个单元）
+    → [i % 8 = 7 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 4 个一组）
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 4j) / (4 n_Y)⌉；第 j + n_Y·g 组）
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 3（组里第 k 个 tile；编译期展开）
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k ≤ 2] 发读第 k+1 个 tile 的 4 份
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 1636）时 1 个）
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · DS，AR 流式（#10，M1025–1536） · 主路径 + Ⓐ DS / MTP 流式常量</summary><pre>常量：4 张卡；H 5120 分 5 个 N 段 × 1024 通道 ◀Ⓐ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 7 个槽（6 条路由 + shared） ◀Ⓐ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 个，4 个 wave 轮流取，每个 wave U = 4 个 ◀Ⓐ
+      每个 N 段 n_C 个 C = 每个 M 块 2 个：2 × ⌊(6M + 384 × (BM − 1)) / BM⌋，取整到 4 的倍数 ◀Ⓐ
+      每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64） ◀Ⓐ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 C 的计算体：M 块 ⌊c / 2⌋（BM 行）× 本 N 段第 c % 2 个 512 通道（空的 M 块不计算，也照样往下走） ◀Ⓐ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等） ◀Ⓐ
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 7 行）
+     | 读第 1 个 tile 的 loc
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的行 → 每个单元：7 行按槽号序 f32 相加 → 舍入 bf16
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+    → 写穿 owner 的 inbox（每个 wave U 个单元）
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓐ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓐ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓐ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓐ
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 4 份 ◀Ⓐ
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个，不到 2048 个；一个 WG 管 1 个 item） ◀Ⓐ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · MTP，AR 流式（#10，M1025–1365） · 主路径 + Ⓐ DS / MTP 流式常量 + Ⓒ MTP 常量</summary><pre>常量：4 张卡；H 5120 分 5 个 N 段 × 1024 通道 ◀Ⓐ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 4 个槽（3 条路由 + shared） ◀ⒶⒸ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 个，4 个 wave 轮流取，每个 wave U = 4 个 ◀Ⓐ
+      每个 N 段 n_C 个 C = 每个 M 块 2 个：2 × ⌊(3M + 128 × (BM − 1)) / BM⌋，取整到 4 的倍数 ◀ⒶⒸ
+      每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64） ◀Ⓐ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 C 的计算体：M 块 ⌊c / 2⌋（BM 行）× 本 N 段第 c % 2 个 512 通道（空的 M 块不计算，也照样往下走） ◀Ⓐ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等） ◀Ⓐ
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 4 行） ◀Ⓒ
+     | 读第 1 个 tile 的 loc
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的行 → 每个单元：4 行按槽号序 f32 相加 → 舍入 bf16 ◀Ⓒ
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+    → 写穿 owner 的 inbox（每个 wave U 个单元）
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓐ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓐ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓐ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓐ
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 4 份 ◀Ⓐ
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个，不到 2048 个；一个 WG 管 1 个 item） ◀Ⓐ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
     → 存回 epoch</pre></details></td></tr>
 <tr><td>Qwen 流式</td><td>#9</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Qwen 流式 · 主路径 + Ⓐ 每个 wave 一个单元 + Ⓒ 读本卡 out</summary><pre>C（计算）
-  3.4 C 的计算体（原子加进本卡 out；空的 M 块不计算，也照样往下走） ◀Ⓒ
+<tr><td colspan="2"><details><summary>完整流程 · Qwen TP2 流式（#9，M410–2052） · 主路径 + Ⓓ Qwen 流式常量 + Ⓕ TP2 常量 + Ⓘ 每个 wave 一个单元 + Ⓚ 读本卡 out</summary><pre>常量：2 张卡；H 2560 分 5 个 N 段 × 512 通道 ◀ⒹⒻ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 2）；C 已把每个 token 的 11 条路由原子加进本卡 out ◀ⒹⒻⓀ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个 ◀Ⓓ
+      每个 N 段 n_C 个 C = M 块数上界 ⌊(11M + 513 × (BM − 1)) / BM⌋，取整到 4 的倍数 ◀Ⓓ
+      每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64） ◀Ⓓ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 C 的计算体：M 块 c（BM 行）× 本 N 段 512 通道（原子加进本卡 out；空的 M 块不计算，也照样往下走） ◀ⒹⓀ
   → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
-X（送出：N 段 q 的第 j 个，取 tile j、j + n_X、…；4 个 wave 轮流取单元 = 一个 token 的 512 个通道）
-  wave 0 轮询完成计数：N 段 0 与 N 段 q 都达到每个 N 段的计算 WG 数（系统级读；有界等待）→ b
-    （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
-  → 发读 tile 0 第一步在本卡 out 里的行（系统级；没有 loc） ◀Ⓒ
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等） ◀Ⓓ
+  → 发读第 0 个 tile 第 0 步在本卡 out 里的行（系统级；没有 loc） ◀Ⓚ
   → 等全部读（进循环时不留在途）
-  每个 tile i
-    每一步（每个 wave 一个单元） ◀Ⓐ
-      等本步的行（本卡 out 里的行就是这一卡的 partial，不用相加） ◀Ⓒ
-      → 发读下一步的行（本 tile 最后一步：下一 tile 第一步的行） ◀ⒶⒸ
-      → 写穿 owner 的 inbox
-    → [每 G_X 个 tile，及最后一个] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
-       → 线程 t &lt; G_X 在第 t 个 tile 的 owner 置 RS = epoch
-Y（相加：N 段 q 的第 j 个；只管归本卡的 tile，每 G_Y 个一组，取第 j、j + n_Y、… 组）
-  读这组的 epoch（每 lane 一个（tile, 来源卡））
-  → wave 0 轮询本卡旗里这组 W·G_Y 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
-  → 发读第一个 tile 的 W 份 partial（本卡 inbox，系统级）
-  → 每个 tile：等 → 按卡号序 f32 相加 → 舍入 bf16 → [还有下一个] 发读它的 W 份 → 写本卡 out → 写穿其余各卡 landing
-  → 读 epoch → 等写落地 → b → 线程 t &lt; G_Y 在其余各卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
-gather（第二个 kernel）
-  WG 0 先把各 N 段的完成计数清零（系统级写）
-  每个 item（N 段, tile），跳过归本卡的；item ≥ 2048 个时每 4 个一组，一起等、一起拷
-    读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-    → 先发读 landing 的全部行（系统级）→ 再全部写进 out
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，分 U 步） ◀Ⓘ
+    for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开） ◀Ⓘ
+      等本步的行（本卡 out 里的行就是本卡的 partial，不用加） ◀Ⓚ
+      → [s &lt; U − 1] 发读本 tile 第 s+1 步在本卡 out 里的行 ◀ⒾⓀ
+      → [s = U − 1] 发读第 i+1 个 tile 第 0 步在本卡 out 里的行 ◀Ⓚ
+      → 写穿 owner 的 inbox（本步的单元） ◀Ⓘ
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓓ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓓ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓓ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 2 个 RS 到本次 epoch（有界等待；超时记中毒）→ b ◀Ⓕ
+    → 发读组里第 0 个 tile 的 2 份 partial（本卡 inbox，系统级；每个 wave U × 2 个读） ◀Ⓕ
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓓ
+      等第 k 个 tile 的 2 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 2 份 ◀ⒹⒻ
+      → 写本卡 out → 写穿其余 1 张卡的 landing ◀Ⓕ
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 1 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch ◀Ⓕ
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个，不到 2048 个；一个 WG 管 1 个 item） ◀Ⓓ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · Qwen TP4 流式（#9，M385–2611） · 主路径 + Ⓓ Qwen 流式常量 + Ⓘ 每个 wave 一个单元 + Ⓚ 读本卡 out</summary><pre>常量：4 张卡；H 2560 分 5 个 N 段 × 512 通道 ◀Ⓓ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；C 已把每个 token 的 11 条路由原子加进本卡 out ◀ⒹⓀ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个 ◀Ⓓ
+      每个 N 段 n_C 个 C = M 块数上界 ⌊(11M + 513 × (BM − 1)) / BM⌋，取整到 4 的倍数 ◀Ⓓ
+      每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64） ◀Ⓓ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 C 的计算体：M 块 c（BM 行）× 本 N 段 512 通道（原子加进本卡 out；空的 M 块不计算，也照样往下走） ◀ⒹⓀ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等） ◀Ⓓ
+  → 发读第 0 个 tile 第 0 步在本卡 out 里的行（系统级；没有 loc） ◀Ⓚ
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，分 U 步） ◀Ⓘ
+    for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开） ◀Ⓘ
+      等本步的行（本卡 out 里的行就是本卡的 partial，不用加） ◀Ⓚ
+      → [s &lt; U − 1] 发读本 tile 第 s+1 步在本卡 out 里的行 ◀ⒾⓀ
+      → [s = U − 1] 发读第 i+1 个 tile 第 0 步在本卡 out 里的行 ◀Ⓚ
+      → 写穿 owner 的 inbox（本步的单元） ◀Ⓘ
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓓ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓓ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓓ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓓ
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 4 份 ◀Ⓓ
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个，不到 2048 个；一个 WG 管 1 个 item） ◀Ⓓ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
     → 存回 epoch</pre></details></td></tr>
 <tr><td>Qwen prefill</td><td>#11</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Qwen prefill · 主路径 + Ⓐ 每个 wave 一个单元 + Ⓑ X 乘行 scale</summary><pre>C（计算）
-  3.4 D 的计算体（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀Ⓑ
+<tr><td colspan="2"><details><summary>完整流程 · Qwen TP2 prefill（#11，M2053 起） · 主路径 + Ⓔ Qwen prefill 常量 + Ⓕ TP2 常量 + Ⓘ 每个 wave 一个单元 + Ⓙ X 乘行 scale</summary><pre>常量：2 张卡；H 2560 分 5 个 N 段 × 512 通道 ◀ⒺⒻ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 2）；每个 token 11 个槽（11 条路由） ◀ⒺⒻ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个 ◀Ⓔ
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(11M + 513 × 63) / 64⌋，取整到 4 的倍数 ◀Ⓔ
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 8 个 N64 块（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀ⒺⒿ
   → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
-X（送出：N 段 q 的第 j 个，取 tile j、j + n_X、…；4 个 wave 轮流取单元 = 一个 token 的 512 个通道）
-  wave 0 轮询完成计数：N 段 0 与 N 段 q 都达到每个 N 段的计算 WG 数（系统级读；有界等待）→ b
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
     （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
-  → 读 tile 0 的 loc（系统级）→ 等 → 逐槽取行号、发读 tile 0 第一步的 routes 行（系统级）
-     | 读 tile 1 的 loc | 读 tile 0 各行的 ms、排序权重 ◀Ⓑ
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它第 0 步的 routes 行（系统级；每个单元 11 行） ◀ⒺⒾ
+     | 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重 ◀Ⓙ
   → 等全部读（进循环时不留在途）
-  每个 tile i
-    行 scale = ms × 路由权重（shared 行为 1，没有路由为 0） ◀Ⓑ
-    每一步（每个 wave 一个单元） ◀Ⓐ
-      等本步的行 → 每行先乘行 scale → 按槽号序 f32 相加 → 舍入 bf16 ◀Ⓑ
-      → 发读下一步的行（本 tile 最后一步：下一 tile 第一步的行 | 下一 tile 的 ms、排序权重 | 读再下一 tile 的 loc） ◀ⒶⒷ
-      → 写穿 owner 的 inbox
-    → [每 G_X 个 tile，及最后一个] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
-       → 线程 t &lt; G_X 在第 t 个 tile 的 owner 置 RS = epoch
-Y（相加：N 段 q 的第 j 个；只管归本卡的 tile，每 G_Y 个一组，取第 j、j + n_Y、… 组）
-  读这组的 epoch（每 lane 一个（tile, 来源卡））
-  → wave 0 轮询本卡旗里这组 W·G_Y 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
-  → 发读第一个 tile 的 W 份 partial（本卡 inbox，系统级）
-  → 每个 tile：等 → 按卡号序 f32 相加 → 舍入 bf16 → [还有下一个] 发读它的 W 份 → 写本卡 out → 写穿其余各卡 landing
-  → 读 epoch → 等写落地 → b → 线程 t &lt; G_Y 在其余各卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
-gather（第二个 kernel）
-  WG 0 先把各 N 段的完成计数清零（系统级写）
-  每个 item（N 段, tile），跳过归本卡的；item ≥ 2048 个时每 4 个一组，一起等、一起拷
-    读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
-    → 先发读 landing 的全部行（系统级）→ 再全部写进 out
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，分 U 步） ◀Ⓘ
+    等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0） ◀Ⓙ
+    for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开） ◀Ⓘ
+      等本步的行 → 11 行各乘行 scale、按槽号序 f32 累加 → 舍入 bf16 ◀ⒺⒾⒿ
+      → [s &lt; U − 1] 发读本 tile 第 s+1 步的 routes 行 ◀Ⓘ
+      → [s = U − 1] 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它第 0 步的 routes 行 | 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc ◀ⒾⒿ
+      → 写穿 owner 的 inbox（本步的单元） ◀Ⓘ
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓔ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓔ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓔ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 2 个 RS 到本次 epoch（有界等待；超时记中毒）→ b ◀Ⓕ
+    → 发读组里第 0 个 tile 的 2 份 partial（本卡 inbox，系统级；每个 wave U × 2 个读） ◀Ⓕ
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓔ
+      等第 k 个 tile 的 2 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 2 份 ◀ⒺⒻ
+      → 写本卡 out → 写穿其余 1 张卡的 landing ◀Ⓕ
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 1 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch ◀Ⓕ
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 3272）时 1 个） ◀Ⓔ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · Qwen TP4 prefill（#11，M2612–8192） · 主路径 + Ⓔ Qwen prefill 常量 + Ⓖ Qwen TP4 prefill 常量 + Ⓘ 每个 wave 一个单元 + Ⓙ X 乘行 scale</summary><pre>常量：4 张卡；H 2560 分 5 个 N 段 × 512 通道 ◀Ⓔ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 11 个槽（11 条路由） ◀Ⓔ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个 ◀Ⓔ
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(11M + 513 × 63) / 64⌋，取整到 4 的倍数 ◀Ⓔ
+      每个 N 段 n_X = 64 个 X、n_Y = 32 个 Y（末 N 段 256 / 128） ◀Ⓖ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 8 个 N64 块（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀ⒺⒿ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它第 0 步的 routes 行（系统级；每个单元 11 行） ◀ⒺⒾ
+     | 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重 ◀Ⓙ
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，分 U 步） ◀Ⓘ
+    等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0） ◀Ⓙ
+    for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开） ◀Ⓘ
+      等本步的行 → 11 行各乘行 scale、按槽号序 f32 累加 → 舍入 bf16 ◀ⒺⒾⒿ
+      → [s &lt; U − 1] 发读本 tile 第 s+1 步的 routes 行 ◀Ⓘ
+      → [s = U − 1] 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它第 0 步的 routes 行 | 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc ◀ⒾⒿ
+      → 写穿 owner 的 inbox（本步的单元） ◀Ⓘ
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓔ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓔ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓔ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓔ
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 4 份 ◀Ⓔ
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 5 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 3272）时 1 个） ◀Ⓔ
+  WG 0 先把 5 个 N 段的完成计数清零（系统级写）
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
+    → 存回 epoch</pre></details><details><summary>完整流程 · Qwen TP4 prefill（#11，M8193 起） · 主路径 + Ⓔ Qwen prefill 常量 + Ⓖ Qwen TP4 prefill 常量 + Ⓗ Qwen TP4 大 M 常量 + Ⓘ 每个 wave 一个单元 + Ⓙ X 乘行 scale</summary><pre>常量：4 张卡；H 2560 分 4 个 N 段：1024 / 512 / 512 / 512 通道 ◀Ⓗ
+      tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 11 个槽（11 条路由） ◀Ⓔ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 / 8 / 8 / 8 个，4 个 wave 轮流取，每个 wave U = 4 / 2 / 2 / 2 个 ◀Ⓗ
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(11M + 513 × 63) / 64⌋，取整到 4 的倍数 ◀Ⓔ
+      每个 N 段 n_X = 64 个 X、n_Y = 32 个 Y（末 N 段 256 / 128） ◀Ⓖ
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 16 / 8 / 8 / 8 个 N64 块（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走；写 routes 加非临时位） ◀ⒺⒽⒿ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它第 0 步的 routes 行（系统级；每个单元 11 行） ◀ⒺⒾ
+     | 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重 ◀Ⓙ
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，分 U 步） ◀Ⓘ
+    等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0） ◀Ⓙ
+    for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开） ◀Ⓘ
+      等本步的行 → 11 行各乘行 scale、按槽号序 f32 累加 → 舍入 bf16 ◀ⒺⒾⒿ
+      → [s &lt; U − 1] 发读本 tile 第 s+1 步的 routes 行 ◀Ⓘ
+      → [s = U − 1] 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它第 0 步的 routes 行 | 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc ◀ⒾⒿ
+      → 写穿 owner 的 inbox（本步的单元） ◀Ⓘ
+    → [i % 4 = 3 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b ◀Ⓔ
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 2 个一组） ◀Ⓔ
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 2j) / (2 n_Y)⌉；第 j + n_Y·g 组） ◀Ⓔ
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 1（组里第 k 个 tile；编译期展开） ◀Ⓔ
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k = 0] 发读第 k+1 个 tile 的 4 份 ◀Ⓔ
+      → 写本卡 out → 写穿其余 3 张卡的 landing
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel：item =（N 段, tile），共 4 × tiles 个；一个 WG 管 4 个相邻 item（M &gt; 8192 时总 ≥ 2048 个）） ◀ⒺⒽ
+  WG 0 先把 4 个 N 段的完成计数清零（系统级写） ◀Ⓗ
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 先发读 landing 里它们的全部行（系统级；每个 tile 每个 wave U 个单元）→ 再全部写进 out
     → 存回 epoch</pre></details></td></tr>
 <tr><td>DS / MTP，DP</td><td>#12 prefill</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP，DP · 主路径 + Ⓑ X 乘行 scale + Ⓓ home 卡求和</summary><pre>C（计算）
-  3.4 D 的计算体（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀Ⓑ
+<tr><td colspan="2"><details><summary>完整流程 · DS，DP（#12，M_r 385 起） · 主路径 + Ⓑ DP 常量 + Ⓙ X 乘行 scale + Ⓛ home 卡求和</summary><pre>常量：4 张卡；H 5120 分 4 个 N 段：2048 / 1536 / 1024 / 512 通道 ◀Ⓑ
+      tile = 4 个 token（各卡的 M_r 个 token 各切 ⌈M_r / 4⌉ 个，共 tiles = 4 × ⌈M_r / 4⌉ 个，tile t 归卡 t % 4 = 它的 token 的 home 卡）；每个 token 7 个槽（6 条路由 + shared） ◀Ⓛ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 / 12 / 8 / 4 个，4 个 wave 轮流取，每个 wave U = 4 / 3 / 2 / 1 个 ◀Ⓑ
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(6M + 384 × 63) / 64⌋，取整到 4 的倍数（路由数 6M ≥ 16384 时按 XCD 分块，取整到 16）
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 32 / 24 / 16 / 8 个 N64 块（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀ⒷⒿ
   → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
-X（送出：N 段 q 的第 j 个，取 tile j、j + n_X、…；4 个 wave 轮流取单元 = 一个 token 的 512 个通道）
-  wave 0 轮询完成计数：N 段 0 与 N 段 q 都达到每个 N 段的计算 WG 数（系统级读；有界等待）→ b
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
     （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
-  → 读 tile 0 的 loc（系统级）→ 等 → 逐槽取行号、发读 tile 0 第一步的 routes 行（系统级）
-     | 读 tile 1 的 loc | 读 tile 0 各行的 ms、排序权重 ◀Ⓑ
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 7 行）
+     | 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重 ◀Ⓙ
   → 等全部读（进循环时不留在途）
-  每个 tile i
-    行 scale = ms × 路由权重（shared 行为 1，没有路由为 0） ◀Ⓑ
-    每一步（整个 tile 一步：各 wave 的全部单元）
-      等本步的行 → 每行先乘行 scale → 按槽号序 f32 相加 → 舍入 bf16 ◀Ⓑ
-      → 发读下一 tile 第一步的行 | 下一 tile 的 ms、排序权重 | 读再下一 tile 的 loc ◀Ⓑ
-      → 写穿 owner（token 的 home 卡）的 inbox ◀Ⓓ
-    → [每 G_X 个 tile，及最后一个] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
-       → 线程 t &lt; G_X 在第 t 个 tile 的 owner 置 RS = epoch
-Y（相加：N 段 q 的第 j 个；只管归本卡的 tile，每 G_Y 个一组，取第 j、j + n_Y、… 组）
-  读这组的 epoch（每 lane 一个（tile, 来源卡））
-  → wave 0 轮询本卡旗里这组 W·G_Y 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
-  → 发读第一个 tile 的 W 份 partial（本卡 inbox，系统级）
-  → 每个 tile：等 → 按卡号序 f32 相加 → 舍入 bf16 → [还有下一个] 发读它的 W 份 → 写本卡 out（只写 home 卡自己的 [M_r, H] 行） ◀Ⓓ
-  → 读 epoch → 等写落地 → b → 线程 t &lt; G_Y 在其余各卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
-gather（第二个 kernel：只等别卡的 owner 做完，不拷） ◀Ⓓ
-  WG 0 先把各 N 段的完成计数清零（系统级写）
-  每个 item（N 段, tile），跳过归本卡的；item ≥ 2048 个时每 4 个一组，一起等 ◀Ⓓ
-    读 epoch → wave 0 轮询本卡旗里的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0） ◀Ⓙ
+    等本 tile 的行 → 每个单元：7 行各乘行 scale、按槽号序 f32 累加 → 舍入 bf16 ◀Ⓙ
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc ◀Ⓙ
+    → 写穿 owner（token 的 home 卡）的 inbox（每个 wave U 个单元） ◀Ⓛ
+    → [i % 8 = 7 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 4 个一组）
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 4j) / (4 n_Y)⌉；第 j + n_Y·g 组）
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 3（组里第 k 个 tile；编译期展开）
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k ≤ 2] 发读第 k+1 个 tile 的 4 份
+      → 写本卡 out（只有本卡 token 的 [M_r, H] 行，不写 landing） ◀Ⓛ
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel，只等、不拷：item =（N 段, tile），共 4 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M_r ≤ 508）时 1 个） ◀ⒷⓁ
+  WG 0 先把 4 个 N 段的完成计数清零（系统级写） ◀Ⓑ
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
+    → 存回 epoch</pre></details><details><summary>完整流程 · MTP，DP（#12，M_r 342 起） · 主路径 + Ⓑ DP 常量 + Ⓒ MTP 常量 + Ⓙ X 乘行 scale + Ⓛ home 卡求和</summary><pre>常量：4 张卡；H 5120 分 4 个 N 段：2048 / 1536 / 1024 / 512 通道 ◀Ⓑ
+      tile = 4 个 token（各卡的 M_r 个 token 各切 ⌈M_r / 4⌉ 个，共 tiles = 4 × ⌈M_r / 4⌉ 个，tile t 归卡 t % 4 = 它的 token 的 home 卡）；每个 token 4 个槽（3 条路由 + shared） ◀ⒸⓁ
+      单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 / 12 / 8 / 4 个，4 个 wave 轮流取，每个 wave U = 4 / 3 / 2 / 1 个 ◀Ⓑ
+      每个 N 段 n_C 个 C = M64 块数上界 ⌊(3M + 128 × 63) / 64⌋，取整到 4 的倍数（路由数 3M ≥ 16384 时按 XCD 分块，取整到 16） ◀Ⓒ
+      每个 N 段 n_X = 32 个 X、n_Y = 16 个 Y（末 N 段 256 / 128）
+C（计算：N 段 q 的第 c 个 C，共 n_C 个）
+  3.4 D 的计算体：一个 M64 块 × 本 N 段 32 / 24 / 16 / 8 个 N64 块（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走） ◀ⒷⒿ
+  → 等写落地 → b → 线程 0 给 N 段 q 的完成计数原子加 1（设备级）
+X（送出：N 段 q 的第 j 个 X，共 n_X 个）
+  wave 0 轮询完成计数：N 段 0 与 N 段 q 都到 n_C（系统级读；有界等待）→ b
+    （等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）
+  → 读第 0 个 tile 的 loc（系统级；每个（单元, 槽）一个 lane）→ 等 → 逐槽取行号、发读它的 routes 行（系统级；每个单元 4 行） ◀Ⓒ
+     | 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重 ◀Ⓙ
+  → 等全部读（进循环时不留在途）
+  for i = 0 … n − 1（n = ⌈(tiles − j) / n_X⌉；第 i 个 tile = tile j + n_X·i，一步走完）
+    等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0） ◀Ⓙ
+    等本 tile 的行 → 每个单元：4 行各乘行 scale、按槽号序 f32 累加 → 舍入 bf16 ◀ⒸⒿ
+    → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc ◀Ⓙ
+    → 写穿 owner（token 的 home 卡）的 inbox（每个 wave U 个单元） ◀Ⓛ
+    → [i % 8 = 7 或 i = n − 1] 读这批 tile 的 epoch → 等写落地（连带等掉已发的预取读）→ b
+       → 线程 t 在这批第 t 个 tile 的 owner 置 RS = epoch
+Y（相加：N 段 q 的第 j 个 Y，共 n_Y 个；只管归本卡的 tile，每 4 个一组）
+  for g = 0 … n − 1（n = ⌈(本卡 tile 数 − 4j) / (4 n_Y)⌉；第 j + n_Y·g 组）
+    读这组的 epoch（每 lane 一个（tile, 来源卡））
+    → wave 0 轮询本卡旗里这组每个 tile 的 4 个 RS 到本次 epoch（有界等待；超时记中毒）→ b
+    → 发读组里第 0 个 tile 的 4 份 partial（本卡 inbox，系统级；每个 wave U × 4 个读）
+    for k = 0 … 3（组里第 k 个 tile；编译期展开）
+      等第 k 个 tile 的 4 份 → 每个单元按卡号序 f32 相加 → 舍入 bf16 → [k ≤ 2] 发读第 k+1 个 tile 的 4 份
+      → 写本卡 out（只有本卡 token 的 [M_r, H] 行，不写 landing） ◀Ⓛ
+    → 读 epoch → 等写落地 → b → 线程 t 给组里第 t 个 tile 在其余 3 张卡置 AG = epoch（中毒时带中毒位）→ 存回 epoch
+gather（第二个 kernel，只等、不拷：item =（N 段, tile），共 4 × tiles 个；一个 WG 管 4 个相邻 item，不到 2048 个（M_r ≤ 508）时 1 个） ◀ⒷⓁ
+  WG 0 先把 4 个 N 段的完成计数清零（系统级写） ◀Ⓑ
+  for 本 WG 的每组 item（组号 = WG 号、WG 号 + grid、…；多数 WG 只一组）
+    读 epoch（跳过归本卡的 tile）→ wave 0 轮询本卡旗里它们的 AG 到本次 epoch（读到中毒位就置错误位；有界等待）→ b
     → 存回 epoch</pre></details></td></tr>
 </tbody>
 </table>
 
-改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是所在角色与上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
+改动包（点开看；Ⓐ–Ⓗ 是常量包，把主路径的数换成各模型的；`-` 是叠加前的行，`+` 是换成的行，空格开头的是所在角色与上下文，`…` 是中间略去的行，以 … 结尾的行按开头匹配，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 每个 wave 一个单元 · Qwen（#9 流式、#11 prefill）：一步只算每个 wave 的一个单元（一个 token 的 512 个通道），一个 tile 分几步走完</summary>
+<details><summary>Ⓐ DS / MTP 流式常量 · DS / MTP 流式（#10）：5 个 N 段各 1024 通道，每个 M 块（BM 行）2 个 C、各 512 通道；tile 8 个 token、每个 wave 4 个单元；每个 N 段 16 个 X、8 个 Y（末 N 段 128 / 64）；X 每 4 个 tile 置 RS，Y 每组 2 个 tile；gather 每个 WG 1 个 item</summary>
 
 ```diff
-  X（送出…
-  …
--     每一步（整个 tile 一步：各 wave 的全部单元）
-+     每一步（每个 wave 一个单元）
-  …
--       → 发读下一 tile 第一步的行 | 读再下一 tile 的 loc
-+       → 发读下一步的行（本 tile 最后一步：下一 tile 第一步的行 | 读再下一 tile 的 loc）
+- 常量：…
++ 常量：4 张卡；H 5120 分 5 个 N 段 × 1024 通道
+-       tile = …
++       tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 7 个槽（6 条路由 + shared）
+-       单元 = …
++       单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 个，4 个 wave 轮流取，每个 wave U = 4 个
+-       每个 N 段 n_C 个 C…
++       每个 N 段 n_C 个 C = 每个 M 块 2 个：2 × ⌊(6M + 384 × (BM − 1)) / BM⌋，取整到 4 的倍数
+-       每个 N 段 n_X = …
++       每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64）
+  C（计算…
+-   3.4 D 的计算体…
++   3.4 C 的计算体：M 块 ⌊c / 2⌋（BM 行）× 本 N 段第 c % 2 个 512 通道（空的 M 块不计算，也照样往下走）
+~ 「（等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）」→「（等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等）」
+~ 「i % 8 = 7」→「i % 4 = 3」
+~ 「每 4 个一组」→「每 2 个一组」
+~ 「(本卡 tile 数 − 4j) / (4 n_Y)」→「(本卡 tile 数 − 2j) / (2 n_Y)」
+~ 「for k = 0 … 3」→「for k = 0 … 1」
+~ 「[k ≤ 2]」→「[k = 0]」
+~ 「；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 1636）时 1 个」→「，不到 2048 个；一个 WG 管 1 个 item」
 ```
 
 </details>
 
-<details><summary>Ⓑ X 乘行 scale · Qwen 与 DP 的 prefill（#11 的 Qwen、#12）：C 写 route 行时不乘行 scale，留给 X 在求和时乘</summary>
+<details><summary>Ⓑ DP 常量 · DS / MTP DP（#12）：4 个 N 段 2048 / 1536 / 1024 / 512 通道（32 / 24 / 16 / 8 个 N64 块），每个 wave 4 / 3 / 2 / 1 个单元；gather 的 item 共 4 × tiles 个，M_r ≤ 508 时不到 2048 个</summary>
 
 ```diff
-  C（计算）
--   3.4 C / D 的计算体（流式见 3.4 C，prefill 见 3.4 D；空的 M 块不计算，也照样往下走）
-+   3.4 D 的计算体（route 行不乘行 scale，留给 X 乘；空的 M 块不计算，也照样往下走）
+- 常量：…
++ 常量：4 张卡；H 5120 分 4 个 N 段：2048 / 1536 / 1024 / 512 通道
   …
-  X（送出…
-  …
--      | 读 tile 1 的 loc
-+      | 读 tile 1 的 loc | 读 tile 0 各行的 ms、排序权重
-  …
-    每个 tile i
-+     行 scale = ms × 路由权重（shared 行为 1，没有路由为 0）
-~ 「→ 按槽号序 f32 相加」→「→ 每行先乘行 scale → 按槽号序 f32 相加」
-~ 「| 读再下一 tile 的 loc」→「| 下一 tile 的 ms、排序权重 | 读再下一 tile 的 loc」
+-       单元 = …
++       单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 / 12 / 8 / 4 个，4 个 wave 轮流取，每个 wave U = 4 / 3 / 2 / 1 个
+~ 「24 / 24 / 16 / 8 / 8 个 N64 块」→「32 / 24 / 16 / 8 个 N64 块」
+~ 「5 × tiles」→「4 × tiles」
+~ 「5 个 N 段的完成计数」→「4 个 N 段的完成计数」
+~ 「（M ≤ 1636）」→「（M_r ≤ 508）」
 ```
 
 </details>
 
-<details><summary>Ⓒ 读本卡 out · Qwen 流式（#9；和 Ⓐ 一起用）：C 已把各路由原子加进本卡 out，X 直接读它当 partial，没有 loc</summary>
+<details><summary>Ⓒ MTP 常量 · MTP（#10、#11、#12）：E 128、每个 token 4 个槽（3 条路由 + shared）：X 每个单元加 4 行，C 数的上界按 3M + 128 × …，路由数 3M ≥ 16384 才按 XCD 分块</summary>
 
 ```diff
-  C（计算）
--   3.4 C / D 的计算体（流式见 3.4 C，prefill 见 3.4 D；空的 M 块不计算，也照样往下走）
-+   3.4 C 的计算体（原子加进本卡 out；空的 M 块不计算，也照样往下走）
-  …
-  X（送出…
-  …
--   → 读 tile 0 的 loc（系统级）→ 等 → 逐槽取行号、发读 tile 0 第一步的 routes 行（系统级）
--      | 读 tile 1 的 loc
-+   → 发读 tile 0 第一步在本卡 out 里的行（系统级；没有 loc）
-~ 「等本步的行 → 按槽号序 f32 相加 → 舍入 bf16」→「等本步的行（本卡 out 里的行就是这一卡的 partial，不用相加）」
-~ 「 | 读再下一 tile 的 loc」→「」
+~ 「7 个槽（6 条路由 + shared）」→「4 个槽（3 条路由 + shared）」
+~ 「7 行」→「4 行」
+~ 「6M」→「3M」
+~ 「384 × 」→「128 × 」
 ```
 
 </details>
 
-<details><summary>Ⓓ home 卡求和 · DP（#12）：tile 的 owner 是 token 的 home 卡，只写 home 卡自己的行；gather 只等、不拷</summary>
+<details><summary>Ⓓ Qwen 流式常量 · Qwen 流式（#9）：H 2560 分 5 个 N 段 × 512 通道，每个 M 块（BM 行）1 个 C；tile 8 个 token、每个 wave 2 个单元；每个 token 11 个槽；每个 N 段 16 个 X、8 个 Y（末 N 段 128 / 64）；X 每 4 个 tile 置 RS，Y 每组 2 个 tile；gather 每个 WG 1 个 item</summary>
 
 ```diff
-- gather（第二个 kernel）
-+ gather（第二个 kernel：只等别卡的 owner 做完，不拷）
+- 常量：…
++ 常量：4 张卡；H 2560 分 5 个 N 段 × 512 通道
+-       tile = …
++       tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 11 个槽（11 条路由）
+-       单元 = …
++       单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个
+-       每个 N 段 n_C 个 C…
++       每个 N 段 n_C 个 C = M 块数上界 ⌊(11M + 513 × (BM − 1)) / BM⌋，取整到 4 的倍数
+-       每个 N 段 n_X = …
++       每个 N 段 n_X = 16 个 X、n_Y = 8 个 Y（末 N 段 128 / 64）
+  C（计算…
+-   3.4 D 的计算体…
++   3.4 C 的计算体：M 块 c（BM 行）× 本 N 段 512 通道（空的 M 块不计算，也照样往下走）
+~ 「（等 N 段 0：prefill 的 N 段 0 的 C 收尾时写 loc，3.4 D）」→「（等 N 段 0 是 prefill 要的：那里 N 段 0 的 C 写 loc；流式也等）」
+~ 「7 行」→「11 行」
+~ 「i % 8 = 7」→「i % 4 = 3」
+~ 「每 4 个一组」→「每 2 个一组」
+~ 「(本卡 tile 数 − 4j) / (4 n_Y)」→「(本卡 tile 数 − 2j) / (2 n_Y)」
+~ 「for k = 0 … 3」→「for k = 0 … 1」
+~ 「[k ≤ 2]」→「[k = 0]」
+~ 「；一个 WG 管 4 个相邻 item，不到 2048 个（M ≤ 1636）时 1 个」→「，不到 2048 个；一个 WG 管 1 个 item」
+```
+
+</details>
+
+<details><summary>Ⓔ Qwen prefill 常量 · Qwen prefill（#11）：H 2560 分 5 个 N 段 × 512 通道（各 8 个 N64 块）；tile 8 个 token、每个 wave 2 个单元；每个 token 11 个槽；X 每 4 个 tile 置 RS，Y 每组 2 个 tile；gather 的 item M ≤ 3272 时不到 2048 个</summary>
+
+```diff
+- 常量：…
++ 常量：4 张卡；H 2560 分 5 个 N 段 × 512 通道
+-       tile = …
++       tile = 8 个 token（tiles = ⌈M / 8⌉ 个，tile t 归卡 t % 4）；每个 token 11 个槽（11 条路由）
+-       单元 = …
++       单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 8 个，4 个 wave 轮流取，每个 wave U = 2 个
+-       每个 N 段 n_C 个 C…
++       每个 N 段 n_C 个 C = M64 块数上界 ⌊(11M + 513 × 63) / 64⌋，取整到 4 的倍数
+~ 「24 / 24 / 16 / 8 / 8 个 N64 块」→「8 个 N64 块」
+~ 「7 行」→「11 行」
+~ 「i % 8 = 7」→「i % 4 = 3」
+~ 「每 4 个一组」→「每 2 个一组」
+~ 「(本卡 tile 数 − 4j) / (4 n_Y)」→「(本卡 tile 数 − 2j) / (2 n_Y)」
+~ 「for k = 0 … 3」→「for k = 0 … 1」
+~ 「[k ≤ 2]」→「[k = 0]」
+~ 「（M ≤ 1636）」→「（M ≤ 3272）」
+```
+
+</details>
+
+<details><summary>Ⓕ TP2 常量 · Qwen TP2（#9、#11）：2 张卡，tile t 归卡 t % 2；Y 等每个 tile 的 2 个 RS、加 2 份 partial，写另 1 张卡的 landing 与 AG</summary>
+
+```diff
+~ 「4 张卡」→「2 张卡」
+~ 「t % 4」→「t % 2」
+~ 「4 个 RS」→「2 个 RS」
+~ 「4 份」→「2 份」
+~ 「U × 4 个读」→「U × 2 个读」
+~ 「其余 3 张卡」→「其余 1 张卡」
+```
+
+</details>
+
+<details><summary>Ⓖ Qwen TP4 prefill 常量 · Qwen TP4 prefill（#11）：每个 N 段 64 个 X、32 个 Y</summary>
+
+```diff
+~ 「n_X = 32 个 X、n_Y = 16 个 Y」→「n_X = 64 个 X、n_Y = 32 个 Y」
+```
+
+</details>
+
+<details><summary>Ⓗ Qwen TP4 大 M 常量 · Qwen TP4 prefill 的 M8193 起：4 个 N 段 1024 / 512 / 512 / 512 通道（16 / 8 / 8 / 8 个 N64 块），每个 wave 4 / 2 / 2 / 2 个单元；C 写 routes 加非临时位；gather 的 item 共 4 × tiles 个、总 ≥ 2048，每个 WG 4 个</summary>
+
+```diff
+- 常量：…
++ 常量：4 张卡；H 2560 分 4 个 N 段：1024 / 512 / 512 / 512 通道
   …
--     → 先发读 landing 的全部行（系统级）→ 再全部写进 out
+-       单元 = …
++       单元 = 一个 token 的 512 通道（每 lane 8 个）：一个 tile 16 / 8 / 8 / 8 个，4 个 wave 轮流取，每个 wave U = 4 / 2 / 2 / 2 个
+~ 「本 N 段 8 个 N64 块（」→「本 N 段 16 / 8 / 8 / 8 个 N64 块（」
+~ 「也照样往下走）」→「也照样往下走；写 routes 加非临时位）」
+~ 「5 × tiles」→「4 × tiles」
+~ 「5 个 N 段的完成计数」→「4 个 N 段的完成计数」
+~ 「，不到 2048 个（M ≤ 3272）时 1 个」→「（M > 8192 时总 ≥ 2048 个）」
+```
+
+</details>
+
+<details><summary>Ⓘ 每个 wave 一个单元 · Qwen（#9 流式、#11 prefill）：X 的一步只算每个 wave 的一个单元，一个 tile 分 U 步（for s = 0 … U − 1，编译期展开）；前几步发读本 tile 下一步的行，最后一步才发读下一 tile 的</summary>
+
+```diff
+    for i = 0 … n − 1…
++     for s = 0 … U − 1（第 s 步 = 每个 wave 的第 s 个单元；编译期展开）
+      等本 tile 的行 → …
+-     → 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它的 routes 行 | 读第 i+2 个 tile 的 loc
+-     → 写穿 owner 的 inbox（每个 wave U 个单元）
++       → [s < U − 1] 发读本 tile 第 s+1 步的 routes 行
++       → [s = U − 1] 等第 i+1 个 tile 的 loc → 逐槽取行号、发读它第 0 步的 routes 行 | 读第 i+2 个 tile 的 loc
++       → 写穿 owner 的 inbox（本步的单元）
+~ 「    等本 tile 的行 → 每个单元：」→「      等本步的行 → 」
+~ 「，一步走完）」→「，分 U 步）」
+~ 「发读它的 routes 行（系统级；每个单元」→「发读它第 0 步的 routes 行（系统级；每个单元」
+```
+
+</details>
+
+<details><summary>Ⓙ X 乘行 scale · Qwen 与 DP 的 prefill（#11 的 Qwen、#12）：C 写 route 行时不乘行 scale；X 读 loc 时也读各（单元, 槽）的 ms 与排序权重，每个 tile 先算行 scale，相加时每行先乘</summary>
+
+```diff
+    for i = 0 … n − 1…
++     等本 tile 的 ms、排序权重 → 行 scale = ms × 排序权重（DS / MTP 的 shared 槽为 1；没有路由的槽为 0）
+~ 「（空的 M 块不计算」→「（route 行不乘行 scale，留给 X 乘；空的 M 块不计算」
+~ 「| 读第 1 个 tile 的 loc」→「| 读第 1 个 tile 的 loc | 读第 0 个 tile 各（单元, 槽）的 ms、排序权重」
+~ 「行按槽号序 f32 相加」→「行各乘行 scale、按槽号序 f32 累加」
+~ 「| 读第 i+2 个 tile 的 loc」→「| 读第 i+1 个 tile 的 ms、排序权重 | 读第 i+2 个 tile 的 loc」
+```
+
+</details>
+
+<details><summary>Ⓚ 读本卡 out · Qwen 流式（#9；和 Ⓘ 一起用）：C 已把各路由原子加进本卡 out，X 直接读它的行当本卡的 partial：没有 loc、不用加</summary>
+
+```diff
+-   → 读第 0 个 tile 的 loc…
+-      | 读第 1 个 tile 的 loc
++   → 发读第 0 个 tile 第 0 步在本卡 out 里的行（系统级；没有 loc）
+  …
+-       等本步的行 → …
++       等本步的行（本卡 out 里的行就是本卡的 partial，不用加）
+  …
+-       → [s = U − 1] 等第 i+1 个 tile 的 loc…
++       → [s = U − 1] 发读第 i+1 个 tile 第 0 步在本卡 out 里的行
+~ 「（空的 M 块不计算」→「（原子加进本卡 out；空的 M 块不计算」
+~ 「；每个 token 11 个槽（11 条路由）」→「；C 已把每个 token 的 11 条路由原子加进本卡 out」
+~ 「发读本 tile 第 s+1 步的 routes 行」→「发读本 tile 第 s+1 步在本卡 out 里的行」
+```
+
+</details>
+
+<details><summary>Ⓛ home 卡求和 · DP（#12）：各卡的 token 各自切 tile，tile 的 owner 是 token 的 home 卡；Y 只写 home 卡自己的行、不写 landing；gather 只等、不拷</summary>
+
+```diff
+  gather（第二个 kernel…
+  …
+-     → 先发读 landing 里它们的全部行…
+~ 「gather（第二个 kernel：」→「gather（第二个 kernel，只等、不拷：」
+~ 「tiles = ⌈M / 4⌉ 个，tile t 归卡 t % 4」→「各卡的 M_r 个 token 各切 ⌈M_r / 4⌉ 个，共 tiles = 4 × ⌈M_r / 4⌉ 个，tile t 归卡 t % 4 = 它的 token 的 home 卡」
 ~ 「→ 写穿 owner 的 inbox」→「→ 写穿 owner（token 的 home 卡）的 inbox」
-~ 「→ 写本卡 out → 写穿其余各卡 landing」→「→ 写本卡 out（只写 home 卡自己的 [M_r, H] 行）」
-~ 「，一起等、一起拷」→「，一起等」
+~ 「→ 写本卡 out → 写穿其余 3 张卡的 landing」→「→ 写本卡 out（只有本卡 token 的 [M_r, H] 行，不写 landing）」
 ```
 
 </details>
@@ -3327,12 +4529,15 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；kernel 之间的发射顺序；同一条流上按序执行。下图是主路径：stream 档的 #6–#8，shared 的三步在侧流上，求和 kernel 之前汇合；其他变体 = 主路径 + 改动包（变体表下的折叠，按字母顺序叠加），各变体的完整流程嵌在下面变体表里它那一行下面）：
 
 ```text
+常量：shared 的 H = 5120、I = 576：Gate/Up GEMM 出 2I = 1152 通道（K 5120）；mid 行宽补零到 640 = Down GEMM 的 K，Down 出 5120 通道
+      行数 = M（每个 token 一行；DP 为 4·M_r）；#6–#8 的 M ≤ 1536：两个 GEMM 都只发 1 次（Gate/Up 过 40960 行、Down 过 65536 行才分批）
 主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel（moesum_lamport 或 reduce_flag）
-侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
-      （写 routes 末 M 行与 loc 末槽列）
+侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM
+      → 中间步（[M ≤ 512] 一个 wave 一行、一个 WG 4 行，否则 16 个 lane 一行、一个 WG 16 行；写 loc 末槽列）
+      → shared Down GEMM（写 routes 末 M 行）
 ```
 
-记号：`→` 同一条流上的先后（按序执行）；「等事件」= 侧流等主流「记事件」之前的 kernel 做完；「等侧流」= 主流等侧流已发的 kernel 做完。
+记号：`→` 同一条流上的先后（按序执行）；`[条件]` 成立才做；`for` 循环（这里是层在 host 上分批发 GEMM）、循环体缩进；「等事件」= 侧流等主流「记事件」之前的 kernel 做完；「等侧流」= 主流等侧流已发的 kernel 做完。
 
 变体表（每个变体行下面是它各模型的完整流程，点开看；标题写在流水线主路径上叠了哪些改动包）：
 
@@ -3340,38 +4545,59 @@ DS / MTP 的 FP8 shared expert 每个 token 都算、输出乘一个路由权重
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
 <tr><td>stream 档，求和前汇合</td><td>#6（AR，M ≤ 1024）、#7、#8（DP）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#6–#8） · 主路径</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel（moesum_lamport 或 reduce_flag）
-侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
-      （写 routes 末 M 行与 loc 末槽列）</pre></details></td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#6–#8） · 主路径</summary><pre>常量：shared 的 H = 5120、I = 576：Gate/Up GEMM 出 2I = 1152 通道（K 5120）；mid 行宽补零到 640 = Down GEMM 的 K，Down 出 5120 通道
+      行数 = M（每个 token 一行；DP 为 4·M_r）；#6–#8 的 M ≤ 1536：两个 GEMM 都只发 1 次（Gate/Up 过 40960 行、Down 过 65536 行才分批）
+主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel（moesum_lamport 或 reduce_flag）
+侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM
+      → 中间步（[M ≤ 512] 一个 wave 一行、一个 WG 4 行，否则 16 个 lane 一行、一个 WG 16 行；写 loc 末槽列）
+      → shared Down GEMM（写 routes 末 M 行）</pre></details></td></tr>
 <tr><td>stream 档，<code>Down_tp</code> 前汇合</td><td>#10（DS M1025–1536、MTP M1025–1365）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#10） · 主路径 + Ⓐ 在 Down_tp 之前汇合</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → 等侧流 → Down_tp → gather ◀Ⓐ
-侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
-      （写 routes 末 M 行与 loc 末槽列）</pre></details></td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#10） · 主路径 + Ⓐ 在 Down_tp 之前汇合</summary><pre>常量：shared 的 H = 5120、I = 576：Gate/Up GEMM 出 2I = 1152 通道（K 5120）；mid 行宽补零到 640 = Down GEMM 的 K，Down 出 5120 通道
+      行数 = M（每个 token 一行；DP 为 4·M_r）；#10 的 M 1025–1536（MTP 到 1365）：两个 GEMM 都只发 1 次（Gate/Up 过 40960 行、Down 过 65536 行才分批） ◀Ⓐ
+主流：前端 → 记事件 → routed Gate/Up → 行量化 → 等侧流 → Down_tp → gather ◀Ⓐ
+侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM
+      → 中间步（16 个 lane 一行、一个 WG 16 行；写 loc 末槽列） ◀Ⓐ
+      → shared Down GEMM（写 routes 末 M 行）</pre></details></td></tr>
 <tr><td>prefill 档，不开侧流</td><td>#11、#12</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#11、#12） · 主路径 + Ⓑ 不开侧流</summary><pre>主流（不开侧流）：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM ◀Ⓑ
-      （写 routes 末 M 行与 loc 末槽列）
-      → routed Gate/Up → 行量化 → Down_tp → gather ◀Ⓑ</pre></details></td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS / MTP（#11、#12） · 主路径 + Ⓑ 不开侧流</summary><pre>常量：shared 的 H = 5120、I = 576：Gate/Up GEMM 出 2I = 1152 通道（K 5120）；mid 行宽补零到 640 = Down GEMM 的 K，Down 出 5120 通道
+      行数 = M（每个 token 一行；DP 为 4·M_r）；#11 的 M ≥ 1537（MTP ≥ 1366）、#12 的 M_r ≥ 385（MTP ≥ 342），按行数分批发两个 GEMM ◀Ⓑ
+主流（不开侧流）：前端 ◀Ⓑ
+  for 批 = 0 … ⌈M/40960⌉ − 1（层在 host 上循环；各批约等分，每批 ≤ 40960 行，放得进 MALL） ◀Ⓑ
+    shared Gate/Up GEMM（这一批的行） ◀Ⓑ
+  → 中间步（全部 M 行一次发：16 个 lane 一行、一个 WG 16 行；写 loc 末槽列） ◀Ⓑ
+  for 批 = 0 … ⌈M/65536⌉ − 1（层在 host 上循环；每批 65536 行，最后一批是余下的） ◀Ⓑ
+    shared Down GEMM（这一批的行，写进 routes 末 M 行） ◀Ⓑ
+  → routed Gate/Up → 行量化 → Down_tp → gather（#12 为只等、不拷的 rs_wait） ◀Ⓑ</pre></details></td></tr>
 </tbody>
 </table>
 
 改动包（点开看；`-` 是叠加前的行，`+` 是换成的行，空格开头的是上下文，`…` 是中间略去的行，`~ 「a」→「b」` 把各行里的 a 换成 b）：
 
-<details><summary>Ⓐ 在 Down_tp 之前汇合 · #10：Down_tp 的求和 WG 要读 shared 行，侧流只与 Gate/Up、行量化并行</summary>
+<details><summary>Ⓐ 在 Down_tp 之前汇合 · #10（M 1025–1536）：Down_tp 的求和 WG 要读 shared 行，侧流只与 Gate/Up、行量化并行；M > 512，中间步 16 个 lane 一行</summary>
 
 ```diff
+~ 「#6–#8 的 M ≤ 1536」→「#10 的 M 1025–1536（MTP 到 1365）」
 ~ 「→ 行量化 → Down → 等侧流 → 求和 kernel（moesum_lamport 或 reduce_flag）」→「→ 行量化 → 等侧流 → Down_tp → gather」
+~ 「[M ≤ 512] 一个 wave 一行、一个 WG 4 行，否则 16 个 lane 一行、一个 WG 16 行」→「16 个 lane 一行、一个 WG 16 行」
 ```
 
 </details>
 
-<details><summary>Ⓑ 不开侧流 · prefill 档（#11、#12）：shared 的三步排在前端之后、routed Gate/Up 之前，都在主流上</summary>
+<details><summary>Ⓑ 不开侧流 · prefill 档（#11、#12）：shared 的三步排在前端之后、routed Gate/Up 之前，都在主流上；两个 GEMM 按行分批发（Gate/Up 每批 ≤ 40960 行、Down 每批 65536 行）</summary>
 
 ```diff
+~ 「#6–#8 的 M ≤ 1536：两个 GEMM 都只发 1 次（Gate/Up 过 40960 行、Down 过 65536 行才分批）」→「#11 的 M ≥ 1537（MTP ≥ 1366）、#12 的 M_r ≥ 385（MTP ≥ 342），按行数分批发两个 GEMM」
 - 主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel（moesum_lamport 或 reduce_flag）
-- 侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
-+ 主流（不开侧流）：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
-        （写 routes 末 M 行与 loc 末槽列）
-+       → routed Gate/Up → 行量化 → Down_tp → gather
+- 侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM
+-       → 中间步（[M ≤ 512] 一个 wave 一行、一个 WG 4 行，否则 16 个 lane 一行、一个 WG 16 行；写 loc 末槽列）
+-       → shared Down GEMM（写 routes 末 M 行）
++ 主流（不开侧流）：前端
++   for 批 = 0 … ⌈M/40960⌉ − 1（层在 host 上循环；各批约等分，每批 ≤ 40960 行，放得进 MALL）
++     shared Gate/Up GEMM（这一批的行）
++   → 中间步（全部 M 行一次发：16 个 lane 一行、一个 WG 16 行；写 loc 末槽列）
++   for 批 = 0 … ⌈M/65536⌉ − 1（层在 host 上循环；每批 65536 行，最后一批是余下的）
++     shared Down GEMM（这一批的行，写进 routes 末 M 行）
++   → routed Gate/Up → 行量化 → Down_tp → gather（#12 为只等、不拷的 rs_wait）
 ```
 
 </details>

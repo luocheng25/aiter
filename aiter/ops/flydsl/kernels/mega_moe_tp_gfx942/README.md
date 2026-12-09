@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-09 04:57）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 27 个里程碑（含本提交 M28a） · 累计 0.993×（最佳 1.002×） · 下一步：M28b 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k = …] 每步条件，常量代入；别的模型的常量做成常量包）；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
+> 由 mf 生成（12-09 05:56）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 28 个里程碑（含本提交 M28b） · 累计 0.993×（最佳 1.002×） · 下一步：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
 
 <!-- /mf:summary -->
 
@@ -341,9 +341,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M27 ✅ 已推送 · 维护 · 文档：完整流程行尾 ◀Ⓑ 标出改它的包、主路径图下加记号行，补听讲 tb2 的… · [提交](https://github.com/luocheng25/aiter/commit/4bb90da85f197dcd31b654b5634e3803d60f0650)
 - M28 ✅ 已推送 · 维护 · 用例：CU 掩码 / 共用 GPU 时跨卡协议不死锁的压力用例；shared … · [提交](https://github.com/luocheng25/aiter/commit/88183572ae94a39820eaa28a0a69e60e0d7d2eea)
 - M29 ⏳ 承诺 · 分析 · 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与…
-- M28a ✅ 本提交 · 维护 · 文档：全文统一用词（按 GEMM 的 M / N / K 分块：N64 块、K…
-- M28b ⏳ 承诺 · 维护 · 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k…
+- M28a ✅ 已推送 · 维护 · 文档：全文统一用词（按 GEMM 的 M / N / K 分块：N64 块、K… · [提交](https://github.com/luocheng25/aiter/commit/24f3a14d959ff3a5f949da48264225fa49d7ede1)
+- M28b ✅ 本提交 · 维护 · 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k…
 
-下一步（本提交的承诺）：M28b 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k = …] 每步条件，常量代入；别的模型的常量做成常量包）；之后：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例（承诺）
+下一步（本提交的承诺）：M29 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与按 XCD 分块的同窗 A/B、持久化版优先级与收尾摊销开关、大 M 各 kernel 时间占比与 MFMA 忙比例
 
 <!-- /mf:roadmap -->
