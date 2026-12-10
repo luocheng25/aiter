@@ -104,6 +104,10 @@ class LayerTune:
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
     stream_fused_shared: object = False
+    # ag_rs stream tier with the fused shared expert, by the batch's rows: None, or the entry's row all-gather fused
+    # into the Gate/Up but for the rows' first that many 1024-byte chunks (quant_ag HEAD sends those, the scales and
+    # the routing).
+    dp_stream_ag: object = None
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -167,6 +171,7 @@ TUNE = {
         shared_in_downtp_min_m=8192,
         dp_decode_ag=((8, True), (None, False)),
         stream_fused_shared=True,
+        dp_stream_ag=((1600, None), (None, 1)),
     ),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     (4, 5120, 128): LayerTune(
@@ -392,6 +397,8 @@ def _stream_gateup_kernel(
     spread=False,
     aux=0,
     xcds=0,
+    ag=0,
+    ag_from=0,
 ):
     W = 4
     steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
@@ -414,6 +421,8 @@ def _stream_gateup_kernel(
             tile["SHARED_AUX"] = aux
         if xcds and not spread:
             tile["XCDS"] = xcds
+    if ag:
+        tile.update(AG=ag, AG_FROM=ag_from)
     return stream.compile_a8w4_gateup_stream(
         N=N,
         K=K,
@@ -937,10 +946,23 @@ class MegaMoeTPGfx942:
             and M <= t.decode_max_m
             and bool(_by_batch(t.dp_decode_ag, M))
         )
+        # The stream tier's row all-gather fused into its Gate/Up (the fused shared expert only: nothing else reads x)
+        # but for the rows' first head chunks.
+        head = _by_batch(t.dp_stream_ag, M)
+        ag = (
+            self._ws.qinbox is not None
+            and head is not None
+            and t.dp_entry_wgs > 0
+            and M > t.decode_max_m
+            and self._streams(M, True)
+            and self._fused_shared(M)
+        )
         if entry:
             x, xs = x_local, None
         elif self._ws.qinbox is not None:
-            x, xs, ids, tw = self._quant_gather(M, x_local, ids, tw, local)
+            x, xs, ids, tw = self._quant_gather(
+                M, x_local, ids, tw, local, head if ag else None
+            )
         else:
             x, ids, tw = self._comm.all_gather(x_local, ids, tw)
             xs = None
@@ -949,7 +971,7 @@ class MegaMoeTPGfx942:
         if entry:
             self._decode(x, tw, ids, part, home, xs, entry=True)
         else:
-            self._run(x, tw, ids, part, home, xs, local)
+            self._run(x, tw, ids, part, home, xs, local, (m, head) if ag else None)
         self._seen.add(M)
         self.last_path = tuple(self._path)
         if M > self._tune().decode_max_m:
@@ -1040,10 +1062,11 @@ class MegaMoeTPGfx942:
         _run_compiled(kernel, *args, current_stream_arg(self.device))
         self._path.append(name)
 
-    def _run(self, x, tw, ids, out, home=None, xs=None, local=None):
+    def _run(self, x, tw, ids, out, home=None, xs=None, local=None, ag=None):
         # This rank's MoE of x (FP8 rows with their scales xs: ag_rs) into out, with the ranks' sum fused into the
         # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier); False: not summed. local: a
-        # _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded.
+        # _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded. ag: (rows per rank,
+        # chunks quant_ag HEAD sent) of a stream-tier batch whose Gate/Up sends the rest of this rank's rows.
         M, t = x.shape[0], self._tune()
         if M <= t.decode_max_m:
             self._decode(x, tw, ids, out, home, xs)
@@ -1056,7 +1079,7 @@ class MegaMoeTPGfx942:
             side = _side_stream(self.device) if stream else None
             fold = _SharedFold(self, tw, ids, side)
         if stream:
-            return self._stream(x, tw, ids, out, home, xs, fold)
+            return self._stream(x, tw, ids, out, home, xs, fold, ag)
         self._prefill(x, tw, ids, out, home, xs, fold)
         return True
 
@@ -1212,7 +1235,7 @@ class MegaMoeTPGfx942:
         self._launch(name, prep, *args)
         return sort, loc_ids, xq, xs
 
-    def _stream(self, x, tw, ids, out, home, xs, fold):
+    def _stream(self, x, tw, ids, out, home, xs, fold, ag=None):
         cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
         M, H = x.shape
         topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
@@ -1256,6 +1279,8 @@ class MegaMoeTPGfx942:
             spread=spread,
             aux=aux,
             xcds=self._tune().xcds if fused and STREAM_SHARED_XCD else 0,
+            ag=cfg.world_size if ag else 0,
+            ag_from=ag[1] if ag else 0,
         )
         sh = "_sh" if fused else ""
         sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
@@ -1263,11 +1288,16 @@ class MegaMoeTPGfx942:
         mid = torch.empty((M, cols, I), dtype=torch.float32, device=dev)
         args = (xq, w.w1, w.w1_delta, mid, sort[0], sort[2], sort[3], w.w1_scale, xs)
         name = f"a8w4_gateup_stream_bm{block_m}{sh}"
-        self._launch(name, gateup, *args, M, *sw1, task_num)
+        limit, fuses = self._limit_of(M), self._fuses(M)
+        entry = ()
+        if ag:
+            assert fused and not fold, "the fused entry: only the Gate/Up reads x"
+            entry = (ws.qtab, ws.qepoch, self._err, ag[0], cfg.rank, limit)
+            name += "_ag"
+        self._launch(name, gateup, *args, M, *sw1, *entry, task_num)
         if fold:
             fold.fork()
         mq, ms = self._quantize(mid, M * cols, I, "f32")
-        limit, fuses = self._limit_of(M), self._fuses(M)
         down = (mq, w.w2, w.w2_delta, out if atomic else routes, *sort, w.w2_scale)
         spec = None
         if fuses and home is None:
@@ -1453,14 +1483,16 @@ class MegaMoeTPGfx942:
         grid = -(-items // per_wg)
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
-    def _quant_gather(self, M, x_local, ids, tw, local=None):
+    def _quant_gather(self, M, x_local, ids, tw, local=None, head=None):
         # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (TUNE's
         # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
-        # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too).
+        # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too;
+        # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest).
         cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
         wgs = t.dp_entry_wgs if M > t.decode_max_m else 0
         preq = bool(wgs and local is not None and _by_batch(t.dp_shared_preq, M))
+        assert wgs or head is None
         if wgs:
             xq, xs, ido, two = ws.entry_views(M, width)
         else:
@@ -1480,11 +1512,12 @@ class MegaMoeTPGfx942:
             WIDTH=width,
             **({"DIRECT": True} if wgs else {}),
             **({"PREQ": True} if preq else {}),
+            **({"HEAD": head} if head is not None else {}),
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
         grid = cross_rank.ag_grid(m, *([wgs] if wgs else []))
         sync = (cfg.rank, self._limit_of(M), grid)
-        self._launch(cross_rank.ag_name(preq), launch, *args, *sync)
+        self._launch(cross_rank.ag_name(preq, head is not None), launch, *args, *sync)
         return xq, xs, ido, two
 
     def _balanced_batch(self, start, m):

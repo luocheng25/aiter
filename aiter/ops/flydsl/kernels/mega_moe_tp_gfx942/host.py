@@ -216,7 +216,9 @@ class Workspace:
         nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
         if self.qinbox is not None or nbytes >= 2**31:
             return
-        flag_words = (cross_rank.ag_decode_flag0(self.world) + self.world,)
+        flag_words = (
+            cross_rank.ag_stream_flag0(self.world) + cross_rank.AG_STREAM_WORDS,
+        )
         heap, (inbox, flags) = self._heap(
             ((nbytes,), torch.uint8, None), (flag_words, torch.int32, None)
         )

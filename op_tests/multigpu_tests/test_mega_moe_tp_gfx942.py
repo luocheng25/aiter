@@ -543,8 +543,8 @@ ds_dp4         128   row   {AG}>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8
 ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
 mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
 mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
-ds_dp4         401   row   {AG}>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
-ds_dp4         704   row   {AG}>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
+ds_dp4         401   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
+ds_dp4         704   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
 tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 ds_layer_tp4   65    row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
@@ -736,12 +736,14 @@ def test_rejected_arguments(pool):
 
 
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
-# One batch per fused exit, captured after prepare() and replayed on two other input groups.
+# One batch per fused exit, captured after prepare() and replayed on two other input groups; ds_dp4 401 / 704 (first
+# and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device.
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 705)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
+GRAPH += [("ds_dp4", 401), ("ds_dp4", 704)]
 
 
 def _job_graph(state, shape, M):
@@ -781,12 +783,13 @@ def test_cuda_graph(pool, shape, M):
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
-# right sums.
+# right sums. ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
+PEER |= {("ds_dp4", 401): (8, 9)}
 
 
 def _job_peer(state, shape, M):
@@ -880,8 +883,9 @@ def test_mid_precision_guard(pool):
 # live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: its prefill row
 # only (its layer folds the shared expert: the rank-order sum, bitwise). The decode tier at M_r 1 only: on _hard_rows
 # its all-+-inf row comes out finite on both layers but not bitwise the same (quant_ag or the fused entry alike).
+# ds_dp4 401 / 704: the block-64 stream (dp_stream_ag), whose Gate/Up pushes the rows past their first 1 KiB.
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill row's M_r)
-    "ds_dp4": ({1: 1, 5: 5, 32: 26}, 705),
+    "ds_dp4": ({1: 1, 5: 5, 32: 26, 401: 401, 704: 704}, 705),
     "mtp_dp4": ({}, 342),
     "pro_dp8": ({1: 1, 4: 3, 32: 10, 33: 33, 128: 10}, 353),
 }

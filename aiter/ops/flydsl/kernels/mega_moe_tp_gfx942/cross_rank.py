@@ -495,13 +495,22 @@ def ag_grid(m, nwg=AG_NWG_MAX):
     return min(nwg, AG_NWG_MAX, -(-m // 4))
 
 
-def ag_name(PREQ=False):
-    return AG_NAME + ("_pq" if PREQ else "")
+def ag_name(PREQ=False, HEAD=False):
+    return AG_NAME + ("_pq" if PREQ else "") + ("_head" if HEAD else "")
 
 
 def ag_decode_flag0(WORLD):
     # The fused decode entry's flag words (word src: source rank src's rows landed) follow quant_ag's.
     return ag_flag_words(WORLD)
+
+
+# The stream Gate/Up's fused entry (stream.compile_a8w4_gateup_stream AG): flag words [chunk][source][pusher] after
+# the decode entry's, at most 8 chunks of 64 (source, pusher) words.
+AG_STREAM_WORDS = 8 * 64
+
+
+def ag_stream_flag0(WORLD):
+    return ag_decode_flag0(WORLD) + WORLD
 
 
 # From this row scale up the one-correction quotient is exact (checked exhaustively); below it IEEE divisions.
@@ -531,7 +540,7 @@ def _ag_fp8_words(values, scale, recip, odd):
 
 
 @functools.cache
-def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
+def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
     [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2, 4 or 8, H % 1024 == 0,
@@ -541,13 +550,18 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
     (Workspace.entry_views), every rank writes its rows there on every rank and nothing is copied; the next call's
     writes then rely on this call's last reads of them coming before its reduce-scatter sends (not so on the decode
     tier). PREQ (DIRECT; kernel ag_name(True)): this rank's rows are in its slot of xq / xs already (the same bytes,
-    compile_row_quant_fp8) and only sent; x is not read."""
+    compile_row_quant_fp8) and only sent; x is not read. HEAD (DIRECT; kernel ag_name(PREQ, True)): only the first
+    HEAD 1024-byte chunks of each row go to the peers with the scales, ids and weights (the stream Gate/Up's fused
+    entry sends the rest); the whole rows stay in this rank's slot."""
     assert WORLD in (2, 4, 8), WORLD
     assert H % 1024 == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
     assert DIRECT or not PREQ
+    assert DIRECT or HEAD is None
     REC = H + AG_META
     CHUNKS = H // 1024
+    SENT = CHUNKS if HEAD is None else HEAD
+    assert 0 <= SENT <= CHUNKS, HEAD
     MW = 1 + 2 * WIDTH
 
     def body(
@@ -619,7 +633,9 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
             g = rank * m + r
             cols = columns(ok)
             raw = []
-            for col, live in cols:
+            for c, (col, live) in enumerate(cols):
+                if PREQ and c >= SENT:
+                    continue
                 if PREQ:
                     raw.append(_load_if(xq_rsrc, live, g * H + col, 4))
                 else:
@@ -654,10 +670,10 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
                 scale = _row_scale(peak.bitcast(fx.Float32))
                 recip = fx.Float32(1.0) / scale
                 odd = _ag_scale_odd(scale)
-                for (col, live), chunk in zip(cols, values):
+                for c, ((col, live), chunk) in enumerate(zip(cols, values)):
                     words = _ag_fp8_words(chunk, scale, recip, odd)
                     _store_if(xq_rsrc, words, live, g * H + col)
-                    for inbox in peer_inbox:
+                    for inbox in peer_inbox if c < SENT else []:
                         _store_if(
                             inbox, words, live, g * (H if DIRECT else REC) + col, SYS
                         )
@@ -716,7 +732,7 @@ def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False):
             _loop(w, quads, nwg, copy)
         _store_if(ep_rsrc, [epoch], tid == 0, w * 4)
 
-    @flyc.kernel(name=ag_name(PREQ), known_block_size=[256, 1, 1])
+    @flyc.kernel(name=ag_name(PREQ, SENT < CHUNKS), known_block_size=[256, 1, 1])
     def kernel(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,

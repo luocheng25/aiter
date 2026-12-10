@@ -15,31 +15,41 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from .common import (
     _DROP,
+    _EPOCH_BITS,
     D_BLOCK_BYTES,
+    ERR_ENTRY,
     LDS_BYTES,
+    SYS,
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
     XCDS,
     _abs_bits_max,
     _address,
+    _ballot_any,
     _bf16_pair,
     _bpermute,
     _decode,
     _decode_pair,
+    _entry,
     _fast_div_ok,
+    _flag_peers,
     _fp8_byte,
     _fp8_word_q,
     _lanes_max,
     _load,
     _load_if,
+    _loop,
     _mfma,
     _pack64,
     _pack_bytes,
     _quantizer,
+    _report_timeout,
     _row_scale,
     _rsrc,
+    _s_load,
     _silu_mul,
+    _spin,
     _store,
     _store_if,
     _swap_halves,
@@ -57,6 +67,7 @@ from .common import (
     swiglu_kernel_name,
     weight_bytes,
 )
+from .cross_rank import AG_STREAM_WORDS, ag_stream_flag0
 
 
 def _atomic_add_bf16x2(address, word):
@@ -227,6 +238,10 @@ def compile_a8w4_gateup_stream(
     SPREAD=False,
     SHARED_AUX=0,
     XCDS=0,
+    AG=0,
+    AG_PUSHERS=8,
+    AG_FROM=0,
+    AG_PUSH_ROWS=2,
 ):
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
     x_scale, M, [shared_w, shared_scale,] task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route
@@ -238,7 +253,14 @@ def compile_a8w4_gateup_stream(
     expert's, shared_w in weights.shared_stream_w1's order of this layout, shared_scale f32 [N]. WAVES_PER_EU: the
     occupancy the registers must allow. SPREAD (SHARED): the shared blocks launched interleaved (1) or last (2).
     SHARED_AUX: the shared weight loads' cache policy bits. XCDS (SHARED, no SPREAD): the shared blocks' launch ids
-    taken XCD by XCD over that many XCDs (_xcd_shared)."""
+    taken XCD by XCD over that many XCDs (_xcd_shared).
+    AG = WORLD (ag_rs, K % 1024 == 0, ACT_STEPS > 1; kernels.md 3.2 B): the entry's row all-gather fused in, launcher
+    args (..., [shared_w, shared_scale,] tab, epoch, err, m, rank, limit, task_num, stream): x is this rank's
+    quant_ag inbox (Workspace.entry_views, tab = Workspace.qtab) after quant_ag HEAD = AG_FROM, which wrote this
+    rank's m rows at rank * m, every rank's scales and the first AG_FROM 1024 K-bytes of every rank's rows;
+    min(AG_PUSHERS, 64 / AG) workgroups (grid rows before the blocks', AG_PUSH_ROWS rows per wave in flight) send the
+    rest of this rank's rows 1024 K-bytes at a time to every peer and flag each chunk with epoch[0]; the blocks wait
+    for a chunk's flags before loading its activations (limit, ERR_ENTRY in err)."""
     I = N // 2
     NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
     PB = I // 16 - NB
@@ -280,8 +302,52 @@ def compile_a8w4_gateup_stream(
         D_BYTES = delta_bytes_w16(N, K)
         UP16 = UP * KC * W16_BLOCK_BYTES
         UPD16 = UP * KD * W16_D_BLOCK_BYTES
+    G = NB // W
+    if AG:
+        assert AG in (2, 4, 8) and K % 1024 == 0 and ACT_STEPS > 1, (AG, K, ACT_STEPS)
+        NP = min(AG_PUSHERS, 64 // AG)
+        assert NP >= 1, NP
+        PROWS = -(-NP // G)  # grid rows of pushers
+        CH = K // 1024
+        assert 0 <= AG_FROM < CH, AG_FROM
+        F0 = ag_stream_flag0(AG)
+        assert CH * AG * NP <= AG_STREAM_WORDS
+        FLAG_BYTES = (F0 + AG_STREAM_WORDS) * 4
 
-    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False):
+    def ag_push(j, lane, wave, tid, m, rank, tab, want):
+        # Pusher j: this rank's rows [j RP, (j + 1) RP) chunk by chunk to every peer; each chunk then flagged.
+        M = m * AG
+        RP = (m + (NP - 1)) // NP
+        r0 = j * RP
+        r1 = r0 + RP
+        r1 = (r1 < m).select(r1, m)
+        own = _rsrc(_entry(tab, AG, 0, rank), M * K)
+        peers = [(rank + k) & (AG - 1) for k in range(1, AG)]
+        peer_xq = [_rsrc(_entry(tab, AG, 0, p), M * K) for p in peers]
+        peer_flags = [_rsrc(_entry(tab, AG, 1, p), FLAG_BYTES) for p in peers]
+        n_it = (RP + (4 * AG_PUSH_ROWS - 1)) // (4 * AG_PUSH_ROWS)
+        for c in range(AG_FROM, CH):
+
+            def rows(i, c=c):
+                got = []
+                for b in range(AG_PUSH_ROWS):
+                    r = r0 + (i * AG_PUSH_ROWS + b) * 4 + wave
+                    ok = r < r1
+                    at = (rank * m + r) * K + c * 1024 + lane * 16
+                    got.append((_load_if(own, ok, at, 4), ok, at))
+                for words, ok, at in got:
+                    for px in peer_xq:
+                        _store_if(px, words, ok, at, SYS)
+
+            _loop(0, n_it, 1, rows)
+            flag = (F0 + (c * AG + rank) * NP + j) * 4
+            _flag_peers(
+                peer_flags,
+                lambda: [want],
+                lambda p, flag=flag: (tid == 0).select(flag, fx.Int32(_DROP)),
+            )
+
+    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
         expert = block.expert
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
@@ -350,7 +416,8 @@ def compile_a8w4_gateup_stream(
                 parts.append((ld_voff, ld_lds))
 
             def load_a(kb):
-                return [_load(x_rsrc, v, kb * 64, chunk // 4) for v, _ in parts]
+                aux = SYS if AG else 0
+                return [_load(x_rsrc, v, kb * 64, chunk // 4, aux) for v, _ in parts]
 
             def write_a(kb, loads):
                 for (_, address), words in zip(parts, loads):
@@ -412,13 +479,43 @@ def compile_a8w4_gateup_stream(
         P = min(PREFETCH, KB)
         # Shared steps load twice the routed bytes: as many bytes in flight from fewer steps ahead.
         PW = min(P, 2) if shared else P
+        if AG:
+            # Fused entry: chunk c's flags (lane: source lane // NP, pusher lane % NP) are read one chunk ahead and
+            # waited for before its first activation load; the weights go first (they wait for nothing).
+            ag_flags, ag_want, ag_limit, ag_err, ag_rank = ag
+            ag_live = (lane < AG * NP) & (lane // NP != ag_rank)
+
+            def ag_flag(c):
+                at = (F0 + c * (AG * NP) + lane) * 4
+                return fx.Int32(_load_if(ag_flags, ag_live, at, 1, aux=SYS)[0])
+
+            def ag_pending(seen):
+                return _ballot_any(ag_live & (seen != ag_want))
+
+            def ag_spin(c):
+                late = _spin(lambda: ag_pending(ag_flag(c)), ag_limit)
+                _report_timeout(late & (lane == 0), ag_err, ERR_ENTRY)
+
+            ag_seen = {AG_FROM: ag_flag(AG_FROM)}
+            plain_load_a = load_a
+
+            def load_a(kb):
+                if kb % 16 == 0 and kb // 16 >= AG_FROM:
+                    c = kb // 16
+                    _when(ag_pending(ag_seen.pop(c)), lambda: ag_spin(c))
+                    if c + 1 < CH:
+                        ag_seen[c + 1] = ag_flag(c + 1)
+                return plain_load_a(kb)
+
+            stages = [load_w(kb) for kb in range(PW)]
         if ACT_STEPS > 1:
             acts = {
                 kb: load_a(kb) for kb in range(0, min(2 * ACT_STEPS, KB), ACT_STEPS)
             }
         else:
             acts = {kb: load_a(kb) for kb in range(P)}
-        stages = [load_w(kb) for kb in range(PW)]
+        if not AG:
+            stages = [load_w(kb) for kb in range(PW)]
         for kb in range(0, min(SYNC, KB), ACT_STEPS):
             write_a(kb, acts.pop(kb))
         _lds_barrier()
@@ -558,7 +655,9 @@ def compile_a8w4_gateup_stream(
                 _store(out_rsrc, [fx.Uint32(0)] * 4, pad)
 
     SH_PTR = fx.Pointer if SHARED else fx.Constexpr
-    NAME = "a8w4_gateup_stream" + ("_sh" if SHARED else "")
+    AGP = fx.Pointer if AG else fx.Constexpr
+    AGI = fx.Int32 if AG else fx.Constexpr
+    NAME = "a8w4_gateup_stream" + ("_sh" if SHARED else "") + ("_ag" if AG else "")
 
     @flyc.kernel(
         known_block_size=[64 * W, 1, 1],
@@ -579,12 +678,36 @@ def compile_a8w4_gateup_stream(
         rows: fx.Int32,
         p_sw: SH_PTR = None,
         p_ss: SH_PTR = None,
+        p_tab: AGP = None,
+        p_epoch: AGP = None,
+        p_err: AGP = None,
+        m: AGI = None,
+        rank: AGI = None,
+        limit: AGI = None,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
         group = fx.Int32(gpu.block_id("x"))
         blk = fx.Int32(gpu.block_id("y"))
+        ag = None
+        if const_expr(AG):
+            tab = _rsrc(_address(p_tab), 2 * AG * 8)
+            want = fx.Int32(_s_load(p_epoch, 0)) & _EPOCH_BITS
+            pusher = group + blk * G
+            _when(
+                (blk < PROWS) & (pusher < NP),
+                lambda: ag_push(pusher, lane, wave, tid, m, rank, tab, want),
+            )
+            failed = fx.Int32(_load(_rsrc(_address(p_err), 4), 0, 0, 1, aux=SYS)[0])
+            ag = (
+                _rsrc(_entry(tab, AG, 1, rank), FLAG_BYTES),
+                want,
+                (failed != fx.Int32(0)).select(fx.Int32(0), limit),
+                p_err,
+                rank,
+            )
+            blk = blk - PROWS
         if const_expr(SHARED and SPREAD):
             blk = _spread(blk, rows, M, BLOCK_M, SPREAD)
         if const_expr(SHARED and XCDS and not SPREAD):
@@ -597,6 +720,8 @@ def compile_a8w4_gateup_stream(
         live, block = _block_head(
             blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
         )
+        if const_expr(AG):
+            live = (fx.Int32(gpu.block_id("y")) < PROWS).select(fx.Int32(0), live)
         ptrs = (p_x, p_w, p_d, p_out, p_w_scale, p_x_scale)
         if const_expr(SHARED):
             ptrs_s = (p_x, p_sw, p_sw, p_out, p_ss, p_x_scale)
@@ -604,7 +729,16 @@ def compile_a8w4_gateup_stream(
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if (live == subs) & routed:
                     body(
-                        subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs
+                        subs,
+                        lds,
+                        act_lds,
+                        _first(block, subs),
+                        lane,
+                        wave,
+                        group,
+                        M,
+                        ptrs,
+                        ag=ag,
                     )
                 if (live == subs) & (block.expert == E):
                     body(
@@ -618,17 +752,31 @@ def compile_a8w4_gateup_stream(
                         M,
                         ptrs_s,
                         True,
+                        ag=ag,
                     )
         else:
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if live == subs:
                     body(
-                        subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs
+                        subs,
+                        lds,
+                        act_lds,
+                        _first(block, subs),
+                        lane,
+                        wave,
+                        group,
+                        M,
+                        ptrs,
+                        ag=ag,
                     )
+
+    def grid(a):
+        blocks = sorted_blocks(a["M"], a["task_num"], TOPK, E)
+        return (NB // W, blocks + PROWS if AG else blocks, 1)
 
     return launcher(
         a8w4_gateup_stream,
-        lambda a: (NB // W, sorted_blocks(a["M"], a["task_num"], TOPK, E), 1),
+        grid,
         (64 * W, 1, 1),
         extra=("task_num",),
         derived={
