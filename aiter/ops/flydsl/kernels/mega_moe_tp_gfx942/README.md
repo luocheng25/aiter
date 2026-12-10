@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-09 23:21）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信；并在 MI300X 上测 DeepSeek-V4.1-Flash 层（ds_layer_tp4 TP4 AR 与 ds_dp4 DP4 ag_rs，31 例，权重保持 8 B 布局）并优化，验收同 Pro：同一冻结基线方法与对照，Flash 31 例与 Pro 30 例各自几何均值 ≥ 1.15×（1.15× 相对冻结基线）· 已完成 15 个里程碑（含本提交 M15） · 累计 1.161× · 下一步：等你决定
+> 由 mf 生成（12-10 00:59）· 目标：按 DeepSeek-V4.1-Flash 的做法给 MegaMoeTPGfx942 加 DeepSeek-V4-Pro 层（H7168、E384、topk6、每卡 I384、FP8 shared）：TP8 AR 与 DP8 ag_rs，功能正确，性能对照 a8w4_ptpc + 集合通信；并在 MI300X 上测 DeepSeek-V4.1-Flash 层（ds_layer_tp4 TP4 AR 与 ds_dp4 DP4 ag_rs，31 例，权重保持 8 B 布局）并优化，验收同 Pro：同一冻结基线方法与对照，Flash 31 例与 Pro 30 例各自几何均值 ≥ 1.15×（1.15× 相对冻结基线）· 已完成 16 个里程碑（含本提交 M16） · 累计 1.161× · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -135,13 +135,13 @@ MI300X 复核中位：对冻结基线 Pro 30 例 1.165×、Flash（DS）31 例 1
 | Flash stream：TP4 32–2048、DP4 8–512（214–878 µs） | — | — | — | 0.76–0.96 | 3.82（72% / 84%）/ 316（12% / 28%） | 3.63 / 240 | TP4 M ≤ 512 与 DP4 `M_r` ≤ 25 走 moesum_lamport，DP4 更大走 reduce_flag（入口直写），TP4 M1024–2048 走流式 Down_tp（10 × 512 列）；shared 全部并进 routed，不等侧流汇合 |
 | Flash prefill：TP4 ≥ 4096、DP4 ≥ 1024（1246–8996 µs） | — | — | — | 0.64–0.85 | 1.49（28% / 33%）/ 547（21% / 48%） | 1.12 / 354 | 求和融进 Down_tp（10 × 512 列、按 8 个 XCD 分块，求和 WG 的个数与位置按 M 分两档）；TP4 M ≥ 8192 的 shared Down 也并进 Down_tp；DP4 的 shared 本地化、在侧流上藏到入口下面（本卡行先量化），入口直写 |
 | Pro decode：TP8 1–16、DP8 1–2（19.4–139.6 µs） | — | — | — | 0.61–0.89 | 2.81（53% / 62%）/ 13.6（0.5% / 1.2%） | 2.50 / 12.1 | 同 MTP decode 行；decode 到 M22（DP `M_r` 2）全用混合 Down、权重非临时读，DP8 的入口并进 Gate/Up：M1 的 Gate/Up 2.57 TB/s（48% / 56%），对照同一 kernel 1.18 TB/s（22% / 26%）；对照 M8 起换 stream |
-| Pro stream：TP8 32–2048、DP8 4–256（218–808 µs） | — | — | — | 0.85–1.01 | 3.87（73% / 85%）/ 298（11% / 26%） | 3.61 / 272 | 同 Flash：TP8 M ≤ 832 与 DP8 `M_r` ≤ 9 走 moesum_lamport，DP8 更大走 reduce_flag，DP8 入口直写、免拷贝段；TP8 M833 起流式 Down_tp 块 64；M ≤ 256 与 ≥ 833（DP 按 W·M_r）的 shared 并进 routed：M1024 / 1280 与对照持平（第 6 节） |
+| Pro stream：TP8 32–2048、DP8 4–256（218–808 µs） | — | — | — | 0.85–1.01 | 3.87（73% / 85%）/ 298（11% / 26%） | 3.61 / 272 | 同 Flash：TP8 M ≤ 832 与 DP8 `M_r` ≤ 9 走 moesum_lamport，DP8 更大走 reduce_flag，DP8 入口直写、免拷贝段；TP8 M833 起流式 Down_tp 块 64；M ≤ 256 与 ≥ 833（DP 按 W·M_r）的 shared 并进 routed：M1024 / 1280 与对照持平（1.009 / 1.002×，第 6 节） |
 | Pro prefill：TP8 ≥ 4096、DP8 ≥ 512（1185–8646 µs） | — | — | — | 0.67–0.83 | 1.46（28% / 32%）/ 506（19% / 45%） | 1.09 / 339 | 求和融进 Down_tp（AR 14 个列块，求和 WG 的个数与位置按 M 分两档）；TP8 M ≥ 8192 的 shared Down 也并进 Down_tp；DP8 的 shared 本地化、在侧流上藏到入口下面（`M_r` ≤ 2048 本卡行先量化），入口直写 |
 
 | 来源 | 实现与版本 | 怎么调、怎么计时 | 口径 |
 |---|---|---|---|
 | 对照 `a8w4_ptpc`（bench 每例首个 MF_REF，即 mf 表的对照列） | moe-a8w4-roofline M32（f495a13d7）的单卡 `flydsl_moe_a8w4_ptpc` | 从 `MEGA_TP_REF_SRC` 的固定树私有载入；AR 后接 all-reduce，DP 先 all-gather、再 reduce-scatter，三种都在 custom 与 RCCL 实测等耗时的点换 RCCL（按卡数取值，见 bench 注释）：Pro 的 all-reduce 从 M4096、all-gather 从 M_r 256、reduce-scatter 从 M_r 512 起走 RCCL；与本实现同进程逐次交替、同协议计时：每次调用前写 512 MiB 冲掉 L2 / MALL、对齐各卡，4 组输入轮换，30 次取中位、取最慢的卡；两实现的 shared 侧流在起池时紧跟主流各 launch 一次、各占一个硬件队列，并自检与主流并发（否则退出） | 同一份工作（含 shared），字节与 FLOPs 按本卡 I；它在各档自己选 kernel：decode 到 Qwen TP2 8、TP4 16，DS / MTP 8，DP 2；prefill 从 Qwen 4096、DS / MTP 2048、DP 512 起；Pro 的 H7168：它的 decode Gate/Up 支持 K % 512 == 0、却只放行 H ≤ 4096 与 5120，bench 载入后在内存里放行 7168（对照输出每次计时照样过判据），档界按它对其余 H ≥ 4096 的规则（decode 到 M7、不按 expert 去重；按 5120 的规则 M8 起去重，慢 1.34–1.41×，不取）：TP8 M1–7 decode、M8–2048 stream、≥ 4096 prefill，DP8（汇集后 M = 8·M_r）M_r ≤ 256 stream、≥ 512 prefill |
-| 额外对照 #8530（只 Pro DP8，打印在 a8w4_ptpc 之后，不进 mf 表；只作参考，不当验收对照） | ROCm/aiter#8530（`tingqli:tq/mega-gfx942-dsv41` @ fca78a10d）的 `MegaMoEGfx942`，EP8 a8w4，MF_REF 名 `mega_moe_gfx942_8530_ep8_noshared` | 从 `MEGA_TP_REF8530_SRC` 的树以独立包名载入，内存里把 Pro 加进它的白名单；同 token、同权重（每卡它的 48 个 expert，全 I）、同路由；main / small_M / large_M 三条路径与其余实现逐次交替，每例取最快并记下路径（M_r ≤ 128 small_M、256–512 main、≥ 1024 large_M） | 不含 shared expert（约占 1/7 FLOPs）；EP：每卡只算自己的 48 个 expert，token 按 expert 派发再收回；精度按它的量化点（x 与中间量每 1×128 一组）建的 FP32 参考核，判据同本实现；复核中位（同卡 4 轮）：本实现 ÷ #8530 几何均值 0.99×，M_r 1–32 快（0.66–0.94×），≥ 64 持平到慢（1.00–1.51×） |
+| 额外对照（EP，只 DP 例；不进 mf 表，只作参考、不当验收对照）：#8530 只有 Pro DP8，bench 在 a8w4_ptpc 之后打印；hybrid-eval 有 Pro DP8 与 DS DP4，不在 bench 里 | 都是 `MegaMoEGfx942` 的 EP a8w4：#8530 为 ROCm/aiter#8530（`tingqli:tq/mega-gfx942-dsv41` @ fca78a10d），EP8，MF_REF 名 `mega_moe_gfx942_8530_ep8_noshared`；hybrid-eval 为 tingqli/aiter `tmp/mega-gfx942-hybrid-eval` @ 5377daea3，Pro DP8 对 EP8、DS DP4 对 EP4（TP 例各卡 token 相同，EP 没有对应，不测） | 都以独立包名载入其树、内存里放行 Pro；同 token、同权重（每卡它的 E/W 个 expert，全 I）、同路由；与本实现同进程逐次交替、同协议计时；各条路径分别计时，每例取最快且过判据的（对它们偏有利）。#8530：从 `MEGA_TP_REF8530_SRC` 载入，main / small_M / large_M（M_r ≤ 128 small_M、256–512 main、≥ 1024 large_M）。hybrid-eval：改 bench 要换基线重新冻结，所以由仓库外的测量脚本借冻结 bench 的进程池与计时协议另测，与本实现、a8w4_ptpc、#8530 逐次交替，2 轮 × 30 次中位；路径 main / hybrid（main 加 large_M 的 256 行任务）/ small_M（一个 kernel 占满整卡），small_M 开到 M_r 256（它在 MI300X 的默认档界）：M_r ≤ 256 small_M，Pro 512–1024 与 DS 512–2048 main，更大 hybrid；x 按它默认的每 1×128 量化 | 不含 shared expert（约占 1/7 FLOPs；本实现含，比值对本实现偏严），TB/s、TFLOPS 各按自己的工作量；EP：每卡只算自己的 expert，token 按 expert 派发再收回；精度按它的量化点（x 与中间量每 1×128 一组；hybrid-eval 按每卡本地 expert 的全 I 分组）建的 FP32 参考核，判据同本实现，都过。本实现 ÷ #8530（复核中位，同卡 4 轮）几何均值 0.99×，M_r 1–32 快（0.66–0.94×），≥ 64 持平到慢（1.00–1.51×）。本实现 ÷ hybrid-eval（M_r 取 1、2、4…）：Pro DP8 几何均值 1.035，M_r ≤ 32 快（0.65–0.95×）、≥ 64 慢（1.03–1.61×），逐个 0.655 / 0.760 / 0.867 / 0.809 / 0.869 / 0.949 / 1.034 / 1.126 / 1.217 / 1.266 / 1.261 / 1.485 / 1.606（到 4096）；DS DP4 0.949，≤ 128 快（0.62–0.96×）、256 持平（1.015）、≥ 512 慢（1.10–1.36×），逐个 0.616 / 0.668 / 0.844 / 0.850 / 0.850 / 0.858 / 0.911 / 0.962 / 1.015 / 1.175 / 1.135 / 1.100 / 1.268 / 1.355（到 8192）；小批本实现读权重快（Pro M_r 1：2.42 TB/s（46% / 53%）对它 1.50（28% / 33%）），大批它算得快（Pro M_r 4096：本实现 508 TFLOPS（19.4% / 44.8%）对它 699（26.7% / 61.6%）；DS 8192：552（21.1% / 48.6%）对 640（24.5% / 56.4%）），快在 Down 的 K 是全 I、跨卡只搬路由行；Pro 上 #8530 ÷ hybrid-eval 1.046 |
 | 逐 kernel（bench `--kernels`，手动开）：性能优化的衡量标准，以后的性能里程碑按它验收；配合 ATT（Advanced Thread Trace，rocprofv3 的指令级追踪）找瓶颈 | bench 的 `kernel_cost`：按 kernel 名前缀给 FLOPs、本卡 HBM 与 XGMI 字节（用该例实际路由；每个张量只算一次，是下界；集合通信、排序是近似） | 正常计时后两实现各再调 10 次（同协议），torch.profiler 设备时间线按空转 kernel 切出每次调用的 kernel，每个 kernel 取各卡中位里最慢的；打印 `MF_KERNEL` 行与每例一张表，不进 mf 表 | 每个 kernel 的 TFLOPS、TB/s（跨卡 kernel 另有 XGMI 每链路 GB/s）各给两个比：占 MI300X spec 峰值（FP8 稠密 2614.9 TFLOPS、HBM 5.3 TB/s）与占本机可达（FP8 GEMM 1135 TFLOPS、HBM 读 4.55 TB/s、XGMI 每链路 41.6 GB/s，本机实测，测法见 bench 注释；4 卡实测每链路 46，4 卡用例的 XGMI 占可达偏高约 11%）；Pro 各档最耗时的 kernel 见 [kernels.md 1.1](kernels.md#11-一次调用五步--三档) 折叠层 |
 
 - 基线与指标：冻结于 7b00465439（Pro 30 + Flash 31 例，3 次中位，噪声 ±0.61%），目标两者几何均值各快 1.15×；旧 100 例是更早的冻结（之后 Qwen、MTP 的 ISA 没变）。
@@ -368,7 +368,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 ## 6. 风险与待定
 
 - Down_tp 没吃满：求和 WG 与计算 WG 争 CU 占位（Pro 大 M 的 16 B 计算 WG 更快、挤了求和）；旧 100 例 8 例慢于对照 1.03–1.24× → 改求和 WG 结构。
-- Pro：TP8 M1024 / 1280 只与对照持平（1.009 / 1.002×，差在块 64 的 Gate/Up → 改块 32）；DP8 M_r ≥ 64 慢于 #8530。
+- 对照差距：TP8 M1024 / 1280 与 PTPC 持平（→ Gate/Up 改块 32）；DP 大批慢于 EP 对照（不含 shared）：Pro M_r ≥ 64 至 1.61×、DS ≥ 512 至 1.36×，不走 EP。
 - 代表性：`TUNE` 不分设备（DS、Pro 按 MI300X 拟合，Qwen、MTP 按 MI308X）、bench 路由均匀随机，换设备或偏斜路由没评估 → 复测或按设备分行；tp2_m32 的对照随运行顺序变约 6%。
 - ±inf 输入：decode 档对 x 全为 ±inf 的行出有限值（不传播 inf），DP 与 AR 还不同（差到 1410，quant_ag 版同）；有限行逐位相同，只涉非法输入 → 定语义后补 DP decode 逐位用例。
 - 维护：与单卡 op 分叉、文件不再一一对应，合入单卡改动要按函数手工移植；launcher 工厂依赖 FlyDSL 0.5.3 内部行为 → 升级时逐字核对 ISA 与 launch 参数。
@@ -401,8 +401,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M12 ✅ 已推送 · 维护 · stream 档把 shared expert 整条并进 routed 流式 … · 1.014× 对 M11（预期 1.013×） · [提交](https://github.com/luocheng25/aiter/commit/a4774c19637929e5f13af2863c4a2bec88737b25)
 - M13 ✅ 已推送 · 维护 · 余量收口（合并原 M14）：DP prefill 本卡行先量化供 shared… · 1.008× 对 M12（预期 1.005×） · [提交](https://github.com/luocheng25/aiter/commit/d15343abce7007db754834e3c78ecbb49ceb5a8c)
 - M14 ✖ 放弃 · 维护 · DP decode 档把入口 AG 并进 decode Gate/Up：Gat… · 预期 1.003×
-- M15 ✅ 本提交 · 维护 · 只补用例：DP decode 入口并进与 DP 按卡号序逐位（pro_dp8 … · 预期 1×
+- M15 ✅ 已推送 · 维护 · 只补用例：DP decode 入口并进与 DP 按卡号序逐位（pro_dp8 … · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/aa7401d5312984108497ec51d14eda13317289f8)
+- M16 ✅ 本提交 · 分析 · 度量：性能数据加 hybrid-eval 额外对照（DP 例，EP8 / EP…
 
-下一步（本提交的承诺）：等你决定
+下一步（本提交的承诺）：写报告
 
 <!-- /mf:roadmap -->
