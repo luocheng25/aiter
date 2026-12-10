@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-09 09:43）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 30 个里程碑（含本提交 M30） · 累计 0.995×（最佳 1.002×） · 下一步：写报告
+> 由 mf 生成（12-10 06:55）· 目标：从 mega-tp-a8w4-slim-M11（6857ba24e）出发，推送到同一分支 luocheng/mega-tp-a8w4-roofline（tag mega-tp-a8w4-trim-M*），把 .py 从 18.2k 行缩到约 1 万行（不含 .md）：A 不丢性能（ISA 守卫验收）——docstring 极限压缩、移除大部分注释、本卡 op 并进 TP 层去掉钩子间接层、配置表数据驱动；B 逐项实测去掉 5 个边际优化（持久化 Gate/Up、分段 + SDMA、自写 shared Down、tp_reduce、#10 收尾量化），变慢 >3% 的逐项问用户（1× 相对冻结基线）· 已完成 31 个里程碑（含本提交 M31） · 累计 0.995×（最佳 1.002×） · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -68,7 +68,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 |---|---|---|---|---|
 | decode（#1–#3） | TP2 1–6、TP4 1–10；DS / MTP 1–6；DP 1 | 不排序（路由太少，按 expert 补齐的 M 块几乎全是填充）：Gate/Up 每个 WG 管一条路由的 16（或 32）个通道、核内量化 x（DP 用入口量化好的），Down 每个 WG 管一个 token 的 32（槽对 16）个输出通道；Qwen M ≥ 3、DS M ≥ 4 先行量化 mid，Down 一次读两个槽（槽对），更小的 M 由 Down 自己量化 | decode 交换 | 不排序：M1 快 2.6–5.8 倍（单卡测量） |
 | stream（#4–#10） | TP2 7–2052、TP4 11–2611；DS 7–1536、MTP 7–1365；DP：DS 2–384、MTP 2–341（上限按 R：默认 44，Qwen TP4 56；H 5120 且路由 ≥ 4096 时 24，MTP 到 M1365 路由不满 4096，仍按 44） | 路由排成 M16 / M32 / M64 块（16 / 32 / 64 行），权重直读寄存器、只读一遍；Down：Qwen 原子加进输出，DS / MTP 每条路由写一行 routes | 按输出字节：一趟往返、reduce_flag 或流式 Down_tp（下表） | Qwen TP2 R44 是 prefill 的 0.93×、R55 0.98–0.99×、R66 1.04–1.06×（交叉点在 R55–66，界偏早）；TP4 的 56 是实测交叉点 |
-| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | M64 块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid；路由多时换持久化版（Qwen M ≥ 5958；DS M ≥ 12288，DP M_r ≥ 3072）：4 wave 版每个 WG 只做一个 M 块，序言与收尾时 MFMA 空着，改成每 CU 一个常驻 WG、两组 wave 一组算一组搬，MFMA 不断流（Gate/Up 耗时：DS M16384 0.89×、Qwen TP2 M16384 0.97–0.98×） | prefill Down_tp | mid 写 bf16：行量化是写 f32 mid 时的 0.66–0.80×（DS M32768 170 → 113 µs） |
+| prefill（#11、#12） | TP2 ≥ 2053、TP4 ≥ 2612；DS ≥ 1537、MTP ≥ 1366；DP：DS ≥ 385、MTP ≥ 342 | M64 块，激活过 LDS 双缓冲；Gate/Up 写 bf16 mid；路由多时换持久化版（Qwen M ≥ 5958；DS M ≥ 12288，DP M_r ≥ 3072）：4 wave 版每个 WG 只算一块（一个 M64 块 × 64 个 gate 与同号 up 通道），序言与收尾时 MFMA 空着，改成每 CU 一个常驻 WG、两组 wave 一组算一组搬，MFMA 不断流（Gate/Up 耗时：DS M16384 0.89×、Qwen TP2 M16384 0.97–0.98×） | prefill Down_tp | mid 写 bf16：行量化是写 f32 mid 时的 0.66–0.80×（DS M32768 170 → 113 µs） |
 
 | ⑤ 做法 | 怎么做 | 何时用 | Qwen TP2 | Qwen TP4 | DS / MTP AR | DS / MTP DP（M_r） |
 |---|---|---|---|---|---|---|
@@ -343,7 +343,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M29 ✅ 已推送 · 分析 · 探测：stream Down_tp 的 X / Y 个数与插入位置、档界两侧与… · [提交](https://github.com/luocheng25/aiter/commit/47abc26d1d1147b8ae1fc6dbd60848f407e2491b)
 - M28a ✅ 已推送 · 维护 · 文档：全文统一用词（按 GEMM 的 M / N / K 分块：N64 块、K… · [提交](https://github.com/luocheng25/aiter/commit/24f3a14d959ff3a5f949da48264225fa49d7ede1)
 - M28b ✅ 已推送 · 维护 · 文档：16 节流水线改成具体形状的流程（首行常量、带起止的 for 循环、[k… · [提交](https://github.com/luocheng25/aiter/commit/6c81652fc8cb7fc7d6d7d79a5df9594972943599)
-- M30 ✅ 本提交 · 维护 · 调界：BM 界 12 → R < 12、DS 持久化 Gate/Up 门槛 9… · 1.002× 对 M29
+- M30 ✅ 已推送 · 维护 · 调界：BM 界 12 → R < 12、DS 持久化 Gate/Up 门槛 9… · 1.002× 对 M29 · [提交](https://github.com/luocheng25/aiter/commit/523cd20cf7f4f6a603f528973113d5546682f6c4)
+- M31 ✅ 本提交 · 维护 · 文档：任务划分表的 WG tile 写成一个 WG 的全部输出（prefill…
 
 下一步（本提交的承诺）：写报告
 

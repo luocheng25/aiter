@@ -99,7 +99,7 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | 权重块 | 16 行 × K64 的权重（512 B）：64 个 lane 各读 8 B 正好一块（2.1）；prefill Gate/Up 一个阶段走一个 K128 步 |
 | 对、槽对 | 对 = 一条 16 B 读同时拿到、一起算的两块权重（2.2）：decode Gate/Up 是同一组 16 行相邻的两个 K64 步，stream Down 是相邻两个 N16 块的同一个 K64 步（decode 单槽 / 混合 Down 也成对读两个 N16 块，图里按 K64 步计）；槽对 = 一个 token 相邻的两个槽（3.4 B）；prefill Down 一次算一个 N64 块（3.4 D） |
 | MFMA 的行与列 | FP8 MFMA 16×16×32 算 `D[16×16] += A[16×32]·B[32×16]`；**行**指 `A`、`D` 的行，**列**指 `B`、`D` 的列。decode 档（Gate/Up、Down）`A` = 激活（一个 token 广播到 16 行）、`B` = 权重，输出的列是通道；stream / prefill 档的 Gate/Up 与 Down `A` = 权重、`B` = 激活，输出的行是通道、列是排序行。例外：Qwen 原子加的 stream Down（#4、#5、#9）`A` = 激活、`B` = 权重，输出的行是排序行、列是通道，一个 lane 拿着相邻两个通道、一条 bf16x2 原子加写两个；shared 的 preshuffle GEMM（3.6）也是 `A` = 激活（行 = token） |
-| WG tile、wave 排布 a×b | WG tile = 一个 WG 一次处理的输出块（行 × 列），沿 K 分步的写每步多少 K（「K 全长」= 激活的全部 K 先放进 LDS，整块一起算完；「K 走完」= 块分几部分依次各走一遍 K）。wave 排布 a×b = 这个输出块沿行分 a 份、沿列分 b 份，各 wave 一份（1×4 = 行不分、列分 4 份）。行、列按输出张量算，不按 MFMA：行 = token 或路由（decode、逐行量化与跨卡求和的 kernel）、排序行（stream / prefill 的矩阵乘）；列 = 通道（GEMM 的 N 维：Gate/Up 的 gate / up 通道、Down 的输出通道，沿 `H`），各表写成「行 × 通道」。不按输出切的照实写切法（gate / up × K 前后半、按槽列分、轮流取单元），多组 wave 写组数 |
+| WG tile、wave 排布 a×b | WG tile = 一个 WG 从开始到结束算的全部输出（行 × 通道）；WG 内按更小的块循环的写成「总量（每次的块 × 次数）」，如 prefill Down 的「64 行 × 1536 通道（24 个 N64 块，逐块算）」；按 grid 步进取多份活的写份数公式与例子；沿 K 分步的写每步多少 K（「K 全长」= 激活的全部 K 先放进 LDS，整块一起算完；「K 走完」= 括号里的每一块（对）依次各走一遍 K）。wave 排布 a×b = 这个输出块沿行分 a 份、沿列分 b 份，各 wave 一份（1×4 = 行不分、列分 4 份）；「每个 wave 管什么」也按整个 WG tile 写（循环的照样写总量）。行、列按输出张量算，不按 MFMA：行 = token 或路由（decode、逐行量化与跨卡求和的 kernel）、排序行（stream / prefill 的矩阵乘）；列 = 通道（GEMM 的 N 维：Gate/Up 的 gate / up 通道、Down 的输出通道，沿 `H`），各表写成「行 × 通道」。不按输出切的照实写切法（gate / up × K 前后半、按槽列分、轮流取单元），多组 wave 写组数 |
 | token tile、单元、项、item | token tile = 跨卡求和时相邻几个 token 一组；单元 = 跨卡求和 kernel 里一个 wave 一次管的量：一个 token 的 512 个通道（每 lane 8 个，3.5 B–D）；项 = 持久化 Gate/Up 一个组一次做的活：一个 M64 块 × 一个 N64 块（64 gate + 64 up 通道，3.2 D）；item = gather 的一份活：一个（N 段，tile）（3.5 D）；送出 WG X（3.5 D）的「一步」= 一个 wave 一次读进、相加的一批单元：DS / MTP 是 tile 里归它的全部单元，Qwen 一次一个 |
 | one-shot、two-shot | 跨卡求和走几趟：one-shot = 每卡把整份 partial 发给其余各卡、各自全部相加（decode 交换）；two-shot = 先送到 owner 相加、再把和广播回各卡（AR 的其余做法；DP 只走第一趟，送到 home 卡） |
 | RS、AG、中毒位 | `reduce_flag`（3.5 C）与 `Down_tp`（3.5 D）每个 tile 的两面 epoch 旗（2.4）：RS = 某卡的 partial 已进 owner 的 `inbox`（该卡在 owner 上置的旗）；AG = owner 的和已进各卡 `landing`（owner 在各卡上置的旗；DP 不广播，只表示 owner 已加完）；中毒位 = owner 等 RS 超时仍发 AG 时旗里带的错误标记，收到的卡跟着置错误位 |
@@ -414,7 +414,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 ## 3. 从前往后：各步的 kernel
 
-按一次调用的先后：3.1 ① 前端 → 3.2 ② Gate/Up → 3.3 ③ 行量化 → 3.4 ④ Down → 3.5 ⑤ 跨卡求和 → 3.6 shared。卡片统一为用在哪 → 输入 → 输出 → 任务划分（变体表 → grid 公式 → 例子表 → 其余）→ 数据放置 → 流水线 → 关键设计，理由与实测在末尾折叠里；流水线是一张「序言 → 循环 → 收尾」流程图，照代码的发出顺序、调度与数据依赖画：首行「常量：」写这张图对应的形状，循环写成带起止的 `for`，只在部分迭代做的事行首写 `[条件]`，常量（K64 步数、N64 块数、每步发哪几个读……）直接代进图里；图例在 [3.1 A](#a-dp-入口) 写全。变体表一行一个变体，寄存器取自编译产物；每 SIMD 最多 8 个 wave，「wave / SIMD」写一个 WG 在每个 SIMD 上占几个 wave → CU 放满时每个 SIMD 共几个，每 CU 几个 WG 再受 LDS（每 CU 64 KiB）与 SGPR 限。例子表的「每 CU」= WG 数 ÷ 80，「几轮」= WG 数 ÷（80 × 每 CU 几个）向上取整，1 轮 = 全部 WG 能同时驻留；各 kernel 的总览见[第 4 节](#4-资源与占用一览)，三档各自的思路见 1.1 的折叠。
+按一次调用的先后：3.1 ① 前端 → 3.2 ② Gate/Up → 3.3 ③ 行量化 → 3.4 ④ Down → 3.5 ⑤ 跨卡求和 → 3.6 shared。卡片统一为用在哪 → 输入 → 输出 → 任务划分（变体表 → grid 公式 → 例子表 → 其余）→ 数据放置 → 流水线 → 关键设计，理由与实测在末尾折叠里；流水线是一张「序言 → 循环 → 收尾」流程图，照代码的发出顺序、调度与数据依赖画：首行「常量：」写这张图对应的形状，循环写成带起止的 `for`，只在部分迭代做的事行首写 `[条件]`，常量（K64 步数、N64 块数、每步发哪几个读……）直接代进图里；图例在 [3.1 A](#a-dp-入口) 写全。变体表一行一个变体，寄存器取自编译产物；「WG tile」写一个 WG 从开始到结束算的全部输出，WG 内循环的写总量与次数（[1.2](#12-符号与术语)），「每个 wave 管什么」也按这个总量写；每 SIMD 最多 8 个 wave，「wave / SIMD」写一个 WG 在每个 SIMD 上占几个 wave → CU 放满时每个 SIMD 共几个，每 CU 几个 WG 再受 LDS（每 CU 64 KiB）与 SGPR 限。例子表的「每 CU」= WG 数 ÷ 80，「几轮」= WG 数 ÷（80 × 每 CU 几个）向上取整，1 轮 = 全部 WG 能同时驻留；各 kernel 的总览见[第 4 节](#4-资源与占用一览)，三档各自的思路见 1.1 的折叠。
 
 ### 3.1 前端
 
@@ -427,7 +427,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td><code>quant_ag</code></td><td>DP 的入口（#3、#7、#8、#12）</td><td>4（寄存器）</td><td>104 → 4</td><td>0</td><td>4 行 × <code>H</code>（一组）</td><td>4</td><td>1 → 4</td><td>4×1</td><td>组里的第 <code>i</code> 行（整行 <code>H</code> 个值）</td></tr>
+<tr><td><code>quant_ag</code></td><td>DP 的入口（#3、#7、#8、#12）</td><td>4（寄存器）</td><td>104 → 4</td><td>0</td><td>本卡 c 组 × 4 行 × <code>H</code>，逐组量化并推给其余 3 张卡，再逐组拷入它们推来的同号组；WG <code>w</code> 管第 <code>w</code>、<code>w</code> + grid、… 组，c = ⌈(⌈<code>M_r</code>/4⌉ − <code>w</code>) / grid⌉：<code>M_r</code> ≤ 1024 时 1 组，<code>M_r</code> 2048 时 2 组，8192 时 8 组（32 行）</td><td>4</td><td>1 → 4</td><td>4×1</td><td>每组的第 <code>i</code> 行（整行 <code>H</code> 个值；c 组共 c 行，拷入时同样取各卡同号组的第 <code>i</code> 行）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS / MTP（DP，#3、#7、#8、#12） · 主路径</summary><pre>常量：H = 5120 = 5 段 × 1024 个值（每 lane 每段 16 个）；W = 4 张卡（本卡外 3 张）；一组 = 4 行，wave i 管第 i 行
       grid = min(256, ⌈M_r/4⌉) 个 WG；共 ⌈M_r/4⌉ 组，WG w 管第 w、w + grid、… 组
 序言
@@ -448,7 +448,7 @@ for q = w, w + grid, … &lt; ⌈M_r/4⌉（拷第 q 组；运行时循环）
 </tbody>
 </table>
 
-  - grid = min(256, ⌈`M_r`/4⌉)：每 4 行一组，一个 WG 一次一组，各 WG 轮流取组。
+  - grid = min(256, ⌈`M_r`/4⌉)：每 4 行一组，WG `w` 依次取第 `w`、`w` + grid、… 组（`M_r` ≤ 1024 时每个 WG 只 1 组）。
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
@@ -517,7 +517,7 @@ for q = w, w + grid, … < ⌈M_r/4⌉（拷第 q 组；运行时循环）
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td><code>stream_prep</code>：Qwen</td><td>#4、#5、#9、#11</td><td>6（寄存器与 LDS）</td><td>75–76 → 6</td><td>9.8 KiB</td><td>量化 WG 4 行 × <code>H</code>；排序 WG 一次一段 256 条路由（计数时一轮读 4096 条）</td><td>4</td><td>1 → 6</td><td>4×1</td><td>量化 WG：一行 <code>x</code>（流式顺带把 <code>out</code> 这一行写 0）；排序 WG：一段里的 64 条路由，每线程一条</td></tr>
+<tr><td><code>stream_prep</code>：Qwen</td><td>#4、#5、#9、#11</td><td>6（寄存器与 LDS）</td><td>75–76 → 6</td><td>9.8 KiB</td><td>量化 WG 4 行 × <code>H</code>；排序 WG S 段 × 256 条路由，逐段落位（段数 P = ⌈R/256⌉，S = ⌈P/64⌉：P ≤ 64 时 1 段；Qwen TP2 M4096 3 段 = 768 条，M32768 22 段），另写 expert e（e % n = 本 WG 号）的 M 块号与填充行；计数时每个排序 WG 都扫全部 R 条（一轮读 4096 条）</td><td>4</td><td>1 → 6</td><td>4×1</td><td>量化 WG：一行 <code>x</code>（流式顺带把 <code>out</code> 这一行写 0）；排序 WG：每段的第 64<code>i</code> … 64<code>i</code>+63 条路由（S 段共 64S 条），每线程每段一条</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen 流式（#4、#5、#9，TP2 M7–2052、TP4 M11–2611） · 主路径 + Ⓒ 清零 out</summary><pre>常量：R = 11·M 条路由（10 个 routed 槽 + 融合 shared 的末槽，E = 513）；BM 16 / 32 / 64（按 R）；H = 2560 = 5 段 × 512 个值（每 lane 每段 8 个） ◀Ⓒ
       每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；其余 ⌈M/4⌉ 个是量化 WG
 排序 WG（第 g 个管第 gS … gS + S − 1 段）
@@ -601,7 +601,7 @@ for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
   发读整行 x（10 段 × 每 lane 16 B）→ 等 → 行最大值 → scale ◀Ⓑ
   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq（每段每 lane 8 B）
   → lane 0 写 xs</pre></details></td></tr>
-<tr><td><code>stream_sort</code>：DS / MTP</td><td>DP（#7、#8、#12），同一个 kernel 只发排序 WG</td><td>同上</td><td>同上</td><td>同上</td><td>排序 WG 一次一段 256 条路由</td><td>4</td><td>1 → 4</td><td>4×1</td><td>一段里的 64 条路由，每线程一条</td></tr>
+<tr><td><code>stream_sort</code>：DS / MTP</td><td>DP（#7、#8、#12），同一个 kernel 只发排序 WG</td><td>同上</td><td>同上</td><td>同上</td><td>排序 WG 同上（S 段 × 256 条路由，逐段落位；R = 7·M 或 4·M，M = 4·<code>M_r</code>：DS <code>M_r</code> 8192 为 14 段、MTP 8 段）</td><td>4</td><td>1 → 4</td><td>4×1</td><td>每段的第 64<code>i</code> … 64<code>i</code>+63 条路由（S 段共 64S 条），每线程每段一条</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS（DP，#7、#8、#12） · 主路径 + Ⓐ DS 常量 + Ⓓ 末槽列不排序 + Ⓔ 只发排序 WG</summary><pre>常量：R = 7·M 条路由（M = 4·M_r；6 个 routed 槽 + FP8 shared 的末槽，E = 384）；BM 16 / 32 / 64（流式按 R，prefill 64） ◀ⒶⒺ
       每段 256 条路由、每轮 4096 条；段数 P = ⌈R/256⌉，每个排序 WG 管 S = ⌈P/64⌉ 段，排序 WG n = ⌈P/S⌉ 个（≤ 64）；没有量化 WG ◀Ⓔ
 排序 WG（第 g 个管第 gS … gS + S − 1 段）
@@ -645,7 +645,7 @@ for u = 0 … S − 1（落位本 WG 的第 u 段；运行时循环）
   | Qwen TP2 M512（22 段） | (150, 1, 1) | 150 = 22 个排序 + 128 个量化 | 约 1.9 | 1 |
   | Qwen TP2 M4096（176 段，每 WG 3 段） | (1083, 1, 1) | 1083 = 59 + 1024 | 约 13.5 | 约 3 |
 
-  - 排序 WG 落位时 wave `i` 管一段里第 `64i` 到 `64i + 63` 条；量化 WG 一次 4 行，wave `i` 管第 `i` 行。
+  - 排序 WG 落位时 wave `i` 管每段里第 `64i` 到 `64i + 63` 条；量化 WG 只管 4 行，wave `i` 管第 `i` 行。
 - **数据放置**：排序 WG 在 LDS 放每个 expert 的计数与游标；量化 WG 整行在寄存器里。
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；WG 之间零通信；排序 WG 各管连续几段，每段 256 条路由、每线程一条。下图是主路径：Qwen 的 prefill（#11），排序 + 量化 `x`，不清零 `out`、没有 shared 槽列；其他变体 = 主路径 + 改动包（图下的折叠，按字母顺序叠加），各变体的完整流程嵌在任务划分表里它那一行下面）：
 
@@ -1540,9 +1540,9 @@ barrier         | b           |             | b           |               | b   
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>Qwen</td><td>#11，路由 ≥ 65536（M ≥ 5958）</td><td>1，常驻（寄存器）</td><td>195–201 → 2</td><td>32 KiB（每组 16）</td><td>同时 2 项（每组 1 项）；一项 = 64 行 × 128 通道（64 gate + 64 up），K 每步 128（<code>H</code> 2560 共 20 步）</td><td>8</td><td>2 → 2（两组各 1 个）</td><td>2 组，每组 1×4</td><td>本组当前项的 64 行 × (16 gate + 16 up)</td></tr>
+<tr><td>Qwen</td><td>#11，路由 ≥ 65536（M ≥ 5958）</td><td>1，常驻（寄存器）</td><td>195–201 → 2</td><td>32 KiB（每组 16）</td><td>两组的全部项，逐项算：组 q 做本 XCD 的第 q、q + 40、… 项，共 ⌈(本 XCD 的项数 − q) / 40⌉ 项（本 XCD 的项数 = 它的 M 块数 × <code>I</code>/64，随 M；Qwen TP2 M16384 每组约 96 项、一个 WG 约 192 项）；一项 = 64 行 × 128 通道（64 gate + 64 up），K 每步 128（<code>H</code> 2560 共 20 步）</td><td>8</td><td>2 → 2（两组各 1 个）</td><td>2 组，每组 1×4</td><td>本组每一项的 64 行 × (16 gate + 16 up)（逐项算，两组各做各的项）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen（#11，M5958 起） · 主路径 + Ⓐ 常量</summary><pre>常量：K = H = 2560 = 20 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 5 项（TP2：I 320）或 3 项（TP4：I 192） ◀Ⓐ
-      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 在每项里各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
       每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
   读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 5（TP2）/ 3（TP4）；为 0 的组直接结束） ◀Ⓐ
@@ -1575,9 +1575,9 @@ for j = 0 … 本组项数 − 1（项 j = 本 XCD 的第 q + 40j 项；运行�
 收尾
   [组 0] 补一次 b（配组 1 序言多的那次）
   → 等全部读写 → 最后一项的收尾不再摊，逐个 M16 块：选数 → 交换 → 拼 gate / up → × 通道因子 × xs →（限幅）→ SiLU·up → bf16 → 写出</pre></details></td></tr>
-<tr><td>DS</td><td>#11 M ≥ 12288、#12 <code>M_r</code> ≥ 3072</td><td>同上</td><td>同上</td><td>同上</td><td>同上，<code>H</code> 5120 共 40 步</td><td>8</td><td>同上</td><td>同上</td><td>同上</td></tr>
+<tr><td>DS</td><td>#11 M ≥ 12288、#12 <code>M_r</code> ≥ 3072</td><td>同上</td><td>同上</td><td>同上</td><td>同上，<code>H</code> 5120 共 40 步（DS M32768 每组约 183 项、一个 WG 约 367 项）</td><td>8</td><td>同上</td><td>同上</td><td>同上</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS（#11 的 M12288 起、#12 的 M_r 3072 起） · 主路径</summary><pre>常量：K = H = 5120 = 40 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 9 项（I 576 = 9 个 N64 块）
-      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 在每项里各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
       每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
   读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 9；为 0 的组直接结束）
@@ -1626,7 +1626,7 @@ for j = 0 … 本组项数 − 1（项 j = 本 XCD 的第 q + 40j 项；运行�
 
 ```text
 常量：K = H = 5120 = 40 个 K128 步（每步两个 K64 半步）；一项 = 1 个 M64 块 × 1 个 N64 块（64 gate + 64 up 通道），每个 M64 块 9 项（I 576 = 9 个 N64 块）
-      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
+      80 个 WG（每 CU 一个）× 2 组（wave 0–3、4–7），每组 4 个 wave 在每项里各管 64 行 × (16 gate + 16 up)；组 q = 2 ×（WG 号 ÷ 4 取整）+ 组号，每个 XCD 40 个组
       每组：LDS 双缓冲（按 k%2）、A 两个寄存器槽（按 k%2）、W 四个寄存器槽（按 k%4）、累加器两套（本项、上一项留着收尾）；读提前 2 个 K128 步
 序言（每组）
   读总行数 → 本组的项数 = ⌈(本 XCD 的项数 − q) / 40⌉（本 XCD 的项数 = 它的 M 块数 × 9；为 0 的组直接结束）
@@ -2428,7 +2428,7 @@ for r = 0 … 1（第 r 轮：槽对 w + 3r；编译期展开）
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>BM 16，单 wave</td><td>#4–#8 的 BM 16</td><td>Qwen 20 / DS、MTP 16（寄存器）</td><td>88 → 5 / 116 → 4</td><td>1.1 KiB</td><td>16 行 × 256 通道，K 走完</td><td>1</td><td>1 → Qwen 5 / DS、MTP 4</td><td>1×1</td><td>16 行 × 256 通道</td></tr>
+<tr><td>BM 16，单 wave</td><td>#4–#8 的 BM 16</td><td>Qwen 20 / DS、MTP 16（寄存器）</td><td>88 → 5 / 116 → 4</td><td>1.1 KiB</td><td>16 行 × 256 通道（8 对 N16 块，逐对算），K 走完</td><td>1</td><td>1 → Qwen 5 / DS、MTP 4</td><td>1×1</td><td>整个 WG tile：16 行 × 256 通道（8 对，逐对算）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#4，M7–409） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓛ 每个 wave 8 对</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
       一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 256 通道；1 个 wave 管 256 通道 = 16 个 N16 块 = 8 对；权重提前 1 对 ◀ⒹⓁ
 序言
@@ -2481,7 +2481,7 @@ for u = 0 … 7（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
   → [u ≤ 6] 等第 u+1 对的指数差字 → 跨 16 lane 交换（推到本对 MFMA 之后：K 576 换来的 6 个字不跨 MFMA 占寄存器） ◀ⒼⓁ
   → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
-<tr><td>BM 32</td><td>#6、#8 的 DS / MTP BM 32</td><td>3（LDS）</td><td>118 → 4</td><td>20.6 KiB</td><td>32 行 × 512 通道，K 走完</td><td>4</td><td>1 → 3</td><td>1×4</td><td>32 行 × 128 通道</td></tr>
+<tr><td>BM 32</td><td>#6、#8 的 DS / MTP BM 32</td><td>3（LDS）</td><td>118 → 4</td><td>20.6 KiB</td><td>32 行 × 512 通道（每个 wave 4 对 N16 块，逐对算），K 走完</td><td>4</td><td>1 → 3</td><td>1×4</td><td>32 行 × 128 通道（4 对，逐对算）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#6、#8） · 主路径</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
       一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
 序言
@@ -2500,7 +2500,7 @@ for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
     | [u ≤ 2] 发读 W(u+1, k)
   → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
-<tr><td>BM 64，<code>I</code> ≥ 512</td><td>#8 的 MTP</td><td>1（寄存器与 LDS）</td><td>184 → 2</td><td>39.1 KiB</td><td>64 行 × 512 通道，K 走完</td><td>8</td><td>2 → 2</td><td>1×8</td><td>64 行 × 64 通道</td></tr>
+<tr><td>BM 64，<code>I</code> ≥ 512</td><td>#8 的 MTP</td><td>1（寄存器与 LDS）</td><td>184 → 2</td><td>39.1 KiB</td><td>64 行 × 512 通道（每个 wave 2 对 N16 块，逐对算），K 走完</td><td>8</td><td>2 → 2</td><td>1×8</td><td>64 行 × 64 通道（2 对，逐对算）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · MTP（#8，M_r 299–341） · 主路径 + Ⓜ 每个 wave 2 对</summary><pre>常量：K = I = 576 = 9 个 K64 步；每对的指数差字 3 个（d0 管 K64 步 0–3、d1 管 4–7、d2 管 8），分 2 个读：d0 d1 一读、d2 一读
       一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；8 个 wave 各管 64 通道 = 4 个 N16 块 = 2 对；权重提前 1 对 ◀Ⓜ
 序言
@@ -2519,7 +2519,7 @@ for u = 0 … 1（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
     | [u = 0] 发读 W(u+1, k) ◀Ⓜ
   → 收尾第 u 对：从 LDS 读这两个 N16 块的通道因子 → × 通道因子 × 行 scale → bf16 → 按排序行写 routes（填充行不写）
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成</pre></details></td></tr>
-<tr><td><code>Down_tp</code> BM 16</td><td>#9 Qwen</td><td>5（寄存器）</td><td>87–91 → 5</td><td>4.1 KiB</td><td>16 行 × 512 通道，K 走完</td><td>4</td><td>1 → 5</td><td>1×4</td><td>16 行 × 128 通道（各 wave 自己读激活）</td></tr>
+<tr><td><code>Down_tp</code> BM 16</td><td>#9 Qwen</td><td>5（寄存器）</td><td>87–91 → 5</td><td>4.1 KiB</td><td>16 行 × 512 通道（每个 wave 4 对 N16 块，逐对算），K 走完</td><td>4</td><td>1 → 5</td><td>1×4</td><td>16 行 × 128 通道（4 对，逐对算；各 wave 自己读激活）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M410–559） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓓ 不共享（BM 16） + Ⓔ 原子加 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
       一个 WG = 1 个 M 块（BM 16 = 1 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对 ◀Ⓓ
 序言
@@ -2560,7 +2560,7 @@ for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
 收尾 ◀Ⓙ
   等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details></td></tr>
-<tr><td><code>Down_tp</code> BM 32</td><td>#9 Qwen TP4 / TP2；#10 DS / MTP</td><td>4（寄存器）/ 4（寄存器与 LDS）/ 3（寄存器与 LDS）/ 3（LDS）</td><td>104 / 112 / 161 / 119 → 4 / 4 / 3 / 4</td><td>8.6 / 12.6 / 20.6 / 20.6 KiB</td><td>32 行 × 512 通道，K 走完</td><td>4</td><td>1 → 4 / 4 / 3 / 3</td><td>1×4</td><td>32 行 × 128 通道</td></tr>
+<tr><td><code>Down_tp</code> BM 32</td><td>#9 Qwen TP4 / TP2；#10 DS / MTP</td><td>4（寄存器）/ 4（寄存器与 LDS）/ 3（寄存器与 LDS）/ 3（LDS）</td><td>104 / 112 / 161 / 119 → 4 / 4 / 3 / 4</td><td>8.6 / 12.6 / 20.6 / 20.6 KiB</td><td>32 行 × 512 通道（每个 wave 4 对 N16 块，逐对算），K 走完</td><td>4</td><td>1 → 4 / 4 / 3 / 3</td><td>1×4</td><td>32 行 × 128 通道（4 对，逐对算）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M560–1305） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓔ 原子加 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
       一个 WG = 1 个 M 块（BM 32 = 2 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 1 对
 序言
@@ -2622,7 +2622,7 @@ for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
   → 调度屏障：下一对的指令不挪到这之前；写出在后台完成
 收尾 ◀Ⓙ
   等写落地 → b → 线程 0 给本 N 段的完成计数 +1（求和 WG 等它，见 3.5 D） ◀Ⓙ</pre></details></td></tr>
-<tr><td><code>Down_tp</code> BM 64</td><td>#9 Qwen TP2 / TP4；#10 MTP</td><td>3（寄存器与 LDS）/ 2（寄存器）/ 1（寄存器与 LDS）</td><td>156 / 187 / 341 → 3 / 2 / 1</td><td>18.4 / 15.1 / 39.1 KiB</td><td>64 行 × 512 通道，K 走完</td><td>4</td><td>1 → 3 / 2 / 1</td><td>1×4</td><td>64 行 × 128 通道</td></tr>
+<tr><td><code>Down_tp</code> BM 64</td><td>#9 Qwen TP2 / TP4；#10 MTP</td><td>3（寄存器与 LDS）/ 2（寄存器）/ 1（寄存器与 LDS）</td><td>156 / 187 / 341 → 3 / 2 / 1</td><td>18.4 / 15.1 / 39.1 KiB</td><td>64 行 × 512 通道（每个 wave 4 对 N16 块，逐对算），K 走完</td><td>4</td><td>1 → 3 / 2 / 1</td><td>1×4</td><td>64 行 × 128 通道（4 对，逐对算）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（M1306–2052） · 主路径 + Ⓐ Qwen TP2 常量 + Ⓔ 原子加 + Ⓕ 拆分布局 + Ⓘ 权重提前 2 对 + Ⓙ Down_tp 的计算 WG</summary><pre>常量：K = I = 320 = 5 个 K64 步；每对的指数差字 2 个（d0 管 K64 步 0–3、d1 管 4），1 个读：d0 d1 一读 ◀Ⓐ
       一个 WG = 1 个 M 块（BM 64 = 4 个 M16 块）× 512 通道；4 个 wave 各管 128 通道 = 8 个 N16 块 = 4 对；权重提前 2 对 ◀Ⓘ
 序言
@@ -2944,9 +2944,9 @@ for u = 0 … 3（第 u 对 = 本 wave 的 N16 块 2u、2u+1；编译期展开�
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>Qwen TP4</td><td>#11</td><td>4（寄存器与 LDS）</td><td>98–102 → 4</td><td>16 KiB</td><td>64 行 × 64 通道（一个 N64 块），K 每步 64</td><td>4</td><td>1 → 4</td><td>1×4</td><td>64 行 × 16 通道（后一半全是填充时 32 行）</td></tr>
+<tr><td>Qwen TP4</td><td>#11</td><td>4（寄存器与 LDS）</td><td>98–102 → 4</td><td>16 KiB</td><td>64 行 × N 段宽（本段 NB = N 段宽 / 64 个 N64 块，逐块算），K 每步 64：M ≤ 8192 每段 512 通道（8 块）；M &gt; 8192 为 1024 / 512 / 512 / 512 通道（16 / 8 / 8 / 8 块）</td><td>4</td><td>1 → 4</td><td>1×4</td><td>每个 N64 块里 64 行 × 16 通道（wave <code>w</code> 管第 16<code>w</code> … 16<code>w</code>+15 个通道），整个 tile 共 64 行 × N 段宽/4 通道（后一半全是填充时 32 行）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP4（#11，M2612–8192） · 主路径 + Ⓐ Qwen TP4 常量</summary><pre>常量：K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块 ◀Ⓐ
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -2966,7 +2966,7 @@ for n = 0 … 7（N64 块 n = 本段通道 64n … 64n+63；n = 1 … 6 是运�
 收尾
   读 LDS 缓冲 1 → 写穿 routes（N64 块 7）
   → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details><details><summary>完整流程 · Qwen TP4（#11，M8193 起） · 主路径 + Ⓐ Qwen TP4 常量 + Ⓖ 大批 N 段与非临时位</summary><pre>常量：K = I = 192（160 补零到 64 的倍数）= 3 个 K64 步；H 2560 分 4 个 N 段 1024 / 512 / 512 / 512 通道 = 本段 NB 个 N64 块（16 / 8 / 8 / 8） ◀ⒶⒼ
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓖ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道 ◀Ⓖ
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -2986,9 +2986,9 @@ for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−
 收尾
   读 LDS 缓冲 1 → 写穿 routes（加非临时位；N64 块 NB−1） ◀Ⓖ
   → [N 段 0] 本块每条有效路由的排序行号写进 loc（加非临时位） → 等写落地 → b → 本段完成计数 +1 ◀Ⓖ</pre></details></td></tr>
-<tr><td>Qwen TP2</td><td>#11</td><td>3（寄存器与 LDS）</td><td>133 → 3</td><td>20 KiB</td><td>同上</td><td>4</td><td>1 → 3</td><td>同上</td><td>同上</td></tr>
+<tr><td>Qwen TP2</td><td>#11</td><td>3（寄存器与 LDS）</td><td>133 → 3</td><td>20 KiB</td><td>64 行 × 512 通道（8 个 N64 块，逐块算；5 个 N 段等宽），K 每步 64</td><td>4</td><td>1 → 3</td><td>同上</td><td>同上（整个 tile 共 64 行 × 128 通道）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · Qwen TP2（#11，M2053 起） · 主路径</summary><pre>常量：K = I = 320 = 5 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -3008,9 +3008,9 @@ for n = 0 … 7（N64 块 n = 本段通道 64n … 64n+63；n = 1 … 6 是运�
 收尾
   读 LDS 缓冲 1 → 写穿 routes（N64 块 7）
   → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details></td></tr>
-<tr><td>DS / MTP</td><td>#11、#12</td><td>2（寄存器）</td><td>225–229 → 2</td><td>20 KiB</td><td>同上</td><td>4</td><td>1 → 2</td><td>同上</td><td>同上</td></tr>
+<tr><td>DS / MTP</td><td>#11、#12</td><td>2（寄存器）</td><td>225–229 → 2</td><td>20 KiB</td><td>64 行 × N 段宽（本段 NB 个 N64 块，逐块算），K 每步 64：AR 1536 / 1536 / 1024 / 512 / 512 通道（24 / 24 / 16 / 8 / 8 块）；DP 2048 / 1536 / 1024 / 512 通道（32 / 24 / 16 / 8 块）</td><td>4</td><td>1 → 2</td><td>同上</td><td>同上（1536 通道的段共 64 行 × 384 通道）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS / MTP AR（#11，DS M1537 起、MTP M1366 起） · 主路径 + Ⓑ DS / MTP 常量 + Ⓓ 激活分两次取 + Ⓔ 收尾延后 + Ⓕ 行 scale 在这里乘</summary><pre>常量：K = I = 576 = 9 个 K64 步；H 5120 分 5 个 N 段 1536 / 1536 / 1024 / 512 / 512 通道 = 本段 NB 个 N64 块（24 / 24 / 16 / 8 / 8） ◀Ⓑ
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓑ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道 ◀Ⓑ
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -3034,7 +3034,7 @@ for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−
   收尾 N64 块 NB−1：4 个 M16 块乘行 scale、舍入成 bf16（平局远离 0）→ 写 LDS 缓冲 1 → b ◀ⒺⒻ
   → 读 LDS 缓冲 1 → 写穿 routes（N64 块 NB−1） ◀Ⓔ
   → [N 段 0] 本块每条有效路由的排序行号写进 loc → 等写落地 → b → 本段完成计数 +1</pre></details><details><summary>完整流程 · DS / MTP DP（#12，DS M_r 385 起、MTP M_r 342 起） · 主路径 + Ⓑ DS / MTP 常量 + Ⓒ DP 的 N 段 + Ⓓ 激活分两次取 + Ⓔ 收尾延后</summary><pre>常量：K = I = 576 = 9 个 K64 步；H 5120 分 4 个 N 段 2048 / 1536 / 1024 / 512 通道 = 本段 NB 个 N64 块（32 / 24 / 16 / 8） ◀ⒷⒸ
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块；4 个 wave，各管 64 行 × 16 通道 ◀Ⓑ
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 NB 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道 ◀Ⓑ
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -3072,7 +3072,7 @@ for n = 0 … NB−1（N64 块 n = 本段通道 64n … 64n+63；n = 1 … NB−
 
 ```text
 常量：K = I = 320 = 5 个 K64 步；H 2560 分 5 个 N 段 × 512 通道 = 每段 8 个 N64 块
-      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块；4 个 wave，各管 64 行 × 16 通道
+      一个 WG = 1 个 M64 块（64 个排序行）× 本段 8 个 N64 块（逐块算）；4 个 wave，每个 N64 块里各管 64 行 × 16 通道
       W 两个寄存器槽（N64 块 n 用槽 n%2），读提前 1 个 N64 块
 序言
   解出角色（不是计算 WG 的转去做 X / Y，3.5 D）；读总行数 → [本 M64 块越界] 跳到最后的完成计数
@@ -3751,10 +3751,10 @@ for tile = w … M − 1，每次加 grid（第二遍，同样只做 tile w）
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
-  | C（计算） | #9、#10 的流式 Down；#11、#12 的 prefill Down | 同 3.4 C / D：stream 1–5、prefill 2–4 | 同 3.4 C / D | 同 3.4 C / D | stream `BM` 行 × 512 通道，K 走完；prefill 64 行 × 64 通道（一个 N64 块），K 每步 64 | 4 | 1 → 同 3.4 C / D | 1×4 | stream `BM` 行 × 128 通道；prefill 64 行 × 16 通道 |
-  | X（送出） | 同上，插在下一个 N 段的 C 中间 | 同 C（同一个 kernel） | 同 C | 同 C | 一次一个 tile = `TT` 个 token × N 段宽（`TT` × N 段宽/512 个单元） | 4 | 1 → 同 C | 随 N 段宽：512 通道 4×1、1024 通道 2×2、2048 通道 1×4、1536 通道不成 a×b | 轮流取 tile 里的单元（单元 = 一个 token 的 512 个通道） |
-  | Y（相加） | 同上 | 同上 | 同上 | 同上 | 同上；先等一组 `G_Y` 个 tile 的旗，再逐个 tile 相加 | 4 | 同上 | 同上 | 同上 |
-  | gather | 第二个 kernel：`down_ar_gather` / `down_rs_wait` | 5–8（寄存器） | 7–88 → 5–8 | 0 | 一个 item（N 段，tile）= `TT` 个 token × N 段宽；item 共 ≥ 2048 个时一次 4 个 | 4 | 1 → 5–8 | 同上 | 同上 |
+  | C（计算） | #9、#10 的流式 Down；#11、#12 的 prefill Down | 同 3.4 C / D：stream 1–5、prefill 2–4 | 同 3.4 C / D | 同 3.4 C / D | stream `BM` 行 × 512 通道（每个 wave 4 对 N16 块，逐对算），K 走完；prefill 64 行 × N 段宽（本段 NB 个 N64 块，逐块算；各形状的 NB 见 3.4 D），K 每步 64 | 4 | 1 → 同 3.4 C / D | 1×4 | stream `BM` 行 × 128 通道（4 对，逐对算）；prefill 每个 N64 块里 64 行 × 16 通道（整个 tile 共 64 行 × N 段宽/4 通道） |
+  | X（送出） | 同上，插在下一个 N 段的 C 中间 | 同 C（同一个 kernel） | 同 C | 同 C | N 段 q 的第 j 个 X 取 tile j、j + `n_X`、…，共 ⌈(tiles − j) / `n_X`⌉ 个，逐个送出；一个 tile = `TT` 个 token × N 段宽（`TT` × N 段宽/512 个单元），tiles = ⌈M/`TT`⌉（DP 为 4·⌈`M_r`/`TT`⌉）。例 Qwen TP2 M4096 prefill：前 4 个 N 段每个 X 16 个 tile（128 个 token × 512 通道），末 N 段 2 个；DS M2048：16 个 tile（64 个 token × 本段宽），末 N 段 2 个 | 4 | 1 → 同 C | 随 N 段宽：512 通道 4×1、1024 通道 2×2、2048 通道 1×4、1536 通道不成 a×b | 它的每个 tile 里轮流取单元（单元 = 一个 token 的 512 个通道） |
+  | Y（相加） | 同上 | 同上 | 同上 | 同上 | 本卡的 tile 每 `G_Y` 个一组，第 j 个 Y 取第 j、j + `n_Y`、… 组，共 ⌈(本卡 tile 数 − `G_Y`·j) / (`G_Y`·`n_Y`)⌉ 组：逐组先等这 `G_Y` 个 tile 的旗，再逐个 tile 相加；本卡 tile 数 = ⌈(tiles − 卡号) / `W`⌉（DP 为 ⌈`M_r`/`TT`⌉）。例 Qwen TP2 M4096 prefill：8 组 = 16 个 tile（128 个 token），末 N 段 1 组；DS M2048：2 组 = 8 个 tile（32 个 token），末 N 段至多 1 组 | 4 | 同上 | 同上 | 同上 |
+  | gather | 第二个 kernel：`down_ar_gather` / `down_rs_wait` | 5–8（寄存器） | 7–88 → 5–8 | 0 | 一组 item：item 共 ≥ 2048 个时 4 个相邻的，否则 1 个；item =（N 段，tile）= `TT` 个 token × N 段宽，只拷别卡 owner 加好的（`rs_wait` 只等不拷）；多数 WG 只一组（例 Qwen TP2 M4096 的 4 个 item），少数多一组（见下） | 4 | 1 → 5–8 | 同上 | 同上 |
 
   - grid = `S` × C 数 + (`S` − 1) × (`n_X` + `n_Y`) + 末 N 段的 X、Y 数：Down 沿 `H` 分 `S` 个 N 段逐段算；WG 按编号启动，把 N 段 `q` 的求和 WG（X 送出、Y 相加）插在 N 段 `q+1` 的计算 WG（C）中间，求和就与下一个 N 段的计算同时进行，只有末 N 段的求和与 gather 露在外面；gather 是第二个 kernel，grid = ⌈item 数 ÷ 每 WG 的 item 数⌉。
 
@@ -3768,7 +3768,7 @@ for tile = w … M − 1，每次加 grid（第二遍，同样只做 tile w）
   - C：同 3.4 C / D。每个 N 段的 C 数 = M 块数的上界 ⌊(M·TOPK + min(E, M·TOPK)·(BM − 1)) / BM⌋（每个 expert 最多多出 BM − 1 行填充；`TOPK` 同 1.2，不含 DS / MTP 的 FP8 shared），取整到 4 的倍数（prefill 按 XCD 分块时取整到 16 的倍数：一批 = 4 个 XCD × 每个 XCD 4 个 M 块）；stream 档一个 C 管 512 个通道，DS / MTP 的 N 段是 1024 通道，每个 M 块 2 个 C（C 数按上式的 2 倍再取整）。
   - X、Y：单元按 token 主序编号，wave `i` 取第 `i`、`i + 4`、… 个，所以 512 通道的 N 段是 tile 的 token 轮流分（4×1），1024 通道是 token 奇偶 × 前后两个 512 通道（2×2），2048 通道是每个 token 的 4 个 512 通道各给一个 wave（1×4），1536 通道（DS / MTP prefill 的 3 × 512）斜着分、不成整齐的排布。每个 N 段的个数 `n_X` / `n_Y`：stream 16 / 8；prefill 的 Qwen TP2 与 DS / MTP 32 / 16，Qwen TP4 64 / 32。末 N 段多得多：stream 128 / 64，prefill 256 / 128。
   - tile：每 `TT` 个 token 一个（DS / MTP 的 prefill 4，其余 8），轮流分给各卡当 owner（DP 归 home）；X 每做完 `G_X` 个 tile 置一次 RS，Y 每次等 `G_Y` 个 tile 的 RS（DS / MTP 的 prefill 8 / 4，其余 4 / 2）。
-  - gather：这样的 item 共 ≥ 2048 个时一个 WG 一次 4 个，否则 1 个。
+  - gather：item 共 ≥ 2048 个时一个 WG 管一组 4 个相邻 item，否则 1 个。4 个一组时组按 WG 号步进 grid 分：N 段不等宽时一组不跨 N 段，组数 = N 段数 × ⌈tiles/4⌉，tile 数不是 4 的倍数时比 WG 多 1–3 组，由前几个 WG 再做一组。
 - **数据放置**：`routes`、`loc` 在本卡，但 C 与 X 可能在不同 XCD 上，所以也写穿；各卡的 partial 都写进 owner 的 `inbox`；X、Y、gather 不用 LDS。
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；图里依次是四种角色，epoch 旗分 RS / AG 两面；`n_C`、`n_X`、`n_Y` = 本 N 段的 C、X、Y 个数，`U` = 本 N 段每个 wave 在一个 tile 里管几个单元，取值在图头「常量：」那几行。下图是主路径：DS 的 AR prefill（#11）；MTP、#10 流式、Qwen、DP = 主路径 + 改动包（变体表下的折叠，按字母顺序叠加，常量包在前），各变体的完整流程嵌在下面变体表里它那一行下面）：
 
