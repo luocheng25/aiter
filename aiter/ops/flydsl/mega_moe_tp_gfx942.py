@@ -155,7 +155,7 @@ TUNE = {
         ),
         stream=_down_fields(10, 16, 8, 8, NXT=128, NYT=64),
         dp_prefill=(
-            (8192, {"XS": 1, "NSPLIT": 10}),
+            (8192, {"XS": 1, "NSPLIT": 10, "NXT": 64, "NYT": 32}),
             (None, {"XS": 1, "NSPLIT": 10, "NX": 64, "NY": 32}),
         ),
         mid_max_m=512,
