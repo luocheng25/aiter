@@ -1,0 +1,1249 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup_stream_bmB and Down
+a8w4_down_stream_bmB[_ar]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.utils.arith import _to_raw as _raw
+
+from .common import (
+    _DROP,
+    D_BLOCK_BYTES,
+    LDS_BYTES,
+    W_BLOCK_BYTES,
+    XCDS,
+    _abs_bits_max,
+    _address,
+    _bf16_pair,
+    _bpermute,
+    _decode,
+    _decode_pair,
+    _fast_div_ok,
+    _fp8_byte,
+    _fp8_word_q,
+    _lanes_max,
+    _load,
+    _load_if,
+    _mfma,
+    _pack64,
+    _pack_bytes,
+    _quantizer,
+    _row_scale,
+    _rsrc,
+    _silu_mul,
+    _store,
+    _store_if,
+    _swap_halves,
+    _uniform,
+    _uniform_if,
+    _when,
+    delta_bytes,
+    delta_dwords,
+    fp8_lut,
+    launcher,
+    sorted_blocks,
+    swiglu_clamp,
+    swiglu_kernel_name,
+    weight_bytes,
+)
+
+
+def _atomic_add_bf16x2(address, word):
+    pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), fx.Int64(address).ir_value())
+    pair = Vec.from_elements([fx.Int32(word)], fx.Int32).bitcast(fx.BFloat16)
+    llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.fadd,
+        pointer,
+        _raw(pair),
+        llvm.AtomicOrdering.monotonic,
+        syncscope="agent",
+        alignment=4,
+    )
+
+
+def _f32(word):
+    return fx.Uint32(word).bitcast(fx.Float32)
+
+
+def _zeros():
+    return Vec.filled(4, 0.0, fx.Float32)
+
+
+def _lds(address):
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.Int32(address).ir_value())
+
+
+def _lds_base(nbytes):
+    storage = fx.SharedAllocator().allocate(fx.Array[fx.Int8, nbytes, 16]).peek()
+    return fx.Int32(fx.ptrtoint(fx.get_iter(storage.view(fx.make_layout(nbytes, 1)))))
+
+
+def _lds_store(address, words):
+    words = list(words)
+    value = (
+        fx.Int32(words[0])
+        if len(words) == 1
+        else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
+    )
+    llvm.store(value.ir_value(), _lds(address), alignment=4 * len(words))
+
+
+def _lds_vec(address, n, elem=fx.Uint32):
+    raw = fx.Float32 if elem is fx.Float32 else fx.Int32
+    vec = Vec(
+        llvm.load(ir.VectorType.get([n], raw.ir_type), _lds(address), alignment=4 * n)
+    )
+    return vec if elem is raw else vec.bitcast(elem)
+
+
+_LUT_LDS = 16 * 8
+
+
+def _lut_table(lut_lds, lane):
+    # Every wave writes the whole (identical) table and reads its own writes, in order: no barrier.
+    d = fx.Uint32((lane & 15) * 8) * fx.Uint32(0x01010101)
+    lo = (fx.Uint32(0x6C686080) - d) & fx.Uint32(0xFFFFFF00)
+    hi = fx.Uint32(0x7C787470) - d
+    _lds_store(lut_lds + (lane & 15) * 8, [lo, hi])
+
+
+def _lut_at(lut_lds, deltas, j):
+    byte = (fx.Uint32(deltas) >> (8 * j)) & fx.Uint32(0xFF)
+    pair = _lds_vec(lut_lds + fx.Int32(byte), 2)
+    return pair[0], pair[1]
+
+
+def _lds_barrier():
+    # LDS-only barrier: wait for this wave's LDS traffic, then s_barrier; global loads in flight keep going.
+    rocdl.s_waitcnt(lgkmcnt=0)
+    rocdl.s_barrier()
+
+
+class _Block:
+    def __init__(self, position, token, slot, expert):
+        self.position, self.token, self.slot, self.expert = (
+            position,
+            token,
+            slot,
+            expert,
+        )
+
+
+def _first(block, subs):
+    # A plain function: FlyDSL's AST rewriter treats a method call in a dynamic if as mutating its receiver.
+    return _Block(
+        block.position[:subs], block.token[:subs], block.slot[:subs], block.expert
+    )
+
+
+def _block_head(
+    blk, block_m, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
+):
+    # Real rows of an expert precede its padding: the live sub-blocks are a prefix.
+    num_valid = _uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0]))
+    expert = _uniform(
+        fx.Int32(
+            _load(
+                _rsrc(_address(p_sorted_experts), rows // block_m * 4), blk * 4, 0, 1
+            )[0]
+        )
+    )
+    sorted_rsrc = _rsrc(_address(p_sorted_ids), rows * 4)
+    position = [blk * block_m + 16 * s + (lane & 15) for s in range(block_m // 16)]
+    ids = [_load(sorted_rsrc, p * 4, 0, 1)[0] for p in position]
+    token = [fx.Int32(i & fx.Uint32(0xFFFFFF)) for i in ids]
+    slot = [fx.Int32((i >> 24) & fx.Uint32(0xFF)) for i in ids]
+    count = fx.Int32(0)
+    for t in token:
+        head = fx.Int32(
+            rocdl.readlane(fx.Int32.ir_type, t.ir_value(), fx.Int32(0).ir_value())
+        )
+        count = count + (head < M).select(fx.Int32(1), fx.Int32(0))
+    live = (blk * block_m < num_valid).select(count, fx.Int32(0))
+    return live, _Block(position, token, slot, expert)
+
+
+def compile_a8w4_gateup_stream(
+    *,
+    N,
+    K,
+    TOPK,
+    BLOCK_M,
+    W,
+    E,
+    PREFETCH,
+    SYNC,
+    W_AUX=0,
+    SWIGLU_LIMIT=0.0,
+    ACT_STEPS=1,
+    LUT_LDS=True,
+    I_REAL=None,
+):
+    """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
+    x_scale, M, task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate,
+    up) of x FP8 [M, K], K = H (% 64), N = 2I (gate rows first, I % (16 W) == 0), BLOCK_M (16 / 32 / 64)-row sorted
+    blocks, w / w_delta in the A8W4 layout, w_scale f32 [E, N], x_scale f32 [M]; the W waves of a workgroup
+    share the block's activations through an LDS ring of 2 * SYNC 64-K steps. I_REAL: real I of zero-padded weights
+    (padded channels of out stored as 0)."""
+    I = N // 2
+    NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
+    PB = I // 16 - NB
+    assert 0 <= PB <= NB, f"I_REAL={I_REAL} with I={I}"
+    assert NB % W == 0, f"I={I} must be a multiple of {16 * W}" + (
+        "" if I_REAL is None else f" (real blocks: I_REAL={I_REAL})"
+    )
+    assert K % 64 == 0, f"K={K} must be a multiple of 64"
+    assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
+    KB, KQ = K // 64, delta_dwords(K)
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
+    UP = I // 16
+    SLOT = BLOCK_M * 64
+    if ACT_STEPS > 1:
+        assert (
+            ACT_STEPS & (ACT_STEPS - 1) == 0 and KB % ACT_STEPS == 0
+        ), f"K={K} with ACT_STEPS={ACT_STEPS}"
+        SYNC = ACT_STEPS
+        LOADER = ACT_STEPS * SLOT // (64 * W)
+        assert (
+            LOADER * 64 * W == ACT_STEPS * SLOT
+        ), f"BLOCK_M={BLOCK_M}, W={W}: {ACT_STEPS} steps per load"
+        LOADERS = W
+    else:
+        LOADER = max(4, 1 << (-(-SLOT // (64 * W)) - 1).bit_length())
+        LOADERS = SLOT // (64 * LOADER)
+    assert LOADER in (4, 8, 16) or (
+        ACT_STEPS > 1 and LOADER in (32, 64)
+    ), f"BLOCK_M={BLOCK_M} with W={W} waves: {LOADER} bytes per lane"
+    assert (
+        SYNC <= PREFETCH
+    ), f"SYNC={SYNC}: the activations of step k + SYNC must be in flight at step k"
+    RING = 2 * SYNC
+    ACT_LDS = RING * SLOT + (64 * LOADER if LOADERS < W else 0)
+
+    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs):
+        p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
+        expert = block.expert
+        w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
+        d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * D_BYTES, D_BYTES)
+        x_rsrc = _rsrc(_address(p_x), M * K)
+        rb = group * W + wave
+        up_lane = (lane >> 3) & 1
+        w_voff = (
+            (lane >> 4) * 128 + (lane & 7) * 16 + up_lane * (UP * KB * W_BLOCK_BYTES)
+        )
+        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + up_lane * (UP * KQ * D_BLOCK_BYTES)
+
+        def load_w(kb):
+            w = _load(w_rsrc, w_voff, (rb * KB + kb) * W_BLOCK_BYTES, 4, W_AUX)
+            d = None
+            if kb % 4 == 0:
+                d_off = (rb * KQ + kb // 4) * D_BLOCK_BYTES
+                d = _load(d_rsrc, d_voff, d_off, 2, W_AUX)
+            return w, d
+
+        if ACT_STEPS > 1:
+            span_log2 = (ACT_STEPS * 64).bit_length() - 1
+            chunk = min(LOADER, 16)
+            parts = []
+            for q in range(max(LOADER // 16, 1)):
+                idx = ((q * W + wave) * 64 + lane) * chunk
+                ld_sub = idx >> (span_log2 + 4)
+                ld_row = (idx >> span_log2) & 15
+                off = idx & ((1 << span_log2) - 1)
+                within = off & 63
+                token = block.token[0]
+                for s in range(1, S):
+                    token = (ld_sub == s).select(block.token[s], token)
+                token = _bpermute(ld_row * 4, token)
+                ld_voff = (ld_sub < S).select(token * K + off, fx.Int32(_DROP))
+                ld_lds = (
+                    act_lds
+                    + (off >> 6) * SLOT
+                    + ld_sub * 1024
+                    + ld_row * 64
+                    + (((within >> 4) ^ ((ld_row >> 1) & 3)) << 4)
+                    + (within & 15)
+                )
+                parts.append((ld_voff, ld_lds))
+
+            def load_a(kb):
+                return [_load(x_rsrc, v, kb * 64, chunk // 4) for v, _ in parts]
+
+            def write_a(kb, loads):
+                for (_, address), words in zip(parts, loads):
+                    _lds_store(address + (kb % RING) * SLOT, words)
+
+        else:
+            # Ring slot [sub-block][row][64 B], row t's 16-byte chunks XOR-swizzled by (t >> 1) & 3 (writers, readers).
+            within = (wave * (64 * LOADER) + lane * LOADER) & 1023
+            ld_sub = (wave * (64 * LOADER)) >> 10
+            ld_row = within >> 6
+            ld_chunk = (within >> 4) & 3
+            token = block.token[0]
+            for s in range(1, S):
+                token = (ld_sub == s).select(block.token[s], token)
+            token = _bpermute(ld_row * 4, token)
+            ld_voff = (ld_sub < S).select(token * K + (within & 63), fx.Int32(_DROP))
+            ld_lds = (
+                act_lds
+                + ld_sub * 1024
+                + ld_row * 64
+                + ((ld_chunk ^ ((ld_row >> 1) & 3)) << 4)
+                + (within & 15)
+            )
+            ld_slots = [ld_lds + p * SLOT for p in range(RING)]
+            if LOADERS < W:
+                scratch = act_lds + RING * SLOT + lane * LOADER
+                ld_slots = [(wave < LOADERS).select(a, scratch) for a in ld_slots]
+
+            def load_a(kb):
+                return _load(x_rsrc, ld_voff, kb * 64, LOADER // 4)
+
+            def write_a(kb, words):
+                _lds_store(ld_slots[kb % RING], words)
+
+        row = lane & 15
+        rd_lds = act_lds + row * 64 + (((lane >> 4) ^ ((row >> 1) & 3)) << 4)
+
+        def read_a(kb):
+            xs = [_lds_vec(rd_lds + (kb % RING) * SLOT + s * 1024, 4) for s in range(S)]
+            return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
+
+        # Activations go first in each step: waiting for them never waits for later weights (vmcnt order).
+        P = min(PREFETCH, KB)
+        if ACT_STEPS > 1:
+            acts = {
+                kb: load_a(kb) for kb in range(0, min(2 * ACT_STEPS, KB), ACT_STEPS)
+            }
+        else:
+            acts = {kb: load_a(kb) for kb in range(P)}
+        stages = [load_w(kb) for kb in range(P)]
+        for kb in range(0, min(SYNC, KB), ACT_STEPS):
+            write_a(kb, acts.pop(kb))
+        _lds_barrier()
+        acc = [[_zeros() for _ in range(S)] for _ in range(2)]
+        deltas = None
+
+        def decode(kb, p):
+            w, d = stages[kb]
+            lut_deltas = (d if d is not None else deltas)[p]
+            if LUT_LDS:
+                lut = _lut_at(lut_lds, lut_deltas, kb % 4)
+            else:
+                lut = fp8_lut(lut_deltas, fx.Uint32((kb % 4) * 0x01010101))
+            return _decode_pair(w[2 * p : 2 * p + 2], lut)
+
+        AHEAD = S == 4
+        ahead = None
+        for kb in range(KB):
+            if ACT_STEPS > 1:
+                if kb % ACT_STEPS == 0 and kb + 2 * ACT_STEPS < KB:
+                    acts[kb + 2 * ACT_STEPS] = load_a(kb + 2 * ACT_STEPS)
+                if kb + P < KB:
+                    stages.append(load_w(kb + P))
+            elif kb + P < KB:
+                acts[kb + P] = load_a(kb + P)
+                stages.append(load_w(kb + P))
+            d = stages[kb][1]
+            if d is not None:
+                deltas = d
+            if AHEAD:
+                ops = ahead if kb else [decode(kb, p) for p in range(2)]
+                if kb + 1 < KB:
+                    ahead = [decode(kb + 1, p) for p in range(2)]
+            # Step k + SYNC goes into the slot of step k - SYNC, read before the last barrier.
+            if ACT_STEPS == 1 and kb + SYNC < KB:
+                write_a(kb + SYNC, acts.pop(kb + SYNC))
+            b = read_a(kb)
+            for p in range(2):
+                row = ops[p] if AHEAD else decode(kb, p)
+                for s in range(S):
+                    for c in range(2):
+                        acc[p][s] = _mfma(row[c], b[s][c], acc[p][s])
+            stages[kb] = None
+            if ACT_STEPS > 1 and (kb + 1) % ACT_STEPS == 0 and kb + 1 < KB:
+                # The next group goes into the slots of the previous one, read before the last barrier.
+                write_a(kb + 1, acts.pop(kb + 1))
+            if kb + 1 < KB and (kb + 1) % SYNC == 0:
+                _lds_barrier()
+            if AHEAD:
+                for _ in range(4 * S):
+                    rocdl.sched_group_barrier(0x008, 1, 0)
+                    rocdl.sched_group_barrier(0x002, 3, 0)
+            rocdl.sched_barrier(0)
+
+        # MFMA row R of chain p is channel 2(R & 7) + p of the gate (R < 8) or up block; lanes l, l ^ 32 swap halves.
+        is_up = lane >= 32
+        partner = (lane ^ 32) * 4
+        gates, ups = [], []
+        for s in range(S):
+            even, odd = acc[0][s], acc[1][s]
+            vals = [x for v in range(4) for x in (even[v], odd[v])]
+            gate, up = _swap_halves(vals, is_up, partner)
+            gates.append(gate)
+            ups.append(up)
+        chan_off = ((lane >> 4) & 1) * 8 + (lane >> 5) * 4
+        ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
+        xs_rsrc = _rsrc(_address(p_x_scale), M * 4)
+        x_scale = [_f32(_load(xs_rsrc, t * 4, 0, 1)[0]) for t in block.token]
+        channel = rb * 16 + chan_off
+        gate_scale = [_f32(v) for v in _load(ws_rsrc, channel * 4, 0, 4)]
+        up_scale = [_f32(v) for v in _load(ws_rsrc, (channel + I) * 4, 0, 4)]
+        values = []
+        for s in range(S):
+            row = []
+            for v in range(4):
+                g = gates[s][v] * gate_scale[v] * x_scale[s]
+                u = ups[s][v] * up_scale[v] * x_scale[s]
+                g, u = swiglu_clamp(g, u, SWIGLU_LIMIT)
+                row.append(fx.Float32(_silu_mul(g, u)))
+            values.append(row)
+        out_rsrc = _rsrc(_address(p_out), M * (TOPK * I * 4))
+        for s in range(S):
+            token = block.token[s]
+            offset = ((token * TOPK + block.slot[s]) * I + channel) * 4
+            offset = (token < M).select(offset, fx.Int32(_DROP))
+            words = Vec.from_elements(values[s], fx.Float32).bitcast(fx.Uint32)
+            _store(out_rsrc, words, offset)
+            if PB:
+                # The owner of real block NB - PB + i zeroes padded block NB + i (the Down reads them as 0).
+                pad = (rb >= NB - PB).select(offset + PB * 64, fx.Int32(_DROP))
+                _store(out_rsrc, [fx.Uint32(0)] * 4, pad)
+
+    @flyc.kernel(
+        known_block_size=[64 * W, 1, 1],
+        name=swiglu_kernel_name("a8w4_gateup_stream", SWIGLU_LIMIT),
+    )
+    def a8w4_gateup_stream(
+        p_x: fx.Pointer,
+        p_w: fx.Pointer,
+        p_d: fx.Pointer,
+        p_out: fx.Pointer,
+        p_sorted_ids: fx.Pointer,
+        p_sorted_experts: fx.Pointer,
+        p_num_valid: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_x_scale: fx.Pointer,
+        p_unused: fx.Pointer,  # unread: keeps the kernel argument layout
+        M: fx.Int32,
+        rows: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        wave = _uniform(tid >> 6)
+        group = fx.Int32(gpu.block_id("x"))
+        blk = fx.Int32(gpu.block_id("y"))
+        lut_bytes = _LUT_LDS if LUT_LDS else 0
+        lds = _lds_base(lut_bytes + ACT_LDS)
+        if const_expr(LUT_LDS):
+            _lut_table(lds, lane)
+        act_lds = lds + lut_bytes
+        live, block = _block_head(
+            blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
+        )
+        ptrs = (p_x, p_w, p_d, p_out, p_w_scale, p_x_scale)
+        for subs in range_constexpr(1, BLOCK_M // 16 + 1):
+            if live == subs:
+                body(
+                    subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs
+                )
+
+    return launcher(
+        a8w4_gateup_stream,
+        lambda a: (NB // W, sorted_blocks(a["M"], a["task_num"], TOPK, E), 1),
+        (64 * W, 1, 1),
+        extra=("task_num",),
+        derived={
+            "p_unused": lambda a: a["p_x_scale"],
+            "rows": lambda a: a["task_num"] * BLOCK_M,
+        },
+    )
+
+
+# Sorting: 256 routes per piece, 4096 per histogram round, at most 64 sorting workgroups (more pieces each).
+_PREP_PIECE = 256
+_PREP_ROUND = 4096
+_PREP_SORT_WGS = 64
+
+
+def stream_prep_sizes(M, TOPK, E, BM):
+    """(sorting workgroups, sorted-row capacity, block capacity) of compile_stream_prep for M tokens."""
+    routes = M * TOPK
+    blocks = (routes + min(E, routes) * (BM - 1)) // BM
+    pieces = -(-routes // _PREP_PIECE)
+    span = max(1, -(-pieces // _PREP_SORT_WGS))
+    return -(-pieces // span), blocks * BM, blocks
+
+
+def _lds_word(address):
+    return fx.Int32(llvm.load(fx.Int32.ir_type, _lds(address), alignment=4))
+
+
+def _lds_put(address, value):
+    llvm.store(fx.Int32(value).ir_value(), _lds(address), alignment=4)
+
+
+def _lds_inc(address):
+    return fx.Int32(
+        llvm.AtomicRMWOp(
+            llvm.AtomicBinOp.add,
+            _lds(address),
+            fx.Int32(1).ir_value(),
+            llvm.AtomicOrdering.monotonic,
+            syncscope="workgroup",
+            alignment=4,
+        ).result
+    )
+
+
+def compile_stream_prep(*, H, TOPK, E, BM, ZERO=False, SHARED=False, QUANT=True):
+    """Launcher of the stream / prefill front end (topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H],
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid int32 [2], loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32
+    [M], out BF16 [M, H], M, sorting workgroups, rows, stream; stream_prep_sizes): moe_sorting of BM-row blocks in
+    aiter's format (token | slot << 24; every route kept, repeated ids too; experts padded to whole blocks with token
+    M, weight 0; num_valid = [padded rows, M]; the order within an expert is not deterministic), x quantized per row
+    (H % 512 == 0), with ZERO out zeroed. SHARED: the last column is never sorted (loc -1).
+    QUANT False: sort only."""
+    assert H % 512 == 0, f"H={H} must be a multiple of 512"
+    assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
+    assert QUANT or not ZERO
+    chunks = H // 512
+    LOG_BM = BM.bit_length() - 1
+    EPT = -(-E // 256)  # consecutive experts per thread in the scan
+    ES = 256 * EPT
+    CNT, BEF, CUR = 0, ES + 64, 2 * (ES + 64)
+    WTOT = 3 * (ES + 64)
+    ZERO_ROUNDS = -(-2 * (ES + 64) // 256)
+    LDS_WORDS = max(WTOT + 4, 256 * ZERO_ROUNDS)
+
+    def round_ids(base, tid, ids_rsrc):
+        return [
+            w
+            for u in range(_PREP_ROUND // 1024)
+            for w in _load(ids_rsrc, (base + (tid + 256 * u) * 4) * 4, 0, 4)
+        ]
+
+    def count(lds, base, tid, lane, R, start, words, before):
+        for u in range(_PREP_ROUND // 1024):
+            for v in range(4):
+                i = base + (tid + 256 * u) * 4 + v
+                e = fx.Int32(words[4 * u + v])
+                ok = (i < R) & (e >= 0) & (e < E)
+                if const_expr(SHARED):
+                    ok = ok & (i % TOPK != TOPK - 1)
+                _lds_inc(lds + ok.select(CNT + e, CNT + ES + lane) * 4)
+                if before:
+                    _lds_inc(
+                        lds + (ok & (i < start)).select(BEF + e, BEF + ES + lane) * 4
+                    )
+
+    def histogram(lds, base, tid, lane, R, start, words):
+        _when(
+            base < start,
+            lambda: count(lds, base, tid, lane, R, start, words, True),
+            lambda: count(lds, base, tid, lane, R, start, words, False),
+        )
+
+    def scan(lds, tid, lane, wave):
+        counts = [_lds_word(lds + (CNT + tid * EPT + k) * 4) for k in range(EPT)]
+        padded = [((c + (BM - 1)) >> LOG_BM) << LOG_BM for c in counts]
+        local = padded[0]
+        for p in padded[1:]:
+            local = local + p
+        incl = local
+        for d in (1, 2, 4, 8, 16, 32):
+            other = _bpermute((lane - d) * 4, incl)
+            incl = incl + (lane >= d).select(other, fx.Int32(0))
+        _lds_put(lds + (lane == 63).select(WTOT + wave, CNT + ES + lane) * 4, incl)
+        gpu.barrier()
+        totals = [_lds_word(lds + (WTOT + w) * 4) for w in range(4)]
+        offset = incl - local
+        for w in range(3):
+            offset = offset + (wave > w).select(totals[w], fx.Int32(0))
+        offsets = []
+        for k in range(EPT):
+            offsets.append(offset)
+            offset = offset + padded[k]
+            e = tid * EPT + k
+            _lds_put(lds + (CUR + e) * 4, offsets[k] + _lds_word(lds + (BEF + e) * 4))
+        return counts, padded, offsets, totals[0] + totals[1] + totals[2] + totals[3]
+
+    def scatter(lds, lane, R, i, ids, weights, sid_rsrc, sw_rsrc, loc_rsrc):
+        e = fx.Int32(ids)
+        ok = (i < R) & (e >= 0) & (e < E)
+        if const_expr(SHARED):
+            ok = ok & (i % TOPK != TOPK - 1)
+        pos = _lds_inc(lds + ok.select(CUR + e, CUR + ES + lane) * 4)
+        token = i // TOPK
+        row = ok.select(pos * 4, fx.Int32(_DROP))
+        _store(sid_rsrc, [fx.Uint32(token | ((i - token * TOPK) << 24))], row)
+        _store(sw_rsrc, [fx.Uint32(weights)], row)
+        _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], i < R, i * 4)
+
+    def quant(q, lane, wave, M, p_x, p_xq, p_xs, p_out):
+        row = q * 4 + wave
+        live = row < M
+        in_rsrc = _rsrc(_address(p_x), M * (H * 2))
+        values = []
+        for c in range(chunks):
+            for word in _load_if(
+                in_rsrc, live, row * (H * 2) + (c * 64 + lane) * 16, 4
+            ):
+                values.append((word << 16).bitcast(fx.Float32))
+                values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
+        amax = _lanes_max(_abs_bits_max(values), (32, 16, 8, 4, 2, 1)).bitcast(
+            fx.Float32
+        )
+        scale = _row_scale(amax)
+        quantize = _quantizer(scale, 1)
+        quads = [values[k : k + 4] for k in range(0, len(values), 4)]
+        fast = [_fp8_word_q(*[quantize(v) for v in quad]) for quad in quads]
+        slow = fx.Int64(rocdl.ballot(T.i64, _raw(_fast_div_ok(amax)))) == fx.Int64(0)
+        words = _uniform_if(
+            slow,
+            lambda: [
+                _pack_bytes([_fp8_byte(v / scale) for v in quad]) for quad in quads
+            ],
+            fast,
+        )
+        out_rsrc = _rsrc(_address(p_xq), M * H)
+        zero_rsrc = _rsrc(_address(p_out), M * (H * 2))
+        for c in range(chunks):
+            _store_if(
+                out_rsrc, words[2 * c : 2 * c + 2], live, row * H + (c * 64 + lane) * 8
+            )
+            if ZERO:
+                _store_if(
+                    zero_rsrc,
+                    [fx.Uint32(0)] * 4,
+                    live,
+                    row * (H * 2) + (c * 64 + lane) * 16,
+                )
+        _store_if(
+            _rsrc(_address(p_xs), M * 4),
+            [scale.bitcast(fx.Uint32)],
+            live & (lane == 0),
+            row * 4,
+        )
+
+    @flyc.kernel(known_block_size=[256, 1, 1])
+    def a8w4_stream_prep(
+        p_ids: fx.Pointer,
+        p_w: fx.Pointer,
+        p_x: fx.Pointer,
+        p_sid: fx.Pointer,
+        p_sw: fx.Pointer,
+        p_se: fx.Pointer,
+        p_nv: fx.Pointer,
+        p_loc: fx.Pointer,
+        p_xq: fx.Pointer,
+        p_xs: fx.Pointer,
+        p_out: fx.Pointer,
+        M: fx.Int32,
+        n_sort: fx.Int32,
+        rows: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        wave = _uniform(tid >> 6)
+        wg = fx.Int32(gpu.block_id("x"))
+        lds = _lds_base(LDS_WORDS * 4)
+        if wg < n_sort:
+            R = M * TOPK
+            span = ((R + (_PREP_PIECE - 1)) // _PREP_PIECE + n_sort - 1) // n_sort
+            start = wg * span * _PREP_PIECE
+            ids_rsrc = _rsrc(_address(p_ids), (R * 4 + 15) & -16)
+            w_rsrc = _rsrc(_address(p_w), (R * 4 + 15) & -16)
+            sid_rsrc = _rsrc(_address(p_sid), rows * 4)
+            sw_rsrc = _rsrc(_address(p_sw), rows * 4)
+            se_rsrc = _rsrc(_address(p_se), (rows >> LOG_BM) * 4)
+            loc_rsrc = _rsrc(_address(p_loc), R * 4)
+            first = [
+                _load(ids_rsrc, (start + tid) * 4, 0, 1)[0],
+                _load(w_rsrc, (start + tid) * 4, 0, 1)[0],
+            ]
+            for j in range_constexpr(ZERO_ROUNDS):
+                _lds_put(lds + (tid + 256 * j) * 4, 0)
+            gpu.barrier()
+            for base, ids in range(
+                fx.Int32(0), R, fx.Int32(_PREP_ROUND), init=round_ids(0, tid, ids_rsrc)
+            ):
+                ahead = round_ids(fx.Int32(base) + _PREP_ROUND, tid, ids_rsrc)
+                histogram(lds, fx.Int32(base), tid, lane, R, start, list(ids))
+                counted = yield ahead  # noqa: F841
+            gpu.barrier()
+            counts, padded, offsets, total = scan(lds, tid, lane, wave)
+            gpu.barrier()
+            for u, own in range(fx.Int32(0), span, fx.Int32(1), init=first):
+                i = start + fx.Int32(u) * _PREP_PIECE + tid
+                ahead = (i + _PREP_PIECE) * 4
+                following = [
+                    _load(ids_rsrc, ahead, 0, 1)[0],
+                    _load(w_rsrc, ahead, 0, 1)[0],
+                ]
+                scatter(lds, lane, R, i, own[0], own[1], sid_rsrc, sw_rsrc, loc_rsrc)
+                placed = yield following  # noqa: F841
+            for k in range_constexpr(EPT):
+                expert = tid * EPT + k
+                owned = (expert < E) & (expert - (expert // n_sort) * n_sort == wg)
+                b0 = offsets[k] >> LOG_BM
+                b1 = b0 + owned.select(padded[k] >> LOG_BM, fx.Int32(0))
+                for b in range(b0, b1):
+                    _store(se_rsrc, [fx.Uint32(expert)], b * 4)
+                p0 = offsets[k] + counts[k]
+                p1 = owned.select(offsets[k] + padded[k], p0)
+                p4 = (p0 + 3) & -4
+                p4 = (p4 < p1).select(p4, p1)
+                for p in range(p0, p4):
+                    _store(sid_rsrc, [fx.Uint32(M)], p * 4)
+                    _store(sw_rsrc, [fx.Uint32(0)], p * 4)
+                for p in range(p4, p1, fx.Int32(4)):
+                    _store(sid_rsrc, [fx.Uint32(M)] * 4, p * 4)
+                    _store(sw_rsrc, [fx.Uint32(0)] * 4, p * 4)
+            _store_if(
+                _rsrc(_address(p_nv), 8),
+                [fx.Uint32(total), fx.Uint32(M)],
+                (wg == 0) & (tid == 0),
+                fx.Int32(0),
+            )
+        else:
+            quant(wg - n_sort, lane, wave, M, p_x, p_xq, p_xs, p_out)
+
+    return launcher(
+        a8w4_stream_prep,
+        lambda a: (a["n_sort"] + (a["M"] + 3) // 4 if QUANT else a["n_sort"], 1, 1),
+        (256, 1, 1),
+    )
+
+
+# (BLOCK_M, W, K) of the atomic shared Down taking the split layout (_down_layout): one more workgroup per CU.
+_LAYOUTS = {(64, 4, 320)}
+
+
+def _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS):
+    return (
+        bool(SHARE and W > 1 and ATOMIC and not LDS_ACTS)
+        and (BLOCK_M, W, K) in _LAYOUTS
+    )
+
+
+def _down_row_bytes(K, K_REAL):
+    return K - 32 if K_REAL is not None and K - K_REAL >= 32 else K
+
+
+def down_stream_lds(K, BLOCK_M, W=1, SHARE=True, R=16, ATOMIC=False, LDS_ACTS=False):
+    """LDS bytes of compile_a8w4_down_stream with these arguments."""
+    split = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
+    if not (SHARE and W > 1):
+        return _LUT_LDS + W * 1024
+    rows = BLOCK_M - 16 if split else BLOCK_M
+    return _LUT_LDS + W * R * 64 + rows * (K + 16) + (8 * BLOCK_M if split else 0)
+
+
+def compile_a8w4_down_stream(
+    *,
+    N,
+    K,
+    TOPK,
+    BLOCK_M,
+    R=16,
+    W=1,
+    PREFETCH=4,
+    SHARE=True,
+    E,
+    ATOMIC=False,
+    LDS_ACTS=False,
+    W_AUX=0,
+    TP=None,
+    K_REAL=None,
+):
+    """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
+    w_scale, x_scale, M, [loc, final, ctr, tab, epoch, err, rank, tpq, limit,] task_num, stream): x FP8 [M, TOPK, K]
+    (K = padded I, % 64), N = H (% 16 R W, R even <= 16), w / w_delta (A8W4 layout), w_scale f32 [E, N], x_scale f32
+    [M, TOPK]; out BF16 [task_num * BLOCK_M, N] by sorted row (padding rows untouched), or ATOMIC: added with BF16x2
+    atomics into out BF16 [M, N] (zeroed by the caller). SHARE (W > 1): the block's rows loaded once into LDS
+    (LDS_ACTS: read from there at every 64-K step). K_REAL: real K of a zero-padded K. TP (a DownTP, W == 4, COPY ==
+    ATOMIC): the Down_tp compute role with loc (TP.TOPK columns), final (the summed out), ctr, tab, epoch, err, rank,
+    tpq, limit (TP only)."""
+    assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
+    assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
+    assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
+    assert (
+        R <= 16
+    ), "one 16-byte load per lane stages at most 16 blocks of channel factors"
+    assert R % 2 == 0, "the 16-byte weight loads cover pairs of 16-row blocks"
+    KB, KQ = K // 64, delta_dwords(K)
+    KL = _down_row_bytes(K, K_REAL)
+    TAIL = KL < K
+    assert not TAIL or K - K_REAL < 64, f"K={K} with K_REAL={K_REAL}"
+    P = min(PREFETCH, R)
+    PAIRS = R // 2
+    PP = max(min(P // 2, PAIRS - 1), 1)
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
+    SHARE = SHARE and W > 1
+    LATE_SWAP = KQ >= 3 and not SHARE
+    REGION = R * 64 if SHARE else 1024
+    LDS_ACTS = LDS_ACTS and SHARE
+    KP = K + 16  # LDS row stride: 16-byte reads of 16 rows hit distinct banks
+    SUBS = BLOCK_M // 16
+    SPLIT = _down_layout(K, BLOCK_M, W, SHARE, ATOMIC, LDS_ACTS)
+    ACT_SUBS = SUBS - 1 if SPLIT else SUBS
+    ACT_LDS = ACT_SUBS * 16 * KP if SHARE else 0
+    PAD_MASK = 16 * (1 << (ACT_SUBS.bit_length() - 1)) - 1
+    TABLE = SPLIT
+    LDS = _LUT_LDS + W * REGION + ACT_LDS + (8 * BLOCK_M if TABLE else 0)
+    assert LDS == down_stream_lds(K, BLOCK_M, W, SHARE, R, ATOMIC, LDS_ACTS)
+    assert LDS <= LDS_BYTES, f"Down needs {LDS} B of LDS (K={K})"
+    LDS_ACTS = LDS_ACTS or SPLIT
+    ROUTE_AUX = 0
+    if TP is not None:
+        GPB = N // TP.NSPLIT // (16 * R * W)
+        assert W == 4, "the reduce / owner workgroups of TP run four waves"
+        assert GPB * TP.NSPLIT * 16 * R * W == N, (N, TP.NSPLIT, R, W)
+        assert TP.COPY == int(ATOMIC) and TP.H == N and not (TP.CW or TP.XS), TP
+        assert TP.COPY or TP.TOPK in (TOPK, TOPK + 1), (TP.TOPK, TOPK)
+        ROUTE_AUX = TP.ROUTE_AUX
+
+    def _tail_act(x_rsrc, r, lane):
+        x = _load(
+            x_rsrc, r * K + ((lane >> 4) & 1) * 16 + (lane >> 5) * 8, (KB - 1) * 64, 2
+        )
+        return _pack64(x[0], x[1])
+
+    def body(
+        S,
+        lut_lds,
+        scale_lds,
+        act_lds,
+        block,
+        lane,
+        wave,
+        group,
+        M,
+        rows,
+        p_x,
+        p_w,
+        p_d,
+        p_out,
+        p_sorted_weights,
+        p_w_scale,
+        p_x_scale,
+    ):
+        expert = block.expert
+        w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
+        d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * D_BYTES, D_BYTES)
+        ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
+        x_rsrc = _rsrc(_address(p_x), M * (TOPK * K))
+        xs_rsrc = _rsrc(_address(p_x_scale), M * (TOPK * 4))
+        sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
+        out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
+        rb0 = (group * W + wave) * R
+        second = (lane >> 3) & 1
+        w_voff = (lane >> 4) * 128 + (lane & 7) * 16 + second * (KB * W_BLOCK_BYTES)
+        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + second * (KQ * D_BLOCK_BYTES)
+        # Lanes 16b + i and 16(b ^ 1) + i share delta dwords: one load serves two K groups, swapped across 16 lanes.
+        odd = (lane >> 4) & 1
+        d_voff_pair = d_voff + odd * D_BLOCK_BYTES
+        if TAIL:
+            w_voff_tail = w_voff - (lane >> 5) * 256
+            hi_half = lane >= 32
+
+        def load_w(u, kb):
+            return _load(
+                w_rsrc,
+                w_voff_tail if TAIL and kb == KB - 1 else w_voff,
+                ((rb0 + 2 * u) * KB + kb) * W_BLOCK_BYTES,
+                4,
+                W_AUX,
+            )
+
+        def load_d(u):
+            return [
+                _load(
+                    d_rsrc,
+                    d_voff_pair if q + 1 < KQ else d_voff,
+                    ((rb0 + 2 * u) * KQ + q) * D_BLOCK_BYTES,
+                    2,
+                    W_AUX,
+                )
+                for q in range(0, KQ, 2)
+            ]
+
+        def resolve(loads):
+            groups = []
+            for i, words in enumerate(loads):
+                if 2 * i + 1 < KQ:
+                    other = [
+                        fx.Float32(word.bitcast(fx.Float32))
+                        .shuffle_xor(16, 64)
+                        .bitcast(fx.Uint32)
+                        for word in words
+                    ]
+                    groups.append(
+                        [(odd == 0).select(w, o) for w, o in zip(words, other)]
+                    )
+                    groups.append(
+                        [(odd == 0).select(o, w) for w, o in zip(words, other)]
+                    )
+                else:
+                    groups.append(list(words))
+            if TAIL:
+                last = groups[KQ - 1]
+                other = [
+                    fx.Float32(word.bitcast(fx.Float32))
+                    .shuffle_xor(32, 64)
+                    .bitcast(fx.Uint32)
+                    for word in last
+                ]
+                groups.append([hi_half.select(o, w) for w, o in zip(last, other)])
+            return groups
+
+        route = [t * TOPK + s for t, s in zip(block.token, block.slot)]
+        region = scale_lds + wave * REGION
+        if SHARE:
+            # Activation rows go before the weights: waiting for them never waits for weights (vmcnt order).
+            chunks = KL // 16
+            LS = min(S, ACT_SUBS)
+            total = LS * 16 * chunks
+            pending = []
+            for j in range(-(-total // (W * 64))):
+                i = wave * 64 + lane + j * (W * 64)
+                sub = i // (16 * chunks)
+                row = (i // chunks) & 15
+                chunk = i - (i // chunks) * chunks
+                src = fx.Int32(0)
+                for s in range(LS):
+                    other = _bpermute(row * 4, route[s])
+                    src = (sub == s).select(other, src)
+                live = i < total
+                words = _load_if(x_rsrc, live, src * K + chunk * 16, 4)
+                # A lane past the rows writes into the unread 16 bytes at the end of a row (stride KP = K + 16).
+                pad = act_lds + ((wave * 64 + lane) & PAD_MASK) * KP + K
+                pending.append(
+                    (
+                        live.select(
+                            act_lds + sub * (16 * KP) + row * KP + chunk * 16, pad
+                        ),
+                        words,
+                    )
+                )
+        extra = []
+        for r in route[ACT_SUBS:]:
+            words = [
+                _load(x_rsrc, r * K + (lane >> 4) * 16, kb * 64, 4)
+                for kb in range(KB - int(TAIL))
+            ]
+            extra.append([(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in words])
+            if TAIL:
+                extra[-1].append(_tail_act(x_rsrc, r, lane))
+        row_scale = []
+        for r, p in zip(route, block.position):
+            a_scale = _f32(_load(xs_rsrc, r * 4, 0, 1)[0])
+            row_scale.append(a_scale * _f32(_load(sw_rsrc, p * 4, 0, 1)[0]))
+        if TABLE:
+            table = act_lds + ACT_LDS
+            for s, (token, scale) in enumerate(zip(block.token, row_scale)):
+                row = table + (s * 16 + (lane & 15)) * 4
+                _lds_store(row, [(token < M).select(token * (2 * N), fx.Int32(-1))])
+                _lds_store(row + BLOCK_M * 4, [scale.bitcast(fx.Uint32)])
+        factors = _load_if(ws_rsrc, lane * 16 < R * 64, rb0 * 64 + lane * 16, 4)
+        weights = {u: [load_w(u, kb) for kb in range(KB)] for u in range(PP)}
+        delta_loads = {u: load_d(u) for u in range(PP)}
+        factor_slot = region + lane * 16
+        if SHARE:
+            factor_slot = (lane * 16 < R * 64).select(
+                factor_slot, act_lds + ((wave * 64 + lane) & PAD_MASK) * KP + K
+            )
+        _lds_store(factor_slot, factors)
+        acts = []
+        if SHARE:
+            for address, words in pending:
+                _lds_store(address, words)
+            _lds_barrier()
+            act_rd = act_lds + (lane & 15) * KP + (lane >> 4) * 16
+            if TAIL:
+                act_rd_tail = act_rd - (lane >> 5) * 24
+
+            def read_act(s, kb):
+                if TAIL and kb == KB - 1:
+                    x = _lds_vec(act_rd_tail + s * (16 * KP) + kb * 64, 2)
+                    return _pack64(x[0], x[1])
+                x = _lds_vec(act_rd + s * (16 * KP) + kb * 64, 4)
+                return _pack64(x[0], x[1]), _pack64(x[2], x[3])
+
+            if not LDS_ACTS:
+                acts = [[read_act(s, kb) for kb in range(KB)] for s in range(S)]
+        else:
+            for r in route:
+                words = [
+                    _load(x_rsrc, r * K + (lane >> 4) * 16, kb * 64, 4)
+                    for kb in range(KB - int(TAIL))
+                ]
+                acts.append([(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in words])
+                if TAIL:
+                    acts[-1].append(_tail_act(x_rsrc, r, lane))
+        if ATOMIC:
+            src = [((lane >> 4) * 4 + v) * 4 for v in range(4)]
+            lane_bytes = (rb0 * 16 + (lane & 15) * 2) * 2
+
+            def rows_of(s):
+                at = table + (s * 16 + (lane >> 4) * 4) * 4
+                offs = _lds_vec(at, 4)
+                facs = _lds_vec(at + BLOCK_M * 4, 4)
+                return (
+                    [fx.Int32(offs[v]) + lane_bytes for v in range(4)],
+                    [_f32(facs[v]) for v in range(4)],
+                )
+
+            row_off, row_factor = [], []
+            for s in range(0 if TABLE else S):
+                token = block.token[s]
+                own = (token < M).select(token * (2 * N), fx.Int32(-1))
+                row_off.append([_bpermute(src[v], own) + lane_bytes for v in range(4)])
+                factor = row_scale[s].bitcast(fx.Uint32)
+                row_factor.append(
+                    [_bpermute(src[v], factor).bitcast(fx.Float32) for v in range(4)]
+                )
+            full = [
+                fx.Int32(
+                    rocdl.readlane(
+                        fx.Int32.ir_type, t.ir_value(), fx.Int32(15).ir_value()
+                    )
+                )
+                < M
+                for t in block.token
+            ]
+            out_base = _address(p_out)
+        deltas = {0: resolve(delta_loads.pop(0))}
+        for u in range(PAIRS):
+            ahead = u + PP < PAIRS
+            if ahead:
+                delta_loads[u + PP] = load_d(u + PP)
+                weights[u + PP] = []
+            if u + 1 < PAIRS and not LATE_SWAP:
+                deltas[u + 1] = resolve(delta_loads.pop(u + 1))
+            w = weights.pop(u)
+            d = deltas.pop(u)
+            # Chains [p][c] (row p, MMA c of a 64-K block), summed at the end, keep the unpaired bits; ATOMIC: [p][0].
+            acc = [
+                [[_zeros() for _ in range(S)] for _ in range(1 if ATOMIC else 2)]
+                for _ in range(2)
+            ]
+            for kb in range(KB):
+                if ahead:
+                    weights[u + PP].append(load_w(u + PP, kb))
+                wk = w[kb]
+                b = (
+                    [read_act(s, kb) for s in range(min(S, ACT_SUBS))]
+                    + [x[kb] for x in extra]
+                    if LDS_ACTS
+                    else [acts[s][kb] for s in range(S)]
+                )
+                if TAIL and kb == KB - 1:
+                    for p in range(2):
+                        lut = _lut_at(lut_lds, d[KQ][p], kb % 4)
+                        op = _decode(hi_half.select(wk[2 * p + 1], wk[2 * p]), lut)
+                        for s in range(S):
+                            if ATOMIC:
+                                acc[p][0][s] = _mfma(b[s], op, acc[p][0][s])
+                            else:
+                                acc[p][0][s] = _mfma(op, b[s], acc[p][0][s])
+                    continue
+                if ATOMIC:
+                    ops = [
+                        _decode_pair(
+                            wk[2 * p : 2 * p + 2],
+                            _lut_at(lut_lds, d[kb // 4][p], kb % 4),
+                        )
+                        for p in range(2)
+                    ]
+                    for c in range(2):
+                        for p in range(2):
+                            for s in range(S):
+                                acc[p][0][s] = _mfma(b[s][c], ops[p][c], acc[p][0][s])
+                    continue
+                for p in range(2):
+                    lut = _lut_at(lut_lds, d[kb // 4][p], kb % 4)
+                    ops = _decode_pair(wk[2 * p : 2 * p + 2], lut)
+                    for c in range(2):
+                        for s in range(S):
+                            acc[p][c][s] = _mfma(ops[c], b[s][c], acc[p][c][s])
+            if u + 1 < PAIRS and LATE_SWAP:
+                deltas[u + 1] = resolve(delta_loads.pop(u + 1))
+            if ATOMIC:
+                ws = _lds_vec(region + (u * 32 + (lane & 15) * 2) * 4, 2, fx.Float32)
+
+                def add_rows(s, predicated, u=u, ws=ws, acc=acc):
+                    offs, facs = rows_of(s) if TABLE else (row_off[s], row_factor[s])
+                    for v in range(4):
+                        pair = (
+                            Vec.from_elements(
+                                [acc[0][0][s][v], acc[1][0][s][v]], fx.Float32
+                            )
+                            * ws
+                        )
+                        pair = pair * Vec.from_elements([facs[v], facs[v]], fx.Float32)
+                        word = _bf16_pair(pair[0], pair[1])
+                        address = out_base + fx.Int64(fx.Uint32(offs[v])) + u * 64
+
+                        def add(address=address, word=word):
+                            _atomic_add_bf16x2(address, word)
+
+                        if predicated:
+                            _when(offs[v] >= lane_bytes, add)
+                        else:
+                            add()
+
+                for s in range(S):
+                    _when(
+                        full[s],
+                        lambda s=s: add_rows(s, False),
+                        lambda s=s: add_rows(s, True),
+                    )
+                rocdl.sched_barrier(0)
+                continue
+            ws = [
+                _lds_vec(region + (u * 32 + (lane >> 4) * 8 + 4 * h) * 4, 4, fx.Float32)
+                for h in range(2)
+            ]
+            channel = (rb0 + 2 * u) * 16 + (lane >> 4) * 8
+            for s in range(S):
+                values = []
+                for v in range(4):
+                    for p in range(2):
+                        total = acc[p][0][s][v] + acc[p][1][s][v]
+                        values.append(
+                            (total * ws[v // 2][2 * (v % 2) + p]) * row_scale[s]
+                        )
+                offset = (block.position[s] * N + channel) * 2
+                offset = (block.token[s] < M).select(offset, fx.Int32(_DROP))
+                _store(
+                    out_rsrc,
+                    [_bf16_pair(values[2 * v], values[2 * v + 1]) for v in range(4)],
+                    offset,
+                    ROUTE_AUX,
+                )
+            rocdl.sched_barrier(0)
+
+    def run(subs, lut_lds, scale_lds, act_lds, block, lane, *rest):
+        body(subs, lut_lds, scale_lds, act_lds, _first(block, subs), lane, *rest)
+
+    TP_PTR, TP_I32 = (fx.Constexpr,) * 2 if TP is None else (fx.Pointer, fx.Int32)
+
+    @flyc.kernel(
+        known_block_size=[64 * W, 1, 1],
+        name=None if TP is None else TP.down_name("stream", BLOCK_M),
+    )
+    def a8w4_down_stream(
+        p_x: fx.Pointer,
+        p_w: fx.Pointer,
+        p_d: fx.Pointer,
+        p_out: fx.Pointer,
+        p_sorted_ids: fx.Pointer,
+        p_sorted_weights: fx.Pointer,
+        p_sorted_experts: fx.Pointer,
+        p_num_valid: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_x_scale: fx.Pointer,
+        M: fx.Int32,
+        rows: fx.Int32,
+        p_loc: TP_PTR = None,
+        p_final: TP_PTR = None,
+        p_ctr: TP_PTR = None,
+        p_tab: TP_PTR = None,
+        p_epoch: TP_PTR = None,
+        p_err: TP_PTR = None,
+        rank: TP_I32 = None,
+        tpq: TP_I32 = None,
+        limit: TP_I32 = None,
+        task_pad: TP_I32 = None,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        wave = _uniform(tid >> 6)
+        if const_expr(TP is None):
+            group = fx.Int32(gpu.block_id("x"))
+            blk = fx.Int32(gpu.block_id("y"))
+        else:
+            role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
+            blk = idx // GPB
+            group = part * GPB + (idx - blk * GPB)
+        lut_lds = _lds_base(LDS)
+        scale_lds = lut_lds + _LUT_LDS
+        _lut_table(lut_lds, lane)
+        act_lds = scale_lds + W * REGION
+        live, block = _block_head(
+            blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
+        )
+        if const_expr(TP is not None):
+            # Role 0: compute (down_tp.ROLE_COMPUTE).
+            live = (role == 0).select(live, fx.Int32(0))
+        for subs in range_constexpr(1, BLOCK_M // 16 + 1):
+            if live == subs:
+                run(
+                    subs,
+                    lut_lds,
+                    scale_lds,
+                    act_lds,
+                    block,
+                    lane,
+                    wave,
+                    group,
+                    M,
+                    rows,
+                    p_x,
+                    p_w,
+                    p_d,
+                    p_out,
+                    p_sorted_weights,
+                    p_w_scale,
+                    p_x_scale,
+                )
+        if const_expr(TP is not None):
+            TP.finish(
+                role,
+                idx,
+                part,
+                TP.args(
+                    p_loc=p_loc,
+                    p_routes=p_out,
+                    p_out=p_final,
+                    p_ctr=p_ctr,
+                    p_tab=p_tab,
+                    p_epoch=p_epoch,
+                    p_err=p_err,
+                    M=M,
+                    rank=rank,
+                    tpq=tpq,
+                    limit=limit,
+                    task_pad=task_pad,
+                ),
+            )
+
+    def blocks(a):
+        return sorted_blocks(a["M"], a["task_num"], TOPK, E)
+
+    def grid(a):
+        if TP is None:
+            return (N // (16 * R * W), blocks(a), 1)
+        return (TP.grid(a["task_pad"]), 1, 1)
+
+    derived = {"rows": lambda a: a["task_num"] * BLOCK_M}
+    if TP is not None:
+        # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
+        derived["task_pad"] = lambda a: (blocks(a) * GPB + (XCDS - 1)) // XCDS * XCDS
+    return launcher(
+        a8w4_down_stream,
+        grid,
+        (64 * W, 1, 1),
+        extra=("task_num",),
+        derived=derived,
+        packed_fp32=False,
+    )

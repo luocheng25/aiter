@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Weights of ``MegaMoeTPGfx942``: standard MXFP4 experts and an optional FP8 shared expert, converted once into the
+A8W4 layout of ``common.py`` (kernels.md 2.1 and 3.6)."""
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from .common import MAX_DELTA, delta_dwords
+
+_PAD_I = 64
+_E8M0_DTYPES = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+_E8M0_NAN = 255
+_FP8_FORMATS = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+_E4M3FN_MAX = 448.0
+SHARED_NAMES = ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale")
+
+
+@dataclass(frozen=True)
+class MoeA8W4PtpcWeight:
+    w1: torch.Tensor
+    w1_delta: torch.Tensor
+    w1_scale: torch.Tensor
+    w2: torch.Tensor
+    w2_delta: torch.Tensor
+    w2_scale: torch.Tensor
+    experts: int
+    hidden: int
+    inter: int
+    inter_padded: int
+    shared_w1: torch.Tensor | None = None
+    shared_w1_scale: torch.Tensor | None = None
+    shared_w2: torch.Tensor | None = None
+    shared_w2_scale: torch.Tensor | None = None
+
+
+def _codes(scale):
+    codes = scale.view(torch.uint8)
+    if bool((codes == _E8M0_NAN).any()):
+        raise ValueError("E8M0 scale code 255 (NaN) is not supported")
+    return codes
+
+
+def _to_fd2_layout(q: torch.Tensor, codes: torch.Tensor):
+    n, half_k = q.shape
+    k = half_k * 2
+    kb = k // 64
+    kq = delta_dwords(k)
+    codes = codes.to(torch.int32)
+    cmax = codes.amax(dim=-1)
+    diff = cmax[:, None] - codes
+    nib = torch.stack([q & 0xF, q >> 4], dim=-1).view(n, k // 32, 32)
+    # -0 is stored as +0; groups more than MAX_DELTA codes below the row maximum flush to 0.
+    nib = nib.masked_fill(nib == 8, 0).masked_fill((diff > MAX_DELTA)[..., None], 0)
+    nib = nib.view(n, k // 8, 8)
+    out_q = (nib[..., :4] | (nib[..., 4:] << 4)).view(n // 16, 16, kb, 4, 8)
+    out_q = out_q.permute(0, 2, 3, 1, 4).reshape(-1)
+    delta = (diff.clamp(max=MAX_DELTA) * 8).to(torch.uint8).view(n, kb, 2)
+    delta = F.pad(delta, (0, 0, 0, kq * 4 - kb))
+    out_d = delta.view(n // 16, 16, kq, 4, 2).permute(0, 2, 4, 1, 3).reshape(-1)
+    scale = torch.ldexp(torch.ones_like(cmax, dtype=torch.float64), cmax - 132)
+    return out_q.contiguous(), out_d.contiguous(), scale.float().contiguous()
+
+
+def _convert(q, codes, chunk=32):
+    # Experts converted `chunk` at a time: each expert's 16-row blocks follow the previous expert's.
+    E, _, half_k = q.shape
+    parts = [
+        _to_fd2_layout(
+            q[e : e + chunk].reshape(-1, half_k),
+            codes[e : e + chunk].reshape(-1, codes.shape[2]),
+        )
+        for e in range(0, E, chunk)
+    ]
+    return tuple(torch.cat(p).view(E, -1) for p in zip(*parts))
+
+
+def _shared_scale_format(name, w, scale):
+    rows, cols = w.shape
+    shape = tuple(scale.shape)
+    if scale.dtype == torch.float32:
+        if shape not in ((rows,), (rows, 1)):
+            raise ValueError(
+                f"{name}_scale: per-row float32 scales of a [{rows}, {cols}] weight are [{rows}] or [{rows}, 1], "
+                f"got {list(shape)}"
+            )
+        return "row"
+    if scale.dtype in _E8M0_DTYPES:
+        if rows % 32 or cols % 32:
+            raise ValueError(
+                f"{name}_scale: E8M0 scales of 32x32 blocks need both weight dimensions to be multiples of 32, got "
+                f"[{rows}, {cols}]"
+            )
+        if shape != (rows // 32, cols // 32):
+            raise ValueError(
+                f"{name}_scale: E8M0 scales of 32x32 blocks of a [{rows}, {cols}] weight are "
+                f"[{rows // 32}, {cols // 32}], got {list(shape)}"
+            )
+        return "block"
+    raise ValueError(
+        f"{name}_scale must be float32 per-row scales ([N] or [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32], "
+        f"float8_e8m0fnu or uint8), got {scale.dtype} {list(shape)}"
+    )
+
+
+def _shared_inputs(tensors, hidden, inter):
+    given = [t is not None for t in tensors]
+    if not any(given):
+        return None
+    if not all(given):
+        missing = [n for n, g in zip(SHARED_NAMES, given) if not g]
+        raise ValueError(
+            f"a shared expert needs all of {', '.join(SHARED_NAMES)}; missing {', '.join(missing)}"
+        )
+    w1, s1, w2, s2 = tensors
+    for name, t in zip(SHARED_NAMES, tensors):
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(f"{name} must be a tensor, got {type(t).__name__}")
+    for name, w in (("shared_w1", w1), ("shared_w2", w2)):
+        if w.dtype not in _FP8_FORMATS or w.dim() != 2:
+            raise ValueError(
+                f"{name} must be a 2-D float8_e4m3fn (the checkpoint's OCP E4M3) or float8_e4m3fnuz tensor, got "
+                f"{w.dtype} {list(w.shape)}"
+            )
+    if w1.dtype != w2.dtype:
+        raise ValueError(
+            f"shared_w1 and shared_w2 must have one FP8 format, got {w1.dtype} and {w2.dtype}"
+        )
+    formats = {
+        _shared_scale_format("shared_w1", w1, s1),
+        _shared_scale_format("shared_w2", w2, s2),
+    }
+    if len(formats) != 1:
+        raise ValueError(
+            "shared_w1_scale and shared_w2_scale must have one format (both per-row float32 or both E8M0 32x32 "
+            f"blocks), got {s1.dtype} {list(s1.shape)} and {s2.dtype} {list(s2.shape)}"
+        )
+    want1, want2 = (2 * inter, hidden), (hidden, inter)
+    if tuple(w1.shape) != want1 or tuple(w2.shape) != want2:
+        raise ValueError(
+            f"shared expert shapes must match the routed experts' H = {hidden} and I = {inter}: shared_w1 [2I, H] = "
+            f"{list(want1)} (gate rows, then up rows) and shared_w2 [H, I] = {list(want2)}, got "
+            f"{list(w1.shape)} and {list(w2.shape)}"
+        )
+    return formats.pop()
+
+
+def _e4m3fn_to_fnuz(bits):
+    # The same bits are half the value in E4M3FNUZ (the caller doubles the scale); -0 (0x80, NaN there) becomes +0.
+    return bits.masked_fill(bits == 0x80, 0).view(torch.float8_e4m3fnuz)
+
+
+def _fold_blocks(w, codes):
+    # Per row: s = 2**ceil(log2(max|v| / 448)) (1 for an all-zero row), elements RNE(v / s) in E4M3FN.
+    factor = torch.exp2(codes.float() - 127)
+    factor = factor.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    v = w.float() * factor
+    amax = v.abs().amax(dim=1).double()
+    a = torch.where(amax > 0, amax, torch.full_like(amax, _E4M3FN_MAX))
+    k = torch.ceil(torch.log2(a / _E4M3FN_MAX))
+    # log2 is rounded: step to the smallest k with a <= 448 * 2**k (exact in float64).
+    k = torch.where(a > _E4M3FN_MAX * torch.exp2(k), k + 1, k)
+    k = torch.where(a <= _E4M3FN_MAX * torch.exp2(k - 1), k - 1, k)
+    scale = torch.exp2(k).float()
+    return (v / scale[:, None]).to(torch.float8_e4m3fn), scale
+
+
+def _shared_rows(name, w, scale, fmt):
+    w = w.contiguous()
+    bits = w.view(torch.uint8)
+    fnuz = w.dtype == torch.float8_e4m3fnuz
+    nan = (bits == 0x80) if fnuz else ((bits & 0x7F) == 0x7F)
+    if bool(nan.any()):
+        raise ValueError(f"{name} holds NaN elements")
+    if fmt == "row":
+        s = scale.reshape(-1).float()
+        if not bool(torch.isfinite(s).all()):
+            raise ValueError(f"{name}_scale holds non-finite scales")
+        if fnuz:
+            return w, s.contiguous()
+        return _e4m3fn_to_fnuz(bits), (s * 2).contiguous()
+    codes = scale.contiguous().view(torch.uint8)
+    if bool((codes == _E8M0_NAN).any()):
+        raise ValueError(f"{name}_scale: E8M0 code 255 (NaN) is not supported")
+    folded, s = _fold_blocks(w, codes)
+    return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
+
+
+def _prepare_shared(tensors, fmt, inter, inter_padded):
+    from aiter.ops.shuffle import shuffle_weight
+
+    w1, s1, w2, s2 = tensors
+    q1, t1 = _shared_rows("shared_w1", w1, s1, fmt)
+    q2, t2 = _shared_rows("shared_w2", w2, s2, fmt)
+    pad = inter_padded - inter
+    if pad:
+        b1 = q1.view(torch.uint8)
+        z = b1.new_zeros((pad, b1.shape[1]))
+        q1 = torch.cat([b1[:inter], z, b1[inter:], z]).view(torch.float8_e4m3fnuz)
+        one = t1.new_ones(pad)
+        t1 = torch.cat([t1[:inter], one, t1[inter:], one])
+        q2 = F.pad(q2.view(torch.uint8), (0, pad)).view(torch.float8_e4m3fnuz)
+    # The (16, 16) shuffle of an FP8 [N, K] (K % 64 == 0) is also the mixed decode kernels' 16-row x 64-K blocks.
+    return (
+        shuffle_weight(q1.contiguous(), layout=(16, 16)),
+        t1.reshape(-1, 1).contiguous(),
+        shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
+        t2.reshape(-1, 1).contiguous(),
+    )
+
+
+def prepare_moe_a8w4_ptpc_weight(
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    *,
+    shared_w1=None,
+    shared_w1_scale=None,
+    shared_w2=None,
+    shared_w2_scale=None,
+) -> MoeA8W4PtpcWeight:
+    """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
+
+    Routed experts (checked by the caller: these shapes, one GPU, H % 512 == 0, I % 32 == 0): ``w1`` [E, 2I, H/2]
+    FP4x2 (rows [0, I) gate, [I, 2I) up; low nibble = even K), ``w1_scale`` [E, 2I, H/32] E8M0, ``w2`` [E, H, I/2],
+    ``w2_scale`` [E, H, I/32], FP4 as ``float4_e2m1fn_x2`` or uint8, E8M0 as ``float8_e8m0fnu`` or uint8.
+    Shared expert (all four or none): FP8 ``shared_w1`` [2I, H] (gate rows, then up rows) and ``shared_w2`` [H, I],
+    both ``float8_e4m3fn`` or both ``float8_e4m3fnuz`` (its scales taken as already doubled), with float32 per-row
+    scales ([N] or [N, 1]) or, for both, E8M0 scales of 32x32 blocks ([N/32, K/32]), folded to one power-of-two scale
+    per row.
+
+    Returns ``MoeA8W4PtpcWeight``: ``w1`` / ``w2`` uint8 FP4 codes [E, bytes], ``w1_delta`` / ``w2_delta`` uint8
+    [E, bytes], ``w1_scale`` / ``w2_scale`` float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a
+    multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
+    padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
+    code; groups more than ``common.MAX_DELTA`` codes below it become zero.
+
+    Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
+    mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
+    """
+    E, n1, half_h = w1.shape
+    I, H = n1 // 2, half_h * 2
+    shared = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
+    shared_format = _shared_inputs(shared, H, I)
+    q1, q2 = w1.view(torch.uint8), w2.view(torch.uint8)
+    c1, c2 = _codes(w1_scale), _codes(w2_scale)
+    ip = -(-I // _PAD_I) * _PAD_I
+    if ip != I:
+        pad = ip - I
+        zq, zc = q1.new_zeros(E, pad, H // 2), c1.new_full((E, pad, H // 32), 127)
+        q1 = torch.cat([q1[:, :I], zq, q1[:, I:], zq], 1)
+        c1 = torch.cat([c1[:, :I], zc, c1[:, I:], zc], 1)
+        q2 = F.pad(q2, (0, pad // 2))
+        c2 = F.pad(c2, (0, pad // 32))
+    shared = (
+        () if shared_format is None else _prepare_shared(shared, shared_format, I, ip)
+    )
+    w1q, w1d, w1s = _convert(q1.contiguous(), c1.contiguous())
+    w2q, w2d, w2s = _convert(q2.contiguous(), c2.contiguous())
+    return MoeA8W4PtpcWeight(w1q, w1d, w1s, w2q, w2d, w2s, E, H, I, ip, *shared)
