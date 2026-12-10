@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-10 20:05）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）大批量：Down_tp 的出口 RS 改走 SDMA、Down 按 token 分两段让段 0 的 RS 藏在段 1 的 Down 下；评估 Down 2×2（I×H 二维切），达不到 compute bound 时用 ATT 解释；ds_dp4 M_r 1024–8192 几何均值 ≥ 1.06×（对冻结的 M20），其余 Flash 例不慢 > 2%（1.06× 相对冻结基线）· 已完成 1 个里程碑（含本提交 M2） · 累计 — · 下一步：M3 分析：跨层替身——DP4 大批量 MoE 尾巴（Down_tp 计算结束后的 X 推送 / owner 求和 / rs_wait，M_r 8192 约 485 µs ≈ 6% e2e）能被下一层 attention 首段 GEMM 类算子藏多少（同流串行 / 异流并发 / 按 C 完成门控并发；bench 与背靠背两种口径，含功耗墙），RMSNorm 单独能藏多少
+> 由 mf 生成（12-10 20:56）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）大批量：Down_tp 的出口 RS 改走 SDMA、Down 按 token 分两段让段 0 的 RS 藏在段 1 的 Down 下；评估 Down 2×2（I×H 二维切），达不到 compute bound 时用 ATT 解释；ds_dp4 M_r 1024–8192 几何均值 ≥ 1.06×（对冻结的 M20），其余 Flash 例不慢 > 2%（1.06× 相对冻结基线）· 已完成 2 个里程碑（含本提交 M3） · 累计 — · 下一步：M4 ds_dp4 prefill 档末列块 X / Y WG 数（NXT / NYT）按 M_r 调：尾巴里默认 256 + 128 个 X/Y WG 带着 Down_tp 的整份资源占满 CU 空等，减到够用即可（只改 TUNE）
 
 <!-- /mf:summary -->
 
@@ -297,7 +297,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 ## 6. 风险与待定
 
 - Down_tp 没吃满：DP prefill 只到 303–373 TFLOPS（同例 Gate/Up 749–761），计算与求和 WG 争 CU；旧 100 例 8 例慢于对照 → 换 Down 计算体。
-  DS DP4 的 Down 2×2（每卡算 `H` 半边）不采用：只快 1.025–1.029×、背靠背约 1.01×（功耗墙下能量不变），多占 0.57 GB / 层 / 卡；再做先减能量（[kernels.md 3.5 E](kernels.md#e-未采用down-22ih-二维切)）。
+  DS DP4 未采用：Down 2×2 快 1.025–1.029×、稳态约 1.01×、每层每卡多占 0.57 GB（[3.5 E](kernels.md#e-未采用down-22ih-二维切)）；出口求和尾巴藏进下层 GEMM 只藏 6–19%、两层都改稳态快约 2%（[3.5 F](kernels.md#f-跨层moe-尾巴能否藏进下一层-gemm替身测量未采用)）。
 - 对照差距：TP8 M1024、1280 与 PTPC 持平（→ Gate/Up 改块 32）；DP 大批慢于 EP（同口径 Pro 至 1.72×、DS 至 1.40×）：入口 all-gather 不重叠、Down K = I/W。
 - 代表性：`TUNE` 不分设备（DS、Pro 按 MI300X 拟合，Qwen、MTP 按 MI308X）、bench 路由均匀随机，换设备或偏斜路由没评估 → 复测或按设备分行；tp2_m32 的对照随运行顺序变约 6%。
 - ±inf 输入：decode 档对 x 全为 ±inf 的行出有限值（不传播 inf），DP 与 AR 还不同（差到 1410，quant_ag 版同）；有限行逐位相同，只涉非法输入 → 定语义后补 DP decode 逐位用例。
@@ -313,9 +313,10 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 主机侧 | [host.py](host.py) | 同组实例共享的 hipIpc 对称工作区、custom all-reduce / RCCL 通信器 |
 
 <!-- mf:roadmap -->
-- M2 ✅ 本提交 · 分析 · 分析：Down 2×2（I×H 二维切）层内原型评估——未采用；层内时间线、A… · 预期 1×
-- M3 ⏳ 承诺 · 分析 · 分析：跨层替身——DP4 大批量 MoE 尾巴（Down_tp 计算结束后的 … · 预期 1×
+- M2 ✅ 未推送 · 分析 · 分析：Down 2×2（I×H 二维切）层内原型评估——未采用；层内时间线、A… · 预期 1× · tag `mega-tp-v41-tp4-M2`
+- M3 ✅ 本提交 · 分析 · 分析：跨层替身——DP4 大批量 MoE 尾巴（Down_tp 计算结束后的 … · 预期 1×
+- M4 ⏳ 承诺 · 性能 · ds_dp4 prefill 档末列块 X / Y WG 数（NXT / NY… · 预期 1.005×
 
-下一步（本提交的承诺）：M3 分析：跨层替身——DP4 大批量 MoE 尾巴（Down_tp 计算结束后的 X 推送 / owner 求和 / rs_wait，M_r 8192 约 485 µs ≈ 6% e2e）能被下一层 attention 首段 GEMM 类算子藏多少（同流串行 / 异流并发 / 按 C 完成门控并发；bench 与背靠背两种口径，含功耗墙），RMSNorm 单独能藏多少
+下一步（本提交的承诺）：M4 ds_dp4 prefill 档末列块 X / Y WG 数（NXT / NYT）按 M_r 调：尾巴里默认 256 + 128 个 X/Y WG 带着 Down_tp 的整份资源占满 CU 空等，减到够用即可（只改 TUNE）
 
 <!-- /mf:roadmap -->
