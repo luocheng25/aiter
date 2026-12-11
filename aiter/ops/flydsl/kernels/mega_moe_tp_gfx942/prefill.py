@@ -18,9 +18,10 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from ..communication_ops_utils import atomic_add_global_at, atomic_or_global_at
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
-from .stream import _lds_put, _lds_word
+from .stream import _lds, _lds_put, _lds_word
 from .common import (
     ERR_ENTRY,
+    _DROP,
     _SMALL_SCALE,
     D_BLOCK_BYTES,
     SYS,
@@ -133,6 +134,25 @@ def _rmem(elem, n, *dims):
     return [_rmem(elem, n, *dims[1:]) for _ in range(dims[0])]
 
 
+G128_CLAMP = 2.0**126  # G128: the largest reciprocal of a group's scale (a tiny amax's codes 0, not NaN)
+
+
+def _fp8_dword(words, y):
+    # G128: the FP8 dword of the 4 BF16 values of words (2 dwords, low halves first) x y (the reciprocal of the
+    # group's scale), RN -- one multiply a value, as torch's (x * (1 / scale)).to(float8_e4m3fnuz)
+    out = []
+    for w in words:
+        w = fx.Uint32(w)
+        for x in ((w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)):
+            out.append(x * y)
+    return _pack_fp8x4(out)
+
+
+def _lds_f32x4(address):
+    vec = Vec(llvm.load(ir.VectorType.get([4], fx.Float32.ir_type), _lds(address), alignment=16))
+    return [fx.Float32(vec[i]) for i in range(4)]
+
+
 def _requant_load(src, row0, lane, I):
     # QOUT: the BF16 mid words of _requant_rows' rows (issued apart from their use: a block's passes load together)
     sub = lane & 7
@@ -215,6 +235,7 @@ def compile_a8w4_gemm1(
     QOUT=0,
     COUNT=64,
     QOFF=1024,
+    G128=0,
 ):
     """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
     (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
@@ -230,8 +251,19 @@ def compile_a8w4_gemm1(
     argument land uint8 [task_num * 64, ROWB] (FP8 of I, f32 scale at byte I; then err int32 [1], and limit after
     task_num: a wait for a block's counts gives up past it with ERR_ENTRY in err), each of its waves then adding 1 to
     the chunk counter sorted_weights[block // COUNT] (4 a block) in the next item's T4 (its stores complete by then --
-    no drain at the item end). A fixed group a block (not the last to count): no feedback onto slow groups."""
-    assert not QOUT or (PERSIST and COUNT and QOUT >= N // 2 + 4 and QOUT % 16 == 0 and (N // 2) % 64 == 0), QOUT
+    no drain at the item end). A fixed group a block (not the last to count): no feedback onto slow groups.
+    G128 (QOUT = I + 4 groups, W16; M6, the H-split's 1 x 128 landing for down_lm G128 GBLOCK): no BF16 mid (out
+    unused) and no block counts: the two groups of a workgroup run the two N tiles of a 128-column group
+    at once (_pt_tile; NT odd: two blocks' lone last tiles), each epilogue (the next item's head) taking the group's
+    amax of a token over both groups' lanes through LDS -- scale = amax / 240 of the BF16 values (0: 1), FP8 =
+    RN(x * min(1 / scale, G128_CLAMP)) -- into land's 64-row blocks of 64 x QOUT bytes (the block's FP8 rows of I
+    bytes, then its f32 scales [group][64 rows], rows r and r + 32 adjacent); each group counts an item in
+    sorted_weights[block // COUNT] at the next item's T1 (NT a block)."""
+    if G128:
+        NG = -(-(N // 2) // 128)
+        assert PERSIST and COUNT and W16 and QOUT == N // 2 + 4 * NG and (N // 2) % 64 == 0, (QOUT, N, W16)
+    else:
+        assert not QOUT or (PERSIST and COUNT and QOUT >= N // 2 + 4 and QOUT % 16 == 0 and (N // 2) % 64 == 0), QOUT
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -800,7 +832,31 @@ def compile_a8w4_gemm1(
         -3: [("rows23", 16)],
     }
     PT_META_LOADS = {"e2": 1, "ids_nxt": 2, "ids_all": 1, "asc_all": 1}
-    if QOUT:
+    PT_G_WRITE, PT_G_READ, PT_G_STORE = {}, {}, {}
+    G_ROW, G_AREA = 144, 16 * 144  # G128: LDS bytes of a token's parts, of a rep's 16 tokens
+    if G128:
+        # The two groups of a workgroup run the two N tiles of a 128-column group at once (their streams' items are
+        # neighbours: _pt_tile); per 16-token rep n of the previous item: dequantization and SiLU (3n, 3n + 1), each
+        # lane's |max| of its 4 values (3n + 1) into LDS (3n + 2: [rep][token][32 lanes of both groups]), read back two
+        # steps on (3n + 4: the other group is a stage behind), the group's amax, scale and the FP8 dword (3n + 4),
+        # the stores (3n + 5: the dword, the scale; none in the head's last step); T1: the group's count of the item
+        # (gtid 0, after every wave's T0 wait; not accounted, as ccnt).
+        PT_EPI_COMP = {}
+        for _n in range(4):
+            for _s, _ops in (
+                (0, [("deq", 0), ("deq", 1), ("deq", 2), ("deq", 3), ("silu", 0), ("silu", 1)]),
+                (1, [("silu", 2), ("silu", 3), ("gpart", None)]),
+                (4, [("gscale", None), ("gq", 0)]),
+            ):
+                PT_EPI_COMP.setdefault(3 * _n + _s, []).extend((op, _n, ch) for op, ch in _ops)
+        PT_EPI_STORE = {}
+        PT_G_WRITE = {3 * n + 2: n for n in range(4)}
+        # A token's 32 parts in a row of G_ROW bytes (padded: a b128 read of 16 tokens' rows hits every bank twice)
+        PT_G_READ = {3 * n + 4: n for n in range(4)}
+        PT_G_STORE = {3 * n + 5: n for n in range(4)}
+        PT_META_LATE[-3] = PT_META_LATE.get(-3, []) + ["gcnt"]
+        PT_META_LOADS["gcnt"] = 0
+    elif QOUT:
         # T0: the previous item's count (wave 0) and a read of the group's pending block's count; T2: the verdict into
         # LDS, read in T3; T4 of the next item: the chunk count of the block quantized at an item's end (not
         # accounted: an issued one is waited for one step early).
@@ -822,13 +878,52 @@ def compile_a8w4_gemm1(
             + (lb & (pt_chunk - 1))
         )
 
-    def _pt_next(lb, n):
+    def _pt_tile(i):
+        # G128: XCD-local item i -> (local block, N tile): block pairs of 2 NT items -- the first block's tiles, its
+        # last tile (NT odd), the second block's last tile, then its other tiles -- so items 2m, 2m + 1 (the two
+        # groups of a workgroup) are a 128-column group, or two lone last tiles
+        pair, r = i // (2 * NT), i % (2 * NT)
+        if const_expr(NT % 2 == 0):
+            second = r >= NT
+            return pair * 2 + second.select(fx.Int32(1), fx.Int32(0)), second.select(r - NT, r)
+        first = r < NT
+        lone2 = r == NT
+        n = first.select(r, lone2.select(fx.Int32(NT - 1), r - (NT + 1)))
+        return pair * 2 + first.select(fx.Int32(0), fx.Int32(1)), n
+
+    def _pt_index(lb, n):
+        # G128: the inverse of _pt_tile
+        if const_expr(NT % 2 == 0):
+            return (lb >> 1) * (2 * NT) + (lb & 1) * NT + n
+        odd = (lb & 1) == 1
+        r = odd.select((n == NT - 1).select(fx.Int32(NT), n + (NT + 1)), n)
+        return (lb >> 1) * (2 * NT) + r
+
+    def _pt_next(lb, n, last=None):
+        if const_expr(G128):
+            # (a phantom: the XCD's last item again -- its blocks past the valid ones hold no expert)
+            i = _pt_index(lb, n) + PT_SPX
+            return _pt_tile((i > last).select(last, i))
         n2 = n + PT_SPX % NT
         wrap = n2 >= NT
         return (
             lb + PT_SPX // NT + wrap.select(fx.Int32(1), fx.Int32(0)),
             wrap.select(n2 - NT, n2),
         )
+
+    def _pt_items(n_blocks, xcd, q):
+        # G128: the group stream q's items on XCD xcd (its chunks of pt_chunk sorted blocks) -- both groups the even
+        # stream's count (the odd stream's extra item, past the XCD's items: a phantom, stores dropped) -- whether this
+        # stream's last item is that phantom, the XCD's last item.
+        per = pt_chunk * XCDS
+        full = n_blocks // per
+        part = n_blocks - full * per - xcd * pt_chunk
+        part = (part < 0).select(fx.Int32(0), part)
+        part = (part > pt_chunk).select(fx.Int32(pt_chunk), part)
+        xcd_items = (full * pt_chunk + part) * NT
+        q0 = q - (q & 1)
+        n_items = (xcd_items > q0).select((xcd_items - q0 + (PT_SPX - 1)) // PT_SPX, fx.Int32(0))
+        return n_items, q + (n_items - 1) * PT_SPX >= xcd_items, xcd_items - 1
 
     @flyc.jit
     def gemm_pt(
@@ -853,6 +948,8 @@ def compile_a8w4_gemm1(
         hs_lds=None,
         p_err=None,
         limit=None,
+        g_phantom=None,
+        g_last=None,
     ):
         TILE_M = BM
         contiguous_n = BN // 2
@@ -1127,6 +1224,7 @@ def compile_a8w4_gemm1(
             {num_tiles - 1: 2},
             {
                 k: int(k in PT_EPI_STORE)
+                + 2 * int(G128 and k in PT_G_STORE)
                 + sum(PT_META_LOADS[m] for m in PT_META_LATE.get(k, []))
                 + sum(PT_META_LOADS[m] for m in PT_META_LATE.get(k - num_tiles, []))
                 for k in range(num_tiles)
@@ -1134,7 +1232,7 @@ def compile_a8w4_gemm1(
             pt_ahead,
             W16,
         )
-        assert num_tiles >= PT_HEAD + PT_UNROLL and max(PT_EPI_STORE) < PT_HEAD
+        assert num_tiles >= PT_HEAD + PT_UNROLL and max(PT_EPI_STORE or PT_G_STORE) < PT_HEAD
         assert max(PT_META_LATE) < PT_HEAD - 1
         assert all(
             vmcnt[k] == vmcnt[PT_HEAD + (k - PT_HEAD) % PT_UNROLL]
@@ -1244,6 +1342,44 @@ def compile_a8w4_gemm1(
 
                     # 4 v_mul (+ v_min, v_med3 with the SwiGLU limit)
                     units.append((deq, 6 if SWIGLU_LIMIT > 0 else 4))
+                elif const_expr(op == "gpart"):
+
+                    def gpart(n=n):
+                        # G128: the lane's |max| of rep n's 4 BF16 values
+                        vals = []
+                        for i in range_constexpr(2):
+                            w = fx.Uint32(ep[("w", n, i)])
+                            vals += [(w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)]
+                        m = abs(vals[0])
+                        for v in vals[1:]:
+                            m = fx.maxnumf(m, abs(v))
+                        ep[("gm", n)] = m
+
+                    units.append((gpart, 6))
+                elif const_expr(op == "gscale"):
+
+                    def gscale(n=n):
+                        # G128: the token's amax over this group's 16 lanes and (a 128-column group) the other
+                        # group's, its scale and reciprocal
+                        parts = ep[("gp", n)]
+                        m = [None, None]
+                        for g_ in range_constexpr(2):
+                            m[g_] = parts[16 * g_]
+                            for v in parts[16 * g_ + 1 : 16 * g_ + 16]:
+                                m[g_] = fx.maxnumf(m[g_], v)
+                        amax = ep["g_lone"].select(ep["g_g0"].select(m[0], m[1]), fx.maxnumf(m[0], m[1]))
+                        scale = amax / 240.0
+                        scale = (scale == 0.0).select(fx.Float32(1.0), scale)
+                        ep[("q", n)] = (scale, fx.minnumf(1.0 / scale, fx.Float32(G128_CLAMP)))
+
+                    units.append((gscale, 28))
+                elif const_expr(op == "gq"):
+
+                    def gq(n=n):
+                        # G128: the FP8 dword of rep n's 4 values
+                        ep[("fq", n)] = _fp8_dword([ep[("w", n, 0)], ep[("w", n, 1)]], ep[("q", n)][1])
+
+                    units.append((gq, 15))
                 else:
 
                     def silu(n=n, ch=ch):
@@ -1358,11 +1494,14 @@ def compile_a8w4_gemm1(
                 )
             return fx.Int32(rb * KB * W_BLOCK_BYTES), fx.Int32(rb * KQ * D_BLOCK_BYTES)
 
-        lb0 = q // NT
-        n0 = q - lb0 * NT
+        if const_expr(G128):
+            lb0, n0 = _pt_tile((q > g_last).select(g_last, q))
+        else:
+            lb0 = q // NT
+            n0 = q - lb0 * NT
         b0 = _pt_block(lb0, xcd)
         has1 = n_items > 1
-        lb1, n1 = _pt_next(lb0, n0)
+        lb1, n1 = _pt_next(lb0, n0, g_last)
         lb1, n1 = has1.select(lb1, lb0), has1.select(n1, n0)
         b1 = _pt_block(lb1, xcd)
         e0 = _uniform(load_expert(b0))
@@ -1533,7 +1672,20 @@ def compile_a8w4_gemm1(
         init += [fx.Int32(oob) for _ in range(_n_reps)]
         init += [fx.Float32(0.0) for _ in range(_n_reps)]
         init += [e0, e1, b0, n0, lb1, b1, n1, n0]
-        if const_expr(QOUT > 0):
+        if const_expr(G128):
+            cnt0 = _address(p_cnt)
+            # Lane offsets: its part into LDS (rep area of 2 KiB: token lane % 16 x 32 parts, part 16 group + 4 wave +
+            # lane // 16), the token's 32 parts read back; FP8 bytes of rep 0 in a landing block; the token's scale
+            # (wave 0, lanes 0-15).
+            g_tok = lane % 16
+            g_lds_w = hs_lds + g_tok * G_ROW + (group * 16 + wave * 4 + lane // 16) * 4
+            g_lds_r = hs_lds + g_tok * G_ROW
+            GBLK = BM * QOUT
+            g_voff = fx.Int32(g_tok * I + chan_lane)
+            g_svoff = ((wave == 0) & (lane < 16)).select(fx.Int32(g_tok * 8), fx.Int32(_DROP))
+            # The previous item's block
+            init += [b0]
+        elif const_expr(QOUT > 0):
             cnt0 = _address(p_cnt)
             # The previous item's block; the group's pending block to quantize; the block quantized at the previous
             # item's end, its chunk count due (-1: none).
@@ -1555,12 +1707,12 @@ def compile_a8w4_gemm1(
                 fx.Int32(st[o + i]) for i in range(8)
             ]
             b_prev = fx.Int32(st[o + 8]) if QOUT > 0 else None
-            pend = _uniform(fx.Int32(st[o + 9])) if QOUT > 0 else None
-            cpend = _uniform(fx.Int32(st[o + 10])) if QOUT > 0 else None
+            pend = _uniform(fx.Int32(st[o + 9])) if QOUT > 0 and not G128 else None
+            cpend = _uniform(fx.Int32(st[o + 10])) if QOUT > 0 and not G128 else None
             jj = fx.Int32(j)
             has_next = jj + 1 < n_items
             has_next2 = jj + 2 < n_items
-            lb_nxt2, n_nxt2 = _pt_next(lb_nxt, n_nxt)
+            lb_nxt2, n_nxt2 = _pt_next(lb_nxt, n_nxt, g_last)
             lb_nxt2 = has_next2.select(lb_nxt2, lb_nxt)
             n_nxt2 = has_next2.select(n_nxt2, n_nxt)
             b_nxt2 = _pt_block(lb_nxt2, xcd)
@@ -1571,6 +1723,39 @@ def compile_a8w4_gemm1(
             )
             meta = {}
             meta_fn = item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2, b_prev, jj > 0, pend, cpend)
+            if const_expr(G128):
+                # The previous item's FP8 and (group 0 of a 128-column group; each group of a lone last tile) its
+                # scales into its landing block; before the first item: nothing.
+                g_live = jj > 0
+                g_lone = (n_prev == NT - 1) if NT % 2 else (n_prev < 0)
+                g_g0 = group == 0
+                g_blk = _address(p_land) + fx.Int64(b_prev) * GBLK
+                g_rs = [
+                    _rsrc(g_blk, g_live.select(fx.Int64(GBLK), fx.Int64(0))),
+                    _rsrc(g_blk, (g_live & (g_g0 | g_lone)).select(fx.Int64(GBLK), fx.Int64(0))),
+                ]
+                ep["g_lone"], ep["g_g0"] = g_lone, g_g0
+
+                def g_write(n, ep=ep):
+                    _lds_put(g_lds_w + n * G_AREA, ep[("gm", n)].bitcast(fx.Int32))
+                    rocdl.s_waitcnt(lgkmcnt=0)  # the part in before this stage's barrier
+
+                def g_read(n, ep=ep):
+                    ep[("gp", n)] = [v for i in range(8) for v in _lds_f32x4(g_lds_r + n * G_AREA + 16 * i)]
+
+                def g_store(n, ep=ep, g_rs=g_rs, n_prev=n_prev):
+                    _store_at(g_rs[0], ep[("fq", n)], g_voff, fx.Int32(16 * n * I) + n_prev * (BN // 2))
+                    srow = BM * I + 128 * (n % 2) + 4 * (n // 2)
+                    _store_at(g_rs[1], ep[("q", n)][0], g_svoff, fx.Int32(srow) + (n_prev >> 1) * (BM * 4))
+
+                def gcnt(g_live=g_live, b_prev=b_prev):
+                    # the group's count of the previous item (every wave's stores complete: their T0 waits)
+                    _when(
+                        g_live & (gtid == 0),
+                        lambda: atomic_add_global_at(cnt0 + fx.Int64((b_prev // COUNT) * 4), 1),
+                    )
+
+                meta_fn["gcnt"] = gcnt
 
             w_base, d_base = n_offsets(n_cur)
             it = {
@@ -1594,6 +1779,12 @@ def compile_a8w4_gemm1(
                     if k in PT_EPI_SWAP
                     else None
                 )
+                if const_expr(G128):
+                    post = functools.partial(g_store, PT_G_STORE[k]) if k in PT_G_STORE else None
+                    if const_expr(k in PT_G_WRITE):
+                        pre = functools.partial(g_write, PT_G_WRITE[k])
+                    if const_expr(k in PT_G_READ):
+                        pre = functools.partial(g_read, PT_G_READ[k])
                 assert k not in PT_META_PRE
                 step(
                     k % PT_UNROLL,
@@ -1656,7 +1847,9 @@ def compile_a8w4_gemm1(
                 n_nxt2,
                 n_cur,
             ]
-            if const_expr(QOUT > 0):
+            if const_expr(G128):
+                nstate += [b_cur]
+            elif const_expr(QOUT > 0):
                 # The pending block, all counted: quantized (its chunk count in the next item's T4). The previous item's
                 # block becomes pending when this group ran its last N tile (the rare one still pending then: waited
                 # for and quantized first).
@@ -1698,8 +1891,36 @@ def compile_a8w4_gemm1(
                     + [("silu", n, ch) for ch in range(4)],
                 ):
                     unit()
-            epi_store(ep, out_last, n_last, n)
-        if const_expr(QOUT > 0):
+            if const_expr(not G128):
+                epi_store(ep, out_last, n_last, n)
+        if const_expr(G128):
+            # The last item (both groups at once: as many items, a phantom's stores dropped), rep by rep through the
+            # LDS parts, then the group's count.
+            b_last = fx.Int32(results[o + 2 * _n_reps + 8])
+            live = g_phantom == 0
+            ep["g_lone"] = (n_last == NT - 1) if NT % 2 else (n_last < 0)
+            ep["g_g0"] = group == 0
+            g_blk = _address(p_land) + fx.Int64(b_last) * GBLK
+            g_last = [
+                _rsrc(g_blk, live.select(fx.Int64(GBLK), fx.Int64(0))),
+                _rsrc(g_blk, (live & (ep["g_g0"] | ep["g_lone"])).select(fx.Int64(GBLK), fx.Int64(0))),
+            ]
+            for n in range_constexpr(_n_reps):
+                epi_units(ep, [("gpart", n, None)])[0][0]()
+                _lds_put(g_lds_w + n * G_AREA, ep[("gm", n)].bitcast(fx.Int32))
+                rocdl.s_waitcnt(lgkmcnt=0)
+                gpu.barrier()
+                ep[("gp", n)] = [v for i in range(8) for v in _lds_f32x4(g_lds_r + n * G_AREA + 16 * i)]
+                rocdl.s_waitcnt(lgkmcnt=0)
+                for unit, _ in epi_units(ep, [("gscale", n, None), ("gq", n, 0)]):
+                    unit()
+                _store_at(g_last[0], ep[("fq", n)], g_voff, fx.Int32(16 * n * I) + n_last * (BN // 2))
+                srow = BM * I + 128 * (n % 2) + 4 * (n // 2)
+                _store_at(g_last[1], ep[("q", n)][0], g_svoff, fx.Int32(srow) + (n_last >> 1) * (BM * 4))
+            rocdl.s_waitcnt(vmcnt=0)
+            gpu.barrier()
+            _when(live & (gtid == 0), lambda: atomic_add_global_at(cnt0 + fx.Int64((b_last // COUNT) * 4), 1))
+        elif const_expr(QOUT > 0):
             # The last item counted (every wave's stores complete), then the pending block and the last item's when this
             # group ran its block's last N tile: each quantized once all its counts are in.
             b_last = fx.Int32(results[o + 2 * _n_reps + 8])
@@ -1726,7 +1947,8 @@ def compile_a8w4_gemm1(
     @fx.struct
     class PTBuffersQ:
         a: fx.Array[fp8, 2 * PT_LDS_GROUP, 16]
-        hs: fx.Array[fx.Int32, 4, 16]  # QOUT: one int32 per group (the verdict of its last count)
+        # QOUT: one int32 per group (the verdict of its last count); G128: per group 16 tokens x 16 lanes' parts
+        hs: fx.Array[fx.Int32, G_AREA if G128 else 4, 16]
 
     @fx.union
     class PTStorageQ:
@@ -1795,7 +2017,9 @@ def compile_a8w4_gemm1(
                 p_sorted_expert_ids,
             )
 
-    @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill_pt_cnt_q", SWIGLU_LIMIT))
+    @flyc.kernel(
+        name=swiglu_kernel_name("a8w4_gateup_prefill_pt_cnt_g128" if G128 else "a8w4_gateup_prefill_pt_cnt_q", SWIGLU_LIMIT)
+    )
     def a8w4_gateup_prefill_pt_q(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,
@@ -1834,6 +2058,10 @@ def compile_a8w4_gemm1(
         n_items = (xcd_items > q).select(
             (xcd_items - q + (PT_SPX - 1)) // PT_SPX, fx.Int32(0)
         )
+        g_extra = ()
+        if const_expr(G128):
+            n_items, g_ph, g_last = _pt_items(n_blocks, xcd, q)
+            g_extra = (g_ph.select(fx.Int32(1), fx.Int32(0)), g_last)
         if n_items > 0:
             in_ptr = fx.recast_iter(fp8, fxh._as_ptr(p_input))
             arg_p_input = fx.make_view(in_ptr, fx.make_layout((M, K), (K, 1)))
@@ -1864,6 +2092,7 @@ def compile_a8w4_gemm1(
                 hs_lds,
                 p_err,
                 limit,
+                *g_extra,
             )
 
     @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill", SWIGLU_LIMIT))

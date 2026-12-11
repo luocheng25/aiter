@@ -480,15 +480,57 @@ def _batch(state, shape, M, g, masked=False):
     return full, mine if dp else full
 
 
+def _reference_g(x, w1, s1, w2, s2, topk_weight, topk_ids, limit):
+    """``reference`` whose _swiglu is quantized from its BF16 rounding per 1 x 128 group of the rank's slice, the last
+    group narrower (128 x 4 + 64 for 576): M6's H-split intermediate (HSPLIT_G128)."""
+    xa, rows = quant_rows_fp8(x), {}
+    act = x.new_zeros((*topk_ids.shape, w1.shape[1] // 2), dtype=torch.float32)
+    for e in topk_ids[topk_ids >= 0].unique().tolist():
+        t, s = rows[e] = (topk_ids == e).nonzero(as_tuple=True)
+        act[t, s] = _swiglu(xa[t] @ dequant_mxfp4(w1[e], s1[e]).T, limit)
+    act = torch.cat([quant_rows_fp8(g) for g in act.bfloat16().float().split(128, dim=-1)], dim=-1)
+    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+    for e, (t, s) in rows.items():
+        y = act[t, s] @ dequant_mxfp4(w2[e], s2[e]).T
+        out.index_add_(0, t, y * topk_weight[t, s].float().unsqueeze(-1))
+    return out
+
+
+def _group_reference(state, shape, raw, shared, inputs, mid):
+    """group_reference, also of mid "bf16g" (_reference_g; its shared expert as reference_rank's). Collective."""
+    if mid != "bf16g":
+        return group_reference(state, shape, raw, shared, inputs, mid)
+    s, (x, topk_weight, topk_ids) = SHAPES[shape], inputs
+    k, limit = s.topk, LIMIT if s.ds else 0.0
+    w = (raw["w1"], raw["w1_scale"], raw["w2"], raw["w2_scale"])
+    ref = _reference_g(x, *w, topk_weight[:, :k], topk_ids[:, :k], limit)
+    if shared is not None:
+        h = quant_rows_fp8(x) @ dequant_fp8(*shared[:2]).T
+        y = quant_rows_fp8(_swiglu(h, limit)) @ dequant_fp8(*shared[2:]).T
+        live = (topk_ids[:, 0] >= 0) & (topk_ids[:, -1] == s.E)
+        ref += y * torch.where(live, topk_weight[:, -1].float(), 0.0).unsqueeze(-1)
+    dist.all_reduce(ref, group=state.tp[s.world][0])
+    return ref
+
+
+def _mid(shape, M, path):
+    """The reference's intermediate of PATHS row (shape, M) that ran path: the H-split's (its Down a8w4_down_lm) is per
+    1 x 128 group of each rank's slice ("bf16g") while the layer's HSPLIT_G128 is on (M6), else the row's column."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
+
+    q = PATH_OF[shape, M][1]
+    return "bf16g" if q == "bf16" and "a8w4_down_lm" in path and L.HSPLIT_G128 else q
+
+
 def _verify(state, shape, M, full, y):
     """(Row of y, this rank's output of the batch ``full`` of PATHS row (shape, M): acceptance against the row's
     reference (ag_rs: this rank's rows), ar: y the same on every rank, the layer's path and error bits; the
     reference). Collective."""
     (layer, raw, shared), s = _layer(state, shape), SHAPES[shape]
-    ref = group_reference(state, shape, raw, shared, full, PATH_OF[shape, M][1])
+    path, err = ">".join(layer.last_path), layer.poll_errors()
+    ref = _group_reference(state, shape, raw, shared, full, _mid(shape, M, path))
     ref = ref[state.rank * M : (state.rank + 1) * M] if s.mode == "ag_rs" else ref
     same = identical(y, state.tp[s.world][0]) if s.mode == "ar" else True
-    path, err = ">".join(layer.last_path), layer.poll_errors()
     return {**check(y, ref), "identical": same, "path": path, "err": err}, ref
 
 
@@ -515,7 +557,8 @@ PARTS = {
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
     "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
-    "HS": "a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_prefill_bm64_bn128_tk128_q>a8w4_lm_tiles",
+    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_prefill_bm64_bn128_tk128_q>"
+    "a8w4_lm_tiles",
 }
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
@@ -560,9 +603,9 @@ ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_dp4         705   bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-ds_dp4         2049  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c32>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>hsplit_y
-ds_dp4         4097  bf16  a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm256_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm256_h_c31>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g2>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>a8w4_midag_wait_push_g2>a8w4_hsplit_y_c1024>hsplit_y
-ds_dp4         4096  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c32>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>hsplit_y
+ds_dp4         2049  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
+ds_dp4         4097  bf16  a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
+ds_dp4         4096  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
 ds_dp4         2048  bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
@@ -659,8 +702,8 @@ def test_basic(pool, shape, M, path):
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 704), its fused entry's last batch and the quant_ag
 # decode's first (dp_decode_ag: M_r 2 / 3), its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier
 # fused throughout (stream_fused_shared): ds 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the last batches
-# under the H-split's bounds (inclusive): ds_dp4 2048 (dp_hsplit: still Down_tp), 4096 (HSPLIT_P / HSPLIT_GROUPS: BM 128,
-# two column groups), 4096 first: the layer leaves the H-split for Down_tp between two calls.
+# under the H-split's bounds (inclusive): ds_dp4 2048 (dp_hsplit: still Down_tp), 4096 (HSPLIT_P: BM 128), 4096 first:
+# the layer leaves the H-split for Down_tp between two calls.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -880,6 +923,72 @@ def test_mid_precision_guard(pool):
     assert r["differs"] and r["bf16"] <= 1.05 * r["row"], r
 
 
+# --- 2.4b the H-split's 32-bit offsets: a max_local_tokens whose sorted-row capacity puts its landing or route sums ---
+# past 2**31 bytes (ds_dp4: from 33947 rows per rank; the route sums [rows, H / 4] BF16 bind first) keeps the layer on
+# Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance.
+HSPLIT_CAP = ("ds_dp4", 2049, 33947)
+
+
+def _job_hsplit_cap(state, shape, M, tokens):
+    if not state.member(shape):
+        return None
+    _, raw, shared = _layer(state, shape)
+    big = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}, max_local_tokens=tokens)
+    try:
+        full, args = _batch(state, shape, M, 0)
+        y = big.forward(*args)
+        row = _verify(state, shape, M, full, y)[0]
+        return {**row, "path": ">".join(big.last_path), "err": big.poll_errors()}
+    finally:
+        big.close()
+
+
+def test_hsplit_capacity_falls_back(pool):
+    shape, M, tokens = HSPLIT_CAP
+    _skip_wide(pool, shape)
+    for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
+        assert r["err"] == 0 and r["ok"], r
+        assert "a8w4_down_prefill_bm64_rs" in r["path"] and "a8w4_midag_send" not in r["path"], r
+
+
+# --- 2.4c the H-split's 1 x 128 intermediate (HSPLIT_G128), ds_dp4 M_r 2049 (an H-split batch): its reference's
+# relative L2 error to no quantization ("none") is <= that of the per-row one ("bf16"), and the two differ; with the
+# shared expert off (its column -1: the home rank's whole-I shared is not the references' per-slice one), the layer's
+# output is G128_NEAR times nearer (calc_diff) the 1 x 128 reference than the per-row one: the tolerance passes both.
+G128_NEAR = 10.0
+
+
+def _job_guard_g128(state, shape, M):
+    if not state.member(shape):
+        return None
+    layer, raw, shared = _layer(state, shape)
+    full, refs = _batch(state, shape, M, 0)[0], {}
+    for q in ("none", "bf16", "bf16g"):
+        refs[q] = _group_reference(state, shape, raw, shared, full, q).double()
+    none = refs["none"]
+    rel = {q: ((refs[q] - none).norm() / none.norm()).item() for q in refs}
+    x, tw, ids = full
+    routed = (x, tw, torch.cat([ids[:, :-1], torch.full_like(ids[:, -1:], -1)], dim=1))
+    rows = slice(state.rank * M, (state.rank + 1) * M)
+    y = layer.forward(*(t[rows] for t in routed))
+    path, err = ">".join(layer.last_path), layer.poll_errors()
+    near = {}
+    for q in ("bf16", "bf16g"):
+        near[f"near_{q}"] = check(y, _group_reference(state, shape, raw, shared, routed, q)[rows])["calc_diff"]
+    return {**rel, **near, "differs": not torch.equal(refs["bf16"], refs["bf16g"]), "path": path, "err": err}
+
+
+def test_hsplit_g128_precision_guard(pool):
+    rows = _rows(pool.run("guard_g128", shape="ds_dp4", M=2049), "ds_dp4")
+    r = rows[0]
+    print(f"ds_dp4_m2049 relative L2 to 'none': bf16 {r['bf16']:.4%}, bf16g {r['bf16g']:.4%}")
+    assert r["differs"] and r["bf16g"] <= r["bf16"], r
+    for r in rows:
+        print(f"rank {r['rank']} calc_diff to bf16 {r['near_bf16']:.3e}, to bf16g {r['near_bf16g']:.3e}")
+        assert r["err"] == 0 and "a8w4_down_lm" in r["path"], r
+        assert r["near_bf16g"] * G128_NEAR <= r["near_bf16"], r
+
+
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
 # A DP shape has its ar layer's weights (WEIGHTS_OF): on the decode, moesum_lamport and reduce_flag paths (DP_RULE's
 # first part) its rows are bitwise the ar layer's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill
@@ -947,8 +1056,8 @@ def _job_dp_rule(state, shape):
             dp.set_weights(**real)
         total = sum(parts[1:], parts[0])
         if shape in DP_LOCAL_SHARED:
-            q = PATH_OF[shape, home][1]
-            ref = group_reference(state, shape, raw, shared, full, q)
+            q = _mid(shape, home, path)
+            ref = _group_reference(state, shape, raw, shared, full, q)
             ref = ref[state.rank * home : (state.rank + 1) * home]
             same = check(y, ref)["ok"] and check(total, ref)["ok"]
         else:

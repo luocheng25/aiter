@@ -836,6 +836,7 @@ def compile_stream_prep(
     LOCAL_SHARED=False,
     FUSED=False,
     DET=False,
+    SPLIT=0,
 ):
     """Launcher of the stream / prefill front end (topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H],
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid int32 [2], loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32
@@ -854,6 +855,10 @@ def compile_stream_prep(
     assert SHARED or not LOCAL_SHARED
     assert SHARED or not FUSED
     assert not (FUSED and LOCAL_SHARED)
+    # SPLIT (DET, not QUANT; L8): 1 -- each sorting workgroup counts only its own pieces' routes per expert into xq
+    # (int32 [n_sort, 256 EPT]); 2 -- the sort taking those counts (every workgroup's sums, those before its pieces)
+    # instead of counting every route itself (one launch of 1 before it).
+    assert SPLIT == 0 or (DET and not QUANT and not FUSED), (SPLIT, DET, QUANT, FUSED)
     chunks = H // 512
     LOG_BM = BM.bit_length() - 1
     EPT = -(-E // 256)  # consecutive experts per thread in the scan
@@ -972,6 +977,33 @@ def compile_stream_prep(
         _lds_put(lds + ok.select(WC + wave * ES + safe, WC + 4 * ES + lane) * 4, fx.Int32(0))
         gpu.barrier()
 
+    def count_only(tid, lane, wg, lds, p_ids, p_cnt, M, n_sort):
+        # SPLIT 1: this workgroup's pieces' routes per expert -> cnt[wg, :]
+        R = M * TOPK
+        span = ((R + (_PREP_PIECE - 1)) // _PREP_PIECE + n_sort - 1) // n_sort
+        start = wg * span * _PREP_PIECE
+        ids_rsrc = _rsrc(_address(p_ids), (R * 4 + 15) & -16)
+        for j in range_constexpr(-(-(ES + 64) // 256)):
+            _lds_put(lds + (CNT + tid + 256 * j) * 4, 0)
+        gpu.barrier()
+
+        def piece(u, own):
+            i = start + u * _PREP_PIECE + tid
+            following = fx.Int32(_load(ids_rsrc, (i + _PREP_PIECE) * 4, 0, 1)[0])
+            e = own[0]
+            ok = (i < R) & (e >= 0) & (e < E)
+            if const_expr(SHARED):
+                ok = ok & (i % TOPK != TOPK - 1)
+            _lds_inc(lds + ok.select(CNT + e, CNT + ES + lane) * 4)
+            return [following]
+
+        _loop_carry(0, span, 1, [fx.Int32(_load(ids_rsrc, (start + tid) * 4, 0, 1)[0])], piece)
+        gpu.barrier()
+        cnt_rsrc = _rsrc(_address(p_cnt), n_sort * (ES * 4))
+        for j in range_constexpr(ES // 256):
+            e = tid + 256 * j
+            _store(cnt_rsrc, [fx.Uint32(_lds_word(lds + (CNT + e) * 4))], (wg * ES + e) * 4)
+
     def shared_rows(k, tid, M, sb_rows, ids_rsrc, w_rsrc, sid_rsrc, sw_rsrc, se_rsrc, loc_rsrc):
         # Sorted row p of the shared blocks: token p (padding: M), its weight where live, loc's last column.
         p = k * 256 + tid
@@ -1035,7 +1067,9 @@ def compile_stream_prep(
             row * 4,
         )
 
-    @flyc.kernel(known_block_size=[256, 1, 1], **({"name": "a8w4_stream_prep_det"} if DET else {}))
+    KNAME = {0: "a8w4_stream_prep_det", 1: "a8w4_stream_sort_det_count", 2: "a8w4_stream_sort_det_split"}[SPLIT]
+
+    @flyc.kernel(known_block_size=[256, 1, 1], **({"name": KNAME} if DET else {}))
     def a8w4_stream_prep(
         p_ids: fx.Pointer,
         p_w: fx.Pointer,
@@ -1060,7 +1094,9 @@ def compile_stream_prep(
         sb_rows = None
         if const_expr(FUSED):
             sb_rows = ((M + (BM - 1)) >> LOG_BM) << LOG_BM
-        if wg < n_sort:
+        if const_expr(SPLIT == 1):
+            count_only(tid, lane, wg, lds, p_ids, p_xq, M, n_sort)
+        elif wg < n_sort:
             R = M * TOPK
             span = ((R + (_PREP_PIECE - 1)) // _PREP_PIECE + n_sort - 1) // n_sort
             start = wg * span * _PREP_PIECE
@@ -1080,12 +1116,26 @@ def compile_stream_prep(
                 for j in range_constexpr(WC_ROUNDS):
                     _lds_put(lds + (WC + tid + 256 * j) * 4, 0)
             gpu.barrier()
-            for base, ids in range(
-                fx.Int32(0), R, fx.Int32(_PREP_ROUND), init=round_ids(0, tid, ids_rsrc)
-            ):
-                ahead = round_ids(fx.Int32(base) + _PREP_ROUND, tid, ids_rsrc)
-                histogram(lds, fx.Int32(base), tid, lane, R, start, list(ids))
-                counted = yield ahead  # noqa: F841
+            if const_expr(SPLIT == 2):
+                # every sorting workgroup's counts of this thread's experts: all of them, those before this one's
+                cnt_rsrc = _rsrc(_address(p_xq), n_sort * (ES * 4))
+                tot, bef = [fx.Int32(0)] * EPT, [fx.Int32(0)] * EPT
+                for w in range_constexpr(_PREP_SORT_WGS):
+                    got = _load_if(cnt_rsrc, n_sort > w, (w * ES + tid * EPT) * 4, EPT)
+                    for k in range_constexpr(EPT):
+                        c = fx.Int32(got[k])
+                        tot[k] = tot[k] + c
+                        bef[k] = bef[k] + (wg > w).select(c, fx.Int32(0))
+                for k in range_constexpr(EPT):
+                    _lds_put(lds + (CNT + tid * EPT + k) * 4, tot[k])
+                    _lds_put(lds + (BEF + tid * EPT + k) * 4, bef[k])
+            else:
+                for base, ids in range(
+                    fx.Int32(0), R, fx.Int32(_PREP_ROUND), init=round_ids(0, tid, ids_rsrc)
+                ):
+                    ahead = round_ids(fx.Int32(base) + _PREP_ROUND, tid, ids_rsrc)
+                    histogram(lds, fx.Int32(base), tid, lane, R, start, list(ids))
+                    counted = yield ahead  # noqa: F841
             gpu.barrier()
             counts, padded, offsets, total = scan(lds, tid, lane, wave, sb_rows)
             gpu.barrier()
