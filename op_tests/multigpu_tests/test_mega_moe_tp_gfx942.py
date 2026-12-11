@@ -515,6 +515,7 @@ PARTS = {
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
     "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
+    "HS": "a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_prefill_bm64_bn128_tk128_q>a8w4_lm_tiles",
 }
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
@@ -559,6 +560,10 @@ ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_dp4         705   bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
+ds_dp4         2049  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c32>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>hsplit_y
+ds_dp4         4097  bf16  a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm256_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm256_h_c31>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g2>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>a8w4_midag_wait_push_g2>a8w4_hsplit_y_c1024>hsplit_y
+ds_dp4         4096  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c03>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c32>a8w4_route_sum_h_wt_rs_c768_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c768>hsplit_y
+ds_dp4         2048  bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
 tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
@@ -653,7 +658,9 @@ def test_basic(pool, shape, M, path):
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 704), its fused entry's last batch and the quant_ag
 # decode's first (dp_decode_ag: M_r 2 / 3), its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier
-# fused throughout (stream_fused_shared): ds 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128.
+# fused throughout (stream_fused_shared): ds 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the last batches
+# under the H-split's bounds (inclusive): ds_dp4 2048 (dp_hsplit: still Down_tp), 4096 (HSPLIT_P / HSPLIT_GROUPS: BM 128,
+# two column groups), 4096 first: the layer leaves the H-split for Down_tp between two calls.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -737,13 +744,14 @@ def test_rejected_arguments(pool):
 
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
 # One batch per fused exit, captured after prepare() and replayed on two other input groups; ds_dp4 401 / 704 (first
-# and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device.
+# and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device;
+# ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels.
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 705)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
-GRAPH += [("ds_dp4", 401), ("ds_dp4", 704)]
+GRAPH += [("ds_dp4", 401), ("ds_dp4", 704), ("ds_dp4", 2049)]
 
 
 def _job_graph(state, shape, M):
@@ -783,13 +791,14 @@ def test_cuda_graph(pool, shape, M):
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
-# right sums. ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too.
+# right sums. ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
+# 2049: the H-split's (the all-gathered mid, the pushed route sums) as well.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
-PEER |= {("ds_dp4", 401): (8, 9)}
+PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8)}
 
 
 def _job_peer(state, shape, M):
@@ -883,11 +892,12 @@ def test_mid_precision_guard(pool):
 # live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: its prefill row
 # only (its layer folds the shared expert: the rank-order sum, bitwise). The decode tier at M_r 1 only: on _hard_rows
 # its all-+-inf row comes out finite on both layers but not bitwise the same (quant_ag or the fused entry alike).
-# ds_dp4 401 / 704: the block-64 stream (dp_stream_ag), whose Gate/Up pushes the rows past their first 1 KiB.
-DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill row's M_r)
-    "ds_dp4": ({1: 1, 5: 5, 32: 26, 401: 401, 704: 704}, 705),
-    "mtp_dp4": ({}, 342),
-    "pro_dp8": ({1: 1, 4: 3, 32: 10, 33: 33, 128: 10}, 353),
+# ds_dp4 401 / 704: the block-64 stream (dp_stream_ag), whose Gate/Up pushes the rows past their first 1 KiB; ds_dp4
+# 2049: the H-split (dp_hsplit), its w2 re-exchanged by every set_weights (each rank's H quarter over all I).
+DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill rows' M_r)
+    "ds_dp4": ({1: 1, 5: 5, 32: 26, 401: 401, 704: 704}, (705, 2049)),
+    "mtp_dp4": ({}, (342,)),
+    "pro_dp8": ({1: 1, 4: 3, 32: 10, 33: 33, 128: 10}, (353,)),
 }
 DP_LOCAL_SHARED = {"pro_dp8", "ds_dp4"}
 
@@ -912,7 +922,7 @@ def _job_dp_rule(state, shape):
     if not state.member(shape):
         return None
     (dp, raw, shared), ar = _layer(state, shape), _layer(state, WEIGHTS_OF[shape])[0]
-    (same_rows, home), world, rows = DP_RULE[shape], SHAPES[shape].world, []
+    (same_rows, homes), world, rows = DP_RULE[shape], SHAPES[shape].world, []
     for m in same_rows:
         x, tw, ids = state.inputs(shape, world * m, 1)
         full = (_hard_rows(x) if m > 1 else x, tw, ids)
@@ -922,36 +932,37 @@ def _job_dp_rule(state, shape):
         keep = torch.isfinite(want).all(1)
         same = torch.equal(y[keep], want[keep])
         rows.append({"M": m, "path": path, "kept": int(keep.sum()), "same": same})
-    full, args = _batch(state, shape, home, 2)
-    y, path = dp.forward(*args).clone(), ">".join(dp.last_path)
     real = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
     zero = {k: t.view(torch.uint8).mul(0).view(t.dtype) for k, t in real.items()}
     zero |= {k: torch.ones_like(t) for k, t in real.items() if t.dtype == torch.float32}
-    parts = []  # zero: MXFP4 / FP8 codes 0 (whatever scale), unit per-row scales
-    try:
-        for live in range(world):
-            dp.set_weights(**(real if live == state.rank else zero))
-            parts.append(dp.forward(*args).float())
-    finally:
-        dp.set_weights(**real)
-    total = sum(parts[1:], parts[0])
-    if shape in DP_LOCAL_SHARED:
-        q = PATH_OF[shape, home][1]
-        ref = group_reference(state, shape, raw, shared, full, q)
-        ref = ref[state.rank * home : (state.rank + 1) * home]
-        same = check(y, ref)["ok"] and check(total, ref)["ok"]
-    else:
-        same = torch.equal(y, total.bfloat16())
-    rows.append({"M": home, "path": path, "kept": home, "same": same})
+    for home in homes:
+        full, args = _batch(state, shape, home, 2)
+        y, path = dp.forward(*args).clone(), ">".join(dp.last_path)
+        parts = []  # zero: MXFP4 / FP8 codes 0 (whatever scale), unit per-row scales
+        try:
+            for live in range(world):
+                dp.set_weights(**(real if live == state.rank else zero))
+                parts.append(dp.forward(*args).float())
+        finally:
+            dp.set_weights(**real)
+        total = sum(parts[1:], parts[0])
+        if shape in DP_LOCAL_SHARED:
+            q = PATH_OF[shape, home][1]
+            ref = group_reference(state, shape, raw, shared, full, q)
+            ref = ref[state.rank * home : (state.rank + 1) * home]
+            same = check(y, ref)["ok"] and check(total, ref)["ok"]
+        else:
+            same = torch.equal(y, total.bfloat16())
+        rows.append({"M": home, "path": path, "kept": home, "same": same})
     return [{**r, "err": dp.poll_errors() | ar.poll_errors()} for r in rows]
 
 
 @pytest.mark.parametrize("shape", DP_RULE)
 def test_dp_entry_and_sum_order(pool, shape):
     _skip_wide(pool, shape)
-    (same_rows, home), world = DP_RULE[shape], SHAPES[shape].world
+    (same_rows, homes), world = DP_RULE[shape], SHAPES[shape].world
     rows = _rows(pool.run("dp_rule", shape=shape), shape)
-    want = {m: PATH_OF[shape, n][0] for m, n in [*same_rows.items(), (home, home)]}
+    want = {m: PATH_OF[shape, n][0] for m, n in [*same_rows.items(), *((h, h) for h in homes)]}
     for r in rows:
         assert r["err"] == 0 and r["path"] == want[r["M"]] and r["same"], r
     for m in same_rows:  # the inf / NaN / 3e38 rows aside

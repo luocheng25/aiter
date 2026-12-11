@@ -139,14 +139,14 @@ def load_dword(buffer, voffset_bytes, soffset_bytes, aux=0):
     return Vec.from_elements([fx.Uint32(value)], fx.Uint32)
 
 
-def store_vector(buffer, vector, voffset_bytes, soffset_bytes):
+def store_vector(buffer, vector, voffset_bytes, soffset_bytes, aux=0):
     resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
     rocdl_dialect.RawPtrBufferStoreOp(
         _raw(vector),
         resource,
         voffset_bytes.ir_value(),
         soffset_bytes.ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, 0),
+        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     )
 
 
@@ -458,6 +458,14 @@ def _fp8_word_q(q0, q1, q2, q3):
     # -0 -> +0 (0x80 is NaN in FNUZ): one fix for the four bytes, as magnitude + 0x7F stays below 0x100.
     keep = (mag + fx.Uint32(0x7F7F7F7F)) & fx.Uint32(0x80808080)
     return mag | (packed & keep)
+
+
+def _store_at(rsrc, value, voffset, soffset, aux=0):
+    # One buffer store of value (any width: a dword, an i8) at voffset + soffset.
+    rocdl_dialect.RawPtrBufferStoreOp(
+        _raw(value), rsrc, fx.Int32(voffset).ir_value(), fx.Int32(soffset).ir_value(),
+        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
+    )
 
 
 def _fp8_words_fast(values, quant):

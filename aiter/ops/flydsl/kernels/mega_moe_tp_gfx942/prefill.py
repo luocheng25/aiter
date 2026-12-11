@@ -15,22 +15,34 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
+from ..communication_ops_utils import atomic_add_global_at, atomic_or_global_at
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
+from .stream import _lds_put, _lds_word
 from .common import (
+    ERR_ENTRY,
+    _SMALL_SCALE,
     D_BLOCK_BYTES,
+    SYS,
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
     XCDS,
+    _address,
     _bpermute,
     _buffer_rsrc,
     _buffer_view,
+    _load,
+    _pack_fp8x4,
     _perm,
+    _rsrc,
     _silu_mul,
+    _spin,
+    _store_at,
     _swap_halves,
     _uniform,
     _vstore,
+    _when,
     delta_bytes,
     delta_bytes_w16,
     delta_dwords,
@@ -121,6 +133,49 @@ def _rmem(elem, n, *dims):
     return [_rmem(elem, n, *dims[1:]) for _ in range(dims[0])]
 
 
+def _requant_load(src, row0, lane, I):
+    # QOUT: the BF16 mid words of _requant_rows' rows (issued apart from their use: a block's passes load together)
+    sub = lane & 7
+    row = row0 + (lane >> 3)
+    return [_load(src, row * (I * 2) + sub * 16, c * 128, 4, aux=SYS) for c in range(I // 64)]
+
+
+def _requant_rows(raw, dst, row0, lane, I, ROWB):
+    # QOUT: one wave, the 8 sorted rows row0 + lane // 8 of the BF16 mid (raw: their words, _requant_load) -> FP8 +
+    # f32 scale into rows of ROWB bytes (dst), compile_row_quant_fp8's math and lane layout (8 lanes a row, 16-byte
+    # pieces sub, sub + 8, ..): bitwise its output.
+    sub = lane & 7
+    row = row0 + (lane >> 3)
+    vals = []
+    for words in raw:
+        for w in words:
+            vals += [(w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)]
+    amax = abs(vals[0])
+    for v in vals[1:]:
+        amax = fx.maxnumf(amax, abs(v))
+    for step in (4, 2, 1):
+        amax = fx.maxnumf(amax, amax.shuffle_xor(step, 64))
+    scale = amax / 240.0
+    scale = (scale == 0.0).select(fx.Float32(1.0), scale)
+    _store_at(dst, scale, (sub == 0).select(row * ROWB + I, fx.Int32(0x7FFFFFF0)), 0)
+
+    # x / scale by the reciprocal (Markstein); a tiny scale's row (row_quant's division) through it too, both operands
+    # times 2**96 (exact, the same quotient): one code path, not a second (division) copy of the whole requantization.
+    f = (scale < fx.Float32(_SMALL_SCALE)).select(fx.Float32(2.0**96), fx.Float32(1.0))
+    s = scale * f
+    y = 1.0 / s
+
+    def quot(x):
+        x = x * f
+        q = x * y
+        q = fx.Float32(fx.fma(fx.fma(-q, s, x), y, q))
+        return fx.Float32(fx.fma(fx.fma(-q, s, x), y, q))
+
+    for c in range(I // 64):
+        dwords = [_pack_fp8x4([quot(vals[8 * c + 4 * w + i]) for i in range(4)]) for w in range(2)]
+        _store_at(dst, Vec.from_elements(dwords, fx.Uint32), row * ROWB + sub * 8, c * 64)
+
+
 def _pt_vmcnt(num_tiles, a_loads, mid_events, post_events, ahead, w16=False):
     # Must match the VMEM instructions each memory stage issues (one event each): stage k waits for A(k+1), W(k+1).
     events, last = 0, {}
@@ -157,6 +212,9 @@ def compile_a8w4_gemm1(
     PERSIST=0,
     XCDS=XCDS,
     W16=False,
+    QOUT=0,
+    COUNT=64,
+    QOFF=1024,
 ):
     """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
     (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
@@ -164,7 +222,16 @@ def compile_a8w4_gemm1(
     2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
     [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
     ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w /
-    w_delta in the 16-byte layout of common.py."""
+    w_delta in the 16-byte layout of common.py. QOUT ROWB (PERSIST; the H-split Down's mid, midag.py, M5): out is BF16
+    [task_num * 64, I] by sorted row (written through; padding rows unwritten) and sorted_weights int32 counters: each
+    item counted in sorted_weights[QOFF + block] (in the next item's tail: its stores are complete); the group that ran
+    a block's last N tile quantizes the block's 64 rows once all NT are counted (read in a later item's tail; the
+    group's LDS slot tells its waves) as compile_row_quant_fp8 does (FP8 of amax / 240 per row, bitwise) into the extra
+    argument land uint8 [task_num * 64, ROWB] (FP8 of I, f32 scale at byte I; then err int32 [1], and limit after
+    task_num: a wait for a block's counts gives up past it with ERR_ENTRY in err), each of its waves then adding 1 to
+    the chunk counter sorted_weights[block // COUNT] (4 a block) in the next item's T4 (its stores complete by then --
+    no drain at the item end). A fixed group a block (not the last to count): no feedback onto slow groups."""
+    assert not QOUT or (PERSIST and COUNT and QOUT >= N // 2 + 4 and QOUT % 16 == 0 and (N // 2) % 64 == 0), QOUT
     BM, BN, TILE_K = 64, 128, 128
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
@@ -192,7 +259,6 @@ def compile_a8w4_gemm1(
     fp8 = fx.Float8E4M3FNUZ
     NUM_N_BLOCKS = (N + BN - 1) // BN
     CHUNK = XCD_CHUNK * NUM_N_BLOCKS  # workgroups of one XCD chunk
-
     @fx.struct
     class GemmBuffers:
         a_ping: fx.Array[fp8, a_lds_size, 16]
@@ -734,6 +800,16 @@ def compile_a8w4_gemm1(
         -3: [("rows23", 16)],
     }
     PT_META_LOADS = {"e2": 1, "ids_nxt": 2, "ids_all": 1, "asc_all": 1}
+    if QOUT:
+        # T0: the previous item's count (wave 0) and a read of the group's pending block's count; T2: the verdict into
+        # LDS, read in T3; T4 of the next item: the chunk count of the block quantized at an item's end (not
+        # accounted: an issued one is waited for one step early).
+        PT_META_LATE[-4] = PT_META_LATE.get(-4, []) + ["bcnt"]
+        PT_META_PRE[-2] = PT_META_PRE.get(-2, []) + ["bslot"]
+        PT_META_PRE[-1] = PT_META_PRE.get(-1, []) + ["bread"]
+        PT_META_LOADS["bcnt"] = 2
+        PT_META_LATE[4] = PT_META_LATE.get(4, []) + ["ccnt"]
+        PT_META_LOADS["ccnt"] = 0
 
     assert (
         pt_chunk > 0 and pt_chunk & (pt_chunk - 1) == 0
@@ -772,6 +848,11 @@ def compile_a8w4_gemm1(
         p_w_delta,
         p_sorted_ids,
         p_sorted_expert_ids,
+        p_cnt=None,
+        p_land=None,
+        hs_lds=None,
+        p_err=None,
+        limit=None,
     ):
         TILE_M = BM
         contiguous_n = BN // 2
@@ -1061,6 +1142,8 @@ def compile_a8w4_gemm1(
         ), "loop-body vmcnt budgets must repeat every PT_UNROLL tiles"
 
         oob = M * (TOPK * I * 2)  # out: BF16 [M, TOPK, I]
+        if const_expr(QOUT > 0):
+            oob = task_num * (BM * I * 2)  # out: BF16 [task_num * 64, I] by sorted row
         as_buf = _buffer_view(p_a_scale, fx.Float32, size=M)
         sc_regs = _rmem(fx.Float32, 4, 2)
         c_prev = [fx.make_fragment_like(c_even), fx.make_fragment_like(c_odd)]
@@ -1106,10 +1189,12 @@ def compile_a8w4_gemm1(
                 fx.Int32((ids[j] & 0xFFFFFF) * K + a_lane_k) for j in range(A_PASSES)
             ]
 
-        def epi_row(sid):
+        def epi_row(sid, n=None, block=None):
             token = sid & 0xFFFFFF
             slot = (sid >> 24) & 0xFF
             row = (token * TOPK + slot) * (I * 2) + chan_lane * 2
+            if const_expr(QOUT > 0):
+                row = (block * BM + 16 * n + lane % 16) * (I * 2) + chan_lane * 2
             # Padding rows (token >= M) store past the buffer end, where the range check drops them.
             return fx.Int32((token < M).select(row, oob))
 
@@ -1180,6 +1265,7 @@ def compile_a8w4_gemm1(
                 vec,
                 ep["st_voff"][n],
                 fx.Int32(n_tile * (contiguous_n * 2)),
+                SYS if QOUT else 0,
             )
 
         def step(t, kt, k, it, comp_units=(), mid=None, post=None, pre=None, late=None):
@@ -1301,10 +1387,62 @@ def compile_a8w4_gemm1(
         if group == 1:
             _stage_end()
 
-        def item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2):
+        def requant_block(blk, count=True):
+            # QOUT: this group's quantization of sorted block blk (wave w: rows 16 w .. 16 w + 15), then (count) each
+            # wave's count in the block's chunk counter once its stores are complete.
+            scr = _rsrc(_address(p_output), task_num * (BM * I * 2))
+            land = _rsrc(_address(p_land), task_num * (BM * QOUT))
+            raws = [_requant_load(scr, blk * BM + 16 * wave + 8 * half, lane, I) for half in range(2)]
+            for half in range_constexpr(2):
+                _requant_rows(raws[half], land, blk * BM + 16 * wave + 8 * half, lane, I, QOUT)
+            if const_expr(count):
+                rocdl.s_waitcnt(vmcnt=0)
+                chunk_count(blk, lane == 0)
+
+        def chunk_count(blk, live):
+            _when(live, lambda: atomic_add_global_at(cnt0 + fx.Int64((blk // COUNT) * 4), 1))
+
+        def bcount_at(blk):
+            return (QOFF + blk) * 4
+
+        def wait_requant(blk):
+            # QOUT: until block blk's NT counts are in (other groups' items: they never wait for this one), at most
+            # limit (none once err is set; then ERR_ENTRY in err: its rows quantized as they are), then its
+            # quantization.
+            cnt = _rsrc(_address(p_cnt), (QOFF + task_num) * 4)
+            failed = fx.Int32(_load(_rsrc(_address(p_err), 4), 0, 0, 1, aux=SYS)[0]) != 0
+
+            def pending():
+                seen = fx.Int32(_load(cnt, bcount_at(blk), 0, 1, aux=SYS)[0])
+                return seen != NT
+
+            late = _spin(pending, failed.select(fx.Int32(0), limit))
+            _when(late & (gtid == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
+            requant_block(blk)
+
+        def item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2, b_prev=None, live=None, pend=None, cpend=None):
             def rows(h):
                 for n in range_constexpr(2 * h, 2 * h + 2):
-                    meta[("st", n)] = _pin(epi_row(ids_epi[n]))
+                    meta[("st", n)] = _pin(epi_row(ids_epi[n], n, b_cur))
+
+            def bcnt():
+                # QOUT: the previous item's count in its block's counter (its stores are complete by now), then the
+                # count of the group's pending block (read in T2).
+                _when(live & (gtid == 0), lambda: atomic_add_global_at(cnt0 + fx.Int64(bcount_at(b_prev)), 1))
+                cnt = _rsrc(_address(p_cnt), (QOFF + task_num) * 4)
+                meta["pc"] = fx.Int32(_load(cnt, (pend >= 0).select(bcount_at(pend), fx.Int32(0)), 0, 1, aux=SYS)[0])
+
+            def ccnt():
+                # QOUT: each wave's chunk count of the block it quantized at the previous item's end (its stores are
+                # complete: this step waited for loads issued after them)
+                chunk_count(cpend, (lane == 0) & (cpend >= 0))
+
+            def bslot():
+                ready = (pend >= 0) & (meta["pc"] == NT)
+                _when(gtid == 0, lambda: _lds_put(hs_lds + group * 4, ready.select(pend, fx.Int32(-1))))
+
+            def bread():
+                meta["rq"] = _uniform(_lds_word(hs_lds + group * 4))
 
             def e2():
                 meta["e_raw2"] = load_expert(b_nxt2)
@@ -1347,6 +1485,10 @@ def compile_a8w4_gemm1(
                 "gather": gather,
                 "rows01": functools.partial(rows, 0),
                 "rows23": functools.partial(rows, 1),
+                "bcnt": bcnt,
+                "bslot": bslot,
+                "ccnt": ccnt,
+                "bread": bread,
             }
 
         def hooks(fns, names):
@@ -1391,6 +1533,11 @@ def compile_a8w4_gemm1(
         init += [fx.Int32(oob) for _ in range(_n_reps)]
         init += [fx.Float32(0.0) for _ in range(_n_reps)]
         init += [e0, e1, b0, n0, lb1, b1, n1, n0]
+        if const_expr(QOUT > 0):
+            cnt0 = _address(p_cnt)
+            # The previous item's block; the group's pending block to quantize; the block quantized at the previous
+            # item's end, its chunk count due (-1: none).
+            init += [b0, fx.Int32(-1), fx.Int32(-1)]
         results = init
         for j, st in range(0, n_items, 1, init=init):
             c_prev[0].store(st[0])
@@ -1407,6 +1554,9 @@ def compile_a8w4_gemm1(
             e_cur, e_nxt, b_cur, n_cur, lb_nxt, b_nxt, n_nxt, n_prev = [
                 fx.Int32(st[o + i]) for i in range(8)
             ]
+            b_prev = fx.Int32(st[o + 8]) if QOUT > 0 else None
+            pend = _uniform(fx.Int32(st[o + 9])) if QOUT > 0 else None
+            cpend = _uniform(fx.Int32(st[o + 10])) if QOUT > 0 else None
             jj = fx.Int32(j)
             has_next = jj + 1 < n_items
             has_next2 = jj + 2 < n_items
@@ -1420,7 +1570,7 @@ def compile_a8w4_gemm1(
                 p_output, fx.BFloat16, (jj > 0).select(fx.Int64(oob), fx.Int64(0))
             )
             meta = {}
-            meta_fn = item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2)
+            meta_fn = item_meta(meta, ids_epi, b_cur, b_nxt, b_nxt2, b_prev, jj > 0, pend, cpend)
 
             w_base, d_base = n_offsets(n_cur)
             it = {
@@ -1506,6 +1656,16 @@ def compile_a8w4_gemm1(
                 n_nxt2,
                 n_cur,
             ]
+            if const_expr(QOUT > 0):
+                # The pending block, all counted: quantized (its chunk count in the next item's T4). The previous item's
+                # block becomes pending when this group ran its last N tile (the rare one still pending then: waited
+                # for and quantized first).
+                rq = meta["rq"]
+                _when(rq >= 0, lambda: requant_block(rq, False))
+                left = (rq >= 0).select(fx.Int32(-1), pend)
+                mine = (jj > 0) & (n_prev == NT - 1)
+                _when(mine & (left >= 0), lambda: wait_requant(left))
+                nstate += [b_cur, mine.select(b_prev, left), rq]
             results = yield nstate
         # Group 0 pairs group 1's stagger barrier, then both groups finish the last item.
         if group == 0:
@@ -1539,6 +1699,18 @@ def compile_a8w4_gemm1(
                 ):
                     unit()
             epi_store(ep, out_last, n_last, n)
+        if const_expr(QOUT > 0):
+            # The last item counted (every wave's stores complete), then the pending block and the last item's when this
+            # group ran its block's last N tile: each quantized once all its counts are in.
+            b_last = fx.Int32(results[o + 2 * _n_reps + 8])
+            left = _uniform(fx.Int32(results[o + 2 * _n_reps + 9]))
+            rocdl.s_waitcnt(vmcnt=0)
+            cp = _uniform(fx.Int32(results[o + 2 * _n_reps + 10]))
+            chunk_count(cp, (lane == 0) & (cp >= 0))
+            gpu.barrier()
+            _when(gtid == 0, lambda: atomic_add_global_at(cnt0 + fx.Int64(bcount_at(b_last)), 1))
+            _when(left >= 0, lambda: wait_requant(left))
+            _when(n_last == NT - 1, lambda: wait_requant(b_last))
 
     PT_LDS_GROUP = 2 * a_lds_size  # one group's A ping + pong
 
@@ -1550,6 +1722,16 @@ def compile_a8w4_gemm1(
     class PTStorage:
         sorted_lds: fx.Array[fx.Int32, 2 * BM, 16]
         gemm: PTBuffers
+
+    @fx.struct
+    class PTBuffersQ:
+        a: fx.Array[fp8, 2 * PT_LDS_GROUP, 16]
+        hs: fx.Array[fx.Int32, 4, 16]  # QOUT: one int32 per group (the verdict of its last count)
+
+    @fx.union
+    class PTStorageQ:
+        sorted_lds: fx.Array[fx.Int32, 2 * BM, 16]
+        gemm: PTBuffersQ
 
     @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill_pt", SWIGLU_LIMIT))
     def a8w4_gateup_prefill_pt(
@@ -1611,6 +1793,77 @@ def compile_a8w4_gemm1(
                 p_w_delta,
                 p_sorted_ids,
                 p_sorted_expert_ids,
+            )
+
+    @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill_pt_cnt_q", SWIGLU_LIMIT))
+    def a8w4_gateup_prefill_pt_q(
+        p_input: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_w_delta: fx.Pointer,
+        p_output: fx.Pointer,
+        p_sorted_ids: fx.Pointer,
+        p_sorted_weights: fx.Pointer,
+        p_sorted_expert_ids: fx.Pointer,
+        p_num_valid_ids: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_a_scale: fx.Pointer,
+        p_land: fx.Pointer,
+        p_err: fx.Pointer,
+        M: fx.Int32,
+        task_num: fx.Int32,
+        limit: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_idx.x)
+        group = fx.Int32(rocdl.readfirstlane(T.i32, _raw(tid // 256)))
+        gtid = tid % 256
+        wg = fx.Int32(gpu.block_idx.x)
+        xcd = wg % XCDS
+        q = (wg // XCDS) * 2 + group
+        num_valid_buf = fx.make_view(
+            fx.recast_iter(fx.Int32, fxh._as_ptr(p_num_valid_ids)), fx.make_layout(1, 1)
+        )
+        num_valid = fx.Int32(rocdl.readfirstlane(T.i32, _raw(num_valid_buf[0])))
+        n_blocks = (num_valid + (BM - 1)) // BM
+        n_blocks = (n_blocks < task_num).select(n_blocks, task_num)
+        per = pt_chunk * XCDS
+        full = n_blocks // per
+        part = n_blocks - full * per - xcd * pt_chunk
+        part = (part < 0).select(fx.Int32(0), part)
+        part = (part > pt_chunk).select(fx.Int32(pt_chunk), part)
+        xcd_items = (full * pt_chunk + part) * NT
+        n_items = (xcd_items > q).select(
+            (xcd_items - q + (PT_SPX - 1)) // PT_SPX, fx.Int32(0)
+        )
+        if n_items > 0:
+            in_ptr = fx.recast_iter(fp8, fxh._as_ptr(p_input))
+            arg_p_input = fx.make_view(in_ptr, fx.make_layout((M, K), (K, 1)))
+            lds = fx.SharedAllocator().allocate(PTStorageQ)
+            lds.sorted_lds = lds.sorted_lds.peek()
+            lds.gemm = lds.gemm.peek()
+            hs_lds = fx.Int32(fx.ptrtoint(lds.gemm.hs.ptr))
+            a_base = lds.gemm.a.ptr + group * PT_LDS_GROUP
+            gemm_pt(
+                group,
+                gtid,
+                q,
+                xcd,
+                n_items,
+                arg_p_input,
+                a_base,
+                M,
+                task_num,
+                p_output,
+                p_w_scale,
+                p_a_scale,
+                p_weight,
+                p_w_delta,
+                p_sorted_ids,
+                p_sorted_expert_ids,
+                p_sorted_weights,
+                p_land,
+                hs_lds,
+                p_err,
+                limit,
             )
 
     @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill", SWIGLU_LIMIT))
@@ -1729,7 +1982,7 @@ def compile_a8w4_gemm1(
 
     if PERSIST:
         return launcher(
-            a8w4_gateup_prefill_pt,
+            a8w4_gateup_prefill_pt_q if QOUT else a8w4_gateup_prefill_pt,
             lambda a: (PT_WGS, 1, 1),
             (512, 1, 1),
             attrs={"rocdl.waves_per_eu": 2},

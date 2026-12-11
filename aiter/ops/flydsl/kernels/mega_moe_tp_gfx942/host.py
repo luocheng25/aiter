@@ -9,7 +9,7 @@ import math
 import torch
 import torch.distributed as dist
 
-from . import cross_rank, decode, down_tp
+from . import cross_rank, decode, down_tp, midag, sdma
 
 AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
@@ -144,13 +144,15 @@ def _table(heap, *bufs):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
-    mid_m rows) and quant_ag (add_entry) for one communicator, H and m_max. Creation, add_entry, reset and close are
-    collective over the communicator's gloo group."""
+    mid_m rows), quant_ag (add_entry) and the mid all-gather (add_midag) for one communicator, H and m_max. Creation,
+    add_entry, add_midag, reset and close are collective over the communicator's gloo group."""
 
     def __init__(self, comm, rank, world, H, m_max, *, mid_m):
         self.comm, self.rank, self.world = comm, rank, world
         self.H, self.m_max, self.mid_m = H, m_max, mid_m
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
+        self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
+        self.grows = self.growb = self.gsdma = None
 
         # Sized for both owner maps (tile i -> rank i % world, OWN_HOME); down_tp owners keep their own partials.
         tiers = [(m, tile_tokens(m, H)) for m in {min(m_max, 1023), m_max}]
@@ -228,6 +230,44 @@ class Workspace:
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
+    def add_midag(self, rows, rowb):
+        """Collective: the mid all-gather's buffers (midag.py), once, for up to rows sorted rows of rowb bytes: gland
+        uint8 [world, rows, rowb] (slot r: rank r's rows), gflags (midag.FLAG_WORDS), gcnt (the counting Gate/Up's
+        chunk counters), gepoch, gtab (every rank's gland, gflags) and gsdma: an SDMA queue to each other rank
+        (rank + 1 + k); a no-op when they exist."""
+        if self.gland is not None:
+            assert self.grows >= rows and self.growb >= rowb, (self.grows, rows, self.growb, rowb)
+            return
+        i32, dev = torch.int32, self.comm.device
+        # land zeroed once: the bytes no Gate/Up writes (padding rows, past a row's scale) stay 0, not stale memory.
+        heap, (land, flags, cnt) = self._heap(
+            ((self.world, rows, rowb), torch.uint8, 0),
+            ((midag.FLAG_WORDS,), i32, 0),
+            ((midag.CH_MAX + rows // midag.ROWS,), i32, 0),  # chunk counters, then the H-split's block counters
+        )
+        self.gheap, self.gland, self.gflags, self.gcnt = heap, land, flags, cnt
+        self.gtab = _table(heap, land, flags)
+        self.gpush = self.gptab = None
+        self.gepoch = torch.zeros(1, dtype=i32, device=dev)
+        self.grows, self.growb = rows, rowb
+        ids = [None] * self.world
+        dist.all_gather_object(ids, sdma.kfd_gpu_id(dev.index), group=self.comm.cpu_group)
+        peers = [ids[(self.rank + 1 + k) % self.world] for k in range(self.world - 1)]
+        self.gsdma = sdma.SdmaQueues(dev, sdma.push_engines(ids[self.rank], peers))
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=self.comm.cpu_group)
+
+    def add_push(self, nbytes):
+        """Collective (after add_midag): the H-split's push landing gpush uint8 [world, nbytes] (block r: rank r's
+        route sums of this rank's tokens) and gptab (every rank's gland, gpush, gflags), once."""
+        if self.gpush is not None:
+            assert self.gpush.shape[1] >= nbytes, (self.gpush.shape, nbytes)
+            return
+        heap, (push,) = self._heap(((self.world, nbytes), torch.uint8, None))
+        self.gpheap, self.gpush = heap, push
+        tab = torch.stack([self.gheap.p2p_table(self.gland), heap.p2p_table(push), self.gheap.p2p_table(self.gflags)])
+        self.gptab = tab.view(torch.int32)
+
     def entry_views(self, M, width):
         """quant_ag DIRECT's outputs in this rank's entry inbox: xq FP8 [M, H], xs f32 [M], ids int32 / weights f32
         [M, width], one region after the other."""
@@ -259,6 +299,10 @@ class Workspace:
         if self.qinbox is not None:
             self.qflags.zero_()
             self.qepoch.zero_()
+        if self.gland is not None:
+            self.gflags.zero_()
+            self.gcnt.zero_()
+            self.gepoch.zero_()
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
 
@@ -267,7 +311,18 @@ class Workspace:
         self.heap.close()
         if self.qheap is not None:
             self.qheap.close()
+        if getattr(self, "gpheap", None) is not None:
+            self.gpheap.close()
+            self.gpheap = self.gpush = self.gptab = None
+        if self.gheap is not None:
+            # The queues only once every rank's kernels are done (no packet left to run).
+            torch.cuda.synchronize(self.comm.device)
+            dist.barrier(group=self.comm.cpu_group)
+            self.gsdma.close()
+            self.gheap.close()
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
+        self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
+        self.grows = self.growb = self.gsdma = None
         self.landing = self.inbox = self.flags = self.tab = self.epoch = None
         self.flags2 = self.tab2 = self.epoch2 = self.ctr = None
         self.dinbox = self.dtab = self.parity = None

@@ -40,6 +40,7 @@ from .common import (
     _load,
     _load_if,
     _loop,
+    _loop_carry,
     _mfma,
     _pack64,
     _pack_bytes,
@@ -834,6 +835,7 @@ def compile_stream_prep(
     QUANT=True,
     LOCAL_SHARED=False,
     FUSED=False,
+    DET=False,
 ):
     """Launcher of the stream / prefill front end (topk_ids int32 [M, TOPK], topk_weight f32 [M, TOPK], x BF16 [M, H],
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid int32 [2], loc_ids int32 [M, TOPK], xq FP8 [M, H], xs f32
@@ -844,7 +846,8 @@ def compile_stream_prep(
     column is left alone, another stream writes it). FUSED (SHARED): the last column as the first ceil(M / BM)
     blocks, of expert E: token t at sorted row t with weight topk_weight[t, -1] where the shared expert is live (the
     first id >= 0, the last E), else 0; loc[t, -1] = t where live, else -1; the routed blocks follow (rows: their
-    capacity plus these). QUANT False: sort only."""
+    capacity plus these). QUANT False: sort only. DET: the order within an expert is the routes' (token, slot) order,
+    the same on every rank (each 256-route piece ranked by wave counts and an in-wave lane scan, not LDS atomics)."""
     assert H % 512 == 0, f"H={H} must be a multiple of 512"
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
     assert QUANT or not ZERO
@@ -859,6 +862,10 @@ def compile_stream_prep(
     WTOT = 3 * (ES + 64)
     ZERO_ROUNDS = -(-2 * (ES + 64) // 256)
     LDS_WORDS = max(WTOT + 4, 256 * ZERO_ROUNDS)
+    if DET:
+        WC = LDS_WORDS  # DET: each wave's count of a piece's routes per expert [4][ES], then 64 dummy words
+        WC_ROUNDS = -(-(4 * ES + 64) // 256)
+        LDS_WORDS = WC + 256 * WC_ROUNDS
 
     def round_ids(base, tid, ids_rsrc):
         return [
@@ -929,6 +936,42 @@ def compile_stream_prep(
             keep = keep & (i % TOPK != TOPK - 1)
         _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], keep, i * 4)
 
+    def scatter_det(lds, lane, wave, R, i, ids, weights, sid_rsrc, sw_rsrc, loc_rsrc):
+        # The piece's routes ranked in thread order: earlier waves' counts of the expert, then the lanes below.
+        e = fx.Int32(ids)
+        ok = (i < R) & (e >= 0) & (e < E)
+        if const_expr(SHARED):
+            ok = ok & (i % TOPK != TOPK - 1)
+        key = ok.select(e, fx.Int32(-1))
+        safe = ok.select(e, fx.Int32(0))
+        _lds_inc(lds + ok.select(WC + wave * ES + e, WC + 4 * ES + lane) * 4)
+        gpu.barrier()
+        counts = [_lds_word(lds + (WC + w * ES + safe) * 4) for w in range(4)]
+        before, after, mine = fx.Int32(0), fx.Int32(0), fx.Int32(0)
+        for w in range(4):
+            before = before + (wave > w).select(counts[w], fx.Int32(0))
+            after = after + (wave < w).select(counts[w], fx.Int32(0))
+            mine = mine + (wave == w).select(counts[w], fx.Int32(0))
+        def lower(j, st):
+            other = fx.Int32(rocdl.readlane(fx.Int32.ir_type, key.ir_value(), j.ir_value()))
+            return [st[0] + ((other == key) & (lane > j)).select(fx.Int32(1), fx.Int32(0))]
+
+        rank = _loop_carry(0, 64, 1, [fx.Int32(0)], lower)[0]
+        pos = _lds_word(lds + (CUR + safe) * 4) + before + rank
+        token = i // TOPK
+        row = ok.select(pos * 4, fx.Int32(_DROP))
+        _store(sid_rsrc, [fx.Uint32(token | ((i - token * TOPK) << 24))], row)
+        _store(sw_rsrc, [fx.Uint32(weights)], row)
+        keep = i < R
+        if const_expr(LOCAL_SHARED or FUSED):
+            keep = keep & (i % TOPK != TOPK - 1)
+        _store_if(loc_rsrc, [fx.Uint32(ok.select(pos, fx.Int32(-1)))], keep, i * 4)
+        last = ok & (rank == mine - 1) & (after == 0)
+        gpu.barrier()
+        _lds_put(lds + last.select(CUR + safe, WC + 4 * ES + lane) * 4, pos + 1)
+        _lds_put(lds + ok.select(WC + wave * ES + safe, WC + 4 * ES + lane) * 4, fx.Int32(0))
+        gpu.barrier()
+
     def shared_rows(k, tid, M, sb_rows, ids_rsrc, w_rsrc, sid_rsrc, sw_rsrc, se_rsrc, loc_rsrc):
         # Sorted row p of the shared blocks: token p (padding: M), its weight where live, loc's last column.
         p = k * 256 + tid
@@ -992,7 +1035,7 @@ def compile_stream_prep(
             row * 4,
         )
 
-    @flyc.kernel(known_block_size=[256, 1, 1])
+    @flyc.kernel(known_block_size=[256, 1, 1], **({"name": "a8w4_stream_prep_det"} if DET else {}))
     def a8w4_stream_prep(
         p_ids: fx.Pointer,
         p_w: fx.Pointer,
@@ -1033,6 +1076,9 @@ def compile_stream_prep(
             ]
             for j in range_constexpr(ZERO_ROUNDS):
                 _lds_put(lds + (tid + 256 * j) * 4, 0)
+            if const_expr(DET):
+                for j in range_constexpr(WC_ROUNDS):
+                    _lds_put(lds + (WC + tid + 256 * j) * 4, 0)
             gpu.barrier()
             for base, ids in range(
                 fx.Int32(0), R, fx.Int32(_PREP_ROUND), init=round_ids(0, tid, ids_rsrc)
@@ -1050,7 +1096,10 @@ def compile_stream_prep(
                     _load(ids_rsrc, ahead, 0, 1)[0],
                     _load(w_rsrc, ahead, 0, 1)[0],
                 ]
-                scatter(lds, lane, R, i, own[0], own[1], sid_rsrc, sw_rsrc, loc_rsrc)
+                if const_expr(DET):
+                    scatter_det(lds, lane, wave, R, i, own[0], own[1], sid_rsrc, sw_rsrc, loc_rsrc)
+                else:
+                    scatter(lds, lane, R, i, own[0], own[1], sid_rsrc, sw_rsrc, loc_rsrc)
                 placed = yield following  # noqa: F841
             for k in range_constexpr(EPT):
                 expert = tid * EPT + k
