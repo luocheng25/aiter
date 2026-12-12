@@ -557,8 +557,9 @@ PARTS = {
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
     "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
-    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_prefill_bm64_bn128_tk128_q>"
-    "a8w4_lm_tiles",
+    "HSX": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>"
+    "shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down",
+    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_lm128_g128>a8w4_lm_tiles",
 }
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
@@ -587,8 +588,8 @@ ds_dp4         128   row   {AG}>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8
 ds_dp4         193   row   {AG}>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
 mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
 mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
-ds_dp4         401   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
-ds_dp4         704   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_sh>a8w4_moesum_rs_flag
+ds_dp4         401   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_rs_sh>a8w4_down_rs_wait
+ds_dp4         704   row   a8w4_quant_ag_head>a8w4_stream_sort>a8w4_gateup_stream_bm64_sh_ag>a8w4_row_quant_fp8>a8w4_down_stream_bm64_rs_sh>a8w4_down_rs_wait
 tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 ds_layer_tp4   65    row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
@@ -603,10 +604,12 @@ ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_dp4         705   bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-ds_dp4         2049  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
-ds_dp4         4097  bf16  a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
-ds_dp4         4096  bf16  a8w4_quant_ag>shared_local_fork>a8w4_row_quant_fp8>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0_sh>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024_sh>a8w4_hsplit_push_g1>a8w4_midag_wait_push>a8w4_hsplit_y_c0>a8w4_midag_wait_push_g1>a8w4_hsplit_y_c1024>hsplit_y
-ds_dp4         2048  bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
+ds_dp4         1536  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         2049  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         4097  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         4096  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         2048  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         1535  bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
 tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
@@ -691,6 +694,43 @@ def test_basic(pool, shape, M, path):
         assert r["returned"] and r["copied"], r
 
 
+# Workspace garbage (basic): the DP prefill paths -- Down_tp (705), the H-split's BM128 (1536) and BM256 (4097) Down --
+# re-run on the same batch once every rank is idle and their persistent buffers (the entry inbox: FP8 NaN, the mid and
+# push landings, the route sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in the caching
+# allocator hold garbage: output bitwise the first call's (no byte read that the call did not write), no wait gave up.
+GARBAGE = (("ds_dp4", 705), ("ds_dp4", 1536), ("ds_dp4", 4097))
+
+
+def _job_garbage(state, shape, M):
+    if not state.member(shape):
+        return None
+    layer, cpu = _layer(state, shape)[0], state.tp[SHAPES[shape].world][1]
+    x, tw, ids = _batch(state, shape, M, 1, masked=True)[1]
+    y1 = layer.forward(x, tw, ids).clone()
+    torch.cuda.synchronize(state.device)
+    dist.barrier(group=cpu)
+    ws = layer._ws
+    bufs = [(ws.qinbox, 0x80), (ws.gland, 0xFF), (getattr(ws, "gpush", None), 0xFF), (ws.landing, 0xFF),
+            (ws.inbox, 0xFF), (getattr(layer, "_hs_stage", None), 0xFF)]
+    for buf, byte in bufs:
+        if buf is not None:
+            buf.view(torch.uint8).fill_(byte)
+    junk = torch.full((1 << 30,), 0xFF, dtype=torch.uint8, device=state.device)
+    del junk
+    torch.cuda.synchronize(state.device)
+    dist.barrier(group=cpu)
+    y2 = layer.forward(x, tw, ids)
+    return {"same": torch.equal(y1, y2), "err": layer.poll_errors(), "path": ">".join(layer.last_path)}
+
+
+@pytest.mark.basic
+@pytest.mark.parametrize("shape,M", GARBAGE, ids=[f"{s}_m{m}" for s, m in GARBAGE])
+def test_workspace_garbage(pool, shape, M):
+    _skip_wide(pool, shape)
+    for r in _rows(pool.run("garbage", shape=shape, M=M), shape):
+        assert r["err"] == 0 and r["same"], r
+
+
 # ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
 # The other PATHS rows, checked as above (basic takes a path's first row; the bench checks no path, call 2, padding):
 # the MTP layer's, mtp 6 (the mixed decode's last), tp4 560 / 1306 (TP4's own block 32 / 64 kernels), tp4 2611 (the
@@ -701,9 +741,10 @@ def test_basic(pool, shape, M, path):
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 704), its fused entry's last batch and the quant_ag
 # decode's first (dp_decode_ag: M_r 2 / 3), its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier
-# fused throughout (stream_fused_shared): ds 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the last batches
-# under the H-split's bounds (inclusive): ds_dp4 2048 (dp_hsplit: still Down_tp), 4096 (HSPLIT_P: BM 128), 4096 first:
-# the layer leaves the H-split for Down_tp between two calls.
+# fused throughout (stream_fused_shared): ds 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's
+# rows past its basic one (1536): ds_dp4 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this
+# rank's rows first anyway), the last batches under its bounds (inclusive): 2048 (dp_shared_preq), 4096 (HSPLIT_P:
+# BM 128); 2048 right before 1535 (dp_hsplit: still Down_tp, basic): the layer leaves the H-split between two calls.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -788,13 +829,14 @@ def test_rejected_arguments(pool):
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
 # One batch per fused exit, captured after prepare() and replayed on two other input groups; ds_dp4 401 / 704 (first
 # and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device;
-# ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels.
+# ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels; ds_dp4
+# 1535 (dp_xag_min_m): Down_tp's x all-gathered by SDMA, whose send bumps the epoch itself, and waited for (x_wait).
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 705)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
-GRAPH += [("ds_dp4", 401), ("ds_dp4", 704), ("ds_dp4", 2049)]
+GRAPH += [("ds_dp4", 401), ("ds_dp4", 704), ("ds_dp4", 2049), ("ds_dp4", 1535)]
 
 
 def _job_graph(state, shape, M):
@@ -835,13 +877,14 @@ def test_cuda_graph(pool, shape, M):
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
 # right sums. ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
-# 2049: the H-split's (the all-gathered mid, the pushed route sums) as well.
+# 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 1535: Down_tp's wait for the x rows
+# all-gathered by SDMA (x_wait) too.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
-PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8)}
+PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8), ("ds_dp4", 1535): (8, 9)}
 
 
 def _job_peer(state, shape, M):

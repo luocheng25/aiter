@@ -21,6 +21,7 @@ from .kernels.mega_moe_tp_gfx942 import (
     decode,
     down_lm,
     down_tp,
+    gateup_lm,
     host,
     hsplit,
     midag,
@@ -30,6 +31,7 @@ from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
     _convert,
+    _to_w16_layout,
     prepare_moe_a8w4_ptpc_weight,
     shared_slice_rows,
     whole_shared,
@@ -65,6 +67,7 @@ STREAM_SHARED_SPREAD = 0  # fused shared blocks' launch order: 0 first, 1 interl
 STREAM_SHARED_NT_MAX_BLOCKS = 8  # fused shared weight loads non-temporal up to this many shared blocks, else cached
 STREAM_SHARED_XCD = True  # fused shared blocks' Gate/Up launches taken XCD by XCD (TUNE's xcds): slices share an L2
 STREAM_SHARED_XCD_DOWN = True  # the same for the fused shared blocks of the Down (not Down_tp)
+STREAM_TP_XCD = True  # TUNE's dp_stream_xcd_chunk also for the streamed Down_tp's compute workgroups
 STREAM_GATEUP_ACT_BYTES_H5120 = 16
 GATEUP_XCD_CHUNK_H5120 = 1
 DOWN_XCD_CHUNK_H5120 = 4
@@ -101,6 +104,18 @@ DET_SORT_SPLIT = True
 HSPLIT_G128 = True
 HSPLIT_BOTH = False
 HSPLIT_G128_DOWN = ((16384, {"SX2": 1, "CPRIO": 0}), (None, {"PF": 1, "EPI_NEXT": 0, "SX2": 1, "CPRIO": 0}))
+# The G128 Gate/Up as gateup_lm (kernels.md 3.2 E): row tiles of 2 sorted blocks x 128-column groups in sorted order,
+# the same landing and chunk counts (ag_send NB: the groups of a block); XCD chunks of HSPLIT_GU_XCD_CH items.
+HSPLIT_GU_LM = True
+HSPLIT_GU_XCD_CH = 40
+# M8 (kernels.md 3.1 A): the H-split batches' x all-gathered by SDMA (midag.compile_x_send on the mid all-gather's
+# queues, chunks of HSPLIT_XAG_ROWS rows) instead of quant_ag's CU stores: this rank's rows quantized first, quant_ag
+# sends only their scales and routing (HEAD 0, on HSPLIT_XAG_WGS workgroups). 1: the Gate/Up after every peer's rows
+# landed (compile_x_wait); 2 (gateup_lm): the rows sent by their least routed expert (compile_x_order), the Gate/Up
+# from the sort on, each item once its expert's rows landed (gateup_lm XRDY). 0: quant_ag sends the rows.
+HSPLIT_XAG = 2
+HSPLIT_XAG_ROWS = 768
+HSPLIT_XAG_WGS = 64
 
 
 def _g128_order(world, iq):
@@ -136,6 +151,10 @@ class LayerTune:
     stream_gateup_waves: tuple = ()
     # ag_rs prefill tier's Down_tp path, by the batch's rows: the persistent Gate/Up (None: _gateup_persist's rule).
     dp_gateup_persist: object = None
+    # The 4-wave (non-persistent) Gate/Up's XCD chunk of sorted blocks, H >= 5120 (None: GATEUP_XCD_CHUNK_H5120).
+    gateup_xcd_chunk: object = None
+    # ag_rs prefill tier's Down_tp: a sorted block with at most 16 valid rows computes 16 (else 32 or 64; Q16).
+    dp_down_q16: bool = False
     dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
     # ag_rs prefill with dp_shared_local, by the batch's rows (W * M_r): this rank's rows quantized once, before the
     # entry (quant_ag PREQ), for both the entry and the shared chain.
@@ -151,10 +170,20 @@ class LayerTune:
     # into the Gate/Up but for the rows' first that many 1024-byte chunks (quant_ag HEAD sends those, the scales and
     # the routing).
     dp_stream_ag: object = None
+    # ag_rs stream tier past FUSED_MIN_BYTES, by the batch's rows: the cross-rank sum streamed in the Down (Down_tp,
+    # OWN_HOME; a dict: more DownTP fields over stream's) instead of Down -> reduce_flag (None / False).
+    dp_stream_tp: object = None
+    # ag_rs stream tier, by the batch's rows: the routed blocks of the stream Gate/Up and Down (not Down_tp) in XCD
+    # chunks of that many sorted blocks, a chunk's channel groups on one XCD, so that an expert's blocks share an L2
+    # (0: launch order).
+    dp_stream_xcd_chunk: object = 0
     # ag_rs prefill tier with dp_shared_local, by the batch's rows: the H-split Down (M5, _prefill_hsplit) instead of
     # Down_tp: the Gate/Up's FP8 mid by sorted row all-gathered by SDMA while it runs, every rank the whole K of its
     # H / world columns, its route sums pushed to the tokens' home ranks (w2 exchanged once: _hsplit_weights).
     dp_hsplit: object = False
+    # ag_rs prefill tier with dp_shared_local, Down_tp batches from this many rows (0: none): x all-gathered by SDMA as
+    # the H-split's (HSPLIT_XAG 1: the Gate/Up after every peer's rows landed).
+    dp_xag_min_m: int = 0
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -216,6 +245,10 @@ TUNE = {
         stream_gateup_waves=((16, 6),),
         # The persistent 16-byte Gate/Up from M_r 2048 (above: the H-split's): bench 1.00x, back to back 0.97x.
         dp_gateup_persist=((4096, False), (None, True)),
+        # 4 blocks an XCD chunk: an expert's 2nd block shares the XCD's L2 with its 1st (1024: W reads 2.02 -> 1.81 GB)
+        gateup_xcd_chunk=4,
+        # Down_tp: 16-row tiles for blocks of <= 16 valid rows (M_r 1024 / 2048: back to back 0.995, energy 0.996)
+        dp_down_q16=True,
         dp_shared_local=True,
         dp_shared_preq=((8192, True), (16384, False), (None, True)),
         dp_entry_wgs=16,
@@ -223,8 +256,19 @@ TUNE = {
         dp_decode_ag=((8, True), (None, False)),
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
-        # M_r 2048 stays on Down_tp: the H-split's bench is 1.1-1.5% slower there (back to back 2.6% faster).
-        dp_hsplit=((8192, False), (None, True)),
+        # The stream tier's cross-rank sum in its Down from M_r 401 (block 64; L21 same window against Down ->
+        # reduce_flag: M_r 448 / 512 / 640 bench 0.953 / 0.926 / 0.917, back to back 0.982 / 0.981 / 0.976, energy
+        # 0.984 / 0.975 / 0.974; M_r 256 / 384 not faster: 1.017 / 0.975 bench, 1.031 / 0.998 back to back).
+        dp_stream_tp=((1600, None), (None, {"NSPLIT": 5, "TT": 4, "NX": 32, "NY": 16, "NXT": 128, "NYT": 64})),
+        # The stream tier's routed blocks in XCD chunks of 4 from M_r 128 (L26 same window, skewed routing: Zipf 0.7
+        # M_r 256 / 512 bench 0.979 / 0.981, back to back 0.975 / 0.973, energy 0.974 / 0.968; uniform M_r 128-512
+        # bench 0.996-1.001, back to back 0.987-0.993; M_r 64 back to back 1.007: off).
+        dp_stream_xcd_chunk=((256, 0), (None, 4)),
+        # The H-split from M_r 1536 (M 6144; M7's kernels, same window against Down_tp: M_r 1536 / 1792 / 2048 bench
+        # 0.972 / 0.985 / 0.989, back to back 0.954 / 0.947 / 0.961, energy 0.953 / 0.929 / 0.938); M_r 1024 stays on
+        # Down_tp (1.148 / 1.098 / 1.083: the H-split's fixed costs).
+        dp_hsplit=((6140, False), (None, True)),
+        dp_xag_min_m=4096,
     ),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     (4, 5120, 128): LayerTune(
@@ -453,6 +497,7 @@ def _stream_gateup_kernel(
     ag=0,
     ag_from=0,
     waves=0,
+    rxcd=0,
 ):
     W = 4
     steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * W // block_m, 1) if K >= 5120 else 1
@@ -477,6 +522,8 @@ def _stream_gateup_kernel(
             tile["XCDS"] = xcds
     if ag:
         tile.update(AG=ag, AG_FROM=ag_from)
+    if rxcd:
+        tile["RXCD"] = rxcd
     return stream.compile_a8w4_gateup_stream(
         N=N,
         K=K,
@@ -509,6 +556,7 @@ def _stream_down_kernel(
     spread=False,
     aux=0,
     xcd=False,
+    rxcd=0,
 ):
     shared_lds, eight, options = _stream_down_params(N, K, block_m, slim)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared_lds else {}  # noqa: C408
@@ -530,6 +578,10 @@ def _stream_down_kernel(
             options["SHARED_XCD"] = True
             if xcds != common.XCDS:
                 options["XCDS"] = xcds
+    if rxcd:
+        options["RXCD"] = rxcd
+        if xcds != common.XCDS:
+            options["XCDS"] = xcds
     return stream.compile_a8w4_down_stream(
         N=N,
         K=K,
@@ -819,6 +871,7 @@ class MegaMoeTPGfx942:
         self.cfg, self.device = cfg, device
         self._weights = self._shared = self._comm = None
         self._w2h = self._w2h_g = self._hsplit_rows = None
+        self._xag = 0  # this forward's x all-gather by SDMA (HSPLIT_XAG's mode; 0: none)
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
@@ -945,10 +998,35 @@ class MegaMoeTPGfx942:
         fits = rows * max(world * HSPLIT_ROWB, cfg.model_dim // world * 2) < _MAX_BYTES
         return cfg.comm_mode == "ag_rs" and t.dp_shared_local and any(f for _, f in tiers) and fits
 
+    def _hsplit_of(self, M):
+        # Whether an M-row prefill-tier batch with the local shared expert runs the H-split (TUNE's dp_hsplit).
+        w2h = self._w2h_g if HSPLIT_G128 else self._w2h
+        return w2h is not None and bool(_by_batch(self._tune().dp_hsplit, M))
+
+    def _hsplit_lm(self):
+        # Whether the H-split's Gate/Up is gateup_lm (HSPLIT_GU_LM; else prefill's persistent one).
+        w = self._weights
+        return HSPLIT_GU_LM and HSPLIT_G128 and w.w1_w16 and w.experts <= gateup_lm.E_MAX
+
+    def _x_wait(self, M, limit):
+        # Until every peer's rows of x landed (HSPLIT_XAG 1; compile_x_send's).
+        cfg, ws = self.cfg, self._ws
+        wait = _kernel(midag.compile_x_wait, self.device.index, WORLD=cfg.world_size)
+        self._launch(midag.XWAIT_NAME, wait, ws.gflags, ws.gepoch, self._err, cfg.rank, M // cfg.world_size, limit)
+
+    def _midag_ws(self):
+        # The H-split's SDMA workspace (Workspace.add_midag: collective, once) -> the landing's row capacity.
+        cfg, w = self.cfg, self._weights
+        cap = stream.stream_prep_sizes(cfg.max_local_tokens * cfg.world_size, cfg.topk, w.experts, 64)[1]
+        g_rowb = w.inter_padded + 4 * (-(-w.inter_padded // 128))
+        self._ws.add_midag(cap, max(HSPLIT_ROWB, g_rowb) if self._w2h_g is not None else HSPLIT_ROWB)
+        return cap
+
     def _hsplit_weights(self):
         # Collective (dp_hsplit): the H-split Down's w2 of this rank, its rows rank x H / world .. over the whole I
-        # (every rank's slice in rank order), in the 8-byte layout: each rank sends every other its rows' slice.
-        # HSPLIT_G128: K in down_lm G128's order (_g128_order: the full 128-K groups, then the 64-K tails).
+        # (every rank's slice in rank order), in the 16-byte layout: each rank sends every other its rows' slice.
+        # HSPLIT_G128: K in down_lm G128's order (_g128_order: the full 128-K groups, then the 64-K tails; reordered
+        # before the conversion, so a 128-K block of the layout is 128 K of that order).
         (q2, c2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H = cfg.world_size, cfg.model_dim
@@ -964,13 +1042,14 @@ class MegaMoeTPGfx942:
                 del send, recv, parts
             self._w2h = self._w2h_g = None
             if not HSPLIT_G128 or HSPLIT_BOTH:
-                self._w2h = _convert(got[0], got[1])
+                self._w2h = _convert(got[0], got[1], layout=_to_w16_layout)
             if HSPLIT_G128 or HSPLIT_BOTH:
                 e_, n_, k2 = got[0].shape
                 order = torch.tensor(_g128_order(world, k2 * 2 // world), device=got[0].device)
                 self._w2h_g = _convert(
                     got[0].view(e_, n_, k2 // 32, 32)[:, :, order].reshape(e_, n_, k2).contiguous(),
                     got[1].view(e_, n_, k2 // 32, 2)[:, :, order].reshape(e_, n_, k2 // 16).contiguous(),
+                    layout=_to_w16_layout,
                 )
 
     def _gather_shared(self):
@@ -1016,6 +1095,7 @@ class MegaMoeTPGfx942:
             self.last_path = ()
             return torch.empty_like(x_local) if out is None else out
         self._path = []
+        self._xag = 0
         ids = topk_ids.to(torch.int32).contiguous()
         tw = topk_weights.to(torch.float32).contiguous()
         if cfg.comm_mode == "ar":
@@ -1355,6 +1435,7 @@ class MegaMoeTPGfx942:
         if home is not None and t.dp_stream_bm_rows is not None:
             bounds = t.dp_stream_bm_rows
         block_m = _stream_block_m(M, topk, E, bounds)
+        rxcd = _by_batch(t.dp_stream_xcd_chunk, M) if home is not None else 0
         # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable); with a
         # shared expert it writes them by sorted row for the summing kernel, which adds the shared row too.
         atomic = I < STREAM_ROUTES_MIN_I and not self._shared
@@ -1394,6 +1475,7 @@ class MegaMoeTPGfx942:
             ag=cfg.world_size if ag else 0,
             ag_from=ag[1] if ag else 0,
             waves=dict(t.stream_gateup_waves).get(block_m, 0) if fused else 0,
+            rxcd=rxcd,
         )
         sh = "_sh" if fused else ""
         sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
@@ -1415,6 +1497,11 @@ class MegaMoeTPGfx942:
         spec = None
         if fuses and home is None:
             spec = self._down_tp(t.stream, M, COPY=int(atomic))
+        elif fuses and _by_batch(t.dp_stream_tp, M):
+            # ag_rs (TUNE's dp_stream_tp): the cross-rank sum in the Down too, owned by the tokens' home ranks.
+            over = _by_batch(t.dp_stream_tp, M)
+            over = {**_HOME_OWNERS, **(over if isinstance(over, dict) else {})}
+            spec = self._down_tp(t.stream, M, COPY=int(atomic), **over)
         kernel = _stream_down_kernel(
             H,
             I,
@@ -1432,17 +1519,20 @@ class MegaMoeTPGfx942:
             spread,
             aux,
             fused and STREAM_SHARED_XCD_DOWN,
+            rxcd=rxcd if spec is None or STREAM_TP_XCD else 0,
         )
         if spec is not None:
-            # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
+            # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather (ag_rs:
+            # the wait for this rank's tokens' sums in home).
             if fold:
                 fold.join()
+            dst = out if home is None else home
             sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
             name = spec.down_name("stream", block_m) + sh
             self._launch(
-                name, kernel, *down, ms, M, loc_ids, out, *sync, *sw2, task_num
+                name, kernel, *down, ms, M, loc_ids, dst, *sync, *sw2, task_num
             )
-            self._gather(M, spec, out, limit)
+            self._gather(M, spec, dst, limit)
             return True
         name = f"a8w4_down_stream_bm{block_m}{sh}"
         self._launch(name, kernel, *down, ms, M, *sw2, task_num)
@@ -1494,8 +1584,7 @@ class MegaMoeTPGfx942:
         sc = fold is not None and not local and home is None
         sc = sc and 0 < t.shared_in_downtp_min_m <= M
         loc_ids = fold.launch(M, 64) if local else None
-        w2h = self._w2h_g if HSPLIT_G128 else self._w2h
-        hsplit = home is not None and local and w2h is not None and bool(_by_batch(t.dp_hsplit, M))
+        hsplit = home is not None and local and self._hsplit_of(M)
         sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs, loc_ids, det=hsplit)
         grid = sort[2].numel()
         rows = grid * 64
@@ -1533,13 +1622,15 @@ class MegaMoeTPGfx942:
             E=E,
             SWIGLU_LIMIT=self._limit,
             XCD_CHUNK=(
-                0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk)
+                0 if persist else _xcd_chunk(t.gateup_xcd_chunk or GATEUP_XCD_CHUNK_H5120, H, M * topk)
             ),
             PERSIST=int(persist),
             **xcds,
             **w1_16,
         )
         name = "a8w4_gateup_prefill_bm64_bn128_tk128"
+        if self._xag:
+            self._x_wait(M, limit)
         self._launch(
             name, gateup, xq, w.w1, w.w1_delta, mid, *sort, w.w1_scale, xs, M, grid
         )
@@ -1550,6 +1641,8 @@ class MegaMoeTPGfx942:
         if fold:
             fold.join()
         w16 = {"W16": True} if w.w2_w16 else {}
+        if home is not None and t.dp_down_q16:
+            w16["Q16"] = 1
         if sc:
             w16["SHARED_C"] = True
             mq, ms = a2, s2
@@ -1577,53 +1670,83 @@ class MegaMoeTPGfx942:
         # COPYs this rank's rows of its landing slot to theirs, FENCEs their flags), the persistent Gate/Up writing
         # this rank's I slice of the mid as BF16 by sorted row, the group counting a block's last item quantizing the
         # block per row into the slot (QOUT: row_quant_fp8's FP8 and f32 scale), down_lm (every landed row,
-        # the whole K, this rank's H / world columns: routes' first rows as [rows, H / world]), the route sums of every
-        # token (route_sum: on the rows' scales), pushed by SDMA to their home ranks (compile_push), then the
-        # home's output: every rank's columns of its tokens + the shared expert's rows (Y).
+        # the whole K, this rank's H / world columns: routes' first rows as [rows, H / world]), the route sums of the
+        # other ranks' tokens (route_sum: on the rows' scales), pushed by SDMA to their home ranks (compile_push), then
+        # the home's output in one launch (Y): this rank's sums of its tokens, then every other rank's columns as they
+        # land, each + the shared expert's rows.
         cfg, w, ws, dev, t = self.cfg, self._weights, self._ws, self.device, self._tune()
         world, rank, topk, E, I, H = cfg.world_size, cfg.rank, cfg.topk, w.experts, w.inter_padded, cfg.model_dim
         hn, m = H // world, M // world
         grid = sort[2].numel()
         rows = grid * 64
-        cap = stream.stream_prep_sizes(cfg.max_local_tokens * world, topk, E, 64)[1]
+        cap = self._midag_ws()
         g128 = HSPLIT_G128
         g_rowb = I + 4 * (-(-I // 128))
         assert (self._w2h_g if g128 else self._w2h) is not None, "set_weights built the other HSPLIT_G128 order"
         rowb = g_rowb if g128 else HSPLIT_ROWB
-        ws.add_midag(cap, max(HSPLIT_ROWB, g_rowb) if self._w2h_g is not None else HSPLIT_ROWB)
         assert ws.growb >= rowb and (not g128 or ws.grows % 64 == 0), (ws.growb, rowb, ws.grows)
         assert midag.chunks_max(ws.grows, HSPLIT_CHB) <= midag.CH_MAX, ws.grows
+        lm = self._hsplit_lm()
         send = _kernel(
             midag.compile_ag_send,
             dev.index,
             WORLD=world,
             ROWB=rowb,
             CHB=HSPLIT_CHB,
-            NB=2 * I // 128 if g128 else 4,
+            NB=-(-I // 128) if lm else (2 * I // 128 if g128 else 4),
+            IDLE=not self._xag,
         )
         args = (ws.gsdma.desc, sort[3], ws.gcnt, ws.gtab, ws.gepoch, self._err)
         self._launch(midag.SEND_NAME, send, *args, rank, ws.grows, limit)
-        gateup = _kernel(
-            compile_a8w4_gemm1,
-            dev.index,
-            N=2 * I,
-            K=H,
-            TOPK=topk,
-            E=E,
-            SWIGLU_LIMIT=self._limit,
-            PERSIST=1,
-            COUNT=HSPLIT_CHB,
-            QOUT=rowb,
-            QOFF=midag.CH_MAX,
-            **({} if t.xcds == common.XCDS else {"XCDS": t.xcds}),
-            **({"W16": True} if w.w1_w16 else {}),
-            **({"G128": 1} if g128 else {}),
-        )
-        mid = torch.empty((64, I) if g128 else (rows, I), dtype=torch.bfloat16, device=dev)
+        if self._xag == 1:
+            self._x_wait(M, limit)
         land = ws.gland.view(-1)[rank * ws.grows * rowb :]
-        gu = (xq, w.w1, w.w1_delta, mid, sort[0], ws.gcnt, *sort[2:], w.w1_scale, xs, land, self._err, M,
-              grid, limit)
-        self._launch("a8w4_gateup_prefill_bm64_bn128_tk128_q", gateup, *gu)
+        if lm:
+            cus = _cu_count(dev)
+            assert gateup_lm.items_per_wg(2 * I, grid, HSPLIT_GU_XCD_CH, t.xcds, cus) <= gateup_lm.TW_MAX, grid
+            gateup = _kernel(
+                gateup_lm.compile_a8w4_gateup_lm,
+                dev.index,
+                N=2 * I,
+                K=H,
+                TOPK=topk,
+                E=E,
+                SWIGLU_LIMIT=self._limit,
+                CHB=HSPLIT_CHB,
+                XCD_CH=HSPLIT_GU_XCD_CH,
+                XCDS=t.xcds,
+                CUS=cus,
+                **({"XRDY": 1, "WORLD": world} if self._xag == 2 else {}),
+            )
+            # the XCD queues' ticket counters: zero once here, the kernel leaves them zero
+            if getattr(self, "_gu_tick", None) is None:
+                self._gu_tick = torch.zeros((gateup_lm.TICK_WORDS,), dtype=torch.int32, device=dev)
+            gu = (xq, w.w1, w.w1_delta, land, ws.gcnt, sort[0], sort[2], sort[3], w.w1_scale, xs, self._gu_tick, M)
+            if self._xag == 2:
+                gu = (*gu[:-1], ws.xrow, ws.xneed, ws.gflags, ws.gepoch, self._err, M, rank, limit)
+            label = gateup_lm.kernel_name()
+        else:
+            gateup = _kernel(
+                compile_a8w4_gemm1,
+                dev.index,
+                N=2 * I,
+                K=H,
+                TOPK=topk,
+                E=E,
+                SWIGLU_LIMIT=self._limit,
+                PERSIST=1,
+                COUNT=HSPLIT_CHB,
+                QOUT=rowb,
+                QOFF=midag.CH_MAX,
+                **({} if t.xcds == common.XCDS else {"XCDS": t.xcds}),
+                **({"W16": True} if w.w1_w16 else {}),
+                **({"G128": 1} if g128 else {}),
+            )
+            mid = torch.empty((64, I) if g128 else (rows, I), dtype=torch.bfloat16, device=dev)
+            gu = (xq, w.w1, w.w1_delta, mid, sort[0], ws.gcnt, *sort[2:], w.w1_scale, xs, land, self._err, M,
+                  grid, limit)
+            label = "a8w4_gateup_prefill_bm64_bn128_tk128_q"
+        self._launch(label, gateup, *gu)
         tiles = torch.empty((grid,), dtype=torch.int32, device=dev)
         n_tiles = torch.empty((1,), dtype=torch.int32, device=dev)
         P = _by_batch(HSPLIT_P, M)
@@ -1640,10 +1763,10 @@ class MegaMoeTPGfx942:
                 self._hs_ones = torch.ones((cap,), dtype=torch.float32, device=dev)
             rscale = self._hs_ones
         ws.add_push(cfg.max_local_tokens * hn * 2)
-        # Column groups (HSPLIT_GROUPS column blocks of 256 each): a group's C, its route sums (stage [M, its columns],
-        # written through: block h the sums of rank h's tokens; this rank's own rows + the shared expert's straight
-        # into home), their push -- under the next group's C; after the last push every group's home output (Y: the
-        # other ranks' blocks + shared) as its push lands.
+        # Column groups (HSPLIT_GROUPS column blocks of 256 each): a group's C, the other ranks' route sums (stage
+        # [M, its columns], written through: block h the sums of rank h's tokens), their push -- under the next
+        # group's C; after the last push one Y: this rank's tokens' sums of all its columns + shared, then every
+        # group's other ranks' blocks + shared as its push lands (L30: the slowest rank's chain is the exit).
         groups, cb0 = [], 0
         for ncb in _by_batch(HSPLIT_GROUPS, M):
             groups.append((cb0, ncb))
@@ -1686,16 +1809,10 @@ class MegaMoeTPGfx942:
             self._launch(f"a8w4_down_lm{64 * P}_h" + ("" if one else f"_c{cb0}{ncb}"), lm, *args, limit)
             cols = ncb * 256
             stage = self._hs_stage[M * cb0 * 256 : M * (cb0 * 256 + cols)].view(M, cols)
-            rs = _kernel(
-                hsplit.compile_route_sum,
-                dev.index,
-                N=cols,
-                TOPK=topk,
-                COLS=loc.shape[1],
-                **({} if one else {"PITCH": hn, "COL0": cb0 * 256}),
-            )
-            name = hsplit.ROUTE_SUM_NAME + "_wt_rs" + ("" if one else f"_c{cb0 * 256}") + "_sh"
-            self._launch(name, rs, c, loc, rscale, tw, stage, shared, home, M, rank)
+            sub = {} if one else {"PITCH": hn, "COL0": cb0 * 256}
+            rs = _kernel(hsplit.compile_route_sum, dev.index, N=cols, TOPK=topk, COLS=loc.shape[1], RS=not g128, **sub)
+            name = hsplit.ROUTE_SUM_NAME + "_wt_rs" + ("" if one else f"_c{cb0 * 256}")
+            self._launch(name, rs, c, loc, rscale, tw, stage, M, rank)
             nb = m * cols * 2
             push = _kernel(
                 midag.compile_push, dev.index, WORLD=world, BYTES=nb, STRIDE=ws.gpush.shape[1], OFF=off, GROUP=gi
@@ -1704,16 +1821,13 @@ class MegaMoeTPGfx942:
                          rank)
             landed.append((gi, off, cb0 * 256, cols))
             off += nb
-        for gi, off, col0, cols in landed:
-            at = midag.PUSHED + 4 * gi
-            wait = _kernel(midag.compile_ag_wait, dev.index, WORLD=world, AT=at)
-            name = midag.WAIT_NAME + "_push" + (f"_g{gi}" if gi else "")
-            self._launch(name, wait, ws.gflags, ws.gepoch, self._err, rank, limit)
-            y = _kernel(
-                hsplit.compile_y, dev.index, WORLD=world, NP=hn, COLS=cols, COL0=col0, STRIDE=ws.gpush.shape[1],
-                OFF=off, WGS=_cu_count(dev)
-            )
-            self._launch(hsplit.Y_NAME + f"_c{col0}", y, ws.gpush, shared, home, M, rank)
+        y = _kernel(
+            hsplit.compile_y, dev.index, WORLD=world, NP=hn, STRIDE=ws.gpush.shape[1],
+            GROUPS=tuple((col0, cols, off, midag.PUSHED + 4 * gi) for gi, off, col0, cols in landed), TOPK=topk,
+            COLS=loc.shape[1], RS=not g128, WGS=4 * _cu_count(dev)
+        )
+        args = (ws.gpush, shared, home, ws.gflags, ws.gepoch, self._err, c, loc, rscale, tw, M, rank, limit)
+        self._launch(hsplit.Y_NAME, y, *args)
         self._path.append("hsplit_y")
 
     def _down_tp(self, tiers, M, **over):
@@ -1751,11 +1865,15 @@ class MegaMoeTPGfx942:
         # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (TUNE's
         # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
         # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too;
-        # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest).
+        # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest; HSPLIT_XAG on an
+        # H-split batch: the rows sent by SDMA, quant_ag sends no chunk).
         cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
         wgs = t.dp_entry_wgs if M > t.decode_max_m else 0
-        preq = bool(wgs and local is not None and _by_batch(t.dp_shared_preq, M))
+        xag, hsplit = 0, local is not None and self._hsplit_of(M)
+        if HSPLIT_XAG and wgs and local is not None and (hsplit or 0 < t.dp_xag_min_m <= M):
+            xag = 2 if HSPLIT_XAG == 2 and hsplit and self._hsplit_lm() else 1
+        preq = bool(wgs and local is not None and (xag or _by_batch(t.dp_shared_preq, M)))
         assert wgs or head is None
         if wgs:
             xq, xs, ido, two = ws.entry_views(M, width)
@@ -1770,6 +1888,24 @@ class MegaMoeTPGfx942:
             own = slice(cfg.rank * m, (cfg.rank + 1) * m)
             out = (xq[own], xs[own])
             local.quantized(*self._quantize(x_local, m, cfg.model_dim, "bf16", out))
+        if xag:
+            # this rank's rows to every peer by SDMA (2: in their order of x_order, staged), quant_ag sends their scales
+            # and routing (and publishes x_order's tables)
+            self._midag_ws()
+            src = xq[cfg.rank * m : (cfg.rank + 1) * m]
+            if xag == 2:
+                ws.add_xorder(self._weights.experts)
+                perm = ws.xperm[:m]
+                order = _kernel(midag.compile_x_order, dev.index, WORLD=cfg.world_size, TOPK=cfg.topk, COLS=width,
+                                E=self._weights.experts)
+                self._launch(midag.XORDER_NAME, order, ids, perm, ws.xtab, cfg.rank, m)
+                rows, src = src.view(torch.int64), ws.xstage[:m]
+                torch.index_select(rows, 0, perm, out=src.view(torch.int64))
+            send = _kernel(midag.compile_x_send, dev.index, WORLD=cfg.world_size, H=cfg.model_dim,
+                           CROWS=HSPLIT_XAG_ROWS, BUMP=int(not hsplit))
+            args = (ws.gsdma.desc, src, ws.qtab, ws.gtab, ws.gepoch, self._err, cfg.rank, m, self._limit_of(M))
+            self._launch(midag.XSEND_NAME, send, *args)
+            head, wgs, self._xag = 0, HSPLIT_XAG_WGS, xag
         launch = cross_rank.compile_quant_ag(
             WORLD=cfg.world_size,
             H=cfg.model_dim,

@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """a8w4_down_lm<BM>_h: the H-split Down of the DS DP4 prefill tier (TUNE's dp_hsplit; kernels.md 3.4 E), large row
-tiles: hybrid-eval large_M's K loop on the TP4 Down's 8-byte MXFP4 layout, x the mid all-gather's landing."""
+tiles: hybrid-eval large_M's K loop on common.py's 16-byte MXFP4 layout, x the mid all-gather's landing."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -17,12 +17,13 @@ from ..communication_ops_utils import atomic_or_global_at
 from .common import (
     _DROP,
     _EPOCH_BITS,
-    D_BLOCK_BYTES,
     ERR_ENTRY,
     SYS,
-    W_BLOCK_BYTES,
+    W16_BLOCK_BYTES,
+    W16_D_BLOCK_BYTES,
     _address,
     _ballot_any,
+    _decode_words,
     _load,
     _load_if,
     _mfma,
@@ -32,8 +33,8 @@ from .common import (
     _spin,
     _uniform,
     _when,
-    delta_bytes,
-    delta_dwords,
+    delta_bytes_w16,
+    delta_dwords_w16,
     fp8_lut,
     launcher,
     weight_bytes,
@@ -108,23 +109,6 @@ B_LDS = 4 * PB  # the K block's W: 256 rows x 128 FP8
 A_LDS = 2 * PB  # the x ring: two 64-row packets (also the epilogue staging, 8 waves x 16 rows x 128 B)
 
 
-def _decode_words(raw, lut):
-    # 8 bytes of the 8-byte layout (K 16 g .. 16 g + 15 of a row) -> 16 FP8 bytes in K order (_decode_pair's bits).
-    lo, hi = lut
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    wide = Vec.from_elements(list(raw), fx.Uint32).bitcast(fx.Uint64)[0]
-    right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
-    left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
-    words = []
-    for c in range(2):
-        r = fx.Uint32(raw[c])
-        even = (fx.Uint32(left[c]) & sign) | _perm(hi, lo, r & mag)
-        odd = (r & sign) | _perm(hi, lo, fx.Uint32(right[c]) & mag)
-        words += [even, odd]
-    return words
-
-
 def compile_a8w4_down_lm(
     *,
     N,
@@ -154,7 +138,7 @@ def compile_a8w4_down_lm(
 
     x is the mid all-gather's landing uint8 [WORLD, rows, ROWB] (midag.py; slot q: rank q's quarter of K by sorted row
     -- the hybrid's a2 layout: a tile's x is contiguous; prefill.compile_a8w4_gemm1 QOUT: FP8 of K q IQ .. + IQ - 1 and
-    its f32 scale s_q at byte IQ); w / w_delta: the 8-byte A8W4 layout of [E, N, K]; w_scale f32 [E, N];
+    its f32 scale s_q at byte IQ); w / w_delta: the 16-byte A8W4 layout of [E, N, K]; w_scale f32 [E, N];
     sorted_expert_ids int32 per 64-row sorted block; tiles int32 [n_tiles]: first sorted block | blocks << 24 (1 .. P
     consecutive blocks of one expert). Writes the tiles' rows of out BF16 [rows, N] (by sorted row): out[r, n] =
     bf16_rta(sum_k x[r, k] W_e[n, k] w_scale[e, n]) on the last quarter's scale: the accumulators go from quarter q's
@@ -167,8 +151,8 @@ def compile_a8w4_down_lm(
     XCD_CH consecutive items, chunk c on XCD c % XCDS) g // XCDS, + CUS / XCDS, ...; no MFMAs on a tile's packets past
     its blocks. An item's epilogue runs in the next item's first K block (memory part of stage p: its packet p's two
     slices, before the stage's MFMAs overwrite their accumulators; staging in a third LDS area). PF: stages between a
-    load and the LDS write of its data (x packets; W pieces: BM 256 2 issued in stage 0 / 1 and decoded in stage 2 / 3,
-    BM 128 issued in stage 0, decoded in 1). CB0, NCB > 0: only column blocks CB0 .. CB0 + NCB - 1 (of BN columns) of
+    load and the LDS write of its data (x packets; W pieces: 2 row groups x 128 K a wave, one 16-byte load a lane = a
+    row's 32-K group; BM 256 issued in stage 0 / 1 and decoded in stage 2 / 3 whatever PF, BM 128 both in 0 and 1). CB0, NCB > 0: only column blocks CB0 .. CB0 + NCB - 1 (of BN columns) of
     every tile (the H-split's column groups: one launch each, their pushes under the next one). Whole rounds (L8): with
     n_extra = n_tiles % CUS, EXTRA >= 0 appends column block EXTRA of the last n_extra tiles to the items, TRIM leaves
     them out (the one-column-block group after the EXTRA one: its items whole rounds of the CUS workgroups; XCD_CH =
@@ -185,12 +169,12 @@ def compile_a8w4_down_lm(
     out = the scaled sums (rscale not written)."""
     assert P in (2, 4) and K % WORLD == 0 and N % BN == 0 and CUS % XCDS == 0, (P, K, N)
     assert not TRIM or NCB == 1, (TRIM, NCB)
-    KB64 = K // 64
-    NBLK = KB64 // 2  # K blocks of 128
-    KQ = delta_dwords(K)
-    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
-    WT_BYTES = 16 * KB64 * W_BLOCK_BYTES  # an expert's weights of one item (16 row groups of 16 W rows)
-    DT_BYTES = 16 * KQ * D_BLOCK_BYTES
+    assert K % 128 == 0, K
+    NBLK = K // 128  # K blocks of 128
+    KQ = delta_dwords_w16(K)  # delta dwords of a lane: 4 K blocks each
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes_w16(N, K)
+    WT_BYTES = 16 * NBLK * W16_BLOCK_BYTES  # an expert's weights of one item (16 row groups of 16 W rows)
+    DT_BYTES = 16 * KQ * W16_D_BLOCK_BYTES
     NT = NCB if NCB else N // BN  # column blocks of an item's tile in this launch, from CB0
     assert CB0 + NT <= N // BN, (CB0, NT, N)
     S = NBLK * P  # stages of an item: K block kb, packet p
@@ -222,12 +206,10 @@ def compile_a8w4_down_lm(
     RS_AHEAD = 2
     RS_LOAD = {kb * P + p - RS_AHEAD: (kb, p) for (kb, _), _ in RESC.items() for p in range(P)}
     assert all(s >= 0 for s in RS_LOAD), RS_LOAD
-    # K block kb + 1's W pieces q (row group 4 (wave >> 1) + q): issued in stage B_LD[q], decoded into LDS in B_WR[q]
-    # (after stage 0's read of block kb: the block's W is held in registers).
-    if P == 4:
-        B_LD, B_WR = ([0, 0, 1, 1], [2, 2, 3, 3]) if PF >= 2 else ([0, 1, 2, 2], [1, 2, 3, 3])
-    else:
-        B_LD, B_WR = [0, 0, 0, 0], [1, 1, 1, 1]
+    # K block kb + 1's W pieces q (row group 2 wave + q): issued in stage B_LD[q], decoded into LDS in B_WR[q] (after
+    # stage 0's read of block kb: the block's W is held in registers).
+    B_LD, B_WR = ([0, 1], [2, 3]) if P == 4 else ([0, 0], [1, 1])
+    NQ = len(B_LD)  # W pieces of a wave per K block
     NA = PF + 1  # x packets in registers at an item's start: its stages 0 .. PF
     assert PF in (1, 2) and S % 2 == 0 and S - PF - 3 > 2, S
 
@@ -244,7 +226,9 @@ def compile_a8w4_down_lm(
         zero = Vec.filled(4, 0.0, fx.Float32)
         # LDS: row r of a 64 x 128 B packet at r * 128, 16-byte column c at ((r ^ c) & 7) * 16 (conflict-free b128).
         odd = wave & 1
-        b_w = lds + (16 * (wave >> 1) + r16) * 128 + ((r16 ^ (4 * odd + g4)) & 7) * 16
+        # W piece q: rows 16 (2 wave + q) + r16, K 32 g4 .. + 31 -> its two 16-byte columns of the LDS block
+        b_w = [[lds + (2 * odd + q) * PB + (16 * (wave >> 1) + r16) * 128 + ((r16 ^ (2 * g4 + j)) & 7) * 16
+                for j in range(2)] for q in range(2)]
         b_r = [lds + (16 * wv + r16) * 128 + ((r16 ^ (g4 + 4 * h)) & 7) * 16 for h in range(2)]
         a_row = tid >> 3
         a_w = lds + B_LDS + a_row * 128 + ((a_row ^ (tid & 7)) & 7) * 16
@@ -255,8 +239,7 @@ def compile_a8w4_down_lm(
         srow = lane >> 3
         stg_r = stg + srow * 128 + (((lane & 7) ^ srow) * 16)
         o_voff = srow * O_PITCH + (lane & 7) * 16
-        w_voff = lane * 8
-        d_voff = (lane >> 5) * 64 + r16 * 4
+        w_voff, d_voff = lane * 16, lane * 4
         a_col = (tid & 7) * 16
         want = _uniform(fx.Int32(_load(_rsrc(_address(p_ep), 4), 0, 0, 1, aux=SYS)[0]))
         fl_rsrc = _rsrc(_address(p_fl), (WORLD * CH_MAX + 2 * WORLD) * 4)
@@ -391,16 +374,15 @@ def compile_a8w4_down_lm(
             _when(_ballot_any(live & behind(seen)), slow)
 
         def load_b(cx, kb, q):
-            # Piece q of K block kb: 16 W rows (row group 4 (wave >> 1) + q) x 64 K (chunk 2 kb + odd).
-            rg = 4 * (wave >> 1) + q
-            w = _load(cx["w"], w_voff, (rg * KB64 + 2 * kb + odd) * W_BLOCK_BYTES, 2)
-            d = _load(cx["d"], d_voff, (rg * KQ + kb // 2) * D_BLOCK_BYTES, 1)[0]
-            return w + [d]
+            # Piece q of K block kb: 16 W rows (row group 2 wave + q) x 128 K, and the lane's delta dword
+            rg = 2 * wave + q
+            w = _load(cx["w"], w_voff, (rg * NBLK + kb) * W16_BLOCK_BYTES, 4)
+            return w + [_load(cx["d"], d_voff, (rg * KQ + kb // 4) * W16_D_BLOCK_BYTES, 1)[0]]
 
         def write_b(kb, q, piece):
-            dst = b_w + q * PB
-            sel = fx.Uint32((2 * (kb % 2) + odd) * 0x01010101)
-            _lds_store(dst, _decode_words(piece[:2], fp8_lut(piece[2], sel)))
+            lut = fp8_lut(piece[4], fx.Uint32((kb % 4) * 0x01010101))
+            for j in range(2):
+                _lds_store(b_w[q][j], _decode_words(piece[2 * j : 2 * j + 2], lut))
 
         def read_held():
             return {(n, h): _lds_vec(b_r[h] + n * PB, 4) for n in range(4) for h in range(2)}
@@ -600,7 +582,7 @@ def compile_a8w4_down_lm(
                     put_a(a_w + ((s + 1) % 2) * PB, a_q.pop(0))
                 if p == 0:
                     held = read_held()
-                for q in range(4):
+                for q in range(NQ):
                     if B_WR[q] == p:  # the last block: the next item's first one
                         write_b(0 if last else kb + 1, q, b_ld.pop(q))
                 aops = read_a(s)
@@ -622,7 +604,7 @@ def compile_a8w4_down_lm(
                 t = s + PF + 1  # x packet of stage t (past S: the next item's)
                 tkb, tp = divmod(t - S if t >= S else t, P)
                 a_q.append(load_a(tkb, tp, (nxt["b0"], nxt["nb"]) if t >= S else (b0, nb)))
-                for q in range(4):
+                for q in range(NQ):
                     if B_LD[q] == p:  # the last block: the next item's first one
                         b_ld[q] = load_b(nxt["cx"], 0, q) if last else load_b(cx, kb + 1, q)
                 if s == S - 1:
@@ -684,7 +666,7 @@ def compile_a8w4_down_lm(
             nt0, b00, nb0 = split(item0, tile_word(item0))
             e0 = _uniform(fx.Int32(_load(se_rsrc, fx.Int32(0), b00 * 4, 1)[0]))
             cx0 = context(nt0, b00, nb0, e0)
-            for q in range(4):
+            for q in range(NQ):
                 write_b(0, q, load_b(cx0, 0, q))
             init = [_raw(fx.Int32(v)) for v in (nt0, b00, nb0, e0)]
             flags_wait(b00, nb0, flag_vals(b00, nb0))

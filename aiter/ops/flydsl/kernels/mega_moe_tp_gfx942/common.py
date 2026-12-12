@@ -284,6 +284,28 @@ def _decode_pair(raw, lut):
     return ops
 
 
+def _nibbles(raw):
+    # 2 dwords -> per dword (raw, raw << 4, raw >> 4): one 64-bit shift each way (_decode_word masks off the crossing bits)
+    wide = Vec.from_elements(list(raw), fx.Uint32).bitcast(fx.Uint64)[0]
+    right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
+    left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
+    return [(fx.Uint32(raw[c]), fx.Uint32(left[c]), fx.Uint32(right[c])) for c in range(2)]
+
+
+def _decode_word(nib, lut):
+    # one dword of _nibbles -> its 8 FP8 bytes in K order (even, odd words)
+    r, left, right = nib
+    lo, hi = lut
+    sign = fx.Uint32(0x80808080)
+    mag = fx.Uint32(0x07070707)
+    return [(left & sign) | _perm(hi, lo, r & mag), (r & sign) | _perm(hi, lo, right & mag)]
+
+
+def _decode_words(raw, lut):
+    # 2 dwords of the MXFP4 layouts (K 16 c .. 16 c + 15 of a row) -> 16 FP8 bytes in K order (_decode_pair's bits).
+    return [w for nib in _nibbles(raw) for w in _decode_word(nib, lut)]
+
+
 def _mfma(a, b, acc):
     return Vec(rocdl.mfma_f32_16x16x32_fp8_fp8(T.f32x4, [a, b, acc, 0, 0, 0]))
 
@@ -363,6 +385,28 @@ _LOG2E = 1.4426950408889634
 def _silu_mul(gate, up):
     tmp = rocdl.exp2(T.f32, _raw(gate * (-_LOG2E)))
     return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
+
+
+def _div_fixup(q, den, num):
+    # v_div_fixup_f32: q, or the IEEE quotient's special case of num / den (NaN, inf, zero operands)
+    return fx.Float32(llvm.call_intrinsic(T.f32, "llvm.amdgcn.div.fixup.f32", [_raw(q), _raw(den), _raw(num)], [], []))
+
+
+def _div_240(a):
+    # Bitwise a / 240.0 (IEEE) for every a of BF16 precision (tools/l29_divcheck.py, l29_divgpu.py): the product by
+    # RN(1 / 240), one FMA correction, div_fixup -- 4 VALU, not the 10 of the IEEE sequence.
+    r = fx.Float32(1.0 / 240.0)
+    q0 = a * r
+    q1 = fx.math.fma(fx.math.fma(-q0, fx.Float32(240.0), a), r, q0)
+    return _div_fixup(q1, fx.Float32(240.0), a)
+
+
+def _recip(s):
+    # Bitwise 1.0 / s (IEEE) below 2**126, for s = a / 240 of BF16 a or 1 (l29_divcheck.py, l29_divgpu.py): v_rcp_f32
+    # and one Newton step, div_fixup.
+    y0 = fx.Float32(rocdl.rcp(T.f32, _raw(s)))
+    y1 = fx.math.fma(fx.math.fma(-s, y0, fx.Float32(1.0)), y0, y0)
+    return _div_fixup(y1, s, fx.Float32(1.0))
 
 
 def _global_ptr(p, elem, align):

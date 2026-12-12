@@ -13,6 +13,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
+from .common import XCDS as COMMON_XCDS
 from .common import (
     _DROP,
     _EPOCH_BITS,
@@ -191,6 +192,50 @@ def _xcd_shared(group, blk, M, BM, G, X):
     return head.select(v // sb, group), head.select(v - (v // sb) * sb, blk)
 
 
+def _xcd_routed(group, blk, M, BM, G, C, X, shared):
+    # Launch (channel group, block) -> the one it computes: the routed blocks (past the ceil(M / BM) shared ones
+    # with shared) in chunks of C, all G groups of a chunk on one XCD -- launch ids x-fastest, dealt round robin over
+    # X XCDs, the grid's routed blocks whole rounds of X C (_routed_rows) -- so an expert's blocks share an L2.
+    sb = (M + (BM - 1)) // BM if shared else fx.Int32(0)
+    S = C * G
+    u = group + (blk - sb) * G
+    j = u // X
+    k = u - j * X
+    v = ((j // S) * X + k) * S + (j - (j // S) * S)
+    routed = blk >= sb
+    return routed.select(v - (v // G) * G, group), routed.select(sb + v // G, blk)
+
+
+def _xcd_routed_tp(idx, M, BM, GPB, C, X, shared):
+    # Down_tp compute index of a column block (task_pad of them; compute WG idx runs on XCD idx % X: its segments'
+    # bases are multiples of X) -> the one it computes: past the head round (the shared blocks' rounded up to X),
+    # chunks of C blocks (GPB each) on one XCD as _xcd_routed; _routed_pad pads task_pad to whole rounds.
+    sb = (M + (BM - 1)) // BM if shared else fx.Int32(0)
+    h = (sb * GPB + (X - 1)) // X * X
+    S = C * GPB
+    u = idx - h
+    j = u // X
+    k = u - j * X
+    v = ((j // S) * X + k) * S + (j - (j // S) * S)
+    return (idx >= h).select(h + v, idx)
+
+
+def _routed_pad(blocks, M, BM, GPB, C, X, shared):
+    # task_pad with _xcd_routed_tp: the head round, then whole rounds of X C blocks (padding WGs compute nothing).
+    # Traced launch values: no negative numerators (blocks * GPB > h - X).
+    sb = (M + (BM - 1)) // BM if shared else 0
+    h = (sb * GPB + (X - 1)) // X * X
+    per = X * C * GPB
+    return h + (blocks * GPB - h + (per - 1)) // per * per
+
+
+def _routed_rows(blocks, M, BM, C, X, shared):
+    # Grid blocks with _xcd_routed: the routed ones padded to whole rounds of X C (padding blocks are dead; traced
+    # launch values: no negative numerators, blocks >= the shared ones).
+    sb = (M + (BM - 1)) // BM if shared else 0
+    return sb + (blocks - sb + (X * C - 1)) // (X * C) * (X * C)
+
+
 def _block_head(
     blk, block_m, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows
 ):
@@ -243,6 +288,7 @@ def compile_a8w4_gateup_stream(
     AG_PUSHERS=8,
     AG_FROM=0,
     AG_PUSH_ROWS=2,
+    RXCD=0,
 ):
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
     x_scale, M, [shared_w, shared_scale,] task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route
@@ -261,12 +307,16 @@ def compile_a8w4_gateup_stream(
     rank's m rows at rank * m, every rank's scales and the first AG_FROM 1024 K-bytes of every rank's rows;
     min(AG_PUSHERS, 64 / AG) workgroups (grid rows before the blocks', AG_PUSH_ROWS rows per wave in flight) send the
     rest of this rank's rows 1024 K-bytes at a time to every peer and flag each chunk with epoch[0]; the blocks wait
-    for a chunk's flags before loading its activations (limit, ERR_ENTRY in err)."""
+    for a chunk's flags before loading its activations (limit, ERR_ENTRY in err).
+    RXCD > 0 (no SPREAD): the routed blocks in XCD chunks of RXCD sorted blocks, every channel group of a chunk on one
+    XCD (_xcd_routed; the grid pads the routed blocks to whole rounds)."""
     I = N // 2
     NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
     PB = I // 16 - NB
     assert 0 <= PB <= NB, f"I_REAL={I_REAL} with I={I}"
     assert not (SHARED and PB), f"SHARED with I_REAL={I_REAL}"
+    assert not (RXCD and SPREAD), (RXCD, SPREAD)
+    X_DEV = XCDS or COMMON_XCDS  # RXCD: the device's XCDs
     assert NB % W == 0, f"I={I} must be a multiple of {16 * W}" + (
         "" if I_REAL is None else f" (real blocks: I_REAL={I_REAL})"
     )
@@ -709,6 +759,8 @@ def compile_a8w4_gateup_stream(
                 rank,
             )
             blk = blk - PROWS
+        if const_expr(RXCD):
+            group, blk = _xcd_routed(group, blk, M, BLOCK_M, G, RXCD, X_DEV, SHARED)
         if const_expr(SHARED and SPREAD):
             blk = _spread(blk, rows, M, BLOCK_M, SPREAD)
         if const_expr(SHARED and XCDS and not SPREAD):
@@ -773,6 +825,8 @@ def compile_a8w4_gateup_stream(
 
     def grid(a):
         blocks = sorted_blocks(a["M"], a["task_num"], TOPK, E)
+        if RXCD:
+            blocks = _routed_rows(blocks, a["M"], BLOCK_M, RXCD, X_DEV, SHARED)
         return (NB // W, blocks + PROWS if AG else blocks, 1)
 
     return launcher(
@@ -1259,6 +1313,7 @@ def compile_a8w4_down_stream(
     SPREAD=False,
     SHARED_AUX=0,
     SHARED_XCD=False,
+    RXCD=0,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
     w_scale, x_scale, M, [loc, final, ctr, tab, epoch, err, rank, tpq, limit,] [shared_w, shared_scale,] task_num,
@@ -1272,8 +1327,12 @@ def compile_a8w4_down_stream(
     layout (K % 128 == 0; not ATOMIC, K_REAL or the split layout). SHARED (not ATOMIC or K_REAL): blocks of expert E
     are the shared FP8 expert's, shared_w in weights.shared_stream_w2's order of this layout, shared_scale f32 [N].
     SPREAD (SHARED): the shared blocks launched interleaved (1) or last (2); SHARED_AUX: the shared weight loads' cache
-    policy bits; SHARED_XCD (SHARED, no TP or SPREAD): the shared blocks' launch ids taken XCD by XCD (_xcd_shared)."""
+    policy bits; SHARED_XCD (SHARED, no TP or SPREAD): the shared blocks' launch ids taken XCD by XCD (_xcd_shared).
+    RXCD > 0 (no SPREAD): the routed blocks in XCD chunks of RXCD sorted blocks (_xcd_routed, as the Gate/Up; TP: of
+    each column block's compute workgroups, _xcd_routed_tp, NX / NY multiples of XCDS)."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
+    assert not (RXCD and SPREAD), (RXCD, SPREAD)
+    assert not (RXCD and TP is not None) or (TP.NX % XCDS == 0 and TP.NY % XCDS == 0), (RXCD, TP)
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
     assert (
@@ -1869,10 +1928,13 @@ def compile_a8w4_down_stream(
         if const_expr(TP is None):
             group = fx.Int32(gpu.block_id("x"))
             blk = fx.Int32(gpu.block_id("y"))
+            if const_expr(RXCD):
+                group, blk = _xcd_routed(group, blk, M, BLOCK_M, N // (16 * R * W), RXCD, XCDS, SHARED)
         else:
             role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
-            blk = idx // GPB
-            group = part * GPB + (idx - blk * GPB)
+            ci = _xcd_routed_tp(idx, M, BLOCK_M, GPB, RXCD, XCDS, SHARED) if RXCD else idx
+            blk = ci // GPB
+            group = part * GPB + (ci - blk * GPB)
         if const_expr(SHARED and SPREAD):
             blk = _spread(blk, rows, M, BLOCK_M, SPREAD)
         if const_expr(SHARED and SHARED_XCD and TP is None and not SPREAD):
@@ -1979,6 +2041,8 @@ def compile_a8w4_down_stream(
 
     def grid(a):
         if TP is None:
+            if RXCD:
+                return (N // (16 * R * W), _routed_rows(blocks(a), a["M"], BLOCK_M, RXCD, XCDS, SHARED), 1)
             return (N // (16 * R * W), blocks(a), 1)
         return (TP.grid(a["task_pad"]), 1, 1)
 
@@ -1986,6 +2050,8 @@ def compile_a8w4_down_stream(
     if TP is not None:
         # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
         derived["task_pad"] = lambda a: (blocks(a) * GPB + (XCDS - 1)) // XCDS * XCDS
+        if RXCD:
+            derived["task_pad"] = lambda a: _routed_pad(blocks(a), a["M"], BLOCK_M, GPB, RXCD, XCDS, SHARED)
     return launcher(
         a8w4_down_stream,
         grid,

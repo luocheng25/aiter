@@ -268,6 +268,24 @@ class Workspace:
         tab = torch.stack([self.gheap.p2p_table(self.gland), heap.p2p_table(push), self.gheap.p2p_table(self.gflags)])
         self.gptab = tab.view(torch.int32)
 
+    def add_xorder(self, experts):
+        """Collective: the H-split's x all-gather in arrival order (midag.compile_x_order), once: xrow int32 [m_max]
+        (every token's row of the entry inbox), xneed int32 [world, experts] (per source rank its tokens of least expert
+        <= e), xtab (every rank's xrow, xneed), xstage uint8 [m_max / world, H] (this rank's rows in that order, the
+        SDMA's source) and xperm int64 [m_max / world] (the order; kept: a call's own would be freed before its gather
+        ran, its block free to the side stream's writes)."""
+        if getattr(self, "xheap", None) is not None:
+            assert self.xneed.shape[1] == experts, (self.xneed.shape, experts)
+            return
+        heap, (xrow, xneed, xstage) = self._heap(
+            ((self.m_max,), torch.int32, 0),
+            ((self.world, experts), torch.int32, 0),
+            ((self.m_max // self.world, self.H), torch.uint8, None),
+        )
+        self.xheap, self.xrow, self.xneed, self.xstage = heap, xrow, xneed, xstage
+        self.xtab = _table(heap, xrow, xneed)
+        self.xperm = torch.empty((self.m_max // self.world,), dtype=torch.int64, device=self.comm.device)
+
     def entry_views(self, M, width):
         """quant_ag DIRECT's outputs in this rank's entry inbox: xq FP8 [M, H], xs f32 [M], ids int32 / weights f32
         [M, width], one region after the other."""
@@ -314,6 +332,9 @@ class Workspace:
         if getattr(self, "gpheap", None) is not None:
             self.gpheap.close()
             self.gpheap = self.gpush = self.gptab = None
+        if getattr(self, "xheap", None) is not None:
+            self.xheap.close()
+            self.xheap = self.xrow = self.xneed = self.xstage = self.xtab = self.xperm = None
         if self.gheap is not None:
             # The queues only once every rank's kernels are done (no packet left to run).
             torch.cuda.synchronize(self.comm.device)
