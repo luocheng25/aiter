@@ -8,7 +8,8 @@ chunk's count, COPY its rows into the peer's landing slot of this rank and FENCE
 flag; push sends the route sums to their home ranks on the same queues, ag_wait waits for the peers' push flags.
 x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes (x_wait: until they landed;
 x_order: in the order of their least routed expert, with the tables gateup_lm XRDY takes them by).
-Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows)."""
+Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows); x_send / x_wait alone:
+Workspace.add_xag (the queues and flags, no landing)."""
 
 import functools
 
@@ -91,8 +92,9 @@ def compile_x_send(*, WORLD, H, CROWS, BUMP=0):
     or the rows in compile_x_order's order): wave k of queue k of desc (to rank + 1 + k, idle, else waits up to limit)
     submits per chunk c of CROWS rows COPY them -> this rank's slot of the peer's inbox (qtab int64 [2, WORLD] as
     int32: row 0 every rank's inbox, xq [WORLD m, H] first), FENCE the peer's flags[XAG + rank] = x_tag(e, its rows so
-    far) (e = epoch[0] + 1: this call's, ag_send's later; tab: ag_send's); then the ring's done. compile_ag_send(IDLE
-    =False) appends after these packets. BUMP 1 (no ag_send in the call): epoch[0] = e here."""
+    far) (e = epoch[0] + 1: this call's, ag_send's later; tab: ag_send's, only its row 1 read: every rank's flags); then
+    the ring's done. compile_ag_send(IDLE=False) appends after these packets. BUMP 1 (no ag_send in the call): epoch[0]
+    = e here."""
     assert WORLD == 4 and 0 < CROWS * H <= sdma.CHUNK, (WORLD, CROWS, H)
     PEERS = WORLD - 1
 

@@ -558,8 +558,9 @@ PARTS = {
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
     "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
     "HSX": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>"
-    "shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down",
-    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_lm128_g128>a8w4_lm_tiles",
+    "shared_local_gemm_gateup>shared_local_mid",
+    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_lm128_g128>a8w4_lm_tiles>"
+    "shared_local_after>shared_local_gemm_down",
 }
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
@@ -604,11 +605,11 @@ ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_dp4         705   bf16  {AGL}>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-ds_dp4         1536  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
-ds_dp4         2049  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
-ds_dp4         4097  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
-ds_dp4         4096  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
-ds_dp4         2048  bf16  {HSX}>{HS}>shared_join>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>a8w4_hsplit_y>hsplit_y
+ds_dp4         1536  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
+ds_dp4         2049  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
+ds_dp4         4097  bf16  {HSX}>{HS}>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
+ds_dp4         4096  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
+ds_dp4         2048  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1535  bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
@@ -968,8 +969,17 @@ def test_mid_precision_guard(pool):
 
 # --- 2.4b the H-split's 32-bit offsets: a max_local_tokens whose sorted-row capacity puts its landing or route sums ---
 # past 2**31 bytes (ds_dp4: from 33947 rows per rank; the route sums [rows, H / 4] BF16 bind first) keeps the layer on
-# Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance.
+# Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance; its x all-gather by SDMA
+# (dp_xag_min_m) grows the workspace by less than HSPLIT_CAP_GROW bytes (its queues' flags: no H-split landing, ~2 GiB).
+# HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1536) likewise takes no landing on its
+# SDMA x batches (M_r 1535: PATHS' Down_tp row).
 HSPLIT_CAP = ("ds_dp4", 2049, 33947)
+HSPLIT_NONE = ("ds_dp4", 1535, 1535)
+HSPLIT_CAP_GROW = 1 << 20
+
+
+def _ws_bytes(ws):
+    return sum(t.untyped_storage().nbytes() for t in vars(ws).values() if isinstance(t, torch.Tensor))
 
 
 def _job_hsplit_cap(state, shape, M, tokens):
@@ -979,19 +989,22 @@ def _job_hsplit_cap(state, shape, M, tokens):
     big = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}, max_local_tokens=tokens)
     try:
         full, args = _batch(state, shape, M, 0)
+        before = _ws_bytes(big._ws)
         y = big.forward(*args)
         row = _verify(state, shape, M, full, y)[0]
-        return {**row, "path": ">".join(big.last_path), "err": big.poll_errors()}
+        grew = _ws_bytes(big._ws) - before
+        return {**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew}
     finally:
         big.close()
 
 
 def test_hsplit_capacity_falls_back(pool):
-    shape, M, tokens = HSPLIT_CAP
-    _skip_wide(pool, shape)
-    for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
-        assert r["err"] == 0 and r["ok"], r
-        assert "a8w4_down_prefill_bm64_rs" in r["path"] and "a8w4_midag_send" not in r["path"], r
+    for shape, M, tokens in (HSPLIT_CAP, HSPLIT_NONE):
+        _skip_wide(pool, shape)
+        for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
+            assert r["err"] == 0 and r["ok"], r
+            assert "a8w4_down_prefill_bm64_rs" in r["path"] and "a8w4_midag_send" not in r["path"], r
+            assert "a8w4_xag_send" in r["path"] and r["grew"] < HSPLIT_CAP_GROW, r
 
 
 # --- 2.4c the H-split's 1 x 128 intermediate (HSPLIT_G128), ds_dp4 M_r 2049 (an H-split batch): its reference's

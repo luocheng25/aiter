@@ -3578,13 +3578,13 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 9 × 段内块数 → COPY 本卡槽这段的块到对端槽 → FENCE 对端段旗 = epoch]，
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 D Ⓖ）：每项收尾按（行，128 列）组量化，FP8 与组 scale 写进本卡槽的这一块，下一项给段计数加 1（SDMA 按段边算边发）
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 256）：每项读行之前等它各行所在段在各对端的旗（有上限）
     → X：对端卡每个 token 的 6 条路由行 × 路由权重（C 已乘组 scale），按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1
@@ -3605,13 +3605,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 5 × 段内块数 → COPY 本卡槽这段的块到对端槽 → FENCE 对端段旗 = epoch]， ◀Ⓛ
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 E）：项按排序顺序，取项后先等它的 expert 在各对端的需求行数（x 旗，有上限），x 行按行表读；收尾按（行，128 列）组量化写进本卡槽的块，项写完后给它覆盖的每块所在段计数加 1（SDMA 按段边算边发） ◀Ⓛ
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 256）：每项读行之前等它各行所在段在各对端的旗（有上限）
     → X：对端卡每个 token 的 6 条路由行 × 路由权重（C 已乘组 scale），按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
@@ -3624,13 +3624,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 5 × 段内块数 → COPY 本卡槽这段的块到对端槽 → FENCE 对端段旗 = epoch]， ◀Ⓛ
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 E）：项按排序顺序，取项后先等它的 expert 在各对端的需求行数（x 旗，有上限），x 行按行表读；收尾按（行，128 列）组量化写进本卡槽的块，项写完后给它覆盖的每块所在段计数加 1（SDMA 按段边算边发） ◀Ⓛ
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 128）：每项读行之前等它各行所在段在各对端的旗（有上限） ◀Ⓐ
     → X：对端卡每个 token 的 6 条路由行 × 路由权重（C 已乘组 scale），按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
@@ -3643,13 +3643,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 9 × 段内块数 → COPY 本卡槽这段的块到对端槽 → FENCE 对端段旗 = epoch]，
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 D Ⓖ）：每项收尾按（行，128 列）组量化，FP8 与组 scale 写进本卡槽的这一块，下一项给段计数加 1（SDMA 按段边算边发）
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 256）：每项读行之前等它各行所在段在各对端的旗（有上限）
     → X：对端卡每个 token 的 6 条路由行 × 路由权重（C 已乘组 scale），按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
@@ -3662,13 +3662,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 4 × 段内块数 → COPY 本卡槽这段的行到对端槽 → FENCE 对端段旗 = epoch]， ◀Ⓠ
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 D Ⓠ）：每块 9 个项计齐后，固定的组量化这块进本卡槽、给段计数加 4（SDMA 按段边算边发） ◀Ⓠ
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 256）：每项读行之前等它各行所在段在各对端的旗（有上限）
     → X：对端卡每个 token 的 6 条路由行 × 该行末片 scale × 路由权重，按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块 ◀Ⓠ
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
@@ -3681,13 +3681,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → 全收集发包：epoch + 1、清零段计数与块计数；3 条队列各写：每段 [POLL 段计数 = 4 × 段内块数 → COPY 本卡槽这段的行到对端槽 → FENCE 对端段旗 = epoch]， ◀Ⓠ
      末尾 FENCE 对端 done 旗
   → Gate/Up（3.2 D Ⓠ）：每块 9 个项计齐后，固定的组量化这块进本卡槽、给段计数加 4（SDMA 按段边算边发） ◀Ⓠ
-  → 切行 tile（设备上）→ 等侧流（本地 shared，3.6 B）
+  → 切行 tile（设备上）→ 记事件（放行侧流的 shared Down GEMM，3.6 B）
   for 列组 g = 0 … 1（列块 0–3 / 4）
     Down C（3.4 E，BM 128）：每项读行之前等它各行所在段在各对端的旗（有上限） ◀Ⓐ
     → X：对端卡每个 token 的 6 条路由行 × 该行末片 scale × 路由权重，按槽号序 f32 加 → bf16 → 写穿进 stage 里 home 的块 ◀Ⓠ
        （本卡 token 留给 Y）
     → 推送 g：3 条队列各追加 [COPY stage 里该卡的块 → 它的推送落地块，FENCE 它的推送旗 g = epoch]
-  → Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
+  → 等侧流（本地 shared，3.6 B）→ Y（一次 launch）：本卡 token 的本卡列 = 同 X 的路由和 + shared → out；再逐列组 g = 0 … 1：每个 WG 的 wave 0
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
@@ -4178,7 +4178,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 #### B. 本地
 
-- **用在哪**：Pro DP8 prefill 档（#12，`M_r` ≥ 353）与 DS DP prefill 档（`M_r` ≥ 705）的 shared，标签 `a8w4_row_quant_fp8`（主流、入口之前）→ `a8w4_quant_ag_pq` → `shared_local_fork` → `shared_local_gemm_gateup` → `shared_local_mid` → `shared_local_gemm_down`，`down_prefill_bm64_rs` 之前 `shared_join`。
+- **用在哪**：Pro DP8 prefill 档（#12，`M_r` ≥ 353）与 DS DP prefill 档（`M_r` ≥ 705）的 shared，标签 `a8w4_row_quant_fp8`（主流、入口之前）→ `a8w4_quant_ag_pq` → `shared_local_fork` → `shared_local_gemm_gateup` → `shared_local_mid` → `shared_local_gemm_down`，`down_prefill_bm64_rs` 之前 `shared_join`；DS DP 的 H 切档（`M_r` ≥ 1536，Ⓗ）`shared_local_gemm_down` 挪到 `lm_tiles` 之后（前面多一个 `shared_local_after`），`shared_join` 挪到 `hsplit_y` 之前。
 - **输入 → 输出**：本卡 `x` bf16 `[M_r, H]` 与本卡路由、完整的 shared 权重（FP8 w1 `[2·I_s, H]` = 6144 × 7168、w2 `[H, I_s]` = 7168 × 3072，每行一个 f32 scale）→ `routes` 末 `M_r` 行的 bf16 shared 结果；`loc` 末槽列：本卡 token 指向这些行、其余 −1。
 - **任务划分**：
 
@@ -4211,20 +4211,41 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>本地</td><td>Pro DP8 的 #12（<code>M_r</code> 353–2048）；DS DP 的 #12（<code>M_r</code> 705–2048 与 ≥ 4097）同一流程</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Pro DP8（#12） · 主路径</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
+<tr><td>本地</td><td>Pro DP8 的 #12（<code>M_r</code> 353–2048）；DS DP 的 #12（<code>M_r</code> 705–1535；1024 起入口的 x 走 SDMA，3.1 A）同一流程</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · Pro DP8 / DS DP（#12） · 主路径</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
       → routed Gate/Up → 行量化 → 等侧流 → Down_tp → wait
 侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → shared Gate/Up GEMM（读 inbox 本卡槽）
       → 中间步（写本卡 token 的 loc 末槽列）→ shared Down GEMM（写 routes 末 M_r 行）</pre></details></td></tr>
-<tr><td>本地，侧流量化</td><td>Pro DP8 的 #12（<code>M_r</code> ≥ 2049）；DS DP 的 #12（<code>M_r</code> 1536–4096）：TUNE 的 <code>dp_shared_preq</code> 关</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Pro DP8 / DS DP（#12，侧流量化） · 主路径 + Ⓐ 侧流量化</summary><pre>主流：记事件 → quant_ag（直写，16 个 WG）→ 排序（不写 loc 末槽列） ◀Ⓐ
+<tr><td>本地，侧流量化</td><td>Pro DP8 的 #12（<code>M_r</code> ≥ 2049）：TUNE 的 <code>dp_shared_preq</code> 关（DS 不走：x 走 SDMA 的 <code>M_r</code> ≥ 1024 都先量化）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · Pro DP8（#12，侧流量化） · 主路径 + Ⓐ 侧流量化</summary><pre>主流：记事件 → quant_ag（直写，16 个 WG）→ 排序（不写 loc 末槽列） ◀Ⓐ
       → routed Gate/Up → 行量化 → 等侧流 → Down_tp → wait
 侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → 本卡 x 行量化 → shared Gate/Up GEMM ◀Ⓐ
       → 中间步（写本卡 token 的 loc 末槽列）→ shared Down GEMM（写 routes 末 M_r 行）</pre></details></td></tr>
+<tr><td>本地 · H 切</td><td>DS DP 的 #12（<code>M_r</code> ≥ 1536，H 切档，3.5 E）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（#12，H 切档） · 主路径 + Ⓗ H 切档：shared Down GEMM 等切行 tile、Y 前汇合</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → x 全收集与入口（3.5 E）→ 排序（不写 loc 末槽列） ◀Ⓗ
+      → routed Gate/Up → 切行 tile → 记事件 2 → 每个列组 [Down C → X → 推送] → 等侧流 → Y ◀Ⓗ
+侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → shared Gate/Up GEMM（读 inbox 本卡槽）
+      → 中间步（写本卡 token 的 loc 末槽列）→ 等事件 2 → shared Down GEMM（写 routes 末 M_r 行） ◀Ⓗ</pre></details></td></tr>
 </tbody>
 </table>
 
-<details><summary>Ⓐ 侧流量化 · Pro DP8 的 #12（`M_r` ≥ 2049）、DS DP 的 #12（`M_r` 2049–4096）：主流不先量化，入口用 quant_ag（直写）自己量化；本卡 x 行量化是侧流链的第一步</summary>
+<details><summary>Ⓗ H 切档：shared Down GEMM 等切行 tile、Y 前汇合 · DS DP 的 #12（`M_r` ≥ 1536）：routed 链换成 H 切（3.5 E）；shared Down GEMM 等主流切完行 tile 才发、与 Down C0 同时放行（不再夹在 Gate/Up 与 C0 之间），汇合挪到 Y 前</summary>
+
+```diff
+- 主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
+-       → routed Gate/Up → 行量化 → 等侧流 → Down_tp → wait
++ 主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → x 全收集与入口（3.5 E）→ 排序（不写 loc 末槽列）
++       → routed Gate/Up → 切行 tile → 记事件 2 → 每个列组 [Down C → X → 推送] → 等侧流 → Y
+  侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → shared Gate/Up GEMM（读 inbox 本卡槽）
+-       → 中间步（写本卡 token 的 loc 末槽列）→ shared Down GEMM（写 routes 末 M_r 行）
++       → 中间步（写本卡 token 的 loc 末槽列）→ 等事件 2 → shared Down GEMM（写 routes 末 M_r 行）
+```
+
+- 不变量：侧流写 `routes` 的 shared 行与 `loc` 末槽列；Y 之前主流的 kernel 两者都不读（X 只读 `loc` 的 routed 槽），所以 Y 是第一个要等侧流的 kernel。
+
+</details>
+
+<details><summary>Ⓐ 侧流量化 · Pro DP8 的 #12（`M_r` ≥ 2049）：主流不先量化，入口用 quant_ag（直写）自己量化；本卡 x 行量化是侧流链的第一步</summary>
 
 ```diff
 - 主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
@@ -4236,7 +4257,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 </details>
 
-- **关键设计**：shared 不再按 `I` 切到各卡、每卡算全部 `M` 行，而是每卡用完整权重只算本卡 `M_r` 行：运算量相同，但输入只要本卡的 `x`，整条链能从入口之前开始、藏在入口下面；只进 home 卡的求和（别的卡对这些 token 的 `loc` 末槽列是 −1）。本卡行只量化一次：主流在入口之前写进 inbox 的本卡槽（与入口量化的字节相同），入口只推送、侧流直接读（TUNE 的 `dp_shared_preq`，按 W·`M_r` 分档：Pro `M_r` ≤ 2048、DS `M_r` ≤ 2048 与 > 4096；其余仍由侧流自己量化，Ⓐ）。
+- **关键设计**：shared 不再按 `I` 切到各卡、每卡算全部 `M` 行，而是每卡用完整权重只算本卡 `M_r` 行：运算量相同，但输入只要本卡的 `x`，整条链能从入口之前开始、藏在入口下面；只进 home 卡的求和（别的卡对这些 token 的 `loc` 末槽列是 −1）。本卡行只量化一次：主流在入口之前写进 inbox 的本卡槽（与入口量化的字节相同），入口只推送、侧流直接读（TUNE 的 `dp_shared_preq`，按 W·`M_r` 分档：Pro `M_r` ≤ 2048、DS `M_r` ≤ 2048 与 > 4096，DS 的 x 走 SDMA 的 `M_r` ≥ 1024 也先量化；其余仍由侧流自己量化，Ⓐ）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
@@ -4251,6 +4272,9 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 **两个 GEMM**：单卡单跑 `M_r` 4096：Gate/Up 355 µs、1016 TFLOPS（占峰值 38.9% / 占可达 89.5%），Down 175 µs、1031 TFLOPS（39.4% / 90.8%）；`M_r` 1024：812 / 707 TFLOPS（31.1% / 71.5%、27.0% / 62.3%）。整层里（逐 kernel 模式，与入口重叠）`M_r` 4096 为 748 / 625 TFLOPS（28.6% / 65.9%、23.9% / 55.1%），`M_r` 1024 为 437 / 469（16.7% / 38.5%、17.9% / 41.3%）。折叠同次 `M_r` 4096：Gate/Up 两段共 451 µs、约 800 TFLOPS（30.6% / 70.5%），中间步 25 µs，Down 366 µs、493 TFLOPS（18.9% / 43.4%；N 7168、K 只有 384），串行共 843 µs、全露在关键路径上。
 
 **为什么只在 prefill 档**：stream 档（`M_r` ≤ 352）的 routed kernel 受读权重的带宽限，本地化每次多读 58 MB 完整权重、侧流还与它们争带宽：对折叠 `M_r` 32–256 慢 2–7%（1.018–1.066×），352 才快 2%（0.977–0.979×）；交叉点在 256 与 352 之间，没有更细的测点，取档界。
+
+**H 切档的 shared Down GEMM（Ⓗ，MI300X）**：入口提速后常驻 Gate/Up 一开始就占满全部 CU，中间步被饿到 Gate/Up 结束，原先 Down GEMM 紧跟中间步、主流在 Down 循环前等侧流，GEMM 整段夹在 Gate/Up 与 C0 之间：Gate/Up 结束到 C0 开始 104 / 150 / 260 µs（`M_r` 2048 / 4096 / 8192，bench 逐次中位，最慢卡）。Ⓗ 让 GEMM 与 C0 一起在切行 tile 之后放行，汇合挪到 Y 前（Y 之前没有 kernel 读 shared 行），这段空隙降到 12 / 15 / 22 µs；GEMM 的 CU 时间一部分落进 C0（+21 / +42 / −6 µs），8192 另有一段落进 C1（+186 µs，down_lm 按 WG 静态分项，晚上卡的 WG 拖整个 kernel），整次调用 −58 / −89 / −129 µs（−2.8 / −2.6 / −2.1%）。同进程 3 份配对（两个进程窗）÷ 原排法：bench `M_r` 1536 / 2048 / 4096 / 8192 为 0.991–0.992 / 0.984–0.993 / 0.987–0.997 / 0.985，背靠背 0.997–0.998 / 0.988–0.992 / 0.993 / 0.990–0.993，能量 0.991–0.995 / 0.985–0.988 / 0.995 / 0.990–0.994；输出逐位不变。上界（侧流不发 Down GEMM，输出不对）bench 0.965–0.968，Ⓗ 拿到约四成到八成。
+试过不行的（同进程 3 份配对 ÷ 原排法，bench `M_r` 4096 / 8192）：只挪汇合、GEMM 仍紧跟中间步 1.003 / 0.994（GEMM 在 Gate/Up 尾巴就占卡，C0 晚上卡）；GEMM 等 C0 完 0.996 / 0.990；等 X0 完 1.015 / 1.025、等 C1 完 0.999 / 0.994（拖住常驻的 C1 或出口）；routed Gate/Up 等整条 shared 链 1.009 / 0.999；GEMM 前在侧流空转 20000 / 60000 周期（让 C0 先上卡）与 Ⓗ 无差别；H 切段放到高优先级流（torch 优先级 −1）：进程里一建高优先级队列，所有臂（包括不用它的）都慢 23–46%，不可用。并进 down_lm 作额外项会改求和次序（输出不再逐位相同），且 shared 权重是 FP8 行 scale、要新解码路径，CU 时间不省，只评估未做。
 
 **细节**：
 - 侧流第一个 kernel 等主流在入口之前记的事件：入口与侧流同时开始；侧流各 kernel 在主流发出排序之前发出。

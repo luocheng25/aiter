@@ -116,6 +116,10 @@ HSPLIT_GU_XCD_CH = 40
 HSPLIT_XAG = 2
 HSPLIT_XAG_ROWS = 768
 HSPLIT_XAG_WGS = 64
+# L36 (kernels.md 3.6 B): the H-split's shared-local Down GEMM issued once lm_tiles completed (an event: it dispatches
+# with Down C0, not between the Gate/Up and C0) and the wait for the chain before Y, the only kernel reading its rows.
+# False: M7's (the GEMM after its mid, the wait before the Down loop).
+HSPLIT_SH_LATE = True
 
 
 def _g128_order(world, iq):
@@ -173,9 +177,9 @@ class LayerTune:
     # ag_rs stream tier past FUSED_MIN_BYTES, by the batch's rows: the cross-rank sum streamed in the Down (Down_tp,
     # OWN_HOME; a dict: more DownTP fields over stream's) instead of Down -> reduce_flag (None / False).
     dp_stream_tp: object = None
-    # ag_rs stream tier, by the batch's rows: the routed blocks of the stream Gate/Up and Down (not Down_tp) in XCD
-    # chunks of that many sorted blocks, a chunk's channel groups on one XCD, so that an expert's blocks share an L2
-    # (0: launch order).
+    # ag_rs stream tier, by the batch's rows: the routed blocks of the stream Gate/Up and Down (the streamed Down_tp's
+    # compute workgroups too: STREAM_TP_XCD) in XCD chunks of that many sorted blocks, a chunk's channel groups on one
+    # XCD, so that an expert's blocks share an L2 (0: launch order).
     dp_stream_xcd_chunk: object = 0
     # ag_rs prefill tier with dp_shared_local, by the batch's rows: the H-split Down (M5, _prefill_hsplit) instead of
     # Down_tp: the Gate/Up's FP8 mid by sorted row all-gathered by SDMA while it runs, every rank the whole K of its
@@ -243,7 +247,8 @@ TUNE = {
         xcds=8,
         w1_w16=True,
         stream_gateup_waves=((16, 6),),
-        # The persistent 16-byte Gate/Up from M_r 2048 (above: the H-split's): bench 1.00x, back to back 0.97x.
+        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1025 (W * M_r > 4096; from M_r 1536 the
+        # H-split's Gate/Up instead): at M_r 2048 (then on Down_tp) bench 1.00x, back to back 0.97x.
         dp_gateup_persist=((4096, False), (None, True)),
         # 4 blocks an XCD chunk: an expert's 2nd block shares the XCD's L2 with its 1st (1024: W reads 2.02 -> 1.81 GB)
         gateup_xcd_chunk=4,
@@ -260,9 +265,9 @@ TUNE = {
         # reduce_flag: M_r 448 / 512 / 640 bench 0.953 / 0.926 / 0.917, back to back 0.982 / 0.981 / 0.976, energy
         # 0.984 / 0.975 / 0.974; M_r 256 / 384 not faster: 1.017 / 0.975 bench, 1.031 / 0.998 back to back).
         dp_stream_tp=((1600, None), (None, {"NSPLIT": 5, "TT": 4, "NX": 32, "NY": 16, "NXT": 128, "NYT": 64})),
-        # The stream tier's routed blocks in XCD chunks of 4 from M_r 128 (L26 same window, skewed routing: Zipf 0.7
-        # M_r 256 / 512 bench 0.979 / 0.981, back to back 0.975 / 0.973, energy 0.974 / 0.968; uniform M_r 128-512
-        # bench 0.996-1.001, back to back 0.987-0.993; M_r 64 back to back 1.007: off).
+        # The stream tier's routed blocks in XCD chunks of 4 from M_r 65 (W * M_r > 256; L26 same window, skewed
+        # routing: Zipf 0.7 M_r 256 / 512 bench 0.979 / 0.981, back to back 0.975 / 0.973, energy 0.974 / 0.968;
+        # uniform M_r 128-512 bench 0.996-1.001, back to back 0.987-0.993; M_r 64 back to back 1.007: off).
         dp_stream_xcd_chunk=((256, 0), (None, 4)),
         # The H-split from M_r 1536 (M 6144; M7's kernels, same window against Down_tp: M_r 1536 / 1792 / 2048 bench
         # 0.972 / 0.985 / 0.989, back to back 0.954 / 0.947 / 0.961, energy 0.953 / 0.929 / 0.938); M_r 1024 stays on
@@ -745,8 +750,8 @@ class _SharedLocal:
     # on a side stream from before the entry on: created before quant_ag (records the dependency), launch -- before the
     # front end -- allocates routes (the sorted rows, then M_r shared rows) and loc and issues the chain: loc's last
     # column -1, row quant of x, Gate/Up GEMM, shared_local_mid (loc's last column of this rank's tokens: the
-    # LOCAL_SHARED stream_sort leaves the column alone), Down GEMM; join makes the current stream wait for it (before
-    # the kernel reading it).
+    # LOCAL_SHARED stream_sort leaves the column alone), Down GEMM (deferred: issued by down(), after the current
+    # stream's work so far); join makes the current stream wait for it (before the kernel reading it).
     def __init__(self, layer, x, ids, tw):
         self.layer, self.x, self.ids, self.tw = layer, x, ids, tw
         self.current = torch.cuda.current_stream(layer.device)
@@ -754,6 +759,7 @@ class _SharedLocal:
         self.ready = torch.cuda.Event()
         self.ready.record(self.current)
         self.routes = None
+        self.down_args = None  # (mq, ms, rows): the Down GEMM not issued yet
         self.xq = None  # this rank's rows quantized by the entry (TUNE's dp_shared_preq), else here
 
     def quantized(self, xq, xs):
@@ -761,7 +767,8 @@ class _SharedLocal:
         self.xq = (xq, xs)
         self.ready.record(self.current)
 
-    def launch(self, M, block_m):
+    def launch(self, M, block_m, defer=False):
+        # defer: the Down GEMM not issued here but by down()
         layer, (w1, s1, w2, s2) = self.layer, self.layer._shared_full
         (m, H), cols, dev = self.x.shape, self.ids.shape[1], self.x.device
         E = layer._weights.experts
@@ -795,8 +802,9 @@ class _SharedLocal:
             home = loc[layer.cfg.rank * m :]
             args = (gate_up, self.ids, self.tw, mq, ms, home, m, rows)
             layer._launch("shared_local_mid", mid, *args)
-            _shared_gemm(mq, w2, ms, s2, self.routes[rows:])
-            layer._path.append("shared_local_gemm_down")
+        self.down_args = (mq, ms, rows)
+        if not defer:
+            self.down()
         # routes and loc come from the current stream's pool and it waits for the side stream (join) before its
         # kernels that read them: recording them on the side stream would only hold the large routes block back
         # from the next call (two of them alive at once).
@@ -804,10 +812,26 @@ class _SharedLocal:
             t.record_stream(self.side)
         return loc
 
+    def down(self, after=False):
+        # The chain's Down GEMM on the side stream, once; after: also after the current stream's work so far.
+        if self.down_args is None:
+            return
+        (mq, ms, rows), (_, _, w2, s2) = self.down_args, self.layer._shared_full
+        self.down_args = None
+        if after:
+            done = torch.cuda.Event()
+            done.record(self.current)
+            self.side.wait_event(done)
+            self.layer._path.append("shared_local_after")
+        with torch.cuda.stream(self.side):
+            _shared_gemm(mq, w2, ms, s2, self.routes[rows:])
+        self.layer._path.append("shared_local_gemm_down")
+
     def fork(self):
         pass
 
     def join(self):
+        self.down()
         self.current.wait_stream(self.side)
         self.layer._path.append("shared_join")
 
@@ -1002,6 +1026,12 @@ class MegaMoeTPGfx942:
         # Whether an M-row prefill-tier batch with the local shared expert runs the H-split (TUNE's dp_hsplit).
         w2h = self._w2h_g if HSPLIT_G128 else self._w2h
         return w2h is not None and bool(_by_batch(self._tune().dp_hsplit, M))
+
+    def _hsplit_any(self):
+        # Whether some batch of this layer (M <= world x max_local_tokens) runs the H-split: the first M of each tier.
+        t, m_max = self._tune(), self.cfg.world_size * self.cfg.max_local_tokens
+        tiers = t.dp_hsplit if isinstance(t.dp_hsplit, tuple) else ((None, t.dp_hsplit),)
+        return any(self._hsplit_of(low + 1) for low in [0] + [up for up, _ in tiers[:-1]] if low < m_max)
 
     def _hsplit_lm(self):
         # Whether the H-split's Gate/Up is gateup_lm (HSPLIT_GU_LM; else prefill's persistent one).
@@ -1583,8 +1613,8 @@ class MegaMoeTPGfx942:
         # C_s: the folded shared Down as more compute tasks of Down_tp (kernels.md 3.6).
         sc = fold is not None and not local and home is None
         sc = sc and 0 < t.shared_in_downtp_min_m <= M
-        loc_ids = fold.launch(M, 64) if local else None
         hsplit = home is not None and local and self._hsplit_of(M)
+        loc_ids = fold.launch(M, 64, hsplit and HSPLIT_SH_LATE) if local else None
         sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, False, xs, loc_ids, det=hsplit)
         grid = sort[2].numel()
         rows = grid * 64
@@ -1666,14 +1696,18 @@ class MegaMoeTPGfx942:
         self._gather(M, spec, dst, limit)
 
     def _prefill_hsplit(self, M, xq, xs, sort, loc, tw, routes, home, fold, limit):
-        # M5 (TUNE's dp_hsplit; kernels.md 3.5 E): ag_send (an SDMA queue to each other rank POLLs the chunk counts,
-        # COPYs this rank's rows of its landing slot to theirs, FENCEs their flags), the persistent Gate/Up writing
-        # this rank's I slice of the mid as BF16 by sorted row, the group counting a block's last item quantizing the
-        # block per row into the slot (QOUT: row_quant_fp8's FP8 and f32 scale), down_lm (every landed row,
-        # the whole K, this rank's H / world columns: routes' first rows as [rows, H / world]), the route sums of the
-        # other ranks' tokens (route_sum: on the rows' scales), pushed by SDMA to their home ranks (compile_push), then
-        # the home's output in one launch (Y): this rank's sums of its tokens, then every other rank's columns as they
-        # land, each + the shared expert's rows.
+        # M5 (TUNE's dp_hsplit; kernels.md 3.5 E), x all-gathered by SDMA before it (_quant_gather, HSPLIT_XAG):
+        # ag_send (an SDMA queue to each other rank POLLs the chunk counts, COPYs this rank's rows of its landing slot
+        # to theirs, FENCEs their flags), the Gate/Up quantizing this rank's I slice of the mid into the slot, counting
+        # the chunks: gateup_lm (HSPLIT_GU_LM: items of two sorted blocks of an expert x one 128-column group in sorted
+        # order, HSPLIT_XAG 2: each once its expert's x rows landed; FP8 and 1 x 128 group scales), else the
+        # persistent Gate/Up (QOUT: per 1 x 128 group in its epilogue, HSPLIT_G128; else BF16 by sorted row, the group
+        # counting a block's last item quantizing the block per row: row_quant_fp8's FP8 and f32 scale), after x_wait
+        # where HSPLIT_XAG is 1; per column group down_lm (every landed row, the whole K, this rank's H / world
+        # columns: routes' first rows as [rows, H / world]), the route sums of the other ranks' tokens (route_sum; per
+        # row: on the rows' scales), pushed by SDMA to their home ranks (compile_push); then the home's output in one
+        # launch (Y): this rank's sums of its tokens, then every other rank's columns as they land, each + the shared
+        # expert's rows.
         cfg, w, ws, dev, t = self.cfg, self._weights, self._ws, self.device, self._tune()
         world, rank, topk, E, I, H = cfg.world_size, cfg.rank, cfg.topk, w.experts, w.inter_padded, cfg.model_dim
         hn, m = H // world, M // world
@@ -1752,6 +1786,8 @@ class MegaMoeTPGfx942:
         P = _by_batch(HSPLIT_P, M)
         lmt = _kernel(hsplit.compile_lm_tiles, dev.index, E=E, P=P)
         self._launch(hsplit.LM_TILES_NAME, lmt, sort[2], sort[3], tiles, n_tiles)
+        if HSPLIT_SH_LATE:
+            fold.down(after=True)
         c = routes[:rows].view(-1)[: rows * hn].view(rows, hn)
         if getattr(self, "_hs_rs", None) is None or self._hs_rs.numel() < cap:
             self._hs_rs = torch.empty((cap,), dtype=torch.float32, device=dev)
@@ -1772,7 +1808,8 @@ class MegaMoeTPGfx942:
             groups.append((cb0, ncb))
             cb0 += ncb
         assert cb0 * 256 == hn and len(groups) <= midag.PUSH_GROUPS, (groups, hn)
-        fold.join()
+        if not HSPLIT_SH_LATE:
+            fold.join()
         shared = routes[rows : rows + m]
         # The route sums' stage outlives the call: this rank's pushes may still read it when the call returns (the
         # peers wait for them, this rank does not); the next call writes it only after every peer's next Gate/Up.
@@ -1826,6 +1863,10 @@ class MegaMoeTPGfx942:
             GROUPS=tuple((col0, cols, off, midag.PUSHED + 4 * gi) for gi, off, col0, cols in landed), TOPK=topk,
             COLS=loc.shape[1], RS=not g128, WGS=4 * _cu_count(dev)
         )
+        # The side stream writes routes' shared rows and loc's last column; before Y the current stream reads neither
+        # (X: loc's routed slots only), so Y is where it waits for the chain.
+        if HSPLIT_SH_LATE:
+            fold.join()
         args = (ws.gpush, shared, home, ws.gflags, ws.gepoch, self._err, c, loc, rscale, tw, M, rank, limit)
         self._launch(hsplit.Y_NAME, y, *args)
         self._path.append("hsplit_y")
@@ -1890,8 +1931,12 @@ class MegaMoeTPGfx942:
             local.quantized(*self._quantize(x_local, m, cfg.model_dim, "bf16", out))
         if xag:
             # this rank's rows to every peer by SDMA (2: in their order of x_order, staged), quant_ag sends their scales
-            # and routing (and publishes x_order's tables)
-            self._midag_ws()
+            # and routing (and publishes x_order's tables); a layer without H-split batches takes only the SDMA
+            # queues and flags, no landing (Workspace.add_xag)
+            if hsplit or self._hsplit_any():
+                self._midag_ws()
+            else:
+                ws.add_xag()
             src = xq[cfg.rank * m : (cfg.rank + 1) * m]
             if xag == 2:
                 ws.add_xorder(self._weights.experts)
