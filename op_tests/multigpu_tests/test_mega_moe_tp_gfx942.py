@@ -847,39 +847,77 @@ GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
 GRAPH += [("ds_dp4", 401), ("ds_dp4", 704), ("ds_dp4", 2049), ("ds_dp4", 1535)]
 GRAPH += [("ds_dp4", 128), ("ds_dp4", 256)]
+# GRAPH_FIRST (shape, M_r, max_local_tokens, M_r before): a layer of its own captures its first H-split batch after a
+# batch of another tier was captured (2049 after Down_tp with the SDMA x: its queues and flags only; 256, the stream
+# tier's H-split, after 128: none of its buffers). The H-split's buffers are built by its first batch, collectively: a
+# capture before any eager run of it raises on every rank, before any of its collectives; prepare() builds them, then
+# both graphs replay right (the first one's tables updated in place).
+GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1535), ("ds_dp4", 256, 256, 128)]
 
 
-def _job_graph(state, shape, M):
+def _job_graph(state, shape, M, tokens=0, first=0):
     if not state.member(shape):
         return None
-    layer, s, dev = _layer(state, shape)[0], SHAPES[shape], state.device
-    layer.prepare([-(-M // s.world) if s.mode == "ar" else M])
-    static = [t.clone() for t in _batch(state, shape, M, 0)[1]]
-    out = torch.empty_like(static[0])
-    side = torch.cuda.Stream(device=dev)  # a warm-up on a side stream, as capture wants
-    side.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(side):
-        layer.forward(*static, out=out)
-    torch.cuda.current_stream(dev).wait_stream(side)
-    graph, rows = torch.cuda.CUDAGraph(), []
-    with torch.cuda.graph(graph):
-        layer.forward(*static, out=out)
-    for g in (1, 2):
-        full, args = _batch(state, shape, M, g)
-        for t, v in zip(static, args):
-            t.copy_(v)
-        graph.replay()
-        rows.append(_verify(state, shape, M, full, out)[0])
-    graph.reset()
-    return rows
+    (layer, raw, shared), s, dev = _layer(state, shape), SHAPES[shape], state.device
+    if tokens:
+        layer = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}, max_local_tokens=tokens)
+
+    def capture(m, warm=True):
+        static = [t.clone() for t in _batch(state, shape, m, 0)[1]]
+        out = torch.empty_like(static[0])
+        if warm:
+            layer.prepare([-(-m // s.world) if s.mode == "ar" else m])
+            side = torch.cuda.Stream(device=dev)  # a warm-up on a side stream, as capture wants
+            side.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(side):
+                layer.forward(*static, out=out)
+            torch.cuda.current_stream(dev).wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            layer.forward(*static, out=out)
+        return graph, m, static, out, ">".join(layer.last_path)
+
+    try:
+        graphs, refused = [], None
+        if first:
+            graphs.append(capture(first))
+            try:
+                capture(M, warm=False)
+            except RuntimeError as e:
+                refused = "inside CUDA graph capture" in str(e)
+        graphs.append(capture(M))
+        rows = []
+        for graph, m, static, out, path in graphs:
+            for g in (1, 2):
+                full, args = _batch(state, shape, m, g)
+                for t, v in zip(static, args):
+                    t.copy_(v)
+                graph.replay()
+                if tokens:  # the reference of this layer's path
+                    ref = _group_reference(state, shape, raw, shared, full, _mid(shape, m, path))
+                    row = {**check(out, ref[state.rank * m : (state.rank + 1) * m]), "identical": True, "path": path}
+                    row["err"] = layer.poll_errors()
+                else:
+                    row = _verify(state, shape, m, full, out)[0]
+                rows.append({**row, "M": m, "refused": refused})
+            graph.reset()
+        return rows
+    finally:
+        if tokens:
+            layer.close()
 
 
-@pytest.mark.parametrize("shape,M", GRAPH, ids=[f"{s}_m{m}" for s, m in GRAPH])
-def test_cuda_graph(pool, shape, M):
+@pytest.mark.parametrize(
+    "shape,M,tokens,first",
+    [(s, m, 0, 0) for s, m in GRAPH] + GRAPH_FIRST,
+    ids=[f"{s}_m{m}" for s, m in GRAPH] + [f"{s}_m{m}_t{t}_after{f}" for s, m, t, f in GRAPH_FIRST],
+)
+def test_cuda_graph(pool, shape, M, tokens, first):
     _skip_wide(pool, shape)
-    path = PATH_OF[shape, M][0]
-    for r in _rows(pool.run("graph", shape=shape, M=M), shape):
+    for r in _rows(pool.run("graph", shape=shape, M=M, tokens=tokens, first=first), shape):
+        path = PATH_OF[shape, r["M"]][0]
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
+        assert r["refused"] is (True if first else None), r
 
 
 # --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
@@ -983,9 +1021,16 @@ def test_mid_precision_guard(pool):
 # Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance; its x all-gather by SDMA
 # (dp_xag_min_m) grows the workspace by less than HSPLIT_CAP_GROW bytes (its queues' flags: no H-split landing, ~2 GiB).
 # HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1536) likewise takes no landing on its
-# SDMA x batches (M_r 1535: PATHS' Down_tp row).
-HSPLIT_CAP = ("ds_dp4", 2049, 33947)
-HSPLIT_NONE = ("ds_dp4", 1535, 1535)
+# SDMA x batches (M_r 1535: PATHS' Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first H-split
+# batch. Last column: the H-split w2 copies set_weights builds -- "h" the prefill H-split's, "s" the stream tier's
+# (dp_stream_hsplit, M_r >= 256) -- only for a layer whose max_local_tokens reaches them, none past the 32-bit cap.
+# HSPLIT_SMALL: layers below dp_hsplit's first M_r on a stream-tier batch (PATHS' path): max_local_tokens 255 builds
+# neither copy (M_r 193), 256 the stream tier's only (M_r 256, its H-split); neither takes the prefill H-split's
+# landing ("land").
+HSPLIT_CAP = ("ds_dp4", 2049, 33947, "")
+HSPLIT_NONE = ("ds_dp4", 1535, 1535, "s")
+HSPLIT_LAZY = ("ds_dp4", 1535, 2049, "hs")
+HSPLIT_SMALL = (("ds_dp4", 193, 255, ""), ("ds_dp4", 256, 256, "s"))
 HSPLIT_CAP_GROW = 1 << 20
 # HSPLIT_CAP's layer on the stream tier: no H-split there either (dp_stream_hsplit), M_r 401 keeps the TP stream path,
 # its entry's sort not the deterministic one, and the block-64 Down_tp.
@@ -1010,7 +1055,9 @@ def _job_hsplit_cap(state, shape, M, tokens):
         y = big.forward(*args)
         row = _verify(state, shape, M, full, y)[0]
         grew = _ws_bytes(big._ws) - before
-        rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew}]
+        w2 = "h" * (big._w2h_g is not None or big._w2h is not None) + "s" * (big._w2s is not None)
+        land = big._ws.gland is not None
+        rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew, "w2": w2, "land": land}]
         if tokens == HSPLIT_CAP[2]:
             m = HSPLIT_CAP_STREAM[0]
             full, args = _batch(state, shape, m, 0)
@@ -1022,15 +1069,18 @@ def _job_hsplit_cap(state, shape, M, tokens):
 
 
 def test_hsplit_capacity_falls_back(pool):
-    for shape, M, tokens in (HSPLIT_CAP, HSPLIT_NONE):
+    for shape, M, tokens, w2 in (HSPLIT_CAP, HSPLIT_NONE, HSPLIT_LAZY, *HSPLIT_SMALL):
         _skip_wide(pool, shape)
         for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
             assert r["err"] == 0 and r["ok"], r
             if r.get("stream"):
                 assert r["path"] == HSPLIT_CAP_STREAM[1], r
                 continue
+            if (shape, M, tokens, w2) in HSPLIT_SMALL:
+                assert r["path"] == PATH_OF[shape, M][0] and r["w2"] == w2 and not r["land"], r
+                continue
             assert "a8w4_down_prefill_bm64_rs" in r["path"] and "a8w4_midag_send" not in r["path"], r
-            assert "a8w4_xag_send" in r["path"] and r["grew"] < HSPLIT_CAP_GROW, r
+            assert "a8w4_xag_send" in r["path"] and r["grew"] < HSPLIT_CAP_GROW and r["w2"] == w2, r
 
 
 # --- 2.4c the H-split's 1 x 128 intermediate (HSPLIT_G128), ds_dp4 M_r 2049 (an H-split batch): its reference's
