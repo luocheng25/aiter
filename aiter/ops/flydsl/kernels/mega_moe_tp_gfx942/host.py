@@ -190,7 +190,7 @@ class Workspace:
         self.mtab = _table(self.heap, self.minbox, self.mland)
         self.mparity = torch.zeros(self.munits, dtype=i32, device=dev)
 
-    def _heap(self, *bufs):
+    def _heap(self, *bufs, memory="uncached"):
         # Collective: a symmetric heap of (shape, dtype, fill or None) buffers, filled before the handles are
         # published (from then on a peer may write into them).
         from ...communication_ops_host_utils import IpcSymmetricHeap
@@ -200,7 +200,7 @@ class Workspace:
             world_size=self.world,
             device=self.comm.device,
             group=self.comm.cpu_group,
-            memory="uncached",
+            memory=memory,
         )
         made, error = [], None
         try:
@@ -219,15 +219,14 @@ class Workspace:
         nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
         if self.qinbox is not None or nbytes >= 2**31:
             return
-        flag_words = (
-            cross_rank.ag_stream_flag0(self.world) + cross_rank.AG_STREAM_WORDS,
-        )
+        flag_words = (cross_rank.ag_entry_flag_words(self.world),)
+        # flags zeroed before publishing: every flag's first wait is for epoch 1
         heap, (inbox, flags) = self._heap(
-            ((nbytes,), torch.uint8, None), (flag_words, torch.int32, None)
+            ((nbytes,), torch.uint8, None), (flag_words, torch.int32, 0)
         )
         self.qtab = _table(heap, inbox, flags)
         self.qepoch = torch.zeros(
-            cross_rank.AG_NWG_MAX, dtype=torch.int32, device=self.comm.device
+            cross_rank.AG_EPOCH_WORDS, dtype=torch.int32, device=self.comm.device
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
@@ -282,6 +281,17 @@ class Workspace:
         self.gpheap, self.gpush = heap, push
         tab = torch.stack([self.glheap.p2p_table(self.gland), heap.p2p_table(push), self.gheap.p2p_table(self.gflags)])
         self.gptab = tab.view(torch.int32)
+
+    def add_hland(self, nbytes):
+        """Collective (after add_midag): the stream tier's H-split landing hland uint8 [world, nbytes] (slot r: rank r's
+        quarter of the mid) in fine-grained memory (the Down's re-reads stay in L2), htab (every rank's hland, gflags),
+        once."""
+        if getattr(self, "hland", None) is not None:
+            assert self.hland.shape[1] >= nbytes, (self.hland.shape, nbytes)
+            return
+        heap, (land,) = self._heap(((self.world, nbytes), torch.uint8, 0), memory="finegrained")
+        self.hheap, self.hland = heap, land
+        self.htab = torch.stack([heap.p2p_table(land), self.gheap.p2p_table(self.gflags)]).view(torch.int32)
 
     def add_xorder(self, experts):
         """Collective: the H-split's x all-gather in arrival order (midag.compile_x_order), once: xrow int32 [m_max]
@@ -359,6 +369,9 @@ class Workspace:
             if self.glheap is not None:
                 self.glheap.close()
             self.gheap.close()
+            if getattr(self, "hheap", None) is not None:
+                self.hheap.close()
+                self.hheap = self.hland = self.htab = None
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = None

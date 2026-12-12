@@ -340,6 +340,33 @@ def _uniform_if(cond, then_fn, else_words):
     return [fx.Uint32(r) for r in if_op.results]
 
 
+def _if_words(cond, then_fn, else_fn, n):
+    # scf.if yielding n i32 words, each side traced only in its region (_uniform_if computes its else words before).
+    loc = ir.Location.unknown()
+    if_op = scf.IfOp(_raw(cond), [T.i32] * n, has_else=True, loc=loc)
+    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
+        scf.YieldOp([fx.Uint32(w).ir_value() for w in then_fn()], loc=loc)
+    if len(if_op.regions[1].blocks) == 0:
+        if_op.regions[1].blocks.append(*[])
+    with ir.InsertionPoint(if_op.regions[1].blocks[0]):
+        scf.YieldOp([fx.Uint32(w).ir_value() for w in else_fn()], loc=loc)
+    return [fx.Uint32(r) for r in if_op.results]
+
+
+def _atomic_umax(address, value):
+    # Device-scope atomic max of an unsigned word (no cache bits; device atomics are performed past the XCDs' L2s, one
+    # value for all of them); system scope would expand to a compare-and-swap loop (host memory has no native max).
+    pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), fx.Int64(address).ir_value())
+    llvm.AtomicRMWOp(
+        llvm.AtomicBinOp.umax,
+        pointer,
+        fx.Int32(value).ir_value(),
+        llvm.AtomicOrdering.monotonic,
+        syncscope="agent",
+        alignment=4,
+    )
+
+
 def _pack_bytes(bytes4):
     word = bytes4[0]
     for v in range(1, 4):
@@ -357,6 +384,21 @@ def _abs_bits_max(values):
     for v in values[1:]:
         peak = _umax(peak, v.bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF))
     return peak
+
+
+def _maxnum_word(values):
+    # row_quant_fp8's abs-max (maxnum: a NaN loses to any number) as a word that combines by unsigned max (lanes,
+    # atomics; 0 is the identity): 0 if every value is NaN, else the bits of max |v| plus one.
+    peak = abs(values[0])
+    for v in values[1:]:
+        peak = fx.maxnumf(peak, abs(v))
+    bits = peak.bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF)
+    return (bits > fx.Uint32(0x7F800000)).select(fx.Uint32(0), bits + fx.Uint32(1))
+
+
+def _maxnum_of_word(word):
+    # The abs-max of combined _maxnum_words; all NaN: the default quiet NaN (row_quant_fp8's of such a row).
+    return (word == fx.Uint32(0)).select(fx.Uint32(0x7FC00000), word - fx.Uint32(1)).bitcast(fx.Float32)
 
 
 def _lanes_max(peak, steps):
@@ -791,6 +833,19 @@ def _buffer_rsrc(ptr, nbytes):
     return fx.rocdl.get_buffer_rsrc(fx.get_iter(_buffer_view(ptr, fx.Uint8, nbytes)))
 
 
+def _markstein(scale):
+    # Quotient x / scale by the reciprocal and two corrections: row_quant_fp8's from _SMALL_SCALE up (IEEE division
+    # below); every kernel that must match its bits takes it from here.
+    y = 1.0 / scale
+
+    def quotient(x):
+        q = x * y
+        q = fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
+        return fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
+
+    return quotient
+
+
 def _vstore(rsrc, value, offset, aux=0):
     rocdl_dialect.RawPtrBufferStoreOp(
         _raw(value),
@@ -925,14 +980,7 @@ def compile_row_quant_fp8(cols, in_dtype):
                     _vstore(out_rsrc, dwords[0], offset)
 
         if scale >= fx.Float32(_SMALL_SCALE):
-            y = 1.0 / scale
-
-            def markstein(x):
-                q = x * y
-                q = fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
-                return fx.Float32(fx.fma(fx.fma(-q, scale, x), y, q))
-
-            emit(markstein)
+            emit(_markstein(scale))
         else:
             emit(lambda x: x / scale)
 

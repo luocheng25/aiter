@@ -141,18 +141,20 @@ def _add_bf16(a, b):
     return _rne_words(acc)
 
 
-def _route_words(routes, loc, ms, tw, t, c, *, TOPK, COLS, NP, COL0, RS):
+def _route_words(routes, loc, ms, tw, t, c, *, TOPK, COLS, NP, COL0, RS, TW=True):
     # token t's route sum of 8 columns COL0 + 8 c ..: slots s < TOPK in order, f32 acc += BF16 x weight -> 4 BF16 words
+    # (TW False: the routes carry their weights already)
     acc = [fx.Float32(0.0)] * 8
     for s in range(TOPK):
         r = fx.Int32(_load(loc, (t * COLS + s) * 4, 0, 1)[0])
-        w = _load(tw, (t * COLS + s) * 4, 0, 1)[0].bitcast(fx.Float32)
+        w = _load(tw, (t * COLS + s) * 4, 0, 1)[0].bitcast(fx.Float32) if TW else None
         if RS:
             w = w * _load_if(ms, r >= 0, r * 4, 1)[0].bitcast(fx.Float32)
         v = _load_if(routes, r >= 0, r * (NP * 2) + COL0 * 2 + c * 16, 4)
         for j in range(4):
-            acc[2 * j] = acc[2 * j] + (v[j] << 16).bitcast(fx.Float32) * w
-            acc[2 * j + 1] = acc[2 * j + 1] + (v[j] & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) * w
+            lo, hi = (v[j] << 16).bitcast(fx.Float32), (v[j] & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)
+            acc[2 * j] = acc[2 * j] + (lo if w is None else lo * w)
+            acc[2 * j + 1] = acc[2 * j + 1] + (hi if w is None else hi * w)
     return _rne_words(acc)
 
 
@@ -162,19 +164,22 @@ def _route_rsrcs(p_r, p_loc, p_ms, p_tw, M, COLS):
 
 
 @functools.cache
-def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, RS=True):
+def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, RS=True, TW=True):
     """Launcher (routes, loc, rscale, tw, out, M, rank, stream): the H-split's X for columns COL0 .. COL0 + N - 1 of
     routes (BF16 [rows, PITCH or N] by sorted row, down_lm's; loc int32 [M, COLS], < 0: none) and the other ranks'
     tokens (t // (M / WORLD) != rank): token t's sum over the routed slots s < TOPK of routes[loc[t, s]] x
     rscale[loc[t, s]] (f32 [rows] by sorted row, the row's last quarter scale) x tw[t, s] (f32 sums in slot order,
     rounded to nearest even BF16), 16-byte pieces over WGS workgroups of 256 threads, into out BF16 [M, N] (written
     through: the push's source; rank's own block untouched, compile_y sums those). RS False: rscale not read, as if
-    all ones (down_lm G128's routes are scaled already)."""
-    assert N % 8 == 0, N
+    all ones (down_lm G128's routes are scaled already); TW False (RS False): tw not read, as if all ones (the stream
+    tier's routes carry their weights)."""
+    assert N % 8 == 0 and (TW or not RS), (N, TW, RS)
     CH = N // 8
     NP = PITCH or N
 
-    @flyc.kernel(name=ROUTE_SUM_NAME + "_wt_rs" + (f"_c{COL0}" if PITCH else ""), known_block_size=[256, 1, 1])
+    name = ROUTE_SUM_NAME + ("_wt_rs" if TW else "_s") + (f"_c{COL0}" if PITCH else "")
+
+    @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def kernel(p_r: fx.Pointer, p_loc: fx.Pointer, p_ms: fx.Pointer, p_tw: fx.Pointer, p_out: fx.Pointer,
                M: fx.Int32, rank: fx.Int32):
         g = fx.Int32(gpu.block_id("x")) * 256 + fx.Int32(gpu.thread_id("x"))
@@ -186,7 +191,7 @@ def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, RS=T
             t = i // CH
             c = i - t * CH
             t = t + (t >= rank * m).select(m, fx.Int32(0))
-            words = _route_words(*rs, t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=COL0, RS=RS)
+            words = _route_words(*rs, t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=COL0, RS=RS, TW=TW)
             _store(out, words, t * (N * 2) + c * 16, SYS)
 
         _loop(g, (M - m) * CH, WGS * 256, piece)
@@ -195,7 +200,7 @@ def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, RS=T
 
 
 @functools.cache
-def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216):
+def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216, TW=True, SH=True):
     """Launcher (land, shared, home, flags, epoch, err, routes, loc, rscale, tw, M, rank, limit, stream): the H-split's
     home output of rank's tokens (home, shared BF16 [M / WORLD, WORLD NP]; f32 adds rounded to nearest even), one
     launch after the last push, WGS workgroups of 256 threads: first rank's own NP columns, home[t, rank NP + c] =
@@ -203,11 +208,13 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216):
     same]; then per column group of GROUPS ((COL0, COLS, OFF, AT) each, in order) wave 0 of every workgroup waits
     until every other rank's flags[AT + src] is this call's epoch (compile_ag_wait's, at most limit, then ERR_ENTRY in
     err) and the workgroup adds what they pushed (compile_push's landing: rank q's block [M / WORLD, COLS] BF16 at
-    land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c]."""
+    land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c]. TW: as
+    compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
     assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _, _ in GROUPS), (WORLD, GROUPS)
+    assert TW or not RS, (TW, RS)
     CHO = NP // 8
 
-    @flyc.kernel(name=Y_NAME, known_block_size=[256, 1, 1])
+    @flyc.kernel(name=Y_NAME + ("" if SH else "_s"), known_block_size=[256, 1, 1])
     def kernel(p_land: fx.Pointer, p_sh: fx.Pointer, p_home: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer,
                p_err: fx.Pointer, p_r: fx.Pointer, p_loc: fx.Pointer, p_ms: fx.Pointer, p_tw: fx.Pointer,
                M: fx.Int32, rank: fx.Int32, limit: fx.Int32):
@@ -224,9 +231,9 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216):
         def own(i):
             t = i // CHO
             c = i - t * CHO
-            words = _route_words(*rs, rank * m + t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=0, RS=RS)
+            words = _route_words(*rs, rank * m + t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=0, RS=RS, TW=TW)
             hoff = t * (WORLD * NP * 2) + rank * (NP * 2) + c * 16
-            _store(home, _add_bf16(words, _load(sh, hoff, 0, 4)), hoff)
+            _store(home, _add_bf16(words, _load(sh, hoff, 0, 4)) if SH else words, hoff)
 
         _loop(g, m * CHO, WGS * 256, own)
         flags = _rsrc(_address(p_flags), midag.FLAG_WORDS * 4)
@@ -253,7 +260,7 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216):
                 c = j - t * CH
                 v = _load(land, q * STRIDE + off + j * 16, 0, 4, aux=SYS)
                 hoff = t * (WORLD * NP * 2) + (q * NP + col0) * 2 + c * 16
-                _store(home, _add_bf16(v, _load(sh, hoff, 0, 4)), hoff)
+                _store(home, _add_bf16(v, _load(sh, hoff, 0, 4)) if SH else v, hoff)
 
             _loop(g, (WORLD - 1) * m * CH, WGS * 256, piece)
 

@@ -260,27 +260,30 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
 
 
 @functools.cache
-def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True):
+def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False):
     """Launcher (desc, num_valid, cnt, tab, epoch, err, rank, rows, limit, stream), one workgroup of 256 threads before
     the Gate/Up (QOUT: NB counts per sorted block): epoch[0] += 1 (e); the chunk counters cnt int32 [chunks]
     and the Gate/Up's block counters cnt[CH_MAX + b] zeroed; wave k of queue k of desc (sdma.SdmaQueues to rank + 1 +
     k, idle, else waits up to limit) submits per chunk c of CHB sorted blocks (blocks: ceil(num_valid / 64)): POLL
     cnt[c] == NB x its blocks (every IV x 16 engine clocks), COPY its rows (ROWB bytes each) of this rank's slot -> the
     peer's slot of this rank, FENCE the peer's flags[rank * CH_MAX + c] = e; then the peer's flags[DONE + rank] = e and
-    the ring's done. tab int64 [2, WORLD] (as int32): every rank's land and flags; rows: the slots' row capacity."""
+    the ring's done. tab int64 [2, WORLD] (as int32): every rank's land and flags; rows: the slots' row capacity. BM:
+    rows of a sorted block (the stream tier's H-split: 32 or 64). CS (the stream tier's H-split): one more launch
+    argument cs after limit (stream.compile_stream_prep CSTART's): chunk c copies the compact rows cs[c CHB] ..
+    cs[min((c + 1) CHB, blocks)] - 1 (the blocks' valid rows) instead of the blocks' rows."""
     assert WORLD == 4, WORLD
     PEERS = WORLD - 1
-    CH_BYTES = CHB * ROWS * ROWB
+    CH_BYTES = CHB * BM * ROWB
     assert 0 < CH_BYTES <= sdma.CHUNK, CH_BYTES
 
-    def body(p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit):
+    def body(p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs=None):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
         first = lane == 0
         want = (_epoch(p_epoch) + 1) & _EPOCH_BITS
         nv = _uniform(fx.Int32(_load(_rsrc(_address(p_nv), 4), 0, 0, 1)[0]))
-        blocks = (nv + (ROWS - 1)) // ROWS
+        blocks = (nv + (BM - 1)) // BM
         n_chunks = (blocks + (CHB - 1)) // CHB
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
         sending = wave < PEERS
@@ -297,7 +300,8 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True):
         gpu.barrier()
         cnt = _rsrc(_address(p_cnt), (CH_MAX + blocks) * 4)
         _loop(tid, n_chunks, 256, lambda c: _store_if(cnt, [fx.Uint32(0)], c >= 0, c * 4, SYS))
-        _loop(tid, blocks, 256, lambda b: _store_if(cnt, [fx.Uint32(0)], b >= 0, (CH_MAX + b) * 4, SYS))
+        if BM == ROWS:  # the prefill Gate/Up's block counters (the stream tier's count chunks only)
+            _loop(tid, blocks, 256, lambda b: _store_if(cnt, [fx.Uint32(0)], b >= 0, (CH_MAX + b) * 4, SYS))
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
 
@@ -320,7 +324,13 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True):
                 at = offset + c * (PER * sdma.SLOT)
                 ring.store(at, _poll(cnt_at + fx.Int64(c * 4), nb * NB, IV) + sdma.nops(2))
                 off = fx.Int64(c) * CH_BYTES
-                copy = sdma.copy_linear(src + off, dst + off, nb * (ROWS * ROWB))
+                nbytes = nb * (BM * ROWB)
+                if CS:
+                    cs = _rsrc(_address(p_cs), (blocks + 1) * 4)
+                    r0 = fx.Int32(_load(cs, c * (CHB * 4), 0, 1)[0])
+                    r1 = fx.Int32(_load(cs, (c * CHB + nb) * 4, 0, 1)[0])
+                    off, nbytes = fx.Int64(r0) * ROWB, (r1 - r0) * ROWB
+                copy = sdma.copy_linear(src + off, dst + off, nbytes)
                 ring.store(at + sdma.SLOT, copy + sdma.nops(1))
                 flag = sdma.fence(flags + fx.Int64((rank * CH_MAX + c) * 4), want) + sdma.nops(4)
                 ring.store(at + 2 * sdma.SLOT, flag)
@@ -335,7 +345,9 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True):
         _when(sending & (busy == 0), submit)
         _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
-    @flyc.kernel(name=SEND_NAME, known_block_size=[256, 1, 1])
+    CS_PTR = fx.Pointer if CS else fx.Constexpr
+
+    @flyc.kernel(name=SEND_NAME + (f"_bm{BM}_cs" if CS else ""), known_block_size=[256, 1, 1])
     def kernel(
         p_desc: fx.Pointer,
         p_nv: fx.Pointer,
@@ -346,8 +358,9 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True):
         rank: fx.Int32,
         rows: fx.Int32,
         limit: fx.Int32,
+        p_cs: CS_PTR = None,
     ):
-        body(p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit)
+        body(p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs)
 
     return launcher(kernel, lambda a: (1, 1, 1), (256, 1, 1))
 
