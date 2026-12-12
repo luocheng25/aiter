@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-12 21:49）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）第二阶段（M8 起）：ds_dp4 M_r 1–512 每档在均匀路由下 bench 与背靠背都不慢于 hybrid-eval EP4 + 最快的 shared（≤ 1.0×，逐档以 tools/p7_gap.py 小 M 两进程同窗实测为准，达不到的档由用户决定是否列为已知差距）；mf 指标 = ds_dp4 1–512 的 bench 几何均值，对冻结基线 M13a ≥ 1.02×（只作进度参考）；大 M 阶段（M_r 1024–8192）已收住（M13 对冻结 M20 累计 1.191×，新机器上 1024 两口径与 4096 bench 为已知差距）；其余 Flash 例不慢 > 2%（1.02× 相对冻结基线）· 已完成 12 个里程碑（含本提交 M14b） · 累计 1.014× · 下一步：写报告
+> 由 mf 生成（12-12 22:25）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）第二阶段（M8 起）：ds_dp4 M_r 1–512 每档在均匀路由下 bench 与背靠背都不慢于 hybrid-eval EP4 + 最快的 shared（≤ 1.0×，逐档以 tools/p7_gap.py 小 M 两进程同窗实测为准，达不到的档由用户决定是否列为已知差距）；mf 指标 = ds_dp4 1–512 的 bench 几何均值，对冻结基线 M13a ≥ 1.02×（只作进度参考）；大 M 阶段（M_r 1024–8192）已收住（M13 对冻结 M20 累计 1.191×，新机器上 1024 两口径与 4096 bench 为已知差距）；其余 Flash 例不慢 > 2%（1.02× 相对冻结基线）· 已完成 13 个里程碑（含本提交 M14c） · 累计 1.014× · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -368,7 +368,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M13a ✅ 已推送 · 维护 · bench 正确性参考与 kernel 量化一致：H 切路径（down_lm、… · [提交](https://github.com/luocheng25/aiter/commit/5bacca05a23e9131ae8443bdf1440ec9c3e96fff)
 - M14 ✅ 已推送 · 维护 · 显存与清理（L34 报告的后续项）：w2h 只给能到达 H 切的层建（大 M … · 1.000× 对 M8 · [提交](https://github.com/luocheng25/aiter/commit/a4f9dcc107cac62650793c092875f459e5ecd6b9)
 - M14a ✅ 已推送 · 维护 · 听讲 tb1 未过后的文档修订：README 加 ds_dp4 按 M_r 一… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/bf39016f0a72cf9a4333c32f88d4b4516b1a461d)
-- M14b ✅ 本提交 · 维护 · 听讲 tb2 未过后的第二轮文档修订：入口文档补 M7 分界、判据算式与 DP… · 预期 1×
+- M14b ✅ 已推送 · 维护 · 听讲 tb2 未过后的第二轮文档修订：入口文档补 M7 分界、判据算式与 DP… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/3a5a2b41499fad4923efb020bb727b0d6e58f8ee)
+- M14c ✅ 本提交 · 维护 · 听讲 tb3 通过后的补充小修：kernels.md 标测量所在机器、对照代号… · 预期 1×
 
 下一步（本提交的承诺）：写报告
 
