@@ -1157,10 +1157,10 @@ def test_dp_entry_and_sum_order(pool, shape):
 # every timed call a 512 MiB flush, an idle gap longer than any implementation's host issue time and a 128-byte custom
 # all-reduce aligning the ranks; one call = forward with its cross-rank sum; per call the slowest rank; median of ITERS
 # calls over GROUPS input groups; the implementations alternate call by call. Every timed output of every rank must pass
-# the acceptance against the FP32 reference ("row"), ar bitwise the same on every rank, ag_rs a second call bitwise the
-# first (the references' Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1
-# with a shared expert) * I; bytes: the weights of the experts the batch selects and of the shared expert (the op's
-# layout), x read and y written. Side streams: HIP binds a stream at its first launch to the least used of
+# the acceptance against the FP32 reference ("row"; H-split: "bf16g"), ar bitwise the same on every rank, ag_rs a second
+# call bitwise the first (the references' Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows *
+# H * (topk + 1 with a shared expert) * I; bytes: the weights of the experts the batch selects and of the shared expert
+# (the op's layout), x read and y written. Side streams: HIP binds a stream at its first launch to the least used of
 # GPU_MAX_HW_QUEUES (4) hardware queues, so one first launched after others (RCCL's, ...) may share the main stream's
 # and run behind it (a8w4_ptpc's shared_fork 2-22% slower after the 100 cases than alone); each worker therefore
 # launches on ours' and a8w4_ptpc's side streams first, right after the main stream, and checks they run beside it.
@@ -1599,14 +1599,26 @@ def _job_bench(state, case, warmup, iters):
     torch.cuda.synchronize(dev)
     # every timed output: against the FP32 reference; ar: bitwise the same on every rank; ag_rs: a second call's bits
     flags = {impl: [0.0] * 5 for impl in impls}  # failed, not same, diff, ratio, bits
+    # Ours' H-split (_mid's rule: its Down a8w4_down_lm, HSPLIT_G128 on) quantizes the intermediate per 1 x 128 group
+    # of each rank's slice (M6): checked against that reference ("bf16g") as in the tests, not the per-row one, which
+    # models another quantization and eats into the same tolerance; the other paths and implementations keep theirs.
+    # paths[OURS]: the warmup's, the same on every rank (the layer picks the H-split by the whole batch's M), so every
+    # rank runs the same collective references.
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
+
+    g128 = "a8w4_down_lm" in paths[OURS] and L.HSPLIT_G128
     for g, full in enumerate(fulls):
         want = group_reference(state, shape, raw, shared, full)[mine]
+        ours = want
+        if g128:
+            ours = _group_reference(state, shape, raw, shared, full, "bf16g")[mine]
         routed = None  # EP_REF's: its quantization, no shared expert
         if len(impls) > 2:
             routed = group_reference(state, shape, raw, None, full, "g128")[mine]
         for impl, fn in impls.items():
             y = last[impl][g].clone()
-            r = check(y, routed if impl.startswith(EP_REF) else want)
+            ref = ours if impl == OURS else want
+            r = check(y, routed if impl.startswith(EP_REF) else ref)
             same = torch.equal(fn(g), y) if dp else identical(y, group)
             new = (not r["ok"], not same, r["calc_diff"], r["err_ratio"], 0)
             flags[impl] = [max(a, float(b)) for a, b in zip(flags[impl], new)]
