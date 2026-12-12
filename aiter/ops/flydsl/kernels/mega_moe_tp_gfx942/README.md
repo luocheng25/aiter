@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-12 20:51）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）第二阶段（M8 起）：ds_dp4 M_r 1–512 每档在均匀路由下 bench 与背靠背都不慢于 hybrid-eval EP4 + 最快的 shared（≤ 1.0×，逐档以 tools/p7_gap.py 小 M 两进程同窗实测为准，达不到的档由用户决定是否列为已知差距）；mf 指标 = ds_dp4 1–512 的 bench 几何均值，对冻结基线 M13a ≥ 1.02×（只作进度参考）；大 M 阶段（M_r 1024–8192）已收住（M13 对冻结 M20 累计 1.191×，新机器上 1024 两口径与 4096 bench 为已知差距）；其余 Flash 例不慢 > 2%（1.02× 相对冻结基线）· 已完成 11 个里程碑（含本提交 M14a） · 累计 1.014× · 下一步：写报告
+> 由 mf 生成（12-12 21:49）· 目标：DeepSeek-V4.1-Flash 4 卡（DP4 attention + TP4 MoE，ds_dp4）第二阶段（M8 起）：ds_dp4 M_r 1–512 每档在均匀路由下 bench 与背靠背都不慢于 hybrid-eval EP4 + 最快的 shared（≤ 1.0×，逐档以 tools/p7_gap.py 小 M 两进程同窗实测为准，达不到的档由用户决定是否列为已知差距）；mf 指标 = ds_dp4 1–512 的 bench 几何均值，对冻结基线 M13a ≥ 1.02×（只作进度参考）；大 M 阶段（M_r 1024–8192）已收住（M13 对冻结 M20 累计 1.191×，新机器上 1024 两口径与 4096 bench 为已知差距）；其余 Flash 例不慢 > 2%（1.02× 相对冻结基线）· 已完成 12 个里程碑（含本提交 M14b） · 累计 1.014× · 下一步：写报告
 
 <!-- /mf:summary -->
 
@@ -19,11 +19,12 @@
 | DeepSeek-V4.1-Flash 主干（DS）/ MTP 层（MTP） | 4 | 5120 | 384 / 128 | 6 / 3 | 576 | 1 个 FP8，Gate/Up 限幅 10 | AR、DP |
 | DeepSeek-V4-Pro 主干（Pro） | 8（TP4 每卡 routed 权重约 205 GB，192 GB 的卡放不下；TP8 约 105 GB） | 7168 | 384 | 6 | 384 | 1 个 FP8，Gate/Up 限幅 10 | AR、DP |
 
-- AR（`comm_mode="ar"`）：各卡输入相同的 x（bf16 [M, H]）与路由，各卡输出整层 y [M, H]。
-- DP（`comm_mode="ag_rs"`，DP attention + TP MoE，DS / MTP 4 卡、Pro 8 卡）：每卡输入自己的 M_r 个 token，输出它们的 [M_r, H]。
-- 精度：对独立 FP32 参考 calc_diff ≤ 1e-3、误差 ≤ 4.5%·max|ref|，用例与 bench 的每次输出都核；对照 PTPC 的性能见第 4 节。
-- 确定性：各卡逐位相同；两次调用逐位相同，Qwen 流式档除外（bf16 原子加，按容差）；DP 与 AR 逐位相同只在 decode 与流式档（DS DP4 的 H 切与 x 有 ±inf 的行除外，第 6 节）。
-- 求和次序：TP 路径每卡出本卡 I 切片的 partial，home / owner 按卡号序 f32 相加、舍入一次；DS DP4 的 H 切两档改成每列只由一张卡算整个 K：仍确定、每次输出过同一判据（见第 3 节一览表）。
+| 模式 | 输入 → 输出 | 确定性：比什么 | 求和次序 |
+|---|---|---|---|
+| AR（`comm_mode="ar"`） | 各卡输入相同的 x（bf16 [M, H]）与路由 → 各卡输出整层 y [M, H] | 各卡输出同一个 y：比各卡逐位相同（全部档）；两次调用逐位相同，Qwen 流式档除外（bf16 原子加，按容差） | 每卡出本卡 I 切片的 partial，owner（decode 档是各卡自己）按卡号序 f32 相加、舍入一次 |
+| DP（`comm_mode="ag_rs"`，DP attention + TP MoE，DS / MTP 4 卡、Pro 8 卡） | 每卡输入自己的 M_r 个 token → 输出它们的 [M_r, H] | 各卡输出各自的 token：比两次调用逐位相同（全部档）；decode 与非 H 切的 stream 档另比同一 token 与 AR 的输出逐位相同（x 有 ±inf 的行除外，第 6 节）；DS DP4 的两个 H 切档与 prefill 档和 AR 只在判据内一致 | home 卡按卡号序 f32 加各卡 partial、舍入一次；DS DP4 的两个 H 切档改成每列只由一张卡算整个 K（仍确定、过同一判据，舍入次数与误差见第 3 节一览表）。以 M7 为界：`M_r` ≥ 2049 在 M7 之前已改（M5 改按 H 切，M6 起 mid 按 1×128 组），1536–2048 在 M7 由 Down_tp 改走 H 切；M7 之后只有 256–704（M8 的 stream 档 H 切）改了求和次序，其余改动层输出逐位不变 |
+
+- 精度（o = 输出，r = 独立 FP32 参考，float64）：o 全有限；calc_diff = 1 − 2·Σ(o·r) / Σ(o² + r²) ≤ 1e-3；max|o − r| / max|r| ≤ 4.5%；每次都核。
 - 不支持：表外形状（含 Qwen 的 DP、DS 的 TP2、Pro 的 TP4）、fused tail、gfx950 字段、非 bf16 的 x（都在建层或首个集合操作前报错）。
 
 ## 2. 用法
@@ -65,7 +66,7 @@ layer.close()                            # 释放权重与本实例占的工作�
 | 26–255 stream（#8） | 同上 | 并进入口（`quant_ag_sort`） | 块 32，同上；65 起 routed 块 4 块一组落同一 XCD | `moesum_rs_flag`（reduce_flag）：按 token 加 routes、送 home 卡相加（CU 远端写，epoch 旗）；不建 H 切的层用到 400 | 同上，`moesum_rs_flag` 当末条加 | 同上，3 次 | 上界 255：H 切 192 背靠背只到 0.994×（门槛 ≤ 0.99）、256 起 ≤ 0.99；并进确定性排序后 129–255 没测 | 同上：`M_r` 32 3.69 TB/s（69.6%） |
 | 256–704 stream 的 H 切（#8） | 同上；401 起只发每行首 1 KiB 与 scale、路由，其余由 Gate/Up 的推送 WG 边算边推 | 并进入口的确定性排序（`quant_ag[_head]_sort_det`，另写每块有效行的紧凑起点） | 块 32（401 起块 64）：`midag_send_bmB_cs`（写 SDMA 包）→ `gateup_stream_bmB_sh[_ag]_q_h`（mid 按紧凑行写进落地槽，SDMA 边算边全收集到各卡）→ `down_stream_h_bmB_sh`（本卡 H/4 列、整个 K，分 4 片） | `route_sum_h_s`（对端 token 的路由和）→ `hsplit_push`（SDMA 推给 home 卡）→ `hsplit_y_s`（本卡 token 的本卡列 + 推来的列）；不建 H 切的层：256–400 同上一行，401–704 流式 Down_tp（`quant_ag_head_sort` → `gateup_stream_bm64_sh_ag_q` → `down_stream_bm64_rs_sh` → `down_rs_wait`） | 同上；第 7 条路由，在 `route_sum_h_s`（对端 token）/ `hsplit_y_s`（本卡 token）里加 | 里程碑 M8 起：Down 的 4 片按片序 f32 累加，路由行 bf16，再按槽号序 f32 加 7 条，2 次；calc_diff 2.9e-6（TP 路径 4.4e-6） | 下界见上一行；401 起块 64 与入口只发首块：块界 R 25 沿用 Pro DP 的实测交叉点（R24–26，DS 上依据未记录） | 读一遍权重的带宽与功耗墙：`M_r` 512 2.22 TB/s（42% / 49%） |
 | 705–1535 prefill（#12） | 主流先量化本卡行 → `quant_ag_pq`（直写 16 个 WG，只推送）；1024 起 x 行由 SDMA 全收集（`xag_send`，按行号顺序），入口只推 scale 与路由（`quant_ag_pq_head`，64 个 WG），Gate/Up 前 `xag_wait` 等齐 | 单独 `stream_sort` | `gateup_prefill_bm64_bn128_tk128`（1025 起换持久化 16 B 版，同标签）→ `row_quant_fp8` → `down_prefill_bm64_rs` | prefill Down_tp：求和 WG 把上一列块的 partial 写到 home 卡、藏在下一列块下（CU 远端写）→ `down_rs_wait` | 本地：侧流用完整权重只算本卡 `M_r` 行（`shared_local_*`，与入口并行），写 routes 末 `M_r` 行；主流在 Down_tp 前 `shared_join`，只进 home 卡的和 | 路由行（平局远离 0）、本卡 partial、home 按卡号序 f32 加，3 次 | 下界 705：`I` ≥ 512 时 stream 上限封在 R44 的规则（R48 / 56 的 stream 仍快）；1024 起 SDMA x：只测了 1024（bench 0.973×），705–1023 没测；1025 起持久化：路由数门槛（测点 2048） | MFMA 与功耗墙：`M_r` 1024 372 TFLOPS（14.2%） |
-| ≥ 1536 prefill 的 H 切（#12） | 主流先量化 → `xag_order`（本卡 token 按最小 routed expert 号定序）→ `xag_send`（SDMA，按这个顺序）→ `quant_ag_pq_head`；Gate/Up 每项只等它要的 x 行 | 确定性排序，两次 launch（`stream_sort_det_count` → `stream_sort_det`） | `midag_send`（写 SDMA 包）→ `gateup_lm128_g128`（大行 tile，收尾按 1×128 组量化 mid，SDMA 边算边全收集）→ `lm_tiles` → 每个列组 `down_lm{128,256}_h_cXY`（本卡 H/4 列、整个 K；4096 及以下 128 行一项） | 每个列组 `route_sum_h_wt_rs_cX` → `hsplit_push[_gN]`（SDMA 推给 home 卡，压在下一组下）→ 最后 `hsplit_y`；不建 H 切的层留 Down_tp（同上一行） | 本地，同上；侧流的 Down GEMM 等 `lm_tiles` 后才发（`shared_local_after`），主流在 Y 前 `shared_join`，Y 对每列 f32 加 shared | 里程碑 M5 起（mid 1×128 组自 M6）：K 循环里合并组 scale，路由行 bf16，按槽号序 f32 加，home 再加 shared，3 次；1×128 参考相对 L2 1.39%（按行 1.55%） | 下界 1536：两测点之间（1024 1.148×、1536 0.972×，中间没测点）；4097 起 BM 256：4096 换 BM 256 慢 2.2% | MFMA 与功耗墙（时间 ≈ 能量 ÷ 墙功率）：`M_r` 8192 701 TFLOPS（27% / 62%） |
+| ≥ 1536 prefill 的 H 切（#12） | 主流先量化 → `xag_order`（本卡 token 按最小 routed expert 号定序）→ `xag_send`（SDMA，按这个顺序）→ `quant_ag_pq_head`；Gate/Up 每项只等它要的 x 行 | 确定性排序，两次 launch（`stream_sort_det_count` → `stream_sort_det`） | `midag_send`（写 SDMA 包）→ `gateup_lm128_g128`（大行 tile，收尾按 1×128 组量化 mid，SDMA 边算边全收集）→ `lm_tiles` → 每个列组 `down_lm{128,256}_h_cXY`（本卡 H/4 列、整个 K；4096 及以下 128 行一项） | 每个列组 `route_sum_h_wt_rs_cX` → `hsplit_push[_gN]`（SDMA 推给 home 卡，压在下一组下）→ 最后 `hsplit_y`；不建 H 切的层留 Down_tp（同上一行） | 本地，同上；侧流的 Down GEMM 等 `lm_tiles` 后才发（`shared_local_after`），主流在 Y 前 `shared_join`，Y 对每列 f32 加 shared | 里程碑 M5 起（`M_r` ≥ 2049；1536–2048 自 M7；mid 1×128 组自 M6）：K 循环里合并组 scale，路由行 bf16，按槽号序 f32 加，home 再加 shared，3 次；1×128 参考相对 L2 1.39%（按行 1.55%） | 下界 1536：两测点之间（1024 1.148×、1536 0.972×，中间没测点）；4097 起 BM 256：4096 换 BM 256 慢 2.2% | MFMA 与功耗墙（时间 ≈ 能量 ÷ 墙功率）：`M_r` 8192 701 TFLOPS（27% / 62%） |
 
 ### 3.1 分档与跨卡求和
 
@@ -123,11 +124,11 @@ mf 指标：DS DP4 `M_r` 1–512 几何均值为冻结基线的 1.014×（目标
 | Qwen decode：TP2 1–4、TP4 1–8 | 0.83–0.94 | 1.37（26%）/ 5.19（0.9%） | 1.19 / 4.89 | 0.84–0.94 | 1.58（30% / 35%）/ 5.53（0.2% / 0.5%） | 1.32 / 4.64 | 求和融进 Down，省掉单独的 all-reduce |
 | MTP decode：1–4、DP 1 | 0.76–0.995 | 1.35（25%）/ 5.56（0.9%） | 1.17 / 4.85 | 0.83–0.95 | 1.42（27% / 31%）/ 6.07（0.2% / 0.5%） | 1.36 / 5.79 | 同上；DP 入口并进量化，出口免单独的 reduce-scatter |
 | Qwen 流式 + all-reduce：TP2 8–256、TP4 16–128 | 0.79–1.001 | 2.32（44%）/ 44.0（7.3%） | 2.31 / 43.9 | 0.80–1.002 | 2.77（52% / 61%）/ 51.5（2.0% / 4.5%） | 2.52 / 51.5 | 与对照同路径：TP2 持平、TP4 更快；首例对照走 decode |
-| moesum_lamport：MTP 8–1024、DP 2–16 | 0.77–0.99 | 2.70（51%）/ 148（24%） | 2.61 / 135 | 0.52–0.91 | 2.89（55% / 64%）/ 188（7.2% / 17%） | 2.40 / 170 | 路由求和与跨卡求和合一，一趟往返 |
+| moesum_lamport：MTP 8–1024、DP 2–16 | 0.77–0.99 | 2.70（51%，DS M128）/ 148（24%） | 2.61 / 135 | 0.52–0.91 | 2.89（55% / 64%）/ 188（7.2% / 17%） | 2.40 / 170 | 路由求和与跨卡求和合一，一趟往返 |
 | reduce_flag：Qwen TP4 256、MTP DP 32–320 | 0.86–0.95 | 2.65（50%）/ 159（26%） | 2.51 / 144 | 0.77–0.87 | 2.74（52% / 60%）/ 228（8.7% / 20%） | 2.10 / 179 | 求和单独一个 kernel，未与 Down 重叠 |
 | 流式 Down_tp：Qwen 512–2048、MTP 1152 / 1280 | 0.82–0.99 | 1.90（36%）/ 172（28%） | 1.76 / 142 | 0.85–1.16 | 1.96（37% / 43%）/ 225（8.6% / 20%） | 2.15 / 192 | 求和藏在后续列块的计算下 |
 | Qwen prefill：TP2、TP4 ≥ 4096 | 0.83–0.91 | 0.63（12%）/ 231（38%） | 0.52 / 198 | 0.88–1.24 | 0.70（13% / 15%）/ 286（11% / 25%） | 0.69 / 253 | 同上；对照要原子加 Down 再 RCCL all-reduce |
-| MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%） | 1.29 / 254 | 0.76–1.03 | 1.07（20% / 24%）/ 359（14% / 32%） | 0.93 / 275 | 求和融进 Down_tp；DP 入口并进量化 |
+| MTP prefill：≥ 2048、DP ≥ 512 | 0.77–0.90 | 1.49（28%）/ 297（49%，DS DP `M_r` 8192） | 1.29 / 254 | 0.76–1.03 | 1.07（20% / 24%）/ 359（14% / 32%） | 0.93 / 275 | 求和融进 Down_tp；DP 入口并进量化 |
 | Flash decode：TP4 1–16、DP4 1–4（20.2–158.8 µs） | — | — | — | 0.405–0.995 | 2.72（51% / 60%）/ 12.6（0.5% / 1.1%） | 2.71 / 12.6 | 同 Pro decode 行：到 M16（DP `M_r` 4）全用混合 Down、权重非临时读；DP4 `M_r` ≤ 2 的入口并进 Gate/Up |
 | Flash stream：TP4 32–2048、DP4 8–512（216–908 µs） | — | — | — | 0.72–0.966 | 3.77（71% / 83%）/ 305（12% / 27%） | 3.63 / 218 | TP4 M ≤ 512 与 DP4 `M_r` ≤ 25 走 moesum_lamport，DP4 26–255 走 reduce_flag、256–704 走 H 切（同窗对 TP 路径 `M_r` 512 bench 0.969 / 背靠背 0.968），TP4 M1024–2048 走流式 Down_tp（10 × 512 列）；shared 全部并进 routed，不等侧流汇合；Gate/Up 读 16 B 布局的 w1，DP4 的 mid 在 Gate/Up 收尾量化；DP4 入口直写 64 个 WG，`M_r` 16–704 的排序并进入口（同窗 0.977–0.994×），401–704 入口只发行首 1 KiB、余段由 Gate/Up 边算边推（同窗对不并进 0.963–0.965×）：`M_r` 512 832 µs、2.22 TB/s（42% / 49%）/ 305 TFLOPS（12% / 27%），对照 1161 µs；DP4 `M_r` ≥ 65 的 routed 块 4 块一组落同一 XCD（偏斜路由下背靠背 0.973–0.975×，均匀 0.987–0.993×） |
 | Flash prefill：TP4 ≥ 4096、DP4 ≥ 1024（1364–9115 µs） | — | — | — | 0.48–0.85 | 1.36（26% / 30%）/ 701（27% / 62%） | 0.98 / 338 | 求和融进 Down_tp（10 × 512 列、按 8 个 XCD 分块，求和 WG 的个数与位置按 M 分两档）；TP4 M ≥ 8192 的 shared Down 也并进 Down_tp；DP4 的 shared 本地化、在侧流上藏到入口下面（本卡行先量化），入口直写；DP4 `M_r` ≤ 2048 末列块的求和 WG 只放 64 + 32 个（其余 256 + 128），尾巴里少占 CU：`M_r` 1024 / 2048 快 0.4–2.3%（同卡交替复核）；DP4 `M_r` ≥ 1024 的 x 由 SDMA 全收集；DP4 `M_r` ≥ 1536 换 H 切（3.1）：4096 / 8192 ÷ 对照 0.543 / 0.482，8192 达 701 TFLOPS；H 切档 shared Down GEMM 等切行 tile 再发、Y 前汇合（3.2） |
@@ -313,7 +314,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | prefill 档 #11、#12：prefill Down_tp（bf16 mid），DS M8192 的 shared Down 在 Down_tp 里算（8 B 布局）；DP 的 shared 折叠（MTP）与本地化（DS，本卡行先量化）；DS DP `M_r` ≤ 2048 的 Down_tp 末列块只放 64 + 32 个求和 WG；DS DP4 `Down_tp` 档的 x 由 SDMA 全收集、Gate/Up 前等齐（1535，持久化 Gate/Up）；DS DP4 的 H 切（x 按 token 最小 expert 号的顺序由 SDMA 全收集，大行 tile Gate/Up 按项等 x、取票、收尾按 1×128 组量化，确定性排序两次 launch，mid 全收集与推送，Down 合并组 scale，2 个列组按整轮分项，最后一次 launch 加本卡与推来的和，侧流 shared Down GEMM 在切行 tile 之后发、最后一次 launch 前汇合（路径核先后）；BM 128、BM 256 各一例，参考的 mid 也按 1×128 组）；DP prefill 与 stream 档 H 切的持久缓冲与分配器空闲块填垃圾后再调同一批，输出逐位不变、无超时；空批不发 kernel | tp2_m2053；ds_layer_tp4_m2817、m8192；mtp_dp4_m342；ds_dp4_m705、m1535、m1536、m4097；test_workspace_garbage：ds_dp4_m705、m1536、m4097、m401；空批 tp4_m0、ds_dp4_m0 | 过（DS 未复测）/ 过 |
 | Pro（8 卡）三档各路径：decode 混合、moesum_lamport（块 16 / 32）、reduce_flag（块 32 / 64）、流式（块 64）与 prefill Down_tp，stream 档的 shared 并进与折叠都有（折叠段的首行 TP8 M257、DP8 `M_r` 33，后者接 reduce_flag），Gate/Up 与 Down 都读 16 B 布局；shared 用 128×128 块 scale；TP8 M8192 的 shared Down 在 Down_tp 里算（M 不是 64 的倍数时 shared 任务的末块不满与补齐任务没有用例，只有单卡 kernel 实测）；DP8 decode 档入口并进 Gate/Up，过了 decode 档入口直写，prefill（M_r 353）的 shared 本地化、本卡行先量化 | pro_layer_tp8_m1、m23、m49、m257、m833、m3585、m8192；pro_dp8_m1、m3、m7、m10、m33、m201、m353 | 未跑 / 过 |
 
-| 性能：同一文件 `python <文件> --cases <例>`（`commands.bench` 跑 Flash 31 例，Pro 30 例同法另跑，不带 `--cases` 跑全部 130 例；每次计时都过判据与逐位检查（判据的 mid 参考：H 切按 1×128 组、同用例，11 组种子误差 3.38–4.14%·max\|ref\|；其余按行）；起池时先自检两实现的 shared 侧流都与主流并发，否则退出） | case | 结果（MI308X / MI300X） |
+| 性能：同一文件 `python <文件> --cases <例>`（`commands.bench` 跑 Flash 31 例，Pro 30 例同法另跑，不带 `--cases` 跑全部 130 例；每次计时都过判据与逐位检查（判据的 mid 参考：H 切按 1×128 组、同用例，11 组种子误差 3.38–4.14%·max\|ref\|，离 4.5% 至少 0.36 个百分点；按行参考时同样的种子 3.94–4.53%，种子 1527905550 在 4096 超线，所以 M13a 起 H 切改按 1×128 组；其余按行）；起池时先自检两实现的 shared 侧流都与主流并发，否则退出） | case | 结果（MI308X / MI300X） |
 |---|---|---|
 | 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点（Qwen 与 DS 48、DS 与 Pro 1280、MTP 1152 / 1280、DS DP 12、MTP DP 320）；Pro DP8 另对照 #8530；Qwen TP4 的 prefill 档、Pro DP8 prefill `M_r` > 2048（Down_tp X / Y 换档、本卡行在侧流量化）与 DS DP4 `M_r` 1024（SDMA x 的界）只有这里的例（核判据与各卡逐位，不核路径） | tp2_m*、tp4_m*（34）；ds_layer_tp4_m*、mtp_layer_tp4_m*（36）；ds_dp4_m*、mtp_dp4_m*（30）；pro_layer_tp8_m*（17）、pro_dp8_m*（13） | ÷ 对照 0.76–1.001，最高 2.70 TB/s、297 TFLOPS / 旧 100 例 ÷ 对照 0.62–1.24，最高 3.77 TB/s、440 TFLOPS；Pro ÷ 对照 0.61–1.01，最高 3.87 TB/s（73% / 85%）、506 TFLOPS（19% / 45%）；Flash（现行代码，第 4 节生成块）÷ 对照 0.405–0.995，最高 3.77 TB/s（71% / 83%）、701 TFLOPS（27% / 62%）（MI300X 旧 100 例是冻结的 3 次中位，Pro、Flash 是复核中位；M32768 走到 shared Gate/Up 的分段）；`--kernels`（手动开，不在 `commands.bench` 里）跑过 Pro 30 例：每个 kernel 都有 FLOPs / 字节模型，无一项超本机可达（最高是 stream Gate/Up 读 HBM 96%、shared GEMM 的 FP8 71%、DP 入口 XGMI 85%），无副流时 kernel 时间之和等于设备跨度；例外是 DP8 prefill 档的本地 shared：模型把本卡 `x` 的行量化按全部 W·M_r 行计字节（报出的 TB/s 是实际的 8 倍），清 `loc` 末列的 fill 没建模；TP8 M ≥ 8192 的 `down_prefill_bm64_ar_sc` 按不带求和的 prefill Down 计（不含 shared Down 与跨卡求和，报出的 TFLOPS 偏低）；stream 档并进 shared 的 `_sh` kernel 按只有 routed 计（流式 Down_tp 的 `_ar_sh` 也不计跨卡求和，报出的偏低）；`gateup_decode_ag` 按 Gate/Up 计（不含入口的推与 XGMI），`quant_ag_pq` 按 `quant_ag` 计（多算读 `x`） |
 
@@ -366,7 +367,8 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M13 ✅ 已推送 · 维护 · ds_dp4 H 切档 shared 链移出关键路径（L36 A70：shar… · 1.015× 对 M7（预期 1.01×） · [提交](https://github.com/luocheng25/aiter/commit/e586eae5d06fdaf29c3eb2d6e040bac797ee98f8)
 - M13a ✅ 已推送 · 维护 · bench 正确性参考与 kernel 量化一致：H 切路径（down_lm、… · [提交](https://github.com/luocheng25/aiter/commit/5bacca05a23e9131ae8443bdf1440ec9c3e96fff)
 - M14 ✅ 已推送 · 维护 · 显存与清理（L34 报告的后续项）：w2h 只给能到达 H 切的层建（大 M … · 1.000× 对 M8 · [提交](https://github.com/luocheng25/aiter/commit/a4f9dcc107cac62650793c092875f459e5ecd6b9)
-- M14a ✅ 本提交 · 维护 · 听讲 tb1 未过后的文档修订：README 加 ds_dp4 按 M_r 一… · 预期 1×
+- M14a ✅ 已推送 · 维护 · 听讲 tb1 未过后的文档修订：README 加 ds_dp4 按 M_r 一… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/bf39016f0a72cf9a4333c32f88d4b4516b1a461d)
+- M14b ✅ 本提交 · 维护 · 听讲 tb2 未过后的第二轮文档修订：入口文档补 M7 分界、判据算式与 DP… · 预期 1×
 
 下一步（本提交的承诺）：写报告
 
