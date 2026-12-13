@@ -135,6 +135,16 @@ def _g128_order(world, iq):
     return order + [q * q64 + 2 * nf for q in range(world)]
 
 
+def _after_tp(tp, quarters, world):
+    # One buffer: a TP weight tensor [E, ...] (world quarters an expert), then the other ranks' quarters [E, world - 1]
+    buf = tp.new_empty(tp.numel() // world * (2 * world - 1))
+    buf[: tp.numel()].copy_(tp.view(-1))
+    others = buf[tp.numel() :].view(tp.shape[0], world - 1, -1)
+    for j, q in enumerate(quarters):
+        others[:, j].copy_(q)
+    return buf
+
+
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
 _MAX_BYTES = 1 << 31
 
@@ -1146,15 +1156,22 @@ class MegaMoeTPGfx942:
                 del send, recv, parts
             self._w2h = self._w2h_g = self._w2s = None
             if self._stream_hsplits():
-                # the stream tier's H-split Down: each rank's I slice of these rows converted on its own (the 8-byte
-                # layout of the TP stream Down, the same decoded values), [E, world, ...]
+                # the stream tier's H-split Down: each other rank's I slice of these rows converted on its own (the
+                # 8-byte layout of the TP stream Down, the same decoded values), after this rank's TP weights in one
+                # buffer each (their rows rank x H / world .. are its own slice's quarter, bitwise)
+                w = self._weights
+                assert not w.w2_w16 and w.inter == w.inter_padded and w.w2_scale.shape[0] == w.experts
                 kq, kc = got[0].shape[2] // world, got[1].shape[2] // world
                 per = [
                     _convert(got[0][:, :, q * kq : (q + 1) * kq].contiguous(), got[1][:, :, q * kc : (q + 1) * kc].contiguous())
                     for q in range(world)
+                    if q != cfg.rank
                 ]
-                self._w2s = tuple(torch.stack([p[i] for p in per], dim=1).contiguous() for i in range(3))
-                del per
+                tp = (w.w2, w.w2_delta, w.w2_scale)
+                self._w2s = tuple(_after_tp(t, [p[i] for p in per], world) for i, t in enumerate(tp))
+                views = [buf[: t.numel()].view(t.shape) for t, buf in zip(tp, self._w2s)]
+                self._weights = dataclasses.replace(w, **dict(zip(("w2", "w2_delta", "w2_scale"), views)))
+                del w, tp, per, views
             if not self._hsplits():
                 return
             if not HSPLIT_G128 or HSPLIT_BOTH:
@@ -2311,6 +2328,7 @@ class MegaMoeTPGfx942:
     def close(self) -> None:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = self._shared_full = self._shared_rows = None
+        self._w2h = self._w2h_g = self._w2s = self._sw2s = None
         if self._ws is not None:
             host.release(self._ws_key)
             self._ws = None

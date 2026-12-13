@@ -2334,7 +2334,9 @@ def compile_a8w4_down_stream_h(
     (kernels.md 3.5 E2): land uint8 [WORLD, slot bytes]: slot q rank q's quarter of the mid by compact row (sorted
     block b's valid rows at cs[b] .., compile_stream_prep CSTART's), K + 16 bytes a row (K FP8, then the row's f32
     scale of that quarter); w / w_delta / w_scale this rank's N rows of every expert, each quarter q (K q .. K q + K - 1
-    of the whole K) converted on its own in the 8-byte A8W4 layout, [E, WORLD, ...] -> out BF16 [task_num BLOCK_M, N]
+    of the whole K) converted on its own in the 8-byte A8W4 layout, one buffer each: [E, WORLD] quarters of this rank's
+    TP weights in that layout (its quarter rank of an expert: their rows rank N ..), then [E, WORLD - 1] of the other
+    ranks' (rank order) -> out BF16 [task_num BLOCK_M, N]
     by sorted row (padding rows untouched): sorted_weight x the f32 sum in quarter order of their row scale x channel
     factor x dot product. A block first waits until every other rank's flag of the chunk (CHB blocks) of its next
     block (its own when last) is this call's epoch (flags[q CH_MAX + chunk], epoch[0]: midag.compile_ag_send's; at
@@ -2348,20 +2350,32 @@ def compile_a8w4_down_stream_h(
     PAIRS = R // 2
     KP = K + 16  # LDS row stride = a landing row: 16-byte reads of 16 rows hit distinct banks
     W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
+    QUARTERS = E * (2 * WORLD - 1)  # in w / w_delta / w_scale: the TP weights' E WORLD, then the others' E (WORLD - 1)
+    assert QUARTERS * W_BYTES < 1 << 31, (E, N, K)
     LDS = down_stream_h_lds(K, BLOCK_M, R, W, WORLD)
     assert LDS <= LDS_BYTES, LDS
     REGION = R * 64  # a wave's channel factors of one quarter
     G = N // (16 * R * W)
 
     def body(S, lut_lds, scale_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land,
-             p_w, p_d, p_out, p_sorted_weights, p_w_scale, slot, shared=False):
+             p_w, p_d, p_out, p_sorted_weights, p_w_scale, slot, rank=None, shared=False):
         expert = block.expert
-        w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * (WORLD * W_BYTES), WORLD * W_BYTES)
-        d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * (WORLD * D_BYTES), WORLD * D_BYTES)
-        ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (WORLD * N * 4), WORLD * N * 4)
         if shared:
             w_rsrc = _rsrc(_address(p_w), WORLD * N * K)
             ws_rsrc = _rsrc(_address(p_w_scale), WORLD * N * 4)
+        else:
+            w_rsrc = _rsrc(_address(p_w), QUARTERS * W_BYTES)
+            d_rsrc = _rsrc(_address(p_d), QUARTERS * D_BYTES)
+            ws_rsrc = _rsrc(_address(p_w_scale), QUARTERS * (N * 4))
+        slots = {}
+
+        def slot_of(q):
+            # The expert's quarter q in w / w_delta / w_scale: this rank's in its TP weights, another's after them.
+            if q not in slots:
+                peer = E * WORLD + expert * (WORLD - 1) + q - (rank < q).select(fx.Int32(1), fx.Int32(0))
+                slots[q] = (rank == q).select(expert * WORLD + q, peer)
+            return slots[q]
+
         land = _rsrc(_address(p_land), slot * WORLD)
         sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
@@ -2384,7 +2398,7 @@ def compile_a8w4_down_stream_h(
                     off = q * (N * K) + ((pair0 + u) * KB + kb) * 2048
                     pend[i] = [_load(w_rsrc, lane * 16, off + x * 1024, 4, SHARED_AUX) for x in range(2)]
                 else:
-                    off = q * W_BYTES + ((rb0 + 2 * u) * KB + kb) * W_BLOCK_BYTES
+                    off = slot_of(q) * W_BYTES + ((rb0 + 2 * u) * KB + kb) * W_BLOCK_BYTES
                     pend[i] = _load(w_rsrc, w_voff, off, 4, W_AUX)
 
         def take(i):
@@ -2393,8 +2407,8 @@ def compile_a8w4_down_stream_h(
 
         def load_d(q, u):
             return [
-                _load(d_rsrc, d_voff_pair if g + 1 < KQ else d_voff, q * D_BYTES + ((rb0 + 2 * u) * KQ + g) * D_BLOCK_BYTES,
-                      2, W_AUX)
+                _load(d_rsrc, d_voff_pair if g + 1 < KQ else d_voff,
+                      slot_of(q) * D_BYTES + ((rb0 + 2 * u) * KQ + g) * D_BLOCK_BYTES, 2, W_AUX)
                 for g in range(0, KQ, 2)
             ]
 
@@ -2441,8 +2455,13 @@ def compile_a8w4_down_stream_h(
             return [[ws[v // 2][2 * (v % 2) + p] for p in range(2)] for v in range(4)]
 
         nxt = act_loads(0)
-        factors = _load_if(ws_rsrc, lane * 16 < WORLD * REGION, ((lane * 16) // REGION) * (N * 4) + rb0 * 64
-                           + (lane * 16) % REGION, 4)
+        fq = (lane * 16) // REGION  # the quarter of a lane's 16 bytes of factors
+        fslot = fq
+        if not shared:
+            fslot = slot_of(WORLD - 1)
+            for q in range(WORLD - 2, -1, -1):
+                fslot = (fq == q).select(slot_of(q), fslot)
+        factors = _load_if(ws_rsrc, lane * 16 < WORLD * REGION, fslot * (N * 4) + rb0 * 64 + (lane * 16) % REGION, 4)
         dl = None if shared else [load_d(0, u) for u in range(PAIRS)]
         for i in range(LA):
             issue(i)
@@ -2498,9 +2517,9 @@ def compile_a8w4_down_stream_h(
                 offset = (block.token[s] < M).select(offset, fx.Int32(_DROP))
                 _store(out_rsrc, [_bf16_pair(values[2 * v], values[2 * v + 1]) for v in range(4)], offset)
 
-    def run(subs, *args, shared=False):
+    def run(subs, *args, rank=None, shared=False):
         lut_lds, scale_lds, act_lds, dummy, block, *rest = args
-        body(subs, lut_lds, scale_lds, act_lds, dummy, _first(block, subs), *rest, shared=shared)
+        body(subs, lut_lds, scale_lds, act_lds, dummy, _first(block, subs), *rest, rank=rank, shared=shared)
 
     SH_PTR = fx.Pointer if SHARED else fx.Constexpr
 
@@ -2565,13 +2584,13 @@ def compile_a8w4_down_stream_h(
             routed = block.expert != E
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if (live == subs) & routed:
-                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)
+                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot, rank=rank)
                 if (live == subs) & (block.expert == E):
                     run(subs, *args, p_sw, p_sw, *tail, p_ss, slot, shared=True)
         else:
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if live == subs:
-                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)
+                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot, rank=rank)
 
     def blocks(a):
         return sorted_blocks(a["M"], a["task_num"], TOPK, E)

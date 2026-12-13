@@ -1023,7 +1023,9 @@ def test_mid_precision_guard(pool):
 # HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1536) likewise takes no landing on its
 # SDMA x batches (M_r 1535: PATHS' Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first H-split
 # batch. Last column: the H-split w2 copies set_weights builds -- "h" the prefill H-split's, "s" the stream tier's
-# (dp_stream_hsplit, M_r >= 256) -- only for a layer whose max_local_tokens reaches them, none past the 32-bit cap.
+# (dp_stream_hsplit, M_r >= 256) -- only for a layer whose max_local_tokens reaches them, none past the 32-bit cap;
+# "s" stores the other ranks' quarters only (this rank's is the TP w2's): the storages holding the TP w2 arrays and "s"
+# are 2 world - 1 quarters of the TP w2's bytes, world quarters without "s" (_w2_bytes).
 # HSPLIT_SMALL: layers below dp_hsplit's first M_r on a stream-tier batch (PATHS' path): max_local_tokens 255 builds
 # neither copy (M_r 193), 256 the stream tier's only (M_r 256, its H-split); neither takes the prefill H-split's
 # landing ("land").
@@ -1044,6 +1046,14 @@ def _ws_bytes(ws):
     return sum(t.untyped_storage().nbytes() for t in vars(ws).values() if isinstance(t, torch.Tensor))
 
 
+def _w2_bytes(layer):
+    # (the TP w2 arrays' bytes, the bytes of the storages holding them and the stream tier's H-split w2)
+    w = layer._weights
+    tp = (w.w2, w.w2_delta, w.w2_scale)
+    held = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in (*tp, *(layer._w2s or ()))}
+    return sum(t.numel() * t.element_size() for t in tp), sum(held.values())
+
+
 def _job_hsplit_cap(state, shape, M, tokens):
     if not state.member(shape):
         return None
@@ -1057,7 +1067,9 @@ def _job_hsplit_cap(state, shape, M, tokens):
         grew = _ws_bytes(big._ws) - before
         w2 = "h" * (big._w2h_g is not None or big._w2h is not None) + "s" * (big._w2s is not None)
         land = big._ws.gland is not None
-        rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew, "w2": w2, "land": land}]
+        tp, held = _w2_bytes(big)
+        rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew, "w2": w2, "land": land,
+                 "w2_tp": tp, "w2_held": held}]
         if tokens == HSPLIT_CAP[2]:
             m = HSPLIT_CAP_STREAM[0]
             full, args = _batch(state, shape, m, 0)
@@ -1071,11 +1083,13 @@ def _job_hsplit_cap(state, shape, M, tokens):
 def test_hsplit_capacity_falls_back(pool):
     for shape, M, tokens, w2 in (HSPLIT_CAP, HSPLIT_NONE, HSPLIT_LAZY, *HSPLIT_SMALL):
         _skip_wide(pool, shape)
+        world = SHAPES[shape].world
         for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
             assert r["err"] == 0 and r["ok"], r
             if r.get("stream"):
                 assert r["path"] == HSPLIT_CAP_STREAM[1], r
                 continue
+            assert r["w2_held"] * world == r["w2_tp"] * (2 * world - 1 if "s" in w2 else world), r
             if (shape, M, tokens, w2) in HSPLIT_SMALL:
                 assert r["path"] == PATH_OF[shape, M][0] and r["w2"] == w2 and not r["land"], r
                 continue
