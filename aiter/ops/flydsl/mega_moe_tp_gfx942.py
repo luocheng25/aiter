@@ -218,6 +218,10 @@ class LayerTune:
     # tokens' home ranks (w2 exchanged once, _hsplit_weights, by a layer reaching an open tier; its landing built by
     # the first such batch). Tied to dp_hsplit's 32-bit check (_hsplit_ok).
     dp_stream_hsplit: object = False
+    # ag_rs: the stream tier's routes per expert at most on dp_stream_hsplit's batches (None: as the others'): their
+    # Down is the H-split's, not capped by _stream_max_rows (the TP stream Down's); a layer without the H-split keeps
+    # the others' bound.
+    dp_stream_hsplit_max_rows: int | None = None
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -277,9 +281,10 @@ TUNE = {
         xcds=8,
         w1_w16=True,
         stream_gateup_waves=((16, 6),),
-        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1025 (W * M_r > 4096; from M_r 1536 the
-        # H-split's Gate/Up instead): at M_r 2048 (then on Down_tp) bench 1.00x, back to back 0.97x.
-        dp_gateup_persist=((4096, False), (None, True)),
+        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1536 (W * M_r > 6140), i.e. on a layer without
+        # the H-split (dp_hsplit): at M_r 2048 bench 1.00x, back to back 0.97x; slower than the 4-wave one at M_r
+        # 1040-1535 (kernels.md 1.4).
+        dp_gateup_persist=((6140, False), (None, True)),
         # 4 blocks an XCD chunk: an expert's 2nd block shares the XCD's L2 with its 1st (1024: W reads 2.02 -> 1.81 GB)
         gateup_xcd_chunk=4,
         # Down_tp: 16-row tiles for blocks of <= 16 valid rows (M_r 1024 / 2048: back to back 0.995, energy 0.996)
@@ -288,12 +293,13 @@ TUNE = {
         dp_shared_preq=((8192, True), (16384, False), (None, True)),
         # The stream tier's entry on 64 WGs (no side-stream shared there; quantizing this rank's rows, not XGMI, bounds
         # it: L40 same window against 16, M_r 128 / 256 / 401 / 512 / 704 bench 0.997 / 0.994 / 0.992 / 0.991 / 0.992,
-        # back to back 0.998 / 0.996 / 0.988 / 0.993 / 0.995); 16 past it, the CUs left to the side-stream shared.
-        dp_entry_wgs=((2816, 64), (None, 16)),
-        # The stream tier's sort in its entry's launch, off the critical path, M_r 16-704 (L40 same window against
+        # back to back 0.998 / 0.996 / 0.988 / 0.993 / 0.995); 16 past it, the CUs left to the side-stream shared (the
+        # SDMA x entry of dp_xag_min_m takes HSPLIT_XAG_WGS).
+        dp_entry_wgs=((3456, 64), (None, 16)),
+        # The stream tier's sort in its entry's launch, off the critical path, M_r 16-864 (L40 same window against
         # A71, 4 rounds, M_r 16-512: bench 0.977-0.994, back to back and energy 0.976-0.995; M_r 8 back to back is host
         # bound and bimodal); from M_r 256 the H-split's deterministic sort (DET + CSTART) in it (L43).
-        dp_entry_sort=((60, False), (2816, True), (None, False)),
+        dp_entry_sort=((60, False), (3456, True), (None, False)),
         shared_in_downtp_min_m=8192,
         dp_decode_ag=((8, True), (None, False)),
         stream_fused_shared=True,
@@ -315,11 +321,14 @@ TUNE = {
         # energy -14.3 / -13.5 / -6.8 / -7.6 uJ a token; M_r 256 against A71: bench 0.967, back to back 0.988; M_r 128
         # slower: 1.02-1.04 / 1.02-1.03).
         dp_stream_hsplit=((1020, False), (None, True)),
-        # The H-split from M_r 1536 (M 6144; M7's kernels, same window against Down_tp: M_r 1536 / 1792 / 2048 bench
-        # 0.972 / 0.985 / 0.989, back to back 0.954 / 0.947 / 0.961, energy 0.953 / 0.929 / 0.938); M_r 1024 stays on
-        # Down_tp (1.148 / 1.098 / 1.083: the H-split's fixed costs).
-        dp_hsplit=((6140, False), (None, True)),
-        dp_xag_min_m=4096,
+        # The stream tier's H-split up to R 54 (M_r 864; R 44, M_r 704, on a layer without it): past it Down_tp with
+        # the SDMA x is faster (kernels.md 1.4).
+        dp_stream_hsplit_max_rows=54,
+        # The H-split from M_r 1249 (M 4996; below it Down_tp with the 4-wave Gate/Up and the SDMA x is faster back to
+        # back, kernels.md 1.4).
+        dp_hsplit=((4992, False), (None, True)),
+        # Every Down_tp batch's x all-gathered by SDMA (M_r 768-992: bench 0.960-0.965, back to back 0.950-0.964).
+        dp_xag_min_m=1,
     ),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     (4, 5120, 128): LayerTune(
@@ -1438,13 +1447,18 @@ class MegaMoeTPGfx942:
 
     def _streams(self, M, dp):
         # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
-        w, t = self._weights, self._tune()
-        routes = M * self.cfg.topk
+        return M * self.cfg.topk <= self._stream_rows(M, dp) * self._weights.experts
+
+    def _stream_rows(self, M, dp):
+        # The stream tier's routes per expert at most for an M-row batch (TUNE; dp: ag_rs): dp_stream_hsplit_max_rows
+        # on the stream H-split's batches, else capped by _stream_max_rows.
+        t = self._tune()
+        if dp and t.dp_stream_hsplit_max_rows and self._fused_shared(M) and self._stream_hsplit_of(M):
+            return t.dp_stream_hsplit_max_rows
         rows = t.stream_max_rows
         if dp and t.dp_stream_max_rows is not None:
             rows = t.dp_stream_max_rows
-        rows = _stream_max_rows(self.cfg.model_dim, w.inter_padded, rows)
-        return routes <= rows * w.experts
+        return _stream_max_rows(self.cfg.model_dim, self._weights.inter_padded, rows)
 
     def _quantize(self, x, rows, cols, dtype=None, out=None):
         # Per-row FP8 of x [rows, cols]; dtype None: the decode tier's kernel of the f32 intermediate (same bits).
@@ -1803,9 +1817,11 @@ class MegaMoeTPGfx942:
 
     def _stream_hsplit_rows(self):
         # The stream H-split landing's rows a slot: every route row (and the fused shared one) of the stream tier's
-        # largest batch of up to max_local_tokens a rank.
+        # largest H-split batch (_stream_rows) of up to max_local_tokens a rank.
         cfg, w, t = self.cfg, self._weights, self._tune()
-        rows = _stream_max_rows(cfg.model_dim, w.inter_padded, t.dp_stream_max_rows or t.stream_max_rows)
+        rows = t.dp_stream_hsplit_max_rows or _stream_max_rows(
+            cfg.model_dim, w.inter_padded, t.dp_stream_max_rows or t.stream_max_rows
+        )
         m = min(cfg.max_local_tokens * cfg.world_size, rows * w.experts // cfg.topk)
         return m * self._width()
 
