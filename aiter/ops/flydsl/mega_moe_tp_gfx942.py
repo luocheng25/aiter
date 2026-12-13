@@ -292,10 +292,11 @@ TUNE = {
         xcds=8,
         w1_w16=True,
         stream_gateup_waves=((16, 6),),
-        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1536 (W * M_r > 6140), i.e. on a layer without
-        # the H-split (dp_hsplit): at M_r 2048 bench 1.00x, back to back 0.97x; slower than the 4-wave one at M_r
-        # 1040-1535 (kernels.md 1.4).
-        dp_gateup_persist=((6140, False), (None, True)),
+        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1696 (W * M_r > 6780), which only a layer without
+        # the H-split reaches (dp_hsplit's batches start at M_r 1409): the 4-wave one is not slower anywhere in M_r
+        # 1249-2048 (uniform and Zipf 0.7 routing: bench 0.953-0.999, back to back 0.973-1.015 of it), so the bound is
+        # not a crossover; past 2048 unmeasured (kernels.md 1.4).
+        dp_gateup_persist=((6780, False), (None, True)),
         # 4 blocks an XCD chunk: an expert's 2nd block shares the XCD's L2 with its 1st (1024: W reads 2.02 -> 1.81 GB)
         gateup_xcd_chunk=4,
         # Down_tp: 16-row tiles for blocks of <= 16 valid rows (M_r 1024 / 2048: back to back 0.995, energy 0.996)
@@ -336,9 +337,11 @@ TUNE = {
         # The stream tier's H-split up to R 54 (M_r 864; R 44, M_r 704, on a layer without it): past it Down_tp with
         # the SDMA x is faster (kernels.md 1.4).
         dp_stream_hsplit_max_rows=54,
-        # The H-split from M_r 1249 (M 4996; below it Down_tp with the 4-wave Gate/Up and the SDMA x is faster back to
-        # back, kernels.md 1.4).
-        dp_hsplit=((4992, False), (None, True)),
+        # The H-split from M_r 1409 (M 5636): the worst losses under uniform and Zipf 0.7 routing about even (user
+        # 12-13, kernels.md 1.4): uniform, Down_tp below it at worst at M_r 1408 (bench 7.5%, back to back 3.3% slower
+        # than the H-split); Zipf 0.7, the H-split from it at worst near M_r 1409-1440 (slower by 4.4% bench, 9.3% back
+        # to back).
+        dp_hsplit=((5632, False), (None, True)),
         # Every Down_tp batch's x all-gathered by SDMA (M_r 768-992: bench 0.960-0.965, back to back 0.950-0.964).
         dp_xag_min_m=1,
     ),

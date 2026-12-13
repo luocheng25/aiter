@@ -617,7 +617,7 @@ tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_qua
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_dp4         705   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
 ds_dp4         864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
-ds_dp4         1249  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
+ds_dp4         1409  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1536  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         2049  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         4097  bf16  {HSX}>{HS}>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
@@ -625,7 +625,7 @@ ds_dp4         4096  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_
 ds_dp4         2048  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1535  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         865   bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-ds_dp4         1248  bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
+ds_dp4         1408  bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
 tp2            2053  bf16  a8w4_stream_prep>{PF}>a8w4_down_ar_gather
 tp4            2611  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
@@ -764,10 +764,11 @@ def test_workspace_garbage(pool, shape, M):
 # (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of two, 7 the two kernels again),
 # its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
 # its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
-# 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1249): ds_dp4 1536,
+# 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1409): ds_dp4 1536,
 # 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this rank's rows first anyway), the last
-# batches under its bounds (inclusive): 2048 (dp_shared_preq), 4096 (HSPLIT_P: BM 128), and 1535; then Down_tp's
-# first and last batches 865 (basic) / 1248 (dp_hsplit): the layer leaves the H-split between two calls.
+# batches under its bounds (inclusive): 2048 (dp_shared_preq), 4096 (HSPLIT_P: BM 128), and 1535 (with 1536: the
+# sides of its bound before M16); then Down_tp's first and last batches 865 (basic) / 1408 (dp_hsplit): the layer
+# leaves the H-split between two calls.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -854,7 +855,7 @@ def test_rejected_arguments(pool):
 # decode kernel, one / two Gate/Up tasks a workgroup, its parities carried from call to call); ds_dp4 401 / 864 (first
 # and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device;
 # ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels; ds_dp4
-# 865 / 1248 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
+# 865 / 1408 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
 # itself, and waited for (x_wait), the shared expert local on the side stream. ds_dp4 128 (dp_entry_sort,
 # dp_stream_qout): the sort in the entry's launch and the Gate/Up's mid quantization, their arrival counts carried from
 # call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64). ds 12 / 13: the last decode
@@ -867,14 +868,14 @@ GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 865)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
-GRAPH += [("ds_dp4", 401), ("ds_dp4", 864), ("ds_dp4", 2049), ("ds_dp4", 1248)]
+GRAPH += [("ds_dp4", 401), ("ds_dp4", 864), ("ds_dp4", 2049), ("ds_dp4", 1408)]
 GRAPH += [("ds_dp4", 128), ("ds_dp4", 256)]
 # GRAPH_FIRST (shape, M_r, max_local_tokens, M_r before): a layer of its own captures its first H-split batch after a
 # batch of another tier was captured (2049 after Down_tp with the SDMA x: its queues and flags only; 256, the stream
 # tier's H-split, after 128: none of its buffers). The H-split's buffers are built by its first batch, collectively: a
 # capture before any eager run of it raises on every rank, before any of its collectives; prepare() builds them, then
 # both graphs replay right (the first one's tables updated in place).
-GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1248), ("ds_dp4", 256, 256, 128)]
+GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1408), ("ds_dp4", 256, 256, 128)]
 GRAPH_PATH = {
     ("ds_layer_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
     "a8w4_moesum_ar_lamport",
@@ -961,7 +962,7 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
 # right sums. ds_layer_tp4 4: the whole-layer decode kernel (its Down waits on its own Gate/Up's mid, then the
 # exchange). ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
-# 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 1248: Down_tp's wait for the x rows
+# 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 1408: Down_tp's wait for the x rows
 # all-gathered by SDMA (x_wait) too; ds_dp4 256: the stream tier's H-split (its entry's sort waiting on the routes, the
 # Down on the all-gathered mid, Y on the pushed sums) with blocks of 32 and whole rows from the entry.
 PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1), ("ds_layer_tp4", 4): (2, 2)}
@@ -969,7 +970,7 @@ PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
-PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8), ("ds_dp4", 1248): (8, 9)}
+PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8), ("ds_dp4", 1408): (8, 9)}
 PEER |= {("ds_dp4", 256): (8, 8)}
 
 
@@ -1056,8 +1057,8 @@ def test_mid_precision_guard(pool):
 # past 2**31 bytes (ds_dp4: from 33947 rows per rank; the route sums [rows, H / 4] BF16 bind first) keeps the layer on
 # Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance; its x all-gather by SDMA
 # (dp_xag_min_m) grows the workspace by less than HSPLIT_CAP_GROW bytes (its queues' flags: no H-split landing, ~2 GiB).
-# HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1249) likewise takes no landing on its
-# SDMA x batches (M_r 1248: PATHS' last Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first
+# HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1409) likewise takes no landing on its
+# SDMA x batches (M_r 1408: PATHS' last Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first
 # H-split batch. Last column: the H-split w2 copies set_weights builds -- "h" the prefill H-split's, "s" the stream
 # tier's (dp_stream_hsplit, M_r >= 256) -- only for a layer whose max_local_tokens reaches them, none past the 32-bit
 # cap; "s" stores the other ranks' quarters only (this rank's is the TP w2's): the storages holding the TP w2 arrays and
@@ -1066,8 +1067,8 @@ def test_mid_precision_guard(pool):
 # neither copy (M_r 193), 256 the stream tier's only (M_r 256, its H-split); neither takes the prefill H-split's
 # landing ("land").
 HSPLIT_CAP = ("ds_dp4", 2049, 33947, "")
-HSPLIT_NONE = ("ds_dp4", 1248, 1248, "s")
-HSPLIT_LAZY = ("ds_dp4", 1248, 2049, "hs")
+HSPLIT_NONE = ("ds_dp4", 1408, 1408, "s")
+HSPLIT_LAZY = ("ds_dp4", 1408, 2049, "hs")
 HSPLIT_SMALL = (("ds_dp4", 193, 255, ""), ("ds_dp4", 256, 256, "s"))
 HSPLIT_CAP_GROW = 1 << 20
 # HSPLIT_CAP's layer around its stream tier's end (M_r, the reference's mid, path): no H-split there either
