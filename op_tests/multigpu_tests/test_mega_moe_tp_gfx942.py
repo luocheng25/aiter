@@ -646,6 +646,8 @@ ds_layer_tp4   3     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   4     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   6     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   9     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   10    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
@@ -899,8 +901,8 @@ def test_workspace_garbage(pool, shape, M):
 # fused / folded bounds (stream_fused_shared, by W * M_r; Pro folds 257-832): pro_layer_tp8 256, pro_dp8 32 / 104 / 105;
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 864: the stream H-split's R 54; 704 / 705, the sides
-# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), M 12 / 13
-# (eagerly decode: the rows GRAPH captures on both sides of decode_max_m_graph), its whole-layer decode kernel's
+# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), M 9 / 10 /
+# 12 / 13 (eagerly decode: the rows GRAPH captures on both sides of decode_max_m_graph), its whole-layer decode kernel's
 # (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of two, 7 the two kernels again),
 # its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3), its w2h_only layer's
 # (decode_w2h: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, 8 / 9 the last of two / one again,
@@ -1041,15 +1043,15 @@ def test_rejected_arguments(pool):
 # ds_w2h 10 / 16 / 17: its ar stream H-split inside capture (the mid stores into every rank's landing of the call's
 # parity, the exit's inbox parities carried; 10 / 16 eagerly decode, PATHS); ds_w2h_dp4 1 / 3: its ag_rs one with the
 # entry, two / one Gate/Up tasks a workgroup (the entry's per-row flags and per-task counters carried); ds_w2h_dp4 5:
-# its stream tier's H-split with blocks of 16, sorted in the entry's launch. ds 12 / 13 (ds_w2h 9 / 10): the last
+# its stream tier's H-split with blocks of 16, sorted in the entry's launch. ds 9 / 10 (ds_w2h 9 / 10): the last
 # decode and the first stream batch inside capture (TUNE's decode_max_m_graph, decode_w2h_max_m_graph; eagerly both
-# decode, PATHS): GRAPH_PATH holds the captured path where it is not the row's of PATHS. ds_borrow 2 / 13: sglang's
-# ar instance on the ag_rs layer's weights (weights_from), the whole-layer decode kernel and the stream tier;
-# ds_w2h_borrow_dp 13: its w2h_only pair, captured on the ar stream H-split (its workspace's landing of 1024 rows). Then
-# the last batch eagerly on its second group: the path of PATHS, the output bitwise the replay's (but for Qwen3.8's
-# atomic streaming Down and GRAPH_PATH's other tier).
+# decode, PATHS), ds 12 / 13 stream ones too: GRAPH_PATH holds the captured path where it is not the row's of PATHS.
+# ds_borrow 2 / 13: sglang's ar instance on the ag_rs layer's weights (weights_from), the whole-layer decode kernel and
+# the stream tier; ds_w2h_borrow_dp 13: its w2h_only pair, captured on the ar stream H-split (its workspace's landing
+# of 1024 rows). Then the last batch eagerly on its second group: the path of PATHS, the output bitwise the replay's
+# (but for Qwen3.8's atomic streaming Down and GRAPH_PATH's other tier).
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
-GRAPH += [("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
+GRAPH += [("ds_layer_tp4", 9), ("ds_layer_tp4", 10), ("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
 GRAPH += [("ds_w2h_tp4", 1), ("ds_w2h_tp4", 4), ("ds_w2h_tp4", 9), ("ds_w2h_tp4", 10), ("ds_w2h_tp4", 16)]
 GRAPH += [("ds_w2h_tp4", 17)]
 GRAPH += [("ds_w2h_dp4", 1), ("ds_w2h_dp4", 3), ("ds_w2h_dp4", 5)]
@@ -1082,6 +1084,7 @@ GRAPH_PATH = {
     ("ds_w2h_tp4", 16): PARTS["HAR16"],
     ("ds_w2h_borrow_dp_tp4", 13): PARTS["HAR16"],
 }
+GRAPH_PATH |= {("ds_layer_tp4", m): GRAPH_PATH["ds_layer_tp4", 13] for m in (10, 12)}
 
 
 def _job_graph(state, shape, M, tokens=0, first=0, grow=0):

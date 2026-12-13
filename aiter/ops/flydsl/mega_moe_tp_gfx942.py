@@ -199,6 +199,9 @@ class LayerTune:
     # kernel on the H-split w2 (decode.compile_decode_fused_h; ag_rs: its "dp" variant) whose workgroups take that many
     # Gate/Up tasks (1 / 2); False: no w2h_only layer.
     decode_w2h: object = False
+    # A w2h_only ar layer's decode tier, by the batch's rows: that kernel's Down decodes its w2h before its mid rows
+    # arrive (compile_decode_fused_h PRE).
+    decode_w2h_pre: object = False
     # A w2h_only ag_rs layer's decode tier, by the batch's rows: the entry fused into that kernel (AG), else quant_ag
     # first (PREQUANT).
     dp_decode_w2h_ag: object = False
@@ -285,10 +288,11 @@ TUNE = {
     # DeepSeek-V4.1: fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
     (4, 5120): LayerTune(
         decode_max_m=16,
-        # In CUDA graph capture the stream tier from M 13 (same window against the decode tier, graph 4 calls back to
-        # back / aligned / cold: M13 0.903 / 0.930 / 0.963, M16 0.820 / 0.846 / 0.883; cold M9 1.05, M12 1.011);
-        # eagerly decode up to 16: its host issue is half the stream tier's (back to back M13 1.2-1.3x).
-        decode_max_m_graph=12,
+        # In CUDA graph capture the stream tier from M 10, as a w2h_only layer's (kernels.md 1.4: inside a decode step,
+        # between an attention stand-in and its all-reduce, the MoE at M 10 / 11 / 12 takes 0.93 / 0.89 / 0.88 of the
+        # decode tier's time; at M 9 0.97, but 1.06 on a flushed cache); eagerly decode up to 16: its host issue is half
+        # the stream tier's (back to back M13 1.2-1.3x).
+        decode_max_m_graph=9,
         # w2h_only: its stream tier (the H-split) from M 10 in capture (same window against its decode tier, graph 4
         # calls back to back / aligned / cold: M9 0.955 / 0.973 / 1.033, M10 0.890 / 0.901 / 0.967, M12 0.867 / 0.943 /
         # 0.983).
@@ -337,6 +341,9 @@ TUNE = {
         # w2h_only: one Gate/Up task a workgroup up to M 2 and past 8, two at M 3-8 (graph, same window against the
         # default layer: kernels.md 3.2 A).
         decode_w2h=((2, 1), (8, 2), (None, 1)),
+        # w2h_only ar: the Down's weights decoded before its mid rows arrive, at M 1 only (in a decode step's context
+        # its MoE 1.056 -> 1.030 of the default layer's; slower at M 2-8: kernels.md 3.2 A).
+        decode_w2h_pre=((1, True), (None, False)),
         dp_decode_w2h_ag=True,
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
@@ -1427,8 +1434,8 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
-        ar inside CUDA graph capture: batches past TUNE's ``decode_max_m_graph`` (DeepSeek-V4.1: M 13-16; a
-        ``w2h_only`` layer's ``decode_w2h_max_m_graph``: M 10-16) take the stream tier, not the decode tier eager calls
+        ar inside CUDA graph capture: batches past TUNE's ``decode_max_m_graph`` (a ``w2h_only`` layer's
+        ``decode_w2h_max_m_graph``; DeepSeek-V4.1: M 10-16 both) take the stream tier, not the decode tier eager calls
         take; their outputs agree within the acceptance, not bitwise. A ``w2h_only`` ar layer's stream tier (and
         batches past it) agree with the default layer's within the acceptance (another summation order); its decode
         tier is bitwise the default layer's.
@@ -1737,6 +1744,7 @@ class MegaMoeTPGfx942:
             assert (home is None) == (xs is None and not entry) and not paired, "w2h_only: the decode tier's rows"
             gu_aux, down_aux = t.decode_w_aux
             dp = {} if home is None else {"DEST": "dp", **({"AG": cfg.world_size} if entry else {"PREQUANT": True})}
+            pre = home is None and bool(_by_batch(t.decode_w2h_pre, M))
             launch = _kernel(
                 decode.compile_decode_fused_h,
                 dev,
@@ -1751,6 +1759,7 @@ class MegaMoeTPGfx942:
                 GU_W_AUX=gu_aux,
                 DOWN_W_AUX=down_aux,
                 **dp,
+                **({"PRE": True} if pre else {}),
             )
             sw1, err = (w.shared_w1, w.shared_w1_scale), (self._err, cfg.rank, self._limit_of(M))
             state = (ws.dhland, ws.dhltab, ws.dhxtab, *err, ws.dhgpar, ws.dhdpar)

@@ -1405,6 +1405,7 @@ def down_decode_mixed_partials(
     W16=False,
     hooks=None,
     W2H=0,
+    PRE=False,
 ):
     """Body of the decode Down that quantizes its f32 mid rows itself: one wave per routing column, 32 channels of
     a token per workgroup, partials into LDS; returns (tid, j, token, part_base) for down_decode_mixed_sum (after a
@@ -1416,7 +1417,8 @@ def down_decode_mixed_partials(
     p_topk_weight unread.
     W2H = WORLD (compile_decode_fused_h; hooks, SHARED, K % 512 == 64): the routed weights are w2h (16-byte layout of
     WORLD x K in down_lm G128's K order: every slice's full 128-K blocks, then the slices' 64-K tails, two a block)
-    and K is slice hooks.z of it: its full blocks and its tail's half, all loads issued first."""
+    and K is slice hooks.z of it: its full blocks and its tail's half, all loads issued first. PRE (W2H): the routed
+    waves decode those weights before mids() (held in VGPRs); outputs bitwise unchanged."""
     KB = K // 64
     KBP = KP // 64
     KQ = delta_dwords(K)
@@ -1429,6 +1431,7 @@ def down_decode_mixed_partials(
 
     assert hooks is None or not W16
     assert not W2H or (hooks is not None and SHARED and K % 512 == 64), (W2H, K)
+    assert W2H or not PRE
     # j: 16-row blocks 2 j and 2 j + 1
     if const_expr(hooks is None):
         tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_prologue(
@@ -1554,7 +1557,28 @@ def down_decode_mixed_partials(
             load_dword(s_buf, fx.Int32((lane % 16) * 4), fx.Int32((2 * j + b) * 64))[0]
             for b in range_constexpr(2)
         ]
+
+        def decoded(b, k):
+            # Block b's MFMA operands of 128-K block k of the slice (k == NF: its tail's half).
+            if const_expr(k < NF):
+                lut = _lut_at(lut_base, dfull[b][k // 4], fx.Uint32(8 * (k % 4)))
+                raw = raws[b][k]
+                ops = _decode_pair([raw[0], raw[1]], lut) + _decode_pair([raw[2], raw[3]], lut)
+            else:
+                lut = _lut_at(lut_base, dtail[b], fx.Uint32(8) * fx.Uint32(kt % 4))
+                ops = _decode_pair([tails[b][0], tails[b][1]], lut)
+            return ops
+
         rocdl.sched_barrier(0)
+        pre = [[], []]
+        if const_expr(PRE):
+            # The LUT reads follow the other lanes' LUT stores (a fence); the asm keeps the decode ahead of mids().
+            _wave_fence()
+            for k in range_constexpr(NF + 1):
+                for b in range_constexpr(2):
+                    pre[b].append(decoded(b, k))
+            _keep([op for ops_b in pre for ops in ops_b for op in ops], "v")
+            rocdl.sched_barrier(0)
         mids = _hook(hooks, "mids", row + wave, lane)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
@@ -1575,13 +1599,10 @@ def down_decode_mixed_partials(
                 xt = _lds_load(mq_base, base + NF * 128 + g * 16, fx.Int64, 2, 16)
                 xop = [xt[0], xt[1]]
             for b in range_constexpr(2):
-                if const_expr(k < NF):
-                    lut = _lut_at(lut_base, dfull[b][k // 4], fx.Uint32(8 * (k % 4)))
-                    raw = raws[b][k]
-                    ops = _decode_pair([raw[0], raw[1]], lut) + _decode_pair([raw[2], raw[3]], lut)
+                if const_expr(PRE):
+                    ops = pre[b][k]
                 else:
-                    lut = _lut_at(lut_base, dtail[b], fx.Uint32(8) * fx.Uint32(kt % 4))
-                    ops = _decode_pair([tails[b][0], tails[b][1]], lut)
+                    ops = decoded(b, k)
                 for c in range_constexpr(len(xop)):
                     accs[b] = _mfma(xop[c], ops[c], accs[b])
         # A masked route adds nothing, whatever its routing weight (it read no weights above).
@@ -2540,7 +2561,8 @@ def _exit_home(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, lim
 
 @functools.cache
 def compile_decode_fused_h(
-    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", PREQUANT=False, AG=0
+    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", PREQUANT=False, AG=0,
+    PRE=False,
 ):
     """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2h, w2h_delta,
     w2h_scale, shared_w2h, shared_w2h_scale, out, M, land, ltab, xtab, err, rank, limit, gpar, dpar, stream): the ar
@@ -2558,7 +2580,8 @@ def compile_decode_fused_h(
     [fused_parity_words(TOPK, I, H)] (0 at first), as compile_decode_fused's. Outputs bitwise compile_decode_fused's
     on the TP w2 of the same weights (the mid quantized per row of each rank's I as there) where every 32-K group's
     E8M0 code is within MAX_DELTA of its w2h row's largest. Deadlock-free by launch order: a Gate/Up task never
-    waits, a Down waits on Gate/Up tasks (lower ids) and on the slices of its (j, t) (adjacent ids).
+    waits, a Down waits on Gate/Up tasks (lower ids) and on the slices of its (j, t) (adjacent ids). PRE ("ar"): the
+    Down's routed waves decode their weights before polling the mid row (same outputs, more VGPRs).
     DEST "dp" (the ag_rs decode tier; symbol fused_h_name("dp")): x / topk_ids / topk_weight are every rank's M = WORLD
     m rows (quant_ag's), token t's slices go to its home rank t // m only, which alone sums them into out (its tokens'
     rows of [M, H]); outputs bitwise the ag_rs decode tier's two kernels. PREQUANT: x FP8 [M, H] with x_scale f32 [M]
@@ -2572,6 +2595,7 @@ def compile_decode_fused_h(
     weight loads. A Gate/Up task then waits for its row's entry flag; the pushers (the first AG tasks) push first."""
     assert DEST in DESTS, DEST
     assert not AG or (AG == WORLD and DEST == "dp" and not PREQUANT), (AG, WORLD, DEST, PREQUANT)
+    assert not PRE or DEST == "ar", (PRE, DEST)
     LROWS = MAX_M * TOPK
     _, gu_body, NJ, SLOTS, THREADS = _gateup_decode_parts(
         N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, PREQUANT=PREQUANT, W_AUX=GU_W_AUX,
@@ -2681,7 +2705,7 @@ def compile_decode_fused_h(
             )
             ptrs = (p_land, p_ids, p_tw, p_w2h, p_w2h_delta, p_w2h_scale, *shared)
             _, j, token, part_base = down_decode_mixed_partials(
-                *MIX, *ptrs, W_AUX=DOWN_W_AUX, hooks=hooks, W2H=WORLD
+                *MIX, *ptrs, W_AUX=DOWN_W_AUX, hooks=hooks, W2H=WORLD, PRE=PRE
             )
             gpu.barrier()
 
@@ -2732,6 +2756,7 @@ def fused_h_compile_arms(zt):
     ag = [*head, zt(i32), zt(i32), zt(i32), 1]
     return {
         "fused_h_ar1": ({**ds, "GUW": 1}, head),
+        "fused_h_ar1_pre": ({**ds, "GUW": 1, "PRE": True}, head),
         "fused_h_ar2": ({**ds, "GUW": 2}, head),
         "fused_h_rs1": ({**ds, "GUW": 1, "DEST": "dp", "PREQUANT": True}, dp),
         "fused_h_rs2": ({**ds, "GUW": 2, "DEST": "dp", "PREQUANT": True}, dp),

@@ -790,11 +790,12 @@ def _s_load(p, offset, count=1):
     return rocdl.s_buffer_load(ptr, offset, count=count)
 
 
-def _keep(values):
-    # Empty asm reading the values pins their loads here: LLVM would sink them to their first uses (latencies add up).
+def _keep(values, reg="s"):
+    # Empty asm reading the values (reg: their register class, "s" / "v") pins what computes them here: LLVM would
+    # sink it to their first uses (latencies add up).
     operands = [v.ir_value() for v in values]
     llvm.inline_asm(
-        None, operands, "", ",".join(["s"] * len(operands)), has_side_effects=True
+        None, operands, "", ",".join([reg] * len(operands)), has_side_effects=True
     )
 
 
