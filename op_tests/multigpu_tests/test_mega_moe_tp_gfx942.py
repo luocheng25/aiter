@@ -13,6 +13,7 @@ summed over the group; min(8, GPUs) pool processes run it (rank r: GPU r; the TP
 
 import argparse
 import collections
+import dataclasses
 import importlib
 import importlib.abc
 import importlib.util
@@ -458,16 +459,28 @@ ON_DEFAULT_GROUPS = ("mtp_layer_tp4", "pro_layer_tp8")
 # inputs and reference they take (rows, graph, waits and garbage as that shape's; built on other weights, then
 # set_weights: _layer; basic rows also compare its output and that the layer holds no TP-layout w2).
 W2H_ONLY = {"ds_w2h_tp4": "ds_layer_tp4"}
+# sglang's ar instance of DeepSeek-V4.1 (max_local_tokens AR_TOKENS: decode and short batches, M <= 1024): name -> the
+# layer whose converted weights it takes (MegaMoeTPGfx942(weights_from=...), README 2: no conversion, no copy; with
+# its w2h_only), or None: its own (no shared Down rows in w2_scale: no batch reaches shared_in_downtp_min_m). Rows,
+# inputs and reference as ds_layer_tp4's; basic rows also compare its output (bitwise) and that it holds only the
+# lender's weight tensors.
+AR_TOKENS = 256
+AR_SMALL = {"ds_ar256_tp4": None, "ds_borrow_tp4": "ds_dp4", "ds_w2h_borrow_tp4": "ds_w2h_tp4"}
 
 
 def _base(shape):
-    return W2H_ONLY.get(shape, shape)
+    return "ds_layer_tp4" if shape in AR_SMALL else W2H_ONLY.get(shape, shape)
 
 
 def _layer(state, shape):
     """This rank's (layer, routed weights, shared weights) of a shape, built once (collective). ON_DEFAULT_GROUPS:
     see there; mtp_layer_tp4 and W2H_ONLY: built on other weights, then set_weights (W2H_ONLY: every rank's w2 and
-    shared w2 rows exchanged again). W2H_ONLY: its shape's weights, w2h_only (a constructor keyword, with them)."""
+    shared w2 rows exchanged again). W2H_ONLY: its shape's weights, w2h_only (a constructor keyword, with them);
+    AR_SMALL: see there (a lender's weights are its shape's)."""
+    if shape in AR_SMALL and AR_SMALL[shape] and shape not in state.layers:
+        lender, raw, shared = _layer(state, AR_SMALL[shape])
+        kw = {"weights_from": lender, "w2h_only": lender._w2h_only}
+        state.layers[shape] = (new_layer(state, _base(shape), kw, max_local_tokens=AR_TOKENS), raw, shared)
     if shape not in state.layers:
         later = shape == "mtp_layer_tp4" or shape in W2H_ONLY
         default = shape in ON_DEFAULT_GROUPS and SHAPES[shape].world == state.world
@@ -475,7 +488,8 @@ def _layer(state, shape):
         weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
         if shape in W2H_ONLY:
             weights["w2h_only"] = True
-        layer = new_layer(state, _base(shape), weights, comm=(None, None) if default else None)
+        cfg = {"max_local_tokens": AR_TOKENS} if shape in AR_SMALL else {}
+        layer = new_layer(state, _base(shape), weights, comm=(None, None) if default else None, **cfg)
         if later:
             raw, shared = state.weights(_base(shape))
             layer.set_weights(**to_megamoe_layout(raw), **shared_kwargs(shared))
@@ -580,12 +594,14 @@ def _rows(results, shape):
 # PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
 # ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the whole-layer
 # decode kernel's first, one Gate/Up task a workgroup; ds 1: the two kernels below it; ds_w2h 1: the w2h_only layer's
-# kernel, one Gate/Up task a workgroup), the TP8 shapes' apart. Rows alternate between shapes (tier jumps; an ar and an
-# ag_rs layer share a group). A row runs twice on masked routing: plain, then int64 ids and BF16 weights as column views
-# into a NaN-filled out (ar: 2 bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2
-# bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics, tolerance), the padding token 0, out returned; W2H_ONLY rows:
-# the output bitwise their shape's layer's too, the layer holding no TP-layout w2 (routed or shared) nor the stream
-# tier's shared arrays (what w2h_only saves).
+# kernel, one Gate/Up task a workgroup), the TP8 shapes' apart, and the first row of each AR_SMALL layer (sglang's ar
+# instance: its own weights, borrowed from the ag_rs layer, w2h_only borrowed). Rows alternate between shapes (tier
+# jumps; an ar and an ag_rs layer share a group; a borrowed layer's calls between its lender's). A row runs twice on
+# masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off).
+# Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's streaming
+# Down: BF16 atomics, tolerance), the padding token 0, out returned; W2H_ONLY and AR_SMALL rows: the output bitwise
+# their shape's layer's too, a borrowed layer's weight tensors all its lender's; W2H_ONLY rows: the layer holding no
+# TP-layout w2 (routed or shared) nor the stream tier's shared arrays (what w2h_only saves).
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "AGS": "a8w4_quant_ag_sort",
@@ -606,6 +622,7 @@ tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
 ds_layer_tp4   1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_w2h_tp4     1     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   2     row   a8w4_decode_fused_ar>shared_mixed
+ds_borrow_tp4  2     row   a8w4_decode_fused_ar>shared_mixed
 mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_dp4         1     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
@@ -617,17 +634,22 @@ ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_m
 ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_borrow_tp4  1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_borrow_tp4  13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_w2h_tp4     2     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     3     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     4     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     8     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     9     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     16    row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_borrow_tp4 4  row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_borrow_tp4 16 row   a8w4_decode_fused_h_ar>shared_mixed
 ds_dp4         2     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         4     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 tp2            7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_quant_fp8>a8w4_down_stream_bm16>custom_all_reduce
 ds_layer_tp4   17    row   a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>a8w4_moesum_ar_lamport
+ds_borrow_tp4  17    row   a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>a8w4_moesum_ar_lamport
 mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
 ds_dp4         5     row   {AG}>a8w4_gateup_stream_bm16_sh_q>a8w4_down_stream_bm16_sh>a8w4_moesum_rs_lamport
 mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
@@ -650,11 +672,15 @@ tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_qua
 ds_layer_tp4   65    row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
 ds_layer_tp4   257   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
 ds_layer_tp4   512   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
+ds_borrow_tp4  136   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
 mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
 ds_layer_tp4   513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar_sh>a8w4_down_ar_gather
 mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 ds_layer_tp4   833   row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
+ds_ar256_tp4   1024  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
+ds_borrow_tp4  1024  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
+ds_w2h_borrow_tp4 1  row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
@@ -716,7 +742,20 @@ PATH_OF = {(s, m): (p, q) for s, m, p, q in BASIC}
 FIRST = {
     (p, SHAPES[_base(s)].mode, SHAPES[_base(s)].world > 4): (s, m) for s, m, p, _ in reversed(BASIC)
 }.values()
+FIRST = {*FIRST, *{s: (s, m) for s, m, _, _ in reversed(BASIC) if s in AR_SMALL}.values()}
 ROWS = [(r, f"{r[0]}_m{r[1]}", [pytest.mark.basic] * (r[:2] in FIRST)) for r in BASIC]
+
+
+def _lent(lender, layer):
+    """Whether every converted weight tensor of ``layer`` is one of ``lender``'s (MegaMoeTPGfx942(weights_from=))."""
+
+    def held(x):
+        ts = [getattr(x._weights, f.name) for f in dataclasses.fields(x._weights)]
+        ts += [t for a in ("_shared_full", "_sw2s", "_w2h", "_w2h_g", "_sw2h") for t in getattr(x, a) or ()]
+        return {t.data_ptr() for t in ts if isinstance(t, torch.Tensor)}
+
+    mine = held(layer)
+    return bool(mine) and mine <= held(lender)
 
 
 def _job_basic(state, shape, M):
@@ -727,10 +766,13 @@ def _job_basic(state, shape, M):
     y = layer.forward(x, tw, ids).clone()
     row, ref = _verify(state, shape, M, full, y) if M else ({}, None)
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
-    if shape in W2H_ONLY:  # bitwise its shape's layer (the TP w2), holding none of the arrays only the TP tiers read
+    if shape in W2H_ONLY or shape in AR_SMALL:  # bitwise its shape's layer (the TP w2, its own weights)
         row["base"] = torch.equal(y, _layer(state, _base(shape))[0].forward(x, tw, ids))
+    if shape in W2H_ONLY:  # holding none of the arrays only the TP tiers read
         tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w1_s", "shared_w2_s")
         row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
+    if AR_SMALL.get(shape):  # weights_from: no weight tensor of its own
+        row["base"] = row["base"] and _lent(_layer(state, AR_SMALL[shape])[0], layer)
     ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
     buf = x.new_full((n * s.H + 1,), float("nan"))
     out = buf[int(ar) : int(ar) + n * s.H].view(n, s.H)
@@ -825,11 +867,14 @@ def _job_errors(state):
     from functools import partial
 
     from aiter import ActivationType
+    from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
     names = ("tp4", "ds_layer_tp4", "ds_dp4", "ds_w2h_tp4")
     if not state.member(names[0]):
         return []
     (T, tr, _), (D, dr, shared), (P, _, _), (Wh, _, _) = (_layer(state, s) for s in names)
+    Q = _layer(state, "tp2")[0] if state.member("tp2") else None
+    other = dist.new_group([0, 2], backend="gloo")  # every rank: rank 0's TP2 group of other ranks than tp2's
     if state.rank != 0:
         return []
     w, wd = to_megamoe_layout(tr), to_megamoe_layout(dr)
@@ -837,6 +882,9 @@ def _job_errors(state):
     past = state.inputs("ds_layer_tp4", 17, 0, False)  # the decode tier's end + 1 (decode_max_m)
     nan_w1, nan_codes = shared[0].clone(), w["w1_scale"].clone()
     nan_w1.view(torch.uint8)[0, 0], nan_codes.view(torch.uint8)[:] = 0x7F, 255
+    # code 255 in the last expert's last 32 rows of w2_scale alone: the last of its check's chunks (CONVERT_CHUNK_BYTES)
+    nan_tail = wd["w2_scale"].clone()
+    nan_tail.view(torch.uint8)[-32:] = 255
     blocks = torch.full((160, 18), 127, dtype=torch.uint8, device=state.device)
     # 128x128 block scales of shared_w2's 576 columns: not a multiple of 128
     blocks128 = torch.full((40, 5), 127, dtype=torch.uint8, device=state.device)
@@ -849,6 +897,11 @@ def _job_errors(state):
     def new(shape, weights, **kw):  # the shape's layer; kw: weights replaced, config
         cfg = {k: kw.pop(k) for k in list(kw) if k not in weights}
         return new_layer(state, shape, {**weights, **kw}, **cfg)
+
+    def borrow(lender, cfg=None, **kw):  # weights_from: the lender's config but cfg, its group and device but kw
+        group, cpu = state.tp[lender.cfg.world_size]
+        kw = {"weights_from": lender, "group": group, "cpu_group": cpu, "device": state.device, **kw}
+        return MegaMoeTPGfx942(dataclasses.replace(lender.cfg, **(cfg or {})), **kw)
 
     ws = {**wd, **shared_kwargs(shared)}
     tp, sh = partial(new, "tp4", w), partial(new, "ds_layer_tp4", ws)
@@ -865,6 +918,7 @@ def _job_errors(state):
         (V, "w1", lambda: tp(w1=w["w1"][:, :-16])),
         (TE, "w2", lambda: tp(w2=w["w2"].view(torch.int8))),
         (V, "255", lambda: tp(w1_scale=nan_codes)),
+        (V, "255", lambda: sh(w2_scale=nan_tail)),
         (V, "needs all of", lambda: sh(shared_w2_scale=None)),
         (V, "one format", lambda: sh(shared_w2_scale=blocks)),
         (V, "multiples of 128", lambda: sh(shared_w2_scale=blocks128)),
@@ -886,6 +940,18 @@ def _job_errors(state):
         (V, "w2h_only is for", lambda: new_layer(state, "ds_dp4", {**ws, "w2h_only": True})),
         (V, "w2h_only is for", lambda: new_layer(state, "tp4", {**w, "w2h_only": True})),
         (V, "past the decode tier", lambda: Wh.forward(*past)),
+        # weights_from (AR_SMALL): another instance of the same layer, group, device and w2h_only holding what it reads
+        (TE, "are required", lambda: new_layer(state, "ds_layer_tp4", {})),
+        (V, "pass no weights", lambda: borrow(P, {"comm_mode": "ar"}, w1=wd["w1"])),
+        (V, "must be an open", lambda: borrow(D, weights_from=object())),
+        (V, "another layer", lambda: borrow(D, {"experts": 128, "topk": 3})),
+        (V, "another process group", lambda: borrow(Q, group=other, cpu_group=None)),
+        (V, "weights_from is on", lambda: borrow(D, device=torch.device("cuda", 1))),
+        (V, "different w2 layouts", lambda: borrow(D, w2h_only=True)),
+        (V, "different w2 layouts", lambda: borrow(Wh)),
+        (V, "holds no _shared_full", lambda: borrow(D, {"comm_mode": "ag_rs"})),
+        # an ar layer whose largest batch (4 x 2048 rows) just reaches shared_in_downtp_min_m (8192)
+        (V, "shared Down rows", lambda: borrow(P, {"comm_mode": "ar", "max_local_tokens": 2048})),
     ]
     failures = []
     for i, (exc, text, call) in enumerate(cases):
@@ -901,7 +967,7 @@ def _job_errors(state):
 def test_rejected_arguments(pool):
     failures = pool.run("errors")[0]
     assert not failures, "\n".join(failures)
-    for shape, M in (("tp4", 205), ("ds_layer_tp4", 4), ("ds_w2h_tp4", 4)):
+    for shape, M in (("tp4", 205), ("ds_layer_tp4", 4), ("ds_w2h_tp4", 4), ("ds_borrow_tp4", 2)):
         test_basic(pool, shape, M, PATH_OF[shape, M][0])
 
 
@@ -917,12 +983,14 @@ def test_rejected_arguments(pool):
 # layer's kernel, one / two Gate/Up tasks a workgroup (its landing and exit slots of every rank, parities carried);
 # ds_w2h 16: inside capture too it decodes up to decode_max_m (no stream tier: prepare() warms none either).
 # ds 12 / 13: the last decode and the first stream batch inside capture (TUNE's decode_max_m_graph; eagerly both
-# decode, PATHS): GRAPH_PATH holds the captured path where it is not the row's of PATHS. Then the last batch eagerly on
-# its second group: the path of PATHS, the output bitwise the replay's (but for Qwen3.8's atomic streaming Down and
-# GRAPH_PATH's other tier).
+# decode, PATHS): GRAPH_PATH holds the captured path where it is not the row's of PATHS. ds_borrow 2 / 13: sglang's
+# ar instance on the ag_rs layer's weights (weights_from), the whole-layer decode kernel and the stream tier. Then the
+# last batch eagerly on its second group: the path of PATHS, the output bitwise the replay's (but for Qwen3.8's atomic
+# streaming Down and GRAPH_PATH's other tier).
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
 GRAPH += [("ds_w2h_tp4", 1), ("ds_w2h_tp4", 4), ("ds_w2h_tp4", 16)]
+GRAPH += [("ds_borrow_tp4", 2), ("ds_borrow_tp4", 13)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 865)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
@@ -937,6 +1005,8 @@ GRAPH += [("ds_dp4", 128), ("ds_dp4", 256)]
 GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1408), ("ds_dp4", 256, 256, 128)]
 GRAPH_PATH = {
     ("ds_layer_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
+    "a8w4_moesum_ar_lamport",
+    ("ds_borrow_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
     "a8w4_moesum_ar_lamport",
 }
 
@@ -1374,6 +1444,42 @@ def test_decode_fused_bitwise(pool):
     assert len(rows) == 4 * 2 * len(FUSED_BITS_M), rows
     for r in rows:
         assert r["err"] == 0 and r["paths"] == want and r["same"], r
+
+
+# --- 2.7 weights_from across calls: the shapes' layers take their weights once and stay open ------------------------
+# sglang's ar instance (ds_borrow_tp4) on a fresh ag_rs layer's weights, M 2 (the whole-layer decode kernel) and 17
+# (the stream tier): its output stays bitwise the own-weights layer's (ds_layer_tp4) after the lender's set_weights on
+# other weights (the lender's tensors then all new) and after the lender's close: it keeps the tensors it took.
+BORROW_CALLS_M = (2, 17)
+
+
+def _job_borrow_calls(state):
+    if not state.member("ds_dp4"):
+        return None
+    raw, shared = state.weights("ds_dp4")
+    lender = new_layer(state, "ds_dp4", {**to_megamoe_layout(raw), **shared_kwargs(shared)})
+    layer = new_layer(state, "ds_layer_tp4", {"weights_from": lender}, max_local_tokens=AR_TOKENS)
+    try:
+        args = [_batch(state, "ds_borrow_tp4", M, 1, masked=True)[1] for M in BORROW_CALLS_M]
+        want = [_layer(state, "ds_layer_tp4")[0].forward(*a).clone() for a in args]
+        same = [torch.equal(layer.forward(*a), y) for a, y in zip(args, want)]
+        lent = _lent(lender, layer)
+        raw1, shared1 = state.weights("ds_dp4", variant=1)
+        lender.set_weights(**to_megamoe_layout(raw1), **shared_kwargs(shared1))
+        moved = not _lent(lender, layer)
+        same += [torch.equal(layer.forward(*a), y) for a, y in zip(args, want)]
+        lender.close()
+        same += [torch.equal(layer.forward(*a), y) for a, y in zip(args, want)]
+        return {"lent": lent, "moved": moved, "same": same, "err": layer.poll_errors()}
+    finally:
+        layer.close()
+        lender.close()
+
+
+def test_borrowed_weights_outlive_lender(pool):
+    _skip_wide(pool, "ds_dp4")
+    for r in _rows(pool.run("borrow_calls"), "ds_dp4"):
+        assert r["err"] == 0 and r["lent"] and r["moved"] and r["same"] == [True] * 3 * len(BORROW_CALLS_M), r
 
 
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================

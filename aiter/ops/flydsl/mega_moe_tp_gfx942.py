@@ -30,11 +30,14 @@ from .kernels.mega_moe_tp_gfx942 import (
 from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
-    _convert,
     _to_w16_layout,
+    convert_experts,
     prepare_moe_a8w4_ptpc_weight,
+    scratch_pool,
     shared_slice_rows,
     shared_stream_w2,
+    unshuffle_codes,
+    unshuffle_experts,
     whole_shared,
 )
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
@@ -468,22 +471,17 @@ def _check_weight(name, w, shape):
         )
 
 
-# The inverse of shuffle_weight(layout=(16, 16)).
-def _unshuffle_weight(w, rows, cols_bytes):
-    t = w.view(torch.uint8).reshape(w.shape[0], rows // 16, cols_bytes // 16, 16, 16)
-    return t.permute(0, 1, 3, 2, 4).reshape(w.shape[0], rows, cols_bytes)
-
-
-def _unshuffle_scale(s, experts, rows, groups):  # inverse of e8m0_shuffle
+def _check_scale(s, experts, rows, groups):  # an e8m0_shuffle'd scale's shape
     m = experts * rows
     sm, sn = -(-m // 256) * 256, -(-groups // 8) * 8
     if s.dim() != 2 or tuple(s.shape) != (sm, sn):
         raise ValueError(
             f"expected an e8m0_shuffle'd scale of shape ({sm}, {sn}), got {tuple(s.shape)}"
         )
-    t = s.view(torch.uint8).reshape(sm // 32, sn // 8, 4, 16, 2, 2)
-    t = t.permute(0, 5, 3, 1, 4, 2).reshape(sm, sn)
-    return t[:m, :groups].reshape(experts, rows, groups)
+
+
+def _group_ranks(group):
+    return dist.get_process_group_ranks(dist.group.WORLD if group is None else group)
 
 
 def _by_batch(spec, M):
@@ -927,10 +925,10 @@ class MegaMoeTPGfx942:
         self,
         cfg: MegaMoeTPConfig,
         *,
-        w1: torch.Tensor,
-        w1_scale: torch.Tensor,
-        w2: torch.Tensor,
-        w2_scale: torch.Tensor,
+        w1: torch.Tensor | None = None,
+        w1_scale: torch.Tensor | None = None,
+        w2: torch.Tensor | None = None,
+        w2_scale: torch.Tensor | None = None,
         shared_w1: torch.Tensor | None = None,
         shared_w1_scale: torch.Tensor | None = None,
         shared_w2: torch.Tensor | None = None,
@@ -939,11 +937,12 @@ class MegaMoeTPGfx942:
         device: torch.device | None = None,
         cpu_group=None,
         w2h_only: bool = False,
+        weights_from: MegaMoeTPGfx942 | None = None,
     ):
         """``cfg``: a layer of ``SUPPORTED`` (``inter_dim``: this rank's slice), activation Silu, ``swiglu_limit`` L
         (None / inf: off; else SiLU(gate.clamp(max=L)) * up.clamp(-L, L), the shared expert's too), the gfx950 fields
         at their defaults; the collectives are BF16 whatever ``comm_dtype`` says. ``w1``, ``w1_scale``, ``w2``,
-        ``w2_scale`` and ``shared_*``: as ``set_weights``; a shared expert takes the last routing column.
+        ``w2_scale`` (required) and ``shared_*``: as ``set_weights``; a shared expert takes the last routing column.
         ``group``: the TP process group (None: the default group); ``cpu_group``: a gloo group of its ranks (None:
         created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
         point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
@@ -952,15 +951,37 @@ class MegaMoeTPGfx942:
         ``model_dim / world_size`` rows over every rank's ``inter_dim``), no TP-layout copy; the layer then runs
         batches of at most ``decode_max_m`` rows (README 3.1) and ``set_weights`` is collective.
 
+        ``weights_from`` (no weights given then): another open instance of the same layer -- the same ``world_size``,
+        ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group``, ``device`` and
+        ``w2h_only`` -- whose converted weights this one reads too, without converting or copying them (e.g. the ar
+        instance of a model's layer from its ag_rs one, README 2); the workspace stays its own. Either instance's
+        ``set_weights`` gives it weights of its own; ``close`` of one leaves the other's.
+
         Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
         ``swiglu_limit``, a layer outside ``SUPPORTED``, ``w2h_only`` on a layer without ``decode_w2h`` (another model
-        or ``comm_mode="ag_rs"``) and a cfg rank / world_size other than the group's; and as ``set_weights``.
+        or ``comm_mode="ag_rs"``) and a cfg rank / world_size other than the group's; and as ``set_weights``. With
+        ``weights_from``: ValueError for weights given too, a closed instance or another layer, group, device or
+        ``w2h_only``, and for converted weights it does not hold that this layer's batches read (an ag_rs layer's
+        whole shared expert or H-split w2 from an ar one, an ar layer's shared rows of ``w2_scale`` -- batches of
+        ``TUNE``'s ``shared_in_downtp_min_m`` rows -- from an ag_rs one); TypeError for no weights and no
+        ``weights_from``.
         """
         if not mega_moe_tp_gfx942_supported():
             raise ValueError("MegaMoeTPGfx942: needs gfx942")
         self._limit = _check_config(cfg)
         shared = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
-        _check_supported(cfg, any(t is not None for t in shared))
+        routed = (w1, w1_scale, w2, w2_scale)
+        if weights_from is not None:
+            if any(t is not None for t in routed + shared):
+                raise ValueError("MegaMoeTPGfx942: weights_from reads another instance's weights: pass no weights")
+            if not isinstance(weights_from, MegaMoeTPGfx942) or weights_from._weights is None:
+                raise ValueError("MegaMoeTPGfx942: weights_from must be an open MegaMoeTPGfx942 (not closed)")
+            has_shared = weights_from._shared
+        elif any(t is None for t in routed):
+            raise TypeError("MegaMoeTPGfx942: w1, w1_scale, w2 and w2_scale are required (or weights_from)")
+        else:
+            has_shared = any(t is not None for t in shared)
+        _check_supported(cfg, has_shared)
         rank, world = dist.get_rank(group=group), dist.get_world_size(group=group)
         if (cfg.rank, cfg.world_size) != (rank, world):
             raise ValueError(
@@ -972,7 +993,7 @@ class MegaMoeTPGfx942:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
         self._w2h_only = bool(w2h_only)
-        tune, has_shared = self._tune(), any(x is not None for x in shared)
+        tune = self._tune()
         if self._w2h_only and not (
             cfg.comm_mode == "ar" and has_shared and tune.decode_w2h and tune.w1_w16 and not tune.w2_w16
         ):
@@ -981,7 +1002,10 @@ class MegaMoeTPGfx942:
                 f"tier) so far, got comm_mode={cfg.comm_mode!r} for (world_size, model_dim, experts) "
                 f"{(cfg.world_size, cfg.model_dim, cfg.experts)}: the other layers read the TP-layout w2"
             )
+        if weights_from is not None:
+            self._check_lender(weights_from, group)
         self._weights = self._shared = self._comm = None
+        self._shared_full = self._shared_rows = None
         self._w2h = self._w2h_g = self._hsplit_rows = None
         self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2h_g)
         self._sw2h = None  # w2h_only: the shared expert's w2 rows of this rank's H / world from every rank
@@ -990,13 +1014,16 @@ class MegaMoeTPGfx942:
         self.last_path: tuple[str, ...] = ()
         self._path = []
         self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (TUNE decode_max_m_graph)
-        self.set_weights(
-            w1=w1,
-            w1_scale=w1_scale,
-            w2=w2,
-            w2_scale=w2_scale,
-            **dict(zip(SHARED_NAMES, shared)),
-        )
+        if weights_from is not None:
+            self._borrow(weights_from)
+        else:
+            self.set_weights(
+                w1=w1,
+                w1_scale=w1_scale,
+                w2=w2,
+                w2_scale=w2_scale,
+                **dict(zip(SHARED_NAMES, shared)),
+            )
         self._comm_key, self._ws = (id(group), id(cpu_group), device.index), None
         self._comm = host.acquire(
             self._comm_key, lambda: host.Comm(group, cpu_group, device)
@@ -1049,9 +1076,12 @@ class MegaMoeTPGfx942:
         exactly when the layer was constructed with a shared expert: FP8 (``float8_e4m3fn`` or
         ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
         [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
-        of 128), folded to per-row scales. The previous weights are released first. An ag_rs layer with TUNE's
-        ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's shared slice into the whole shared expert,
-        a ``w2h_only`` layer exchanges ``w2``'s and the shared expert's w2 rows with every rank: collective.
+        of 128), folded to per-row scales. The previous weights are released first; the routed experts are converted
+        a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
+        right after. An ag_rs layer with TUNE's ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's
+        shared slice into the whole shared expert, a layer with the H-split w2 (an ag_rs one reaching an H-split tier,
+        or ``w2h_only``) exchanges ``w2``'s rows (``w2h_only``: and the shared expert's w2 rows) with every rank:
+        collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -1076,39 +1106,94 @@ class MegaMoeTPGfx942:
                 raise ValueError(
                     f"MegaMoeTPGfx942: {name} is on {t.device}, expected {self.device}"
                 )
+        _check_scale(w1_scale, E, 2 * inter, H // 32)
+        _check_scale(w2_scale, E, H, inter // 32)
         with torch.no_grad():
-            q1 = _unshuffle_weight(w1, 2 * inter, H // 2)
-            c1 = _unshuffle_scale(w1_scale, E, 2 * inter, H // 32)
-            q2 = _unshuffle_weight(w2, H, inter // 2)
-            c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
             self._weights = self._shared_full = self._shared_rows = None
             self._w2h = self._w2h_g = self._hsplit_rows = None
             self._sw2s = self._sw2h = None
             tp = not self._w2h_only  # the TP-layout w2 and what only its tiers read
             self._weights = prepare_moe_a8w4_ptpc_weight(
-                q1,
-                c1,
-                q2,
-                c2,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
                 **dict(zip(SHARED_NAMES, shared)),
                 w2_w16=self._tune().w2_w16,
                 w1_w16=self._tune().w1_w16,
-                shared_c=self.cfg.comm_mode == "ar"
-                and self._tune().shared_in_downtp_min_m > 0
-                and tp,
+                shared_c=self._shared_tail(),
                 shared_stream=bool(self._tune().stream_fused_shared) and tp,
                 routed_w2=tp,
+                shuffled=True,
             )
             local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
             if has_shared and local:
                 self._shared_rows = shared_slice_rows(*shared)
             if self._hsplits() or self._stream_hsplits() or self._w2h_only:
-                self._hsplit_rows = (q2.view(torch.uint8).view(E, H, -1), c2.view(torch.uint8).view(E, H, -1))
+                self._hsplit_rows = (w2, w2_scale)  # converted by _hsplit_weights (collective)
         self._shared = has_shared
         if self._shared_rows is not None and self._comm is not None:
             self._gather_shared()
         if self._hsplit_rows is not None and self._comm is not None:
             self._hsplit_weights()
+
+    def _shared_tail(self):
+        # Whether w2_scale carries the folded shared Down's rows (Down_tp's C_s, prefill SHARED_C): an ar layer with
+        # the TP-layout w2 some of whose batches (M <= world x max_local_tokens) reach shared_in_downtp_min_m.
+        cfg, low = self.cfg, self._tune().shared_in_downtp_min_m
+        tp = cfg.comm_mode == "ar" and not self._w2h_only
+        return tp and 0 < low <= cfg.world_size * cfg.max_local_tokens
+
+    def _holds(self):
+        # The converted arrays besides _weights the layer's batches read, on set_weights' conditions (_gather_shared:
+        # _shared_full, _sw2s; _hsplit_weights: the rest): weights_from borrows these.
+        local = self._shared and self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
+        hsplit, stream_hsplit = self._hsplits(), self._stream_hsplits()
+        return {
+            "_shared_full": local,
+            "_sw2s": local and stream_hsplit,
+            "_w2h": hsplit and (not HSPLIT_G128 or HSPLIT_BOTH),
+            "_w2h_g": (hsplit or stream_hsplit or self._w2h_only) and (HSPLIT_G128 or HSPLIT_BOTH or self._w2h_only),
+            "_sw2h": self._w2h_only,
+        }
+
+    def _check_lender(self, other, group):
+        # weights_from's checks of the layer, before any collective (the same on every rank).
+        keys = ("world_size", "rank", "model_dim", "inter_dim", "experts", "topk")
+        mine, theirs = (tuple(getattr(c, k) for k in keys) for c in (self.cfg, other.cfg))
+        if mine != theirs:
+            raise ValueError(
+                f"MegaMoeTPGfx942: weights_from is another layer: {keys} {mine}, weights_from's {theirs}"
+            )
+        if other._comm is None or _group_ranks(group) != _group_ranks(other._comm.group):
+            raise ValueError(
+                f"MegaMoeTPGfx942: weights_from runs on another process group (ranks {_group_ranks(group)} here)"
+            )
+        if self.device != other.device:
+            raise ValueError(f"MegaMoeTPGfx942: weights_from is on {other.device}, this layer on {self.device}")
+        if self._w2h_only != other._w2h_only:
+            raise ValueError(
+                f"MegaMoeTPGfx942: weights_from has w2h_only={other._w2h_only}, this layer {self._w2h_only}: they "
+                "hold different w2 layouts"
+            )
+
+    def _borrow(self, other):
+        # weights_from: the converted weights of `other` this layer's batches read, the same tensors (none converted or
+        # copied, no collective).
+        self._shared = other._shared
+        w, holds = other._weights, self._holds()
+        lacks = [name for name, on in holds.items() if on and getattr(other, name) is None]
+        if self._shared_tail() and w.w2_scale.shape[0] == w.experts:
+            lacks.append("w2_scale's shared Down rows")
+        if lacks:
+            raise ValueError(
+                f"MegaMoeTPGfx942: weights_from ({other.cfg.comm_mode}, max_local_tokens "
+                f"{other.cfg.max_local_tokens}) holds no {', '.join(lacks)}, which batches of this layer "
+                f"({self.cfg.comm_mode}, max_local_tokens {self.cfg.max_local_tokens}) read"
+            )
+        self._weights = w
+        for name, on in holds.items():
+            setattr(self, name, getattr(other, name) if on else None)
 
     def _hsplit_ok(self):
         # An ag_rs layer with the local shared expert and TUNE's dp_hsplit whose sorted rows of max_local_tokens keep
@@ -1192,21 +1277,14 @@ class MegaMoeTPGfx942:
         # rows' slice; in the 16-byte layout, HSPLIT_G128 (w2h_only: always): K in down_lm G128's order (_g128_order:
         # the full 128-K groups, then the 64-K tails; reordered before the conversion, so a 128-K block of the layout
         # is 128 K of that order), read by the prefill H-split's down_lm, the stream tier's Down H (only in that order)
-        # and w2h_only's decode kernel alike. w2h_only: also the shared expert's w2 rows rank x H / world .. of every
-        # rank (_sw2h), in place of its TP-layout ones.
-        (q2, c2), self._hsplit_rows = self._hsplit_rows, None
+        # and w2h_only's decode kernel alike. Exchanged and converted a chunk of experts at a time (convert_experts:
+        # each chunk's all-to-alls, the same chunks on every rank). w2h_only: also the shared expert's w2 rows rank x
+        # H / world .. of every rank (_sw2h), in place of its TP-layout ones.
+        (w2, s2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
-        world, H = cfg.world_size, cfg.model_dim
+        world, H, E, k2 = cfg.world_size, cfg.model_dim, cfg.experts, cfg.inter_dim // 2
         hn = H // world
         with torch.no_grad():
-            got = []
-            for t in (q2, c2):
-                send = torch.cat([t[:, p * hn : (p + 1) * hn].reshape(-1) for p in range(world)])
-                recv = torch.empty_like(send)
-                dist.all_to_all_single(recv, send, group=group)
-                parts = recv.view(world, t.shape[0], hn, t.shape[2])
-                got.append(torch.cat(list(parts), dim=2).contiguous())
-                del send, recv, parts
             self._w2h = self._w2h_g = None
             if self._w2h_only:
                 w, rows = self._weights, []
@@ -1219,16 +1297,30 @@ class MegaMoeTPGfx942:
                 self._sw2h = (rows[0].view(torch.float8_e4m3fnuz), rows[1].view(world, hn))
                 self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None)
                 del w, rows
+            order = torch.tensor(_g128_order(world, cfg.inter_dim), device=self.device)
+
+            def load(a, b, g128):
+                # experts [a, b) of this rank's rows over every rank's I slice (FP4 bytes, E8M0 codes)
+                got = []
+                for t in (unshuffle_experts(w2, a, b, H, k2), unshuffle_codes(s2, a, b, H, k2 // 16)):
+                    send = torch.cat([t[:, p * hn : (p + 1) * hn].reshape(-1) for p in range(world)])
+                    recv = torch.empty_like(send)
+                    dist.all_to_all_single(recv, send, group=group)
+                    got.append(torch.cat(list(recv.view(world, b - a, hn, -1)), dim=2))
+                if g128:  # 64-K units: 32 FP4 bytes, 2 codes
+                    got = [t.view(b - a, hn, order.numel(), -1)[:, :, order].reshape(b - a, hn, -1) for t in got]
+                return got
+
+            pool = scratch_pool(self.device)
+
+            def convert(g128):
+                load_g = functools.partial(load, g128=g128)
+                return convert_experts(load_g, E, hn, world * k2, _to_w16_layout, self.device, pool=pool)
+
             if self._hsplits() and (not HSPLIT_G128 or HSPLIT_BOTH):
-                self._w2h = _convert(got[0], got[1], layout=_to_w16_layout)
+                self._w2h = convert(False)
             if HSPLIT_G128 or HSPLIT_BOTH or self._w2h_only:
-                e_, n_, k2 = got[0].shape
-                order = torch.tensor(_g128_order(world, k2 * 2 // world), device=got[0].device)
-                self._w2h_g = _convert(
-                    got[0].view(e_, n_, k2 // 32, 32)[:, :, order].reshape(e_, n_, k2).contiguous(),
-                    got[1].view(e_, n_, k2 // 32, 2)[:, :, order].reshape(e_, n_, k2 // 16).contiguous(),
-                    layout=_to_w16_layout,
-                )
+                self._w2h_g = convert(True)
 
     def _gather_shared(self):
         # Collective: every rank's shared slice, in rank order -> the whole shared expert (TUNE's dp_shared_local).

@@ -4,6 +4,7 @@
 """Weights of ``MegaMoeTPGfx942``: standard MXFP4 experts and an optional FP8 shared expert, converted once into the
 A8W4 layout of ``common.py`` (kernels.md 2.1 and 3.6)."""
 
+import contextlib
 from dataclasses import dataclass
 
 import torch
@@ -18,6 +19,8 @@ _FP8_FORMATS = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 _E4M3FN_MAX = 448.0
 _SCALE_BLOCKS = (32, 128)  # square blocks of the shared expert's E8M0 scales
 SHARED_NAMES = ("shared_w1", "shared_w1_scale", "shared_w2", "shared_w2_scale")
+# The routed experts converted this many bytes of FP4 codes a step (convert_experts; kernels.md 2.1).
+CONVERT_CHUNK_BYTES = 16 << 20
 
 
 @dataclass(frozen=True)
@@ -40,13 +43,6 @@ class MoeA8W4PtpcWeight:
     w1_w16: bool = False
     shared_w1_s: torch.Tensor | None = None  # shared_stream_w1
     shared_w2_s: torch.Tensor | None = None  # shared_stream_w2
-
-
-def _codes(scale):
-    codes = scale.view(torch.uint8)
-    if bool((codes == _E8M0_NAN).any()):
-        raise ValueError("E8M0 scale code 255 (NaN) is not supported")
-    return codes
 
 
 def _to_fd2_layout(q: torch.Tensor, codes: torch.Tensor):
@@ -89,17 +85,96 @@ def _to_w16_layout(q: torch.Tensor, codes: torch.Tensor):
     return out_q.contiguous(), out_d.contiguous(), scale.float().contiguous()
 
 
-def _convert(q, codes, chunk=32, layout=_to_fd2_layout):
-    # Experts converted `chunk` at a time: each expert's 16-row blocks follow the previous expert's.
-    E, _, half_k = q.shape
-    parts = [
-        layout(
-            q[e : e + chunk].reshape(-1, half_k),
-            codes[e : e + chunk].reshape(-1, codes.shape[2]),
+def scratch_pool(device):
+    """A private caching-allocator pool for ``scratch`` blocks on a CUDA ``device`` (None without
+    ``torch.cuda.MemPool``): its memory goes back to the device once the pool and its tensors are dead."""
+    device = torch.device(device)
+    if device.type != "cuda" or not hasattr(torch.cuda, "MemPool") or not hasattr(torch.cuda, "use_mem_pool"):
+        return None
+    return torch.cuda.MemPool()
+
+
+@contextlib.contextmanager
+def scratch(device, pool=None):
+    """Tensors allocated inside on ``device`` come from ``pool`` (default: a ``scratch_pool`` of the block's own):
+    temporaries that leave no cached blocks behind for later long-lived tensors to be carved from (those must be
+    allocated outside). The blocks of one conversion share a pool, so it allocates and frees device memory once."""
+    pool = scratch_pool(device) if pool is None else pool
+    if pool is None:
+        yield
+        return
+    with torch.cuda.use_mem_pool(pool, device=torch.device(device)):
+        yield
+
+
+def unshuffle_experts(w, e0, e1, rows, cols):
+    """Experts [e0, e1) of ``shuffle_weight(layout=(16, 16))`` bytes [E, rows, cols] (the MegaMoeTP layout),
+    unshuffled: a uint8 [e1 - e0, rows, cols] copy."""
+    t = w.view(torch.uint8)[e0:e1].reshape(e1 - e0, rows // 16, cols // 16, 16, 16)
+    return t.permute(0, 1, 3, 2, 4).reshape(e1 - e0, rows, cols)
+
+
+def unshuffle_codes(s, e0, e1, rows, groups):
+    """The rows of experts [e0, e1) (``rows`` each, a multiple of 32) of an ``e8m0_shuffle``'d scale [E x rows padded,
+    groups padded], unshuffled: a uint8 [e1 - e0, rows, groups] copy."""
+    assert rows % 32 == 0, rows
+    sm, sn = s.shape
+    t = s.view(torch.uint8).reshape(sm // 32, sn // 8, 4, 16, 2, 2)[e0 * rows // 32 : e1 * rows // 32]
+    return t.permute(0, 5, 3, 1, 4, 2).reshape(-1, sn)[:, :groups].reshape(e1 - e0, rows, groups)
+
+
+def convert_experts(load, experts, rows, half_k, layout=_to_fd2_layout, device=None, chunk=None, pool=None):
+    """``layout``'s arrays (FP4 codes, exponent deltas, channel factors) [E, ...] of ``experts`` experts of ``rows``
+    rows (a multiple of 16) whose experts [e0, e1) ``load(e0, e1)`` returns unshuffled: (uint8 [e1 - e0, rows,
+    half_k], E8M0 codes uint8 [e1 - e0, rows, half_k / 16]). Converted ``chunk`` experts at a time (default:
+    ``CONVERT_CHUNK_BYTES`` of FP4 codes) into the arrays, allocated on ``device`` first; the loads and the steps'
+    temporaries live in ``scratch`` (``pool``). Bitwise one conversion of all experts at once (a 16-row block never
+    spans two experts)."""
+    assert rows % 16 == 0, rows
+    u8 = torch.uint8
+    probe = layout(torch.zeros((16, half_k), dtype=u8), torch.zeros((16, half_k // 16), dtype=u8))
+    outs = tuple(torch.empty((experts, t.numel() // 16 * rows), dtype=t.dtype, device=device) for t in probe)
+    step = chunk or max(1, CONVERT_CHUNK_BYTES // (rows * half_k))
+    with scratch(device, pool):
+        for e0 in range(0, experts, step):
+            e1 = min(e0 + step, experts)
+            q, codes = load(e0, e1)
+            parts = layout(q.reshape(-1, half_k), codes.reshape(-1, half_k // 16))
+            for out, part in zip(outs, parts):
+                out[e0:e1].view(-1).copy_(part)
+            del q, codes, parts
+    return outs
+
+
+def _convert(q, codes, chunk=None, layout=_to_fd2_layout):
+    # q uint8 [E, N, K/2] and codes [E, N, K/32] -> convert_experts' arrays.
+    E, n, half_k = q.shape
+    return convert_experts(lambda a, b: (q[a:b], codes[a:b]), E, n, half_k, layout, q.device, chunk)
+
+
+def _check_codes(codes, experts, rows, groups, device, pool=None):
+    # The E8M0 codes codes(e0, e1) of every expert, a chunk at a time: ValueError for 255 (NaN).
+    step = max(1, CONVERT_CHUNK_BYTES // (rows * groups))
+    with scratch(device, pool):
+        nan = torch.zeros((), dtype=torch.bool, device=device)
+        for e0 in range(0, experts, step):
+            nan |= (codes(e0, min(e0 + step, experts)) == _E8M0_NAN).any()
+        found = bool(nan)
+        del nan
+    if found:
+        raise ValueError("E8M0 scale code 255 (NaN) is not supported")
+
+
+def _experts(w, scale, rows, cols, shuffled):
+    # (q(e0, e1), codes(e0, e1)): experts [e0, e1) of a routed weight's FP4 bytes [E, rows, cols] and its E8M0 codes
+    # [E, rows, cols / 16], unshuffled (shuffled: from the MegaMoeTP layout).
+    if shuffled:
+        return (
+            lambda a, b: unshuffle_experts(w, a, b, rows, cols),
+            lambda a, b: unshuffle_codes(scale, a, b, rows, cols // 16),
         )
-        for e in range(0, E, chunk)
-    ]
-    return tuple(torch.cat(p).view(E, -1) for p in zip(*parts))
+    q, c = w.view(torch.uint8), scale.view(torch.uint8)
+    return (lambda a, b: q[a:b]), (lambda a, b: c[a:b])
 
 
 def _shared_scale_format(name, w, scale):
@@ -364,12 +439,16 @@ def prepare_moe_a8w4_ptpc_weight(
     shared_c=False,
     shared_stream=False,
     routed_w2=True,
+    shuffled=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
     Routed experts (checked by the caller: these shapes, one GPU, H % 512 == 0, I % 32 == 0): ``w1`` [E, 2I, H/2]
     FP4x2 (rows [0, I) gate, [I, 2I) up; low nibble = even K), ``w1_scale`` [E, 2I, H/32] E8M0, ``w2`` [E, H, I/2],
-    ``w2_scale`` [E, H, I/32], FP4 as ``float4_e2m1fn_x2`` or uint8, E8M0 as ``float8_e8m0fnu`` or uint8.
+    ``w2_scale`` [E, H, I/32], FP4 as ``float4_e2m1fn_x2`` or uint8, E8M0 as ``float8_e8m0fnu`` or uint8; ``shuffled``:
+    in the MegaMoeTP layout instead (each expert's ``shuffle_weight(layout=(16, 16))``, the scales ``e8m0_shuffle``'d
+    [E·N rounded up to 256, K/32 rounded up to 8], 2I and H multiples of 32). Converted a chunk of experts at a time
+    (``convert_experts``): the outputs and a few chunks' temporaries at most.
     Shared expert (all four or none): FP8 ``shared_w1`` [2I, H] (gate rows, then up rows) and ``shared_w2`` [H, I],
     both ``float8_e4m3fn`` or both ``float8_e4m3fnuz`` (its scales taken as already doubled), with float32 per-row
     scales ([N] or [N, 1]) or, for both, E8M0 scales of 32x32 blocks ([N/32, K/32]) or of 128x128 blocks
@@ -391,18 +470,28 @@ def prepare_moe_a8w4_ptpc_weight(
     """
     E, n1, half_h = w1.shape
     I, H = n1 // 2, half_h * 2
+    dev = w1.device
     shared = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
     shared_format = _shared_inputs(shared, H, I)
-    q1, q2 = w1.view(torch.uint8), w2.view(torch.uint8)
-    c1, c2 = _codes(w1_scale), _codes(w2_scale)
+    q1, c1 = _experts(w1, w1_scale, n1, half_h, shuffled)
+    q2, c2 = _experts(w2, w2_scale, H, I // 2, shuffled)
+    pool = scratch_pool(dev)
+    _check_codes(c1, E, n1, H // 32, dev, pool)
+    _check_codes(c2, E, H, I // 32, dev, pool)
     ip = -(-I // _PAD_I) * _PAD_I
-    if ip != I:
-        pad = ip - I
-        zq, zc = q1.new_zeros(E, pad, H // 2), c1.new_full((E, pad, H // 32), 127)
-        q1 = torch.cat([q1[:, :I], zq, q1[:, I:], zq], 1)
-        c1 = torch.cat([c1[:, :I], zc, c1[:, I:], zc], 1)
-        q2 = F.pad(q2, (0, pad // 2))
-        c2 = F.pad(c2, (0, pad // 32))
+    pad = ip - I
+
+    def load1(a, b):
+        q, c = q1(a, b), c1(a, b)
+        if pad:
+            zq, zc = q.new_zeros(b - a, pad, H // 2), c.new_full((b - a, pad, H // 32), 127)
+            q, c = torch.cat([q[:, :I], zq, q[:, I:], zq], 1), torch.cat([c[:, :I], zc, c[:, I:], zc], 1)
+        return q, c
+
+    def load2(a, b):
+        q, c = q2(a, b), c2(a, b)
+        return (F.pad(q, (0, pad // 2)), F.pad(c, (0, pad // 32))) if pad else (q, c)
+
     shared_c = shared_c and shared_format is not None
     stream = (w1_w16, w2_w16) if shared_stream and shared_format is not None else None
     c_w16 = w2_w16 if shared_c else None
@@ -415,18 +504,14 @@ def prepare_moe_a8w4_ptpc_weight(
     if stream is not None:
         *shared, s1, s2 = shared
         stream_s = {"shared_w1_s": s1, "shared_w2_s": s2}
-    w1q, w1d, w1s = _convert(
-        q1.contiguous(),
-        c1.contiguous(),
-        layout=_to_w16_layout if w1_w16 else _to_fd2_layout,
-    )
+    layout1 = _to_w16_layout if w1_w16 else _to_fd2_layout
+    w1q, w1d, w1s = convert_experts(load1, E, 2 * ip, half_h, layout1, dev, pool=pool)
     if not routed_w2:
         w2 = (None, None, None)
-    elif w2_w16:
-        assert ip % 128 == 0, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
-        w2 = _convert(q2.contiguous(), c2.contiguous(), layout=_to_w16_layout)
     else:
-        w2 = _convert(q2.contiguous(), c2.contiguous())
+        assert ip % 128 == 0 or not w2_w16, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
+        w2 = convert_experts(load2, E, H, ip // 2, _to_w16_layout if w2_w16 else _to_fd2_layout, dev, pool=pool)
+    del pool
     w2q, w2d, w2s = w2
     assert routed_w2 or not shared_c, "shared_c: rows of w2_scale"
     if shared_c:
