@@ -186,6 +186,10 @@ class LayerTune:
     dp_entry_sort: object = False
     # ag_rs decode tier (a shared expert): the entry fused into the Gate/Up, no quant_ag (pairs by batch: _by_batch)
     dp_decode_ag: object = False
+    # ar decode tier with the mixed Down (a shared expert, 16-byte w1, 8-byte w2), by the batch's rows: the whole layer
+    # in one kernel (decode.compile_decode_fused) whose workgroups take that many Gate/Up tasks (1 / 2; False: the two
+    # kernels).
+    decode_fused: object = False
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
@@ -302,6 +306,7 @@ TUNE = {
         dp_entry_sort=((60, False), (3456, True), (None, False)),
         shared_in_downtp_min_m=8192,
         dp_decode_ag=((8, True), (None, False)),
+        decode_fused=((1, False), (3, 1), (6, 2), (None, False)),
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
         # The stream tier's cross-rank sum in its Down from M_r 401 (block 64; L21 same window against Down ->
@@ -984,6 +989,8 @@ class MegaMoeTPGfx942:
             )
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
+            if self._fused_decode_layer():
+                self._ws.add_dfused(self._width(), self._weights.inter_padded)
             if self._shared_rows is not None:
                 self._gather_shared()
             if self._hsplit_rows is not None:
@@ -1397,6 +1404,18 @@ class MegaMoeTPGfx942:
             cfg.comm_mode == "ag_rs" or M > self._tune().mid_max_m
         )
 
+    def _fused_decode_layer(self):
+        # Whether some ar decode batch of this layer runs the whole-layer kernel (TUNE): its state built with the layer.
+        w, spec = self._weights, self._tune().decode_fused
+        specs = [v for _, v in spec] if isinstance(spec, tuple) else [spec]
+        return bool(self.cfg.comm_mode == "ar" and self._shared and w.w1_w16 and not w.w2_w16 and any(specs))
+
+    def _fused_tasks(self, M, home, paired):
+        # Gate/Up tasks a workgroup of the decode tier's whole-layer kernel takes for an M-row batch (0: two kernels).
+        if home is not None or paired or self._ws.dland is None or not self._fused_decode_layer():
+            return 0
+        return int(_by_batch(self._tune().decode_fused, M) or 0)
+
     def _limit_of(self, M):
         # The `limit` launch argument of an M-row batch's waits.
         return _wait_limit(WAIT_S if M in self._seen else FIRST_WAIT_S)
@@ -1485,9 +1504,32 @@ class MegaMoeTPGfx942:
         m, M = M, M * cfg.world_size if entry else M
         cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
         dest = "ar" if home is None else "dp"
-        mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
+        paired = shared and M * (cols - 1) * I > t.decode_mixed_max_work
+        tasks = self._fused_tasks(M, home, paired)
+        if tasks:
+            gu_aux, down_aux = t.decode_w_aux
+            launch = _kernel(
+                decode.compile_decode_fused,
+                dev,
+                H=H,
+                I=I,
+                KP=w.shared_w2.shape[1],
+                TOPK=cols,
+                E=w.experts,
+                WORLD=cfg.world_size,
+                SWIGLU_LIMIT=self._limit,
+                GUW=tasks,
+                GU_W_AUX=gu_aux,
+                DOWN_W_AUX=down_aux,
+            )
+            sw1, sw2 = (w.shared_w1, w.shared_w1_scale), (w.shared_w2, w.shared_w2_scale)
+            state = (ws.dland, ws.dgpar, ws.ddpar)
+            self._launch(decode.FUSED_NAME, launch, x, ids, tw, *w1, *sw1, *w2, *sw2, *tail, *state)
+            self._path.append("shared_mixed")
+            return
+        mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
         size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
         if entry:
             size["EPOCH"] = True
@@ -1499,7 +1541,6 @@ class MegaMoeTPGfx942:
             gateup = {"E": w.experts, "PREQUANT": xs is not None}
             if gu_aux:
                 gateup["W_AUX"] = gu_aux
-            paired = M * (cols - 1) * I > t.decode_mixed_max_work
             waves = decode._down_pq_waves(cols - 1) + 1
             down = {"WAVES": waves, "MIXED": (w.experts, kp)}
         else:

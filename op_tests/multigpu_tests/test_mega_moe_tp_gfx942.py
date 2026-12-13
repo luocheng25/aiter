@@ -544,11 +544,12 @@ def _rows(results, shape):
 
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
 # PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
-# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the mixed Down's
-# workgroups take two rounds), the TP8 shapes' apart. Rows alternate between shapes (tier jumps; an ar and an ag_rs
-# layer share a group). A row runs twice on masked routing: plain, then int64 ids and BF16 weights as column views into
-# a NaN-filled out (ar: 2 bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2
-# bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics, tolerance), the padding token 0, out returned.
+# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the whole-layer
+# decode kernel's first, one Gate/Up task a workgroup; ds 1: the two kernels below it), the TP8 shapes' apart. Rows
+# alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row runs twice on masked routing:
+# plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off). Checks: path, no wait
+# gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics,
+# tolerance), the padding token 0, out returned.
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "AGS": "a8w4_quant_ag_sort",
@@ -566,12 +567,16 @@ PARTS = {
 }
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
-ds_layer_tp4   2     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   2     row   a8w4_decode_fused_ar>shared_mixed
 mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_dp4         1     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 tp2            3     row   a8w4_gateup_decode>a8w4_row_quant_decode>a8w4_down_decode_pq_ar
-ds_layer_tp4   4     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   3     row   a8w4_decode_fused_ar>shared_mixed
+ds_layer_tp4   4     row   a8w4_decode_fused_ar>shared_mixed
+ds_layer_tp4   6     row   a8w4_decode_fused_ar>shared_mixed
+ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_dp4         2     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
@@ -703,13 +708,14 @@ def test_basic(pool, shape, M, path):
         assert r["returned"] and r["copied"], r
 
 
-# Workspace garbage (basic): the DP prefill paths -- Down_tp (865), the H-split's BM128 (1536) and BM256 (4097) Down --
-# and the stream tier's H-split (401: the entry's deterministic sort, compact rows, chunk counts) re-run on the same
-# batch once every rank is idle and their persistent buffers (the entry inbox: FP8 NaN, the mid landings -- prefill and
-# stream --, the push landing, the route sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in
-# the caching allocator hold garbage: output bitwise the first call's (no byte read that the call did not write), no
-# wait gave up.
-GARBAGE = (("ds_dp4", 865), ("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401))
+# Workspace garbage (basic): the DP prefill paths -- Down_tp (865), the H-split's BM128 (1536) and BM256 (4097) Down --,
+# the stream tier's H-split (401: the entry's deterministic sort, compact rows, chunk counts) and the whole-layer decode
+# kernel (ds 4; its mid landing and parities are protocol state, as the decode exchange's inbox: not filled) re-run on
+# the same batch once every rank is idle and their persistent buffers (the entry inbox: FP8 NaN, the mid landings --
+# prefill and stream --, the push landing, the route sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB
+# of 0xFF in the caching allocator hold garbage: output bitwise the first call's (no byte read that the call did not
+# write), no wait gave up.
+GARBAGE = (("ds_dp4", 865), ("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
 
 
 def _job_garbage(state, shape, M):
@@ -751,8 +757,9 @@ def test_workspace_garbage(pool, shape, M):
 # fused / folded bounds (stream_fused_shared, by W * M_r; Pro folds 257-832): pro_layer_tp8 256, pro_dp8 32 / 104 / 105;
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 864: the stream H-split's R 54; 704 / 705, the sides
-# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), its fused
-# entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
+# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), its
+# whole-layer decode kernel's (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of
+# two, 7 the two kernels again), its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
 # its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
 # 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1249): ds_dp4 1536,
 # 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this rank's rows first anyway), the last
@@ -840,7 +847,8 @@ def test_rejected_arguments(pool):
 
 
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
-# One batch per fused exit, captured after prepare() and replayed on two other input groups; ds_dp4 401 / 864 (first
+# One batch per fused exit, captured after prepare() and replayed on two other input groups (ds 2 / 4: the whole-layer
+# decode kernel, one / two Gate/Up tasks a workgroup, its parities carried from call to call); ds_dp4 401 / 864 (first
 # and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device;
 # ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels; ds_dp4
 # 865 / 1248 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
@@ -931,11 +939,12 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
-# right sums. ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
+# right sums. ds_layer_tp4 4: the whole-layer decode kernel (its Down waits on its own Gate/Up's mid, then the
+# exchange). ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
 # 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 1248: Down_tp's wait for the x rows
 # all-gathered by SDMA (x_wait) too; ds_dp4 256: the stream tier's H-split (its entry's sort waiting on the routes, the
 # Down on the all-gathered mid, Y on the pushed sums) with blocks of 32 and whole rows from the entry.
-PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1)}
+PEER = {("tp2", 3): (2, 2), ("ds_layer_tp4", 17): (4, 4), ("tp4", 205): (1, 1), ("ds_layer_tp4", 4): (2, 2)}
 PEER |= {("tp2", 2053): (1, 1), ("ds_dp4", 1): (8, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
@@ -1240,6 +1249,38 @@ def test_dp_entry_and_sum_order(pool, shape):
         assert r["err"] == 0 and r["path"] == want[r["M"]] and r["same"], r
     for m in same_rows:  # the inf / NaN / 3e38 rows aside
         assert sum(r["kept"] for r in rows if r["M"] == m) >= world * m - 3, rows
+
+
+# --- 2.6 the whole-layer decode kernel, bitwise: the tolerance passes another kernel's bits --------------------------
+# ds M 2 / 3 (decode_fused: one Gate/Up task a workgroup) and 4 / 6 (two), two input groups each: the layer's output
+# is bitwise that of the two kernels it replaces (_fused_tasks stubbed to 0, as at M 1 / 7). test_dp_entry_and_sum_order
+# reaches M 4 only (ar M = 4 M_r).
+FUSED_BITS_M = (2, 3, 4, 6)
+
+
+def _job_fused_bits(state):
+    if not state.member("ds_layer_tp4"):
+        return None
+    layer, rows = _layer(state, "ds_layer_tp4")[0], []
+    for M, g in itertools.product(FUSED_BITS_M, (1, 2)):
+        args = _batch(state, "ds_layer_tp4", M, g, masked=True)[1]
+        y, fused = layer.forward(*args).clone(), ">".join(layer.last_path)
+        layer._fused_tasks = lambda *_: 0
+        try:
+            two, path = layer.forward(*args).clone(), ">".join(layer.last_path)
+        finally:
+            del layer._fused_tasks
+        rows.append({"M": M, "paths": (fused, path), "same": torch.equal(y, two), "err": layer.poll_errors()})
+    return rows
+
+
+def test_decode_fused_bitwise(pool):
+    _skip_wide(pool, "ds_layer_tp4")
+    want = (PATH_OF["ds_layer_tp4", 2][0], PATH_OF["ds_layer_tp4", 1][0])
+    rows = _rows(pool.run("fused_bits"), "ds_layer_tp4")
+    assert len(rows) == 4 * 2 * len(FUSED_BITS_M), rows
+    for r in rows:
+        assert r["err"] == 0 and r["paths"] == want and r["same"], r
 
 
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================

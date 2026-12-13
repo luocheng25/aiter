@@ -2,12 +2,14 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Decode-tier kernels (#1-#3), design in kernels.md 3.2 A, 3.3, 3.4 A-B, 3.5 A and 2.2: Gate/Up a8w4_gateup_decode,
-a8w4_row_quant and the Down a8w4_down_decode[_pq][_mixed]_{ar,rs}."""
+a8w4_row_quant, the Down a8w4_down_decode[_pq][_mixed]_{ar,rs} and both in one launch, a8w4_decode_fused_ar."""
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import scf
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -15,12 +17,14 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from ..communication_ops_utils import (
     load_i32_global_system,
+    memrealtime,
     store_i32_global_system_monotonic,
 )
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from .common import (
     _DROP,
     _EPOCH_BITS,
+    _LIMIT_SHIFT,
     D_BLOCK_BYTES,
     DESTS,
     ERR_DECODE,
@@ -235,6 +239,16 @@ def _down_prologue(Storage, lut_stride=0):
     if lut_stride:
         lut_base = fx.add_offset(lut_base, fx.make_int_tuple(wave * lut_stride))
     return tid, lane, wave, j, token, mq_base, part_base, lut_base
+
+
+def _down_hooked(hooks, lut_stride):
+    # _down_prologue's values from compile_decode_fused's hooks.
+    tid = hooks.tid
+    lane = tid % 64
+    wave = _wave_index(tid)
+    mq_base, part_base, lut_base = hooks.lds
+    lut_base = fx.add_offset(lut_base, fx.make_int_tuple(wave * lut_stride))
+    return tid, lane, wave, hooks.j, hooks.token, mq_base, part_base, lut_base
 
 
 def down_decode_pq_storage(K, TOPK, WAVES, MIXED=False):
@@ -664,12 +678,17 @@ def down_decode_mixed_fits(K, TOPK):
     )
 
 
+def _hook(hooks, name, *args):
+    # A hook called by name: a method call on a local inside a traced branch would be carried through the scf.if.
+    return getattr(hooks, name)(*args)
+
+
 def _never():
     # Constant false once traced: the variant without a shared expert folds the shared branches away.
     return fx.Int32(1) == fx.Int32(0)
 
 
-def compile_a8w4_gateup_decode_mixed(
+def _gateup_decode_parts(
     *,
     N,
     K,
@@ -684,23 +703,10 @@ def compile_a8w4_gateup_decode_mixed(
     W16=False,
     AG=0,
 ):
-    """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
-    [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
-    N = 2I (gate rows first, I % 16 == 0), K = H (% 512); x BF16 [M, K] quantized in the kernel; w / w_delta in the
-    A8W4 layout, w_scale f32 [E, N]; topk_ids int32 [M, TOPK] (-1: masked, out row 0); aux0, aux1 unread. SHARED:
-    the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last column, aux0 =
-    shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT: x FP8 [M, K]
-    with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
-    as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal). W16 (BLOCKS 1, no I_REAL): w / w_delta in
-    the 16-byte layout of common.py.
-    AG = WORLD (SHARED, not PREQUANT; kernels.md 3.2 A): the ag_rs entry fused in, launcher (x, topk_ids, w, w_delta,
-    w_scale, out, aux0, aux1, M, topk_weight, ids_out, tw_out, tab, parity, err, m, rank, limit, stream): x BF16
-    [m, K] and topk_ids / topk_weight [m, TOPK] are this rank's rows (M = AG m); workgroups x < AG of row 0 push them
-    to rank (rank + x) % AG's quant_ag inbox (compile_quant_ag's bytes, tab = Workspace.qtab) and set its flag word
-    ag_decode_flag0 + rank to parity[epoch_index(K)] + 1 (the "dp" Down with EPOCH counts the calls); every
-    workgroup waits for its token's flag (limit, ERR_ENTRY in err), reads the row from this rank's inbox, and those of
-    slot 0, x 0 store the token's routing into ids_out / tw_out [M, TOPK] for the Down.
-    """
+    # compile_a8w4_gateup_decode_mixed's (SharedStorage, body, grid x, grid rows per token, threads): body(kernel
+    # arguments, hooks=None) is its kernel's work. hooks (compile_decode_fused; W16, SHARED, BLOCKS 1): tid, j, y and
+    # lds (xq, part, red, lut bases) given; begin(token, s, j) after the table, put(row, channel, value) for the mid's
+    # stores, end() last.
     I = N // 2
     assert (
         I % 16 == 0 and K % 512 == 0 and TOPK >= (2 if SHARED else 1)
@@ -764,41 +770,34 @@ def compile_a8w4_gateup_decode_mixed(
         part: fx.Array[fx.Float32, 128 * BLOCKS, 16]
         red: fx.Array[fx.Float32, 4 * BLOCKS, 16]
         lut: fx.Array[fx.Uint8, _LUT_BYTES, 16]
-
-    # Pointers a variant reads come first (one scalar load): the shared weight / scales in p_aux0 / p_aux1,
-    # PREQUANT's x_scale after M.
-    X_SCALE = fx.Pointer if SHARED and PREQUANT else fx.Constexpr
-    AGP = fx.Pointer if AG else fx.Constexpr
-    AGI = fx.Int32 if AG else fx.Constexpr
-    name = swiglu_kernel_name(GATEUP_AG_NAME if AG else "a8w4_gateup_decode", SWIGLU_LIMIT)
     if AG:
-        name = name or GATEUP_AG_NAME
         REC = K + AG_META
         MW = 1 + 2 * TOPK
         FLAG_BYTES = (ag_flag_words(AG) + AG) * 4
         EPOCH_AT = epoch_index(K)
 
-    @flyc.kernel(name=name)
-    def a8w4_gateup_decode(
-        p_x: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_w_delta: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_out: fx.Pointer,
-        p_aux0: fx.Pointer,
-        p_aux1: fx.Pointer,
-        M: fx.Int32,
-        p_aux2: X_SCALE = None,
-        p_tw: AGP = None,
-        p_ido: AGP = None,
-        p_two: AGP = None,
-        p_tab: AGP = None,
-        p_epoch: AGP = None,
-        p_err: AGP = None,
-        m: AGI = None,
-        rank: AGI = None,
-        limit: AGI = None,
+    @flyc.jit
+    def body(
+        p_x,
+        p_ids,
+        p_weight,
+        p_w_delta,
+        p_w_scale,
+        p_out,
+        p_aux0,
+        p_aux1,
+        M,
+        p_aux2=None,
+        p_tw=None,
+        p_ido=None,
+        p_two=None,
+        p_tab=None,
+        p_epoch=None,
+        p_err=None,
+        m=None,
+        rank=None,
+        limit=None,
+        hooks=None,
     ):
         if const_expr(SHARED):
             p_shared, p_shared_scale = p_aux0, p_aux1
@@ -808,11 +807,17 @@ def compile_a8w4_gateup_decode_mixed(
                 p_weight,
                 p_w_scale,
             )  # traced in the folded-away shared branches only
-        tid = gpu.thread_idx.x
+        if const_expr(hooks is None):
+            tid = gpu.thread_idx.x
+        else:
+            tid = hooks.tid
         lane = tid % 64
         wave = _wave_index(tid)
-        j = fx.Int32(gpu.block_idx.x)
-        y = fx.Int32(gpu.block_idx.y)
+        if const_expr(hooks is None):
+            j = fx.Int32(gpu.block_idx.x)
+            y = fx.Int32(gpu.block_idx.y)
+        else:
+            j, y = hooks.j, hooks.y
         token = y // SLOTS
         s = y - token * SLOTS
         if const_expr(AG):
@@ -826,12 +831,17 @@ def compile_a8w4_gateup_decode_mixed(
             jb = j * BLOCKS + wave // 4
             w4 = wave % 4
 
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        xq_base = fx.recast_iter(fx.Uint8, lds.xq.ptr)
-        part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
-        red_base = fx.recast_iter(fx.Uint8, lds.red.ptr)
-        lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
+        if const_expr(hooks is None):
+            lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+            xq_base = fx.recast_iter(fx.Uint8, lds.xq.ptr)
+            part_base = fx.recast_iter(fx.Uint8, lds.part.ptr)
+            red_base = fx.recast_iter(fx.Uint8, lds.red.ptr)
+            lut_base = fx.recast_iter(fx.Uint8, lds.lut.ptr)
+        else:
+            xq_base, part_base, red_base, lut_base = hooks.lds
         _lut_table_init(lut_base, tid)
+        if const_expr(hooks is not None):
+            hooks.begin(token, s, j)
 
         if const_expr(AG):
             tid32 = fx.Int32(tid)
@@ -1168,11 +1178,14 @@ def compile_a8w4_gateup_decode_mixed(
                 gate, up = swiglu_clamp(
                     gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
                 )
-                out = fx.make_view(
-                    fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + R) * I,
-                    fx.make_layout(I, 1),
-                )
-                out[j * 16 + half * 8 + tid] = _silu_mul(gate, up)
+                if const_expr(hooks is None):
+                    out = fx.make_view(
+                        fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + R) * I,
+                        fx.make_layout(I, 1),
+                    )
+                    out[j * 16 + half * 8 + tid] = _silu_mul(gate, up)
+                else:
+                    _hook(hooks, "put", row + R, j * 16 + half * 8 + tid, _silu_mul(gate, up))
         elif const_expr(W16):
             if tid < 16:
                 gate = _tree_sum(
@@ -1184,11 +1197,14 @@ def compile_a8w4_gateup_decode_mixed(
                 gate, up = swiglu_clamp(
                     gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
                 )
-                out = fx.make_view(
-                    fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
-                    fx.make_layout(I, 1),
-                )
-                out[j * 16 + tid] = _silu_mul(gate, up)
+                if const_expr(hooks is None):
+                    out = fx.make_view(
+                        fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
+                        fx.make_layout(I, 1),
+                    )
+                    out[j * 16 + tid] = _silu_mul(gate, up)
+                else:
+                    _hook(hooks, "put", row + s, j * 16 + tid, _silu_mul(gate, up))
         else:
             if tid < 16 * BLOCKS:
                 t, base = tid, 0
@@ -1222,10 +1238,114 @@ def compile_a8w4_gateup_decode_mixed(
                 & (fx.Int32(tid) < first_pad + I - I_REAL)
             ):
                 pad_row[fx.Int32(tid) + (I_REAL - first_pad)] = fx.Float32(0.0)
+        if const_expr(hooks is not None):
+            hooks.end()
+
+    return SharedStorage, body, NJ_RUN // BLOCKS, SLOTS, THREADS
+
+
+def compile_a8w4_gateup_decode_mixed(
+    *,
+    N,
+    K,
+    TOPK,
+    E=None,
+    SWIGLU_LIMIT=0.0,
+    SHARED=True,
+    PREQUANT=False,
+    BLOCKS=1,
+    I_REAL=None,
+    W_AUX=0,
+    W16=False,
+    AG=0,
+):
+    """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
+    [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / (16 BLOCKS), M * SLOTS).
+    N = 2I (gate rows first, I % 16 == 0), K = H (% 512); x BF16 [M, K] quantized in the kernel; w / w_delta in the
+    A8W4 layout, w_scale f32 [E, N]; topk_ids int32 [M, TOPK] (-1: masked, out row 0); aux0, aux1 unread. SHARED:
+    the shared FP8 expert (id E; live where the last id is E and the first is not -1) in the last column, aux0 =
+    shared_w FP8 [N, K] as shuffle_weight(layout=(16, 16)), aux1 = shared_scale f32 [N]; PREQUANT: x FP8 [M, K]
+    with x_scale f32 [M] (only then an argument). I_REAL: the real I of zero-padded weights (padded channels stored
+    as 0). W_AUX: the weight loads' cache policy bits (2: non-temporal). W16 (BLOCKS 1, no I_REAL): w / w_delta in
+    the 16-byte layout of common.py.
+    AG = WORLD (SHARED, not PREQUANT; kernels.md 3.2 A): the ag_rs entry fused in, launcher (x, topk_ids, w, w_delta,
+    w_scale, out, aux0, aux1, M, topk_weight, ids_out, tw_out, tab, parity, err, m, rank, limit, stream): x BF16
+    [m, K] and topk_ids / topk_weight [m, TOPK] are this rank's rows (M = AG m); workgroups x < AG of row 0 push them
+    to rank (rank + x) % AG's quant_ag inbox (compile_quant_ag's bytes, tab = Workspace.qtab) and set its flag word
+    ag_decode_flag0 + rank to parity[epoch_index(K)] + 1 (the "dp" Down with EPOCH counts the calls); every
+    workgroup waits for its token's flag (limit, ERR_ENTRY in err), reads the row from this rank's inbox, and those of
+    slot 0, x 0 store the token's routing into ids_out / tw_out [M, TOPK] for the Down.
+    """
+    _, body, grid_x, SLOTS, THREADS = _gateup_decode_parts(
+        N=N,
+        K=K,
+        TOPK=TOPK,
+        E=E,
+        SWIGLU_LIMIT=SWIGLU_LIMIT,
+        SHARED=SHARED,
+        PREQUANT=PREQUANT,
+        BLOCKS=BLOCKS,
+        I_REAL=I_REAL,
+        W_AUX=W_AUX,
+        W16=W16,
+        AG=AG,
+    )
+    # Pointers a variant reads come first (one scalar load): the shared weight / scales in p_aux0 / p_aux1,
+    # PREQUANT's x_scale after M.
+    X_SCALE = fx.Pointer if SHARED and PREQUANT else fx.Constexpr
+    AGP = fx.Pointer if AG else fx.Constexpr
+    AGI = fx.Int32 if AG else fx.Constexpr
+    name = swiglu_kernel_name(GATEUP_AG_NAME if AG else "a8w4_gateup_decode", SWIGLU_LIMIT)
+    if AG:
+        name = name or GATEUP_AG_NAME
+
+    @flyc.kernel(name=name)
+    def a8w4_gateup_decode(
+        p_x: fx.Pointer,
+        p_ids: fx.Pointer,
+        p_weight: fx.Pointer,
+        p_w_delta: fx.Pointer,
+        p_w_scale: fx.Pointer,
+        p_out: fx.Pointer,
+        p_aux0: fx.Pointer,
+        p_aux1: fx.Pointer,
+        M: fx.Int32,
+        p_aux2: X_SCALE = None,
+        p_tw: AGP = None,
+        p_ido: AGP = None,
+        p_two: AGP = None,
+        p_tab: AGP = None,
+        p_epoch: AGP = None,
+        p_err: AGP = None,
+        m: AGI = None,
+        rank: AGI = None,
+        limit: AGI = None,
+    ):
+        body(
+            p_x,
+            p_ids,
+            p_weight,
+            p_w_delta,
+            p_w_scale,
+            p_out,
+            p_aux0,
+            p_aux1,
+            M,
+            p_aux2,
+            p_tw,
+            p_ido,
+            p_two,
+            p_tab,
+            p_epoch,
+            p_err,
+            m,
+            rank,
+            limit,
+        )
 
     return launcher(
         a8w4_gateup_decode,
-        lambda a: (NJ_RUN // BLOCKS, a["M"] * SLOTS, 1),
+        lambda a: (grid_x, a["M"] * SLOTS, 1),
         (THREADS, 1, 1),
     )
 
@@ -1266,12 +1386,14 @@ def down_decode_mixed_partials(
     K_REAL=None,
     W_AUX=0,
     W16=False,
+    hooks=None,
 ):
     """Body of the decode Down that quantizes its f32 mid rows itself: one wave per routing column, 32 channels of
     a token per workgroup, partials into LDS; returns (tid, j, token, part_base) for down_decode_mixed_sum (after a
     barrier). SHARED: last column = the shared FP8 expert (p_shared, p_shared_scale). W_AUX: the weight loads' cache
     policy bits. W16 (SHARED, K % 128 == 0): the routed weights in the 16-byte layout (common.py), all loads issued
-    first."""
+    first. hooks (compile_decode_fused; 8-byte layout): tid, j, token and lds (mq, part, lut bases) given, p_mid
+    unread: mids(row, lane) returns this lane's values of mid row `row` after the wave's weight loads are issued."""
     KB = K // 64
     KBP = KP // 64
     KQ = delta_dwords(K)
@@ -1282,10 +1404,16 @@ def down_decode_mixed_partials(
     SPLIT, _ = _down_mixed_waves(K, TOPK, SHARED)
     TAIL = _decode_tail(K, K_REAL)
 
+    assert hooks is None or not W16
     # j: 16-row blocks 2 j and 2 j + 1
-    tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_prologue(
-        Storage, _LUT_BYTES
-    )
+    if const_expr(hooks is None):
+        tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_prologue(
+            Storage, _LUT_BYTES
+        )
+    else:
+        tid, lane, wave, j, token, mq_base, part_base, lut_base = _down_hooked(
+            hooks, _LUT_BYTES
+        )
     _lut_table_init(lut_base, lane)
 
     ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
@@ -1301,11 +1429,12 @@ def down_decode_mixed_partials(
     # Each branch loads its own row: code common to both would be hoisted above the branch and delay the weight loads.
     shared = ((wave >= R) if SPLIT else (wave == R)) if SHARED else _never()
     if shared:
-        mid = fx.make_view(
-            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + R) * K,
-            fx.make_layout(K, 1),
-        )
-        mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
+        if const_expr(hooks is None):
+            mid = fx.make_view(
+                fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + R) * K,
+                fx.make_layout(K, 1),
+            )
+            mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
         live = (expert == E) & (first >= 0)
         w_rsrc = _rsrc(_address(p_shared), live.select(fx.Int64(N * KP), fx.Int64(0)))
         s_rsrc = _rsrc(
@@ -1339,6 +1468,8 @@ def down_decode_mixed_partials(
             for b in range_constexpr(len(blocks))
         ]
         rocdl.sched_barrier(0)
+        if const_expr(hooks is not None):
+            mids = _hook(hooks, "mids", row + R, lane)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
             _stage_row(mq_base, stage, lane, mids, _quantizer(row_scale, 2))
@@ -1433,11 +1564,12 @@ def down_decode_mixed_partials(
                 _put_f32(part_base, wave * 32 + b * 16 + lane, totals[b])
     else:
         base = wave * K
-        mid = fx.make_view(
-            fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + wave) * K,
-            fx.make_layout(K, 1),
-        )
-        mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
+        if const_expr(hooks is None):
+            mid = fx.make_view(
+                fxh._as_ptr(p_mid, fx.Float32) + fx.Int64(row + wave) * K,
+                fx.make_layout(K, 1),
+            )
+            mids = [mid[lane + 64 * u] for u in range_constexpr(KB)]
         w_buf = expert_bytes(p_weight, expert, W_BYTES, masked=True)
         d_buf = expert_bytes(p_w_delta, expert, D_BYTES, masked=True)
         w_voff, d_voff, s_voff = _row_block_pair_offsets(lane, KB, KQ)
@@ -1473,6 +1605,8 @@ def down_decode_mixed_partials(
         s_buf = expert_bytes(p_w_scale, expert, N * 4, masked=True)
         factors = load_dwordx2(s_buf, s_voff, fx.Int32(j * 128))
         rocdl.sched_barrier(0)
+        if const_expr(hooks is not None):
+            mids = _hook(hooks, "mids", row + wave, lane)
         amax, row_scale = _row_amax_scale(mids)
         if _fast_div_ok(amax):
             _stage_row(mq_base, base, lane, mids, _quantizer(row_scale, 2))
@@ -1839,3 +1973,237 @@ def compile_down_decode_mixed_tp(
         _exchange_mixed(TOPK, args, M, p_out, sync, tail, W_AUX, W16)
 
     return launcher(kernel, lambda a: (N // 32, a["M"], 1), (64 * WAVES, 1, 1))
+
+
+FUSED_NAME = "a8w4_decode_fused_ar"
+
+
+def fused_landing_words(TOPK, I):
+    # compile_decode_fused's mid landing: [2 (parity), MAX_M * TOPK rows, I] f32, SENTINEL where empty.
+    return 2 * MAX_M * TOPK * I
+
+
+def fused_parity_words(TOPK, I, H):
+    # compile_decode_fused's parity words: one per Gate/Up task (MAX_M tokens x TOPK + 1 rows x I / 16), one per Down
+    # workgroup (MAX_M x H / 32).
+    return MAX_M * (TOPK + 1) * (I // 16), MAX_M * (H // 32)
+
+
+def _spin_from(init, poll, limit, sleep=1):
+    # Spin from already loaded words until none is SENTINEL (wave ballot) or `limit` passes; poll() reloads them.
+    # Returns (words, still pending).
+    loc = ir.Location.unknown()
+    i32 = fx.Int32.ir_type
+    n = len(init)
+    start = memrealtime()
+    loop = scf.WhileOp([i32] * n, [fx.Int32(v).ir_value() for v in init], loc=loc)
+    loop.regions[0].blocks.append(*([i32] * n), arg_locs=[loc] * n)
+    loop.regions[1].blocks.append(*([i32] * n), arg_locs=[loc] * n)
+    before, after = loop.regions[0].blocks[0], loop.regions[1].blocks[0]
+
+    def pending(vals):
+        p = None
+        for v in vals:
+            q = v == fx.Int32(SENTINEL)
+            p = q if p is None else p | q
+        return _ballot_any(p)
+
+    with ir.InsertionPoint(before):
+        vals = [fx.Int32(a) for a in before.arguments]
+        elapsed = (memrealtime() - start) >> _LIMIT_SHIFT
+        go = pending(vals) & (elapsed < fx.Int64(limit))
+        scf.ConditionOp(_raw(go), [v.ir_value() for v in vals], loc=loc)
+    with ir.InsertionPoint(after):
+        rocdl.s_sleep(sleep)
+        scf.YieldOp([fx.Int32(v).ir_value() for v in poll()], loc=loc)
+    out = [fx.Int32(r) for r in loop.results]
+    return out, pending(out)
+
+
+def _flip(p_par, at, par):
+    fx.recast_iter(fx.Int32, fxh._as_ptr(p_par))[at] = par ^ fx.Int32(1)
+
+
+class _GateUpLand:
+    # compile_decode_fused's Gate/Up hooks (_gateup_decode_parts): the mid's values go to the landing [par, row, I]
+    # (data is the flag; a computed SENTINEL goes as 0x7FFFFFFF, also NaN) and the other parity's same words back to
+    # SENTINEL (read by the previous call: done, kernels run in order); par = the task's gpar word (by token, slot,
+    # channel block), flipped by end().
+    def __init__(self, tid, j, y, lds, land, p_gpar, NJ, SLOTS, LROWS, I):
+        self.tid, self.j, self.y, self.lds = tid, j, y, lds
+        self._land, self._gpar, self._nj, self._slots, self._lrows, self._i = land, p_gpar, NJ, SLOTS, LROWS, I
+
+    def begin(self, token, s, j):
+        self._blk = (token * self._slots + s) * self._nj + j
+        self._par = fx.Int32(_s_load(self._gpar, self._blk))
+        _keep([self._par])
+
+    def _word(self, par, row, ch):
+        return self._land + fx.Int64((par * self._lrows + row) * self._i + ch) * 4
+
+    def put(self, row, ch, value):
+        bits = value.bitcast(fx.Int32)
+        bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
+        store_i32_global_system_monotonic(self._word(self._par, row, ch), bits)
+        other = self._par ^ fx.Int32(1)
+        store_i32_global_system_monotonic(self._word(other, row, ch), fx.Int32(SENTINEL))
+
+    def end(self):
+        _when(self.tid == 0, lambda: _flip(self._gpar, self._blk, self._par))
+
+
+class _DownLand:
+    # compile_decode_fused's Down hooks (down_decode_mixed_partials): mid row r polled at rows + r K f32 (system scope,
+    # one word a lane until none is SENTINEL, then the row), bounded by limit (ERR_DECODE).
+    def __init__(self, tid, j, token, lds, rows, K, limit, p_err):
+        self.tid, self.j, self.token, self.lds = tid, j, token, lds
+        self._rows, self._k, self._limit, self._err = rows, K, limit, p_err
+
+    def mids(self, row, lane):
+        K = self._k
+        rsrc = _rsrc(self._rows + fx.Int64(row) * (K * 4), K * 4)
+
+        def poll():
+            return [fx.Int32(_load(rsrc, lane * 4, u * 256, 1, aux=SYS)[0]) for u in range(K // 64)]
+
+        def poll0():
+            return [fx.Int32(_load(rsrc, lane * 4, 0, 1, aux=SYS)[0])]
+
+        _spin_from(poll0(), poll0, self._limit, sleep=4)
+        words, late = _spin_from(poll(), poll, self._limit)
+        _report_timeout(late & (lane == 0), self._err, ERR_DECODE)
+        return [fx.Uint32(w).bitcast(fx.Float32) for w in words]
+
+
+def _fused_regions(sizes, at=0):
+    offs = []
+    for n in sizes:
+        offs.append(at)
+        at += -(-n // 16) * 16
+    return offs, at
+
+
+@functools.cache
+def compile_decode_fused(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0):
+    """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2, w2_delta, w2_scale,
+    shared_w2, shared_w2_scale, out, M, tab, parity, err, rank, limit, land, gpar, dpar, stream): the ar decode layer
+    with the shared FP8 expert (last TOPK column) in one launch of 512-thread workgroups, kernels.md 3.2 A: workgroups
+    [0, NG) run compile_a8w4_gateup_decode_mixed(W16, SHARED) tasks, GUW each (GUW 1: waves 4-7 end at once; NG =
+    M (TOPK + 1) (I / 16) / GUW), their mid rows into land (int32 [fused_landing_words(TOPK, I)], SENTINEL at first;
+    this rank only, no peer reads it); workgroups [NG, NG + M H / 32) the Down of compile_down_decode_mixed_tp (8-byte
+    w2, WAVES TOPK + 1 == 8) with its exchange (ar; tab, parity, out: as there): weight loads first, then each wave polls
+    its mid row in land. gpar / dpar int32 [fused_parity_words(TOPK, I, H)] (0 at first): one parity word per Gate/Up
+    task and per Down workgroup, each flipped by its own work in every call reaching its token, so writer and readers
+    of a row agree. Outputs bitwise the two kernels'. Deadlock-free by launch order: a Gate/Up task never waits and
+    has a lower workgroup id than every Down."""
+    LROWS = MAX_M * TOPK
+    _, gu_body, NJ, SLOTS, THREADS = _gateup_decode_parts(
+        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, W_AUX=GU_W_AUX, W16=True
+    )
+    SPLIT, WAVES = _down_mixed_waves(I, TOPK, True)
+    assert THREADS == 256 and SPLIT and WAVES == 8, (I, TOPK)
+    assert GUW in (1, 2) and (NJ * SLOTS) % GUW == 0 and H % 32 == 0 and KP % 64 == 0 and KP >= I, (GUW, H, KP)
+    PREFETCH = down_decode_mixed_prefetch(I, True)
+    DStorage = down_decode_mixed_storage(I, TOPK, True)
+    MIX = (H, I, KP, TOPK, E, True, PREFETCH, DStorage)
+    NJD, NB = H // 32, H // 16
+    tail = (H, NB, MAX_M * NB, WORLD, "ar", False)
+    TASKS = NJ * SLOTS // GUW
+    # A workgroup runs Gate/Up tasks or a Down, never both: their LDS regions both from offset 0 of one buffer.
+    GU_OFF, GU_BYTES = _fused_regions([H, 128 * 4, 4 * 4, _LUT_BYTES])
+    DN_OFF, DN_BYTES = _fused_regions([WAVES * I, TOPK * 32 * 4, WAVES * _LUT_BYTES])
+
+    @fx.struct
+    class FusedStorage:
+        buf: fx.Array[fx.Uint8, max(GUW * GU_BYTES, DN_BYTES), 16]
+
+    @flyc.kernel(name=FUSED_NAME)
+    def kernel(
+        p_x: fx.Pointer,
+        p_ids: fx.Pointer,
+        p_tw: fx.Pointer,
+        p_w1: fx.Pointer,
+        p_w1_delta: fx.Pointer,
+        p_w1_scale: fx.Pointer,
+        p_shared_w1: fx.Pointer,
+        p_shared_w1_scale: fx.Pointer,
+        p_w2: fx.Pointer,
+        p_w2_delta: fx.Pointer,
+        p_w2_scale: fx.Pointer,
+        p_shared_w2: fx.Pointer,
+        p_shared_w2_scale: fx.Pointer,
+        p_out: fx.Pointer,
+        M: fx.Int32,
+        p_tab: fx.Pointer,
+        p_parity: fx.Pointer,
+        p_err: fx.Pointer,
+        rank: fx.Int32,
+        limit: fx.Int32,
+        p_land: fx.Pointer,
+        p_gpar: fx.Pointer,
+        p_dpar: fx.Pointer,
+    ):
+        b = fx.Int32(gpu.block_idx.x)
+        tid = fx.Int32(gpu.thread_idx.x)
+        lds = fx.SharedAllocator().allocate(FusedStorage).peek()
+        buf = fx.recast_iter(fx.Uint8, lds.buf.ptr)
+        land = _address(p_land)
+
+        def at(off):
+            return fx.add_offset(buf, fx.make_int_tuple(off))
+
+        def gateup():
+            h = _wave_index(tid) // 4
+
+            def run():
+                t = GUW * b + h
+                bases = [at(h * GU_BYTES + o) for o in GU_OFF] if GUW > 1 else [at(o) for o in GU_OFF]
+                hooks = _GateUpLand(tid - h * 256, t % NJ, t // NJ, bases, land, p_gpar, NJ, SLOTS, LROWS, I)
+                gu_body(
+                    p_x, p_ids, p_w1, p_w1_delta, p_w1_scale, p_land, p_shared_w1, p_shared_w1_scale, M, hooks=hooks
+                )
+
+            if const_expr(GUW == 2):
+                run()
+            else:
+                _when(h == 0, run)
+
+        def down():
+            d = b - M * TASKS
+            j0 = d % NJD
+            par = fx.Int32(_s_load(p_dpar, d))
+            rows = land + fx.Int64(par * (LROWS * I)) * 4
+            hooks = _DownLand(tid, j0, d // NJD, [at(o) for o in DN_OFF], rows, I, limit, p_err)
+            ptrs = (p_land, p_ids, p_tw, p_w2, p_w2_delta, p_w2_scale, p_shared_w2, p_shared_w2_scale)
+            _, j, token, part_base = down_decode_mixed_partials(*MIX, *ptrs, W_AUX=DOWN_W_AUX, hooks=hooks)
+            gpu.barrier()
+
+            def wave():
+                sub = _wave_index(tid)
+                lane = tid % 64
+
+                def partial():
+                    return down_decode_mixed_sum(TOPK, part_base, sub * 16 + lane % 16)
+
+                sync = (p_tab, p_parity, p_err, rank, limit)
+                _exchange(partial, lane, 2 * j + sub, token, M, p_out, sync, tail)
+
+            _when(tid < 128, wave)
+            _when(tid == 0, lambda: _flip(p_dpar, d, par))
+
+        _when(b < M * TASKS, gateup, down)
+
+    return launcher(kernel, lambda a: (a["M"] * (TASKS + NJD), 1, 1), (512, 1, 1))
+
+
+def fused_compile_arms(zt):
+    """tools' compile checks: {label: (compile_decode_fused kwargs, placeholder launch args)} of the layer's variants
+    (zt(dtype) -> a pointer argument)."""
+    import torch
+
+    u8, f32, i32, fp8, bf16 = torch.uint8, torch.float32, torch.int32, torch.float8_e4m3fnuz, torch.bfloat16
+    ds = {"H": 5120, "I": 576, "KP": 640, "TOPK": 7, "E": 384, "WORLD": 4, "SWIGLU_LIMIT": 10.0, "GU_W_AUX": 2,
+          "DOWN_W_AUX": 2}
+    head = [zt(bf16), zt(i32), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8),
+            zt(f32), zt(bf16), 4, zt(i32), zt(i32), zt(i32), 0, 50000, zt(i32), zt(i32), zt(i32)]
+    return {"fused_ar1": ({**ds, "GUW": 1}, head), "fused_ar2": ({**ds, "GUW": 2}, head)}

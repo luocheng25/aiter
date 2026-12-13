@@ -144,7 +144,7 @@ def _table(heap, *bufs):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
-    mid_m rows), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
+    mid_m rows), the decode tier's whole-layer kernel (add_dfused), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
     add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max. Creation, the
     add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on first use is
     never built inside CUDA graph capture (_heap raises)."""
@@ -156,6 +156,7 @@ class Workspace:
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
         self.gpheap = self.gpush = self.gptab = None
+        self.dfheap = self.dland = self.dgpar = self.ddpar = None
 
         # Sized for both owner maps (tile i -> rank i % world, OWN_HOME); down_tp owners keep their own partials.
         tiers = [(m, tile_tokens(m, H)) for m in {min(m_max, 1023), m_max}]
@@ -239,6 +240,20 @@ class Workspace:
             cross_rank.AG_EPOCH_WORDS, dtype=torch.int32, device=self.comm.device
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
+
+    def add_dfused(self, topk, inter):
+        """Collective: decode.compile_decode_fused's state, once: dland int32 [decode.fused_landing_words] (SENTINEL; on a
+        heap of its own, uncached, read by this rank only) and its parity words dgpar / ddpar (0); a no-op when they
+        exist (for the same topk and inter)."""
+        words = decode.fused_landing_words(topk, inter)
+        if self.dland is not None:
+            assert self.dland.numel() == words, (self.dland.numel(), words)
+            return
+        heap, (land,) = self._heap(((words,), torch.int32, decode.SENTINEL))
+        g, d = decode.fused_parity_words(topk, inter, self.H)
+        self.dgpar = torch.zeros(g, dtype=torch.int32, device=self.comm.device)
+        self.ddpar = torch.zeros(d, dtype=torch.int32, device=self.comm.device)
+        self.dfheap, self.dland = heap, land
 
     def add_xag(self):
         """Collective: the SDMA x all-gather's buffers (midag.compile_x_send / compile_x_wait), once: gflags
@@ -360,6 +375,10 @@ class Workspace:
         self.minbox.fill_(cross_rank.SENTINEL)
         self.mland.fill_(cross_rank.SENTINEL)
         self.mparity.zero_()
+        if self.dland is not None:
+            self.dland.fill_(decode.SENTINEL)
+            self.dgpar.zero_()
+            self.ddpar.zero_()
         if self.qinbox is not None:
             self.qflags.zero_()
             self.qepoch.zero_()
@@ -374,6 +393,9 @@ class Workspace:
     def close(self):
         """Collective."""
         self.heap.close()
+        if self.dfheap is not None:
+            self.dfheap.close()
+            self.dfheap = self.dland = self.dgpar = self.ddpar = None
         if self.qheap is not None:
             self.qheap.close()
         if self.gpheap is not None:
