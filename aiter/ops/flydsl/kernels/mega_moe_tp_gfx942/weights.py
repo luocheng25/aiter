@@ -363,6 +363,7 @@ def prepare_moe_a8w4_ptpc_weight(
     w1_w16=False,
     shared_c=False,
     shared_stream=False,
+    routed_w2=True,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the A8W4 layout, once.
 
@@ -382,7 +383,8 @@ def prepare_moe_a8w4_ptpc_weight(
     16-byte layout of ``common.py`` (needs I % 128 == 0); ``w1_w16``: ``w1`` / ``w1_delta`` in it. ``shared_c`` (with a
     shared expert): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past E ``shared_w2_c`` in ``w2``'s layout.
     ``shared_stream`` (with a shared expert): ``shared_w1_s`` / ``shared_w2_s`` for the fused stream kernels
-    (``shared_stream_w1`` / ``shared_stream_w2`` in the routed layouts).
+    (``shared_stream_w1`` / ``shared_stream_w2`` in the routed layouts). ``routed_w2`` False: ``w2`` / ``w2_delta`` /
+    ``w2_scale`` None (the caller lays ``w2`` out itself).
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -418,12 +420,15 @@ def prepare_moe_a8w4_ptpc_weight(
         c1.contiguous(),
         layout=_to_w16_layout if w1_w16 else _to_fd2_layout,
     )
-    if w2_w16:
+    if not routed_w2:
+        w2 = (None, None, None)
+    elif w2_w16:
         assert ip % 128 == 0, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
         w2 = _convert(q2.contiguous(), c2.contiguous(), layout=_to_w16_layout)
     else:
         w2 = _convert(q2.contiguous(), c2.contiguous())
     w2q, w2d, w2s = w2
+    assert routed_w2 or not shared_c, "shared_c: rows of w2_scale"
     if shared_c:
         *shared, tail = shared
         w2s = torch.cat([w2s, tail])

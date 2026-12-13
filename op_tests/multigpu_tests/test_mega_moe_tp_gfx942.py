@@ -448,25 +448,36 @@ def pool():
 
 
 def _skip_wide(pool, shape):
-    if SHAPES[shape].world > pool.world:
-        pytest.skip(f"{shape} needs {SHAPES[shape].world} GPUs, the pool {pool.world}")
+    if SHAPES[_base(shape)].world > pool.world:
+        pytest.skip(f"{shape} needs {SHAPES[_base(shape)].world} GPUs, the pool {pool.world}")
 
 
 # Built on the default groups (None) when their world is the pool's: covers the layer's own gloo group.
 ON_DEFAULT_GROUPS = ("mtp_layer_tp4", "pro_layer_tp8")
+# Layers with only the H-split w2 (MegaMoeTPGfx942(w2h_only=True), README 3.1): name -> the shape whose weights,
+# inputs and reference they take (rows, graph, waits and garbage as that shape's; built on other weights, then
+# set_weights: _layer; basic rows also compare its output and that the layer holds no TP-layout w2).
+W2H_ONLY = {"ds_w2h_tp4": "ds_layer_tp4"}
+
+
+def _base(shape):
+    return W2H_ONLY.get(shape, shape)
 
 
 def _layer(state, shape):
     """This rank's (layer, routed weights, shared weights) of a shape, built once (collective). ON_DEFAULT_GROUPS:
-    see there; mtp_layer_tp4: with other weights, then set_weights."""
+    see there; mtp_layer_tp4 and W2H_ONLY: built on other weights, then set_weights (W2H_ONLY: every rank's w2 and
+    shared w2 rows exchanged again). W2H_ONLY: its shape's weights, w2h_only (a constructor keyword, with them)."""
     if shape not in state.layers:
-        mtp = shape == "mtp_layer_tp4"
+        later = shape == "mtp_layer_tp4" or shape in W2H_ONLY
         default = shape in ON_DEFAULT_GROUPS and SHAPES[shape].world == state.world
-        raw, shared = state.weights(shape, variant=int(mtp))
+        raw, shared = state.weights(_base(shape), variant=int(later))
         weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
-        layer = new_layer(state, shape, weights, comm=(None, None) if default else None)
-        if mtp:
-            raw, shared = state.weights(shape)
+        if shape in W2H_ONLY:
+            weights["w2h_only"] = True
+        layer = new_layer(state, _base(shape), weights, comm=(None, None) if default else None)
+        if later:
+            raw, shared = state.weights(_base(shape))
             layer.set_weights(**to_megamoe_layout(raw), **shared_kwargs(shared))
         state.layers[shape] = (layer, raw, shared)
     return state.layers[shape]
@@ -476,8 +487,8 @@ def _batch(state, shape, M, g, masked=False):
     """Input group g of case (shape, M) with BF16-exact routing weights: (the whole batch -- ag_rs world * M_r rows --,
     the layer's arguments: ag_rs this rank's rows). ``masked`` (from 3 rows on): ids -1 for the last token (padding),
     the first token's first route and a middle token's last column."""
-    s, dp = SHAPES[shape], SHAPES[shape].mode == "ag_rs"
-    x, tw, ids = state.inputs(shape, s.world * M if dp else M, g)
+    s, dp = SHAPES[_base(shape)], SHAPES[_base(shape)].mode == "ag_rs"
+    x, tw, ids = state.inputs(_base(shape), s.world * M if dp else M, g)
     if masked and ids.shape[0] >= 3:
         ids = ids.clone()
         ids[-1], ids[0, 0], ids[ids.shape[0] // 2, -1] = -1, -1, -1
@@ -549,9 +560,9 @@ def _verify(state, shape, M, full, y):
     """(Row of y, this rank's output of the batch ``full`` of PATHS row (shape, M): acceptance against the row's
     reference (ag_rs: this rank's rows), ar: y the same on every rank, the layer's path and error bits; the
     reference). Collective."""
-    (layer, raw, shared), s = _layer(state, shape), SHAPES[shape]
+    (layer, raw, shared), s = _layer(state, shape), SHAPES[_base(shape)]
     path, err = ">".join(layer.last_path), layer.poll_errors()
-    ref = _group_reference(state, shape, raw, shared, full, _mid(shape, M, path))
+    ref = _group_reference(state, _base(shape), raw, shared, full, _mid(shape, M, path))
     ref = ref[state.rank * M : (state.rank + 1) * M] if s.mode == "ag_rs" else ref
     same = identical(y, state.tp[s.world][0]) if s.mode == "ar" else True
     return {**check(y, ref), "identical": same, "path": path, "err": err}, ref
@@ -559,7 +570,7 @@ def _verify(state, shape, M, full, y):
 
 def _rows(results, shape):
     """A job's per-rank results (dicts or lists of them) of the shape's group, each row with its rank."""
-    world = SHAPES[shape].world
+    world = SHAPES[_base(shape)].world
     assert all(r is None for r in results[world:]), "a rank outside the group answered"
     parts = [p if isinstance(p, list) else [p] for p in results[:world]]
     return [{**r, "rank": rank} for rank, part in enumerate(parts) for r in part]
@@ -568,11 +579,13 @@ def _rows(results, shape):
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
 # PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
 # ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the whole-layer
-# decode kernel's first, one Gate/Up task a workgroup; ds 1: the two kernels below it), the TP8 shapes' apart. Rows
-# alternate between shapes (tier jumps; an ar and an ag_rs layer share a group). A row runs twice on masked routing:
-# plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2 bytes off). Checks: path, no wait
-# gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics,
-# tolerance), the padding token 0, out returned.
+# decode kernel's first, one Gate/Up task a workgroup; ds 1: the two kernels below it; ds_w2h 1: the w2h_only layer's
+# kernel, one Gate/Up task a workgroup), the TP8 shapes' apart. Rows alternate between shapes (tier jumps; an ar and an
+# ag_rs layer share a group). A row runs twice on masked routing: plain, then int64 ids and BF16 weights as column views
+# into a NaN-filled out (ar: 2 bytes off). Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2
+# bitwise call 1 (Qwen3.8's streaming Down: BF16 atomics, tolerance), the padding token 0, out returned; W2H_ONLY rows:
+# the output bitwise their shape's layer's too, the layer holding no TP-layout w2 (routed or shared) nor the stream
+# tier's shared arrays (what w2h_only saves).
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "AGS": "a8w4_quant_ag_sort",
@@ -591,6 +604,7 @@ PARTS = {
 PATHS = """
 tp2            1     row   a8w4_gateup_decode>a8w4_down_decode_ar
 ds_layer_tp4   1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_w2h_tp4     1     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   2     row   a8w4_decode_fused_ar>shared_mixed
 mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_dp4         1     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
@@ -603,6 +617,12 @@ ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_m
 ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_w2h_tp4     2     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_tp4     3     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_tp4     4     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_tp4     8     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_tp4     9     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_w2h_tp4     16    row   a8w4_decode_fused_h_ar>shared_mixed
 ds_dp4         2     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         4     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
@@ -694,19 +714,23 @@ BASIC = [line.split() for line in PATHS.strip().splitlines()]
 BASIC = [(s, int(m), "" if p == "-" else p.format(**PARTS), q) for s, m, q, p in BASIC]
 PATH_OF = {(s, m): (p, q) for s, m, p, q in BASIC}
 FIRST = {
-    (p, SHAPES[s].mode, SHAPES[s].world > 4): (s, m) for s, m, p, _ in reversed(BASIC)
+    (p, SHAPES[_base(s)].mode, SHAPES[_base(s)].world > 4): (s, m) for s, m, p, _ in reversed(BASIC)
 }.values()
 ROWS = [(r, f"{r[0]}_m{r[1]}", [pytest.mark.basic] * (r[:2] in FIRST)) for r in BASIC]
 
 
 def _job_basic(state, shape, M):
-    if not state.member(shape):
+    if not state.member(_base(shape)):
         return None
-    layer, s, ar = _layer(state, shape)[0], SHAPES[shape], SHAPES[shape].mode == "ar"
+    layer, s, ar = _layer(state, shape)[0], SHAPES[_base(shape)], SHAPES[_base(shape)].mode == "ar"
     full, (x, tw, ids) = _batch(state, shape, M, 0, masked=True)
     y = layer.forward(x, tw, ids).clone()
     row, ref = _verify(state, shape, M, full, y) if M else ({}, None)
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
+    if shape in W2H_ONLY:  # bitwise its shape's layer (the TP w2), holding none of the arrays only the TP tiers read
+        row["base"] = torch.equal(y, _layer(state, _base(shape))[0].forward(x, tw, ids))
+        tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w1_s", "shared_w2_s")
+        row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
     ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
     buf = x.new_full((n * s.H + 1,), float("nan"))
     out = buf[int(ar) : int(ar) + n * s.H].view(n, s.H)
@@ -730,23 +754,24 @@ def test_basic(pool, shape, M, path):
         assert r["err"] == 0, f"a wait on a peer gave up, outputs invalid: {r}"
         assert r["path"] == path, f"rank {r['rank']}: {r['path']}\nwant {path}"
         assert r["ok"] and r["identical"] and r["same"] and r["pad"], r
-        assert r["returned"] and r["copied"], r
+        assert r["returned"] and r["copied"] and r.get("base", True) and not r.get("held"), r
 
 
 # Workspace garbage (basic): the DP prefill paths -- Down_tp (865), the H-split's BM128 (1536) and BM256 (4097) Down --,
 # the stream tier's H-split (401: the entry's deterministic sort, compact rows, chunk counts) and the whole-layer decode
-# kernel (ds 4; its mid landing and parities are protocol state, as the decode exchange's inbox: not filled) re-run on
-# the same batch once every rank is idle and their persistent buffers (the entry inbox: FP8 NaN, the mid landings --
-# prefill and stream --, the push landing, the route sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB
-# of 0xFF in the caching allocator hold garbage: output bitwise the first call's (no byte read that the call did not
-# write), no wait gave up.
+# kernels (ds 4, ds_w2h 4: on the H-split w2; their mid landings, exit slots and parities are protocol state, as the
+# decode exchange's inbox: not filled) re-run on the same batch once every rank is idle and their persistent buffers
+# (the entry inbox: FP8 NaN, the mid landings -- prefill and stream --, the push landing, the route sums' stage,
+# Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in the caching allocator hold garbage: output bitwise the
+# first call's (no byte read that the call did not write), no wait gave up.
 GARBAGE = (("ds_dp4", 865), ("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
+GARBAGE += (("ds_w2h_tp4", 4),)
 
 
 def _job_garbage(state, shape, M):
-    if not state.member(shape):
+    if not state.member(_base(shape)):
         return None
-    layer, cpu = _layer(state, shape)[0], state.tp[SHAPES[shape].world][1]
+    layer, cpu = _layer(state, shape)[0], state.tp[SHAPES[_base(shape)].world][1]
     x, tw, ids = _batch(state, shape, M, 1, masked=True)[1]
     y1 = layer.forward(x, tw, ids).clone()
     torch.cuda.synchronize(state.device)
@@ -785,7 +810,9 @@ def test_workspace_garbage(pool, shape, M):
 # of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), M 12 / 13
 # (eagerly decode: the rows GRAPH captures on both sides of decode_max_m_graph), its whole-layer decode kernel's
 # (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of two, 7 the two kernels again),
-# its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
+# its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3), its w2h_only layer's
+# (decode_w2h: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, 8 / 9 the last of two / one again,
+# 4, 16 the decode tier's last; 17 is refused, 2.1),
 # its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
 # 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1409): ds_dp4 1536,
 # 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this rank's rows first anyway), the last
@@ -799,14 +826,15 @@ def _job_errors(state):
 
     from aiter import ActivationType
 
-    names = ("tp4", "ds_layer_tp4", "ds_dp4")
+    names = ("tp4", "ds_layer_tp4", "ds_dp4", "ds_w2h_tp4")
     if not state.member(names[0]):
         return []
-    (T, tr, _), (D, dr, shared), (P, _, _) = (_layer(state, s) for s in names)
+    (T, tr, _), (D, dr, shared), (P, _, _), (Wh, _, _) = (_layer(state, s) for s in names)
     if state.rank != 0:
         return []
     w, wd = to_megamoe_layout(tr), to_megamoe_layout(dr)
-    (x, tw, ids), (xd, twd, idsd) = (state.inputs(s, 8, 0, False) for s in names[::2])
+    (x, tw, ids), (xd, twd, idsd) = (state.inputs(s, 8, 0, False) for s in names[:3:2])
+    past = state.inputs("ds_layer_tp4", 17, 0, False)  # the decode tier's end + 1 (decode_max_m)
     nan_w1, nan_codes = shared[0].clone(), w["w1_scale"].clone()
     nan_w1.view(torch.uint8)[0, 0], nan_codes.view(torch.uint8)[:] = 0x7F, 255
     blocks = torch.full((160, 18), 127, dtype=torch.uint8, device=state.device)
@@ -854,6 +882,10 @@ def _job_errors(state):
         (V, "tail", lambda: T.forward(x, tw, ids, tail=object())),
         (TE, "topk_ids", lambda: P.forward(xd, twd, idsd.float())),
         (V, "out", lambda: P.forward(xd, twd, idsd, out=xd.new_empty((32, 5120)))),
+        # w2h_only (a constructor keyword: with the weights): the ar layers of decode_w2h only, their decode tier
+        (V, "w2h_only is for", lambda: new_layer(state, "ds_dp4", {**ws, "w2h_only": True})),
+        (V, "w2h_only is for", lambda: new_layer(state, "tp4", {**w, "w2h_only": True})),
+        (V, "past the decode tier", lambda: Wh.forward(*past)),
     ]
     failures = []
     for i, (exc, text, call) in enumerate(cases):
@@ -869,7 +901,7 @@ def _job_errors(state):
 def test_rejected_arguments(pool):
     failures = pool.run("errors")[0]
     assert not failures, "\n".join(failures)
-    for shape, M in (("tp4", 205), ("ds_layer_tp4", 4)):
+    for shape, M in (("tp4", 205), ("ds_layer_tp4", 4), ("ds_w2h_tp4", 4)):
         test_basic(pool, shape, M, PATH_OF[shape, M][0])
 
 
@@ -881,12 +913,16 @@ def test_rejected_arguments(pool):
 # 865 / 1408 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
 # itself, and waited for (x_wait), the shared expert local on the side stream. ds_dp4 128 (dp_entry_sort,
 # dp_stream_qout): the sort in the entry's launch and the Gate/Up's mid quantization, their arrival counts carried from
-# call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64). ds 12 / 13: the last decode
-# and the first stream batch inside capture (TUNE's decode_max_m_graph; eagerly both decode, PATHS): GRAPH_PATH holds
-# the captured path where it is not the row's of PATHS. Then the last batch eagerly on its second group: the path of
-# PATHS, the output bitwise the replay's (but for Qwen3.8's atomic streaming Down and GRAPH_PATH's other tier).
+# call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64). ds_w2h 1 / 4: the w2h_only
+# layer's kernel, one / two Gate/Up tasks a workgroup (its landing and exit slots of every rank, parities carried);
+# ds_w2h 16: inside capture too it decodes up to decode_max_m (no stream tier: prepare() warms none either).
+# ds 12 / 13: the last decode and the first stream batch inside capture (TUNE's decode_max_m_graph; eagerly both
+# decode, PATHS): GRAPH_PATH holds the captured path where it is not the row's of PATHS. Then the last batch eagerly on
+# its second group: the path of PATHS, the output bitwise the replay's (but for Qwen3.8's atomic streaming Down and
+# GRAPH_PATH's other tier).
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
 GRAPH += [("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
+GRAPH += [("ds_w2h_tp4", 1), ("ds_w2h_tp4", 4), ("ds_w2h_tp4", 16)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 865)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
@@ -906,9 +942,9 @@ GRAPH_PATH = {
 
 
 def _job_graph(state, shape, M, tokens=0, first=0):
-    if not state.member(shape):
+    if not state.member(_base(shape)):
         return None
-    (layer, raw, shared), s, dev = _layer(state, shape), SHAPES[shape], state.device
+    (layer, raw, shared), s, dev = _layer(state, shape), SHAPES[_base(shape)], state.device
     if tokens:
         layer = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}, max_local_tokens=tokens)
 
@@ -975,7 +1011,7 @@ def test_cuda_graph(pool, shape, M, tokens, first):
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
         assert r["refused"] is (True if first else None), r
         if "eager" in r:  # Qwen3.8's streaming Down adds atomically (test_basic)
-            atomic = not SHAPES[shape].ds and "a8w4_down_stream" in eager
+            atomic = not SHAPES[_base(shape)].ds and "a8w4_down_stream" in eager
             assert r["eager"] == eager and (r["bits"] or atomic or path != eager), r
 
 
@@ -984,7 +1020,8 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
 # right sums. ds_layer_tp4 4: the whole-layer decode kernel (its Down waits on its own Gate/Up's mid, then the
-# exchange). ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
+# exchange); ds_w2h_tp4 4: the w2h_only layer's (its Down on every rank's mid slice, its exit on every rank's
+# partials). ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4
 # 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 1408: Down_tp's wait for the x rows
 # all-gathered by SDMA (x_wait) too; ds_dp4 256: the stream tier's H-split (its entry's sort waiting on the routes, the
 # Down on the all-gathered mid, Y on the pushed sums) with blocks of 32 and whole rows from the entry.
@@ -994,15 +1031,15 @@ PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
 PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8), ("ds_dp4", 1408): (8, 9)}
-PEER |= {("ds_dp4", 256): (8, 8)}
+PEER |= {("ds_dp4", 256): (8, 8), ("ds_w2h_tp4", 4): (2, 2)}
 
 
 def _job_peer(state, shape, M):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as mod
 
-    if not state.member(shape):
+    if not state.member(_base(shape)):
         return None
-    layer, world, dev = _layer(state, shape)[0], SHAPES[shape].world, state.device
+    layer, world, dev = _layer(state, shape)[0], SHAPES[_base(shape)].world, state.device
     last, saved = state.rank == world - 1, (mod.WAIT_S, mod.FIRST_WAIT_S)
 
     def sync():
@@ -1044,7 +1081,7 @@ def _job_peer(state, shape, M):
 @pytest.mark.parametrize("shape,M", PEER, ids=[f"{s}_m{m}" for s, m in PEER])
 def test_peer_waits_and_timeouts(pool, shape, M):
     _skip_wide(pool, shape)
-    (need, may), path, world = PEER[shape, M], PATH_OF[shape, M][0], SHAPES[shape].world
+    (need, may), path, world = PEER[shape, M], PATH_OF[shape, M][0], SHAPES[_base(shape)].world
     for r in _rows(pool.run("peer", shape=shape, M=M), shape):
         for v in (r["warm"], r["late"], r["reset"]):
             assert v["err"] == 0 and v["path"] == path and v["ok"] and v["identical"], r
@@ -1131,7 +1168,9 @@ def _job_hsplit_cap(state, shape, M, tokens):
         full, args = _batch(state, shape, M, 0)
         before = _ws_bytes(big._ws)
         y = big.forward(*args)
-        row = _verify(state, shape, M, full, y)[0]
+        # this layer's own path picks the reference (_verify reads the pool layer's path)
+        ref = _group_reference(state, shape, raw, shared, full, _mid(shape, M, ">".join(big.last_path)))
+        row = {**check(y, ref[state.rank * M : (state.rank + 1) * M]), "identical": True}
         grew = _ws_bytes(big._ws) - before
         w2 = "h" * (big._w2h_g is not None or big._w2h is not None)
         land = big._ws.gland is not None

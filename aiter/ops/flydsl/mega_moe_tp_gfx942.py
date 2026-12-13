@@ -145,7 +145,7 @@ class LayerTune:
     decode_max_m: int  # at most decode.MAX_M
     prefill: object  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them
     # ar inside CUDA graph capture (and prepare()'s warm-up of those batches): the decode tier up to this M instead
-    # (at most decode_max_m; None: decode_max_m); the stream tier past it (kernels.md 1.4).
+    # (at most decode_max_m; None: decode_max_m); the stream tier past it (kernels.md 1.4). Not on w2h_only layers.
     decode_max_m_graph: int | None = None
     stream: object = None  # the ar stream tier's Down_tp fields (None: none)
     dp_prefill: object = dataclasses.field(default_factory=dict)
@@ -184,6 +184,10 @@ class LayerTune:
     # in one kernel (decode.compile_decode_fused) whose workgroups take that many Gate/Up tasks (1 / 2; False: the two
     # kernels).
     decode_fused: object = False
+    # A w2h_only layer's (MegaMoeTPGfx942(w2h_only=True), ar) decode tier, by the batch's rows: the whole layer in one
+    # kernel on the H-split w2 (decode.compile_decode_fused_h) whose workgroups take that many Gate/Up tasks (1 / 2);
+    # False: no w2h_only layer.
+    decode_w2h: object = False
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
@@ -306,6 +310,9 @@ TUNE = {
         shared_in_downtp_min_m=8192,
         dp_decode_ag=((8, True), (None, False)),
         decode_fused=((1, False), (3, 1), (6, 2), (None, False)),
+        # w2h_only: one Gate/Up task a workgroup up to M 2 and past 8, two at M 3-8 (graph, same window against the
+        # default layer: kernels.md 3.2 A).
+        decode_w2h=((2, 1), (8, 2), (None, 1)),
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
         # The stream tier's cross-rank sum in its Down from M_r 401 (block 64; L21 same window against Down ->
@@ -931,6 +938,7 @@ class MegaMoeTPGfx942:
         group=None,
         device: torch.device | None = None,
         cpu_group=None,
+        w2h_only: bool = False,
     ):
         """``cfg``: a layer of ``SUPPORTED`` (``inter_dim``: this rank's slice), activation Silu, ``swiglu_limit`` L
         (None / inf: off; else SiLU(gate.clamp(max=L)) * up.clamp(-L, L), the shared expert's too), the gfx950 fields
@@ -939,11 +947,14 @@ class MegaMoeTPGfx942:
         ``group``: the TP process group (None: the default group); ``cpu_group``: a gloo group of its ranks (None:
         created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
         point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
-        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers.
+        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. ``w2h_only``
+        (the ar layers of TUNE's ``decode_w2h``: DeepSeek-V4.1 TP4): ``w2`` kept only as the H-split w2h (this rank's
+        ``model_dim / world_size`` rows over every rank's ``inter_dim``), no TP-layout copy; the layer then runs
+        batches of at most ``decode_max_m`` rows (README 3.1) and ``set_weights`` is collective.
 
         Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
-        ``swiglu_limit``, a layer outside ``SUPPORTED`` and a cfg rank / world_size other than the group's; and as
-        ``set_weights``.
+        ``swiglu_limit``, a layer outside ``SUPPORTED``, ``w2h_only`` on a layer without ``decode_w2h`` (another model
+        or ``comm_mode="ag_rs"``) and a cfg rank / world_size other than the group's; and as ``set_weights``.
         """
         if not mega_moe_tp_gfx942_supported():
             raise ValueError("MegaMoeTPGfx942: needs gfx942")
@@ -960,9 +971,20 @@ class MegaMoeTPGfx942:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
+        self._w2h_only = bool(w2h_only)
+        tune, has_shared = self._tune(), any(x is not None for x in shared)
+        if self._w2h_only and not (
+            cfg.comm_mode == "ar" and has_shared and tune.decode_w2h and tune.w1_w16 and not tune.w2_w16
+        ):
+            raise ValueError(
+                f"MegaMoeTPGfx942: w2h_only is for the ar layers of TUNE's decode_w2h (DeepSeek-V4.1 TP4, the decode "
+                f"tier) so far, got comm_mode={cfg.comm_mode!r} for (world_size, model_dim, experts) "
+                f"{(cfg.world_size, cfg.model_dim, cfg.experts)}: the other layers read the TP-layout w2"
+            )
         self._weights = self._shared = self._comm = None
         self._w2h = self._w2h_g = self._hsplit_rows = None
         self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2h_g)
+        self._sw2h = None  # w2h_only: the shared expert's w2 rows of this rank's H / world from every rank
         self._xag = 0  # this forward's x all-gather by SDMA (HSPLIT_XAG's mode; 0: none)
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
@@ -993,6 +1015,8 @@ class MegaMoeTPGfx942:
                 self._ws.add_entry()
             if self._fused_decode_layer():
                 self._ws.add_dfused(self._width(), self._weights.inter_padded)
+            if self._w2h_only:
+                self._ws.add_dhsplit(self._width(), self._weights.inter_padded)
             if self._shared_rows is not None:
                 self._gather_shared()
             if self._hsplit_rows is not None:
@@ -1026,8 +1050,8 @@ class MegaMoeTPGfx942:
         ``float8_e4m3fnuz``) ``shared_w1`` [2I, H] and ``shared_w2`` [H, I] with float32 per-row scales ([N] or
         [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
         of 128), folded to per-row scales. The previous weights are released first. An ag_rs layer with TUNE's
-        ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's shared slice into the whole shared expert:
-        collective.
+        ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's shared slice into the whole shared expert,
+        a ``w2h_only`` layer exchanges ``w2``'s and the shared expert's w2 rows with every rank: collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -1059,7 +1083,8 @@ class MegaMoeTPGfx942:
             c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
             self._weights = self._shared_full = self._shared_rows = None
             self._w2h = self._w2h_g = self._hsplit_rows = None
-            self._sw2s = None
+            self._sw2s = self._sw2h = None
+            tp = not self._w2h_only  # the TP-layout w2 and what only its tiers read
             self._weights = prepare_moe_a8w4_ptpc_weight(
                 q1,
                 c1,
@@ -1069,13 +1094,15 @@ class MegaMoeTPGfx942:
                 w2_w16=self._tune().w2_w16,
                 w1_w16=self._tune().w1_w16,
                 shared_c=self.cfg.comm_mode == "ar"
-                and self._tune().shared_in_downtp_min_m > 0,
-                shared_stream=bool(self._tune().stream_fused_shared),
+                and self._tune().shared_in_downtp_min_m > 0
+                and tp,
+                shared_stream=bool(self._tune().stream_fused_shared) and tp,
+                routed_w2=tp,
             )
             local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
             if has_shared and local:
                 self._shared_rows = shared_slice_rows(*shared)
-            if self._hsplits() or self._stream_hsplits():
+            if self._hsplits() or self._stream_hsplits() or self._w2h_only:
                 self._hsplit_rows = (q2.view(torch.uint8).view(E, H, -1), c2.view(torch.uint8).view(E, H, -1))
         self._shared = has_shared
         if self._shared_rows is not None and self._comm is not None:
@@ -1160,11 +1187,13 @@ class MegaMoeTPGfx942:
         return cap
 
     def _hsplit_weights(self):
-        # Collective (the H-splits some batch of the layer runs): the H-split Downs' w2 of this rank, its rows rank x
-        # H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its rows'
-        # slice; in the 16-byte layout, HSPLIT_G128: K in down_lm G128's order (_g128_order: the full 128-K groups,
-        # then the 64-K tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order),
-        # read by the prefill H-split's down_lm and the stream tier's Down H alike (the latter only in that order).
+        # Collective (the H-splits some batch of the layer runs, or w2h_only): the H-split Downs' w2 of this rank, its
+        # rows rank x H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its
+        # rows' slice; in the 16-byte layout, HSPLIT_G128 (w2h_only: always): K in down_lm G128's order (_g128_order:
+        # the full 128-K groups, then the 64-K tails; reordered before the conversion, so a 128-K block of the layout
+        # is 128 K of that order), read by the prefill H-split's down_lm, the stream tier's Down H (only in that order)
+        # and w2h_only's decode kernel alike. w2h_only: also the shared expert's w2 rows rank x H / world .. of every
+        # rank (_sw2h), in place of its TP-layout ones.
         (q2, c2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H = cfg.world_size, cfg.model_dim
@@ -1179,9 +1208,20 @@ class MegaMoeTPGfx942:
                 got.append(torch.cat(list(parts), dim=2).contiguous())
                 del send, recv, parts
             self._w2h = self._w2h_g = None
+            if self._w2h_only:
+                w, rows = self._weights, []
+                for t in (w.shared_w2.view(torch.uint8), w.shared_w2_scale):
+                    send = t.reshape(H, -1).contiguous()
+                    recv = torch.empty_like(send)
+                    dist.all_to_all_single(recv, send, group=group)
+                    rows.append(recv.view(world, hn, -1))
+                    del send
+                self._sw2h = (rows[0].view(torch.float8_e4m3fnuz), rows[1].view(world, hn))
+                self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None)
+                del w, rows
             if self._hsplits() and (not HSPLIT_G128 or HSPLIT_BOTH):
                 self._w2h = _convert(got[0], got[1], layout=_to_w16_layout)
-            if HSPLIT_G128 or HSPLIT_BOTH:
+            if HSPLIT_G128 or HSPLIT_BOTH or self._w2h_only:
                 e_, n_, k2 = got[0].shape
                 order = torch.tensor(_g128_order(world, k2 * 2 // world), device=got[0].device)
                 self._w2h_g = _convert(
@@ -1231,13 +1271,15 @@ class MegaMoeTPGfx942:
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
         ar inside CUDA graph capture: batches past TUNE's ``decode_max_m_graph`` (DeepSeek-V4.1: M 13-16) take the
-        stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise.
+        stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise. A
+        ``w2h_only`` layer keeps the decode tier inside capture.
 
         Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
-        another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, an ``out``
-        that is no contiguous BF16 of the output's shape and a batch past 32-bit byte offsets; TypeError for ids
-        other than int32 / int64 or weights that are not floating; RuntimeError inside CUDA graph capture for a batch
-        that would build workspace buffers (the H-splits' first batch: run the batch size eagerly first).
+        another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, a
+        ``w2h_only`` batch of more than ``decode_max_m`` rows, an ``out`` that is no contiguous BF16 of the output's
+        shape and a batch past 32-bit byte offsets; TypeError for ids other than int32 / int64 or weights that are not
+        floating; RuntimeError inside CUDA graph capture for a batch that would build workspace buffers (the H-splits'
+        first batch: run the batch size eagerly first).
         """
         cfg, dev, H = self.cfg, self.device, self.cfg.model_dim
         m = self._check_args(x_local, topk_weights, topk_ids, out, tail)
@@ -1366,6 +1408,12 @@ class MegaMoeTPGfx942:
             raise ValueError(
                 f"MegaMoeTPGfx942: {M} rows exceed max_local_tokens {cfg.max_local_tokens} x world_size {world}"
             )
+        if self._w2h_only and M > self._tune().decode_max_m:
+            raise ValueError(
+                f"MegaMoeTPGfx942(w2h_only=True): {M} rows past the decode tier (at most decode_max_m="
+                f"{self._tune().decode_max_m}): the stream and prefill tiers read the TP-layout w2, which this layer "
+                "does not hold"
+            )
         if out is not None and (
             out.dtype != torch.bfloat16
             or tuple(out.shape) != (m, H)
@@ -1399,7 +1447,8 @@ class MegaMoeTPGfx942:
         # Whether some ar decode batch of this layer runs the whole-layer kernel (TUNE): its state built with the layer.
         w, spec = self._weights, self._tune().decode_fused
         specs = [v for _, v in spec] if isinstance(spec, tuple) else [spec]
-        return bool(self.cfg.comm_mode == "ar" and self._shared and w.w1_w16 and not w.w2_w16 and any(specs))
+        tp = self.cfg.comm_mode == "ar" and not self._w2h_only
+        return bool(tp and self._shared and w.w1_w16 and not w.w2_w16 and any(specs))
 
     def _fused_tasks(self, M, home, paired):
         # Gate/Up tasks a workgroup of the decode tier's whole-layer kernel takes for an M-row batch (0: two kernels).
@@ -1459,11 +1508,12 @@ class MegaMoeTPGfx942:
 
     def _decodes(self, M):
         # Whether an M-row batch runs the decode tier (TUNE's decode_max_m; ar inside CUDA graph capture or
-        # prepare()'s warm-up of it, decode_max_m_graph).
+        # prepare()'s warm-up of it, decode_max_m_graph). A w2h_only layer has no stream tier yet (M21): it decodes up
+        # to decode_max_m inside capture too.
         t = self._tune()
         if M > t.decode_max_m:
             return False
-        if t.decode_max_m_graph is None or M <= t.decode_max_m_graph or self.cfg.comm_mode != "ar":
+        if t.decode_max_m_graph is None or M <= t.decode_max_m_graph or self.cfg.comm_mode != "ar" or self._w2h_only:
             return True
         return not (self._graph_tier or torch.cuda.is_current_stream_capturing())
 
@@ -1510,6 +1560,28 @@ class MegaMoeTPGfx942:
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         paired = shared and M * (cols - 1) * I > t.decode_mixed_max_work
+        if self._w2h_only:
+            assert home is None and not paired and xs is None, "w2h_only: the ar decode tier"
+            gu_aux, down_aux = t.decode_w_aux
+            launch = _kernel(
+                decode.compile_decode_fused_h,
+                dev,
+                H=H,
+                I=I,
+                KP=self._sw2h[0].shape[2],
+                TOPK=cols,
+                E=w.experts,
+                WORLD=cfg.world_size,
+                SWIGLU_LIMIT=self._limit,
+                GUW=int(_by_batch(t.decode_w2h, M)),
+                GU_W_AUX=gu_aux,
+                DOWN_W_AUX=down_aux,
+            )
+            sw1, err = (w.shared_w1, w.shared_w1_scale), (self._err, cfg.rank, self._limit_of(M))
+            state = (ws.dhland, ws.dhltab, ws.dhxtab, *err, ws.dhgpar, ws.dhdpar)
+            self._launch(decode.FUSED_H_NAME, launch, x, ids, tw, *w1, *sw1, *self._w2h_g, *self._sw2h, out, M, *state)
+            self._path.append("shared_mixed")
+            return
         tasks = self._fused_tasks(M, home, paired)
         if tasks:
             gu_aux, down_aux = t.decode_w_aux
@@ -2336,8 +2408,9 @@ class MegaMoeTPGfx942:
         else:
             ms = {m for t in ts for m in range((t - 1) * tp + 1, t * tp + 1) if m > 0}
             batches = [(0, m) for m in sorted(ms)]
-        # ar: the batches that leave the decode tier inside CUDA graph capture, once more on the stream tier
-        lo = tune.decode_max_m_graph if cfg.comm_mode == "ar" else None
+        # ar: the batches that leave the decode tier inside CUDA graph capture, once more on the stream tier (none on a
+        # w2h_only layer: _decodes)
+        lo = tune.decode_max_m_graph if cfg.comm_mode == "ar" and not self._w2h_only else None
         graph = [(s, m) for s, m in batches if lo is not None and lo < m <= tune.decode_max_m]
         for _ in range(2):
             for start, m in batches:
@@ -2401,7 +2474,7 @@ class MegaMoeTPGfx942:
     def close(self) -> None:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = self._shared_full = self._shared_rows = None
-        self._w2h = self._w2h_g = self._sw2s = None
+        self._w2h = self._w2h_g = self._sw2s = self._sw2h = None
         if self._ws is not None:
             host.release(self._ws_key)
             self._ws = None
