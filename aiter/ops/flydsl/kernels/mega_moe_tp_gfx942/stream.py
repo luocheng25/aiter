@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup_stream_bmB and Down
-a8w4_down_stream_bmB[_ar]. Design: kernels.md 3.1 B, 3.2 B and 3.4 C."""
+"""Stream-tier kernels: the prep (sort + quantize x), Gate/Up a8w4_gateup_stream_bmB, Down a8w4_down_stream_bmB[_ar] and
+the stream H-split's Down H a8w4_down_stream_h_bmB_sh_g128. Design: kernels.md 3.1 B, 3.2 B, 3.4 C and 3.5 E2."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -337,13 +337,16 @@ def compile_a8w4_gateup_stream(
     qscale, qsync, qerr, qlimit, task_num, stream) after the others: qscale f32 [M * TOPK] and out
     compile_row_quant_fp8's bits of the f32 mid; qsync int32 [task_num * QSYNC_WORDS] zero when allocated, then only
     this kernel's (a block's arrival count, two halves of its rows' _maxnum_words); the channel groups of a block wait
-    for one another at most qlimit (ERR_ENTRY in qerr). QLAND = (ROWB, CHB) (QOUT; the stream H-split, kernels.md 3.5
-    E2): one more launcher argument cs after qlimit (compile_stream_prep CSTART's); out is this rank's landing slot
-    instead, uint8 [rows, ROWB] by compact row (sorted block b's valid rows at cs[b] ..: I FP8, then the row's f32
-    scale), and qscale the chunk counters (int32, midag.compile_ag_send's with BM = BLOCK_M): each workgroup adds 1 to
-    its block's chunk (CHB blocks) once its stores are done."""
+    for one another at most qlimit (ERR_ENTRY in qerr). QLAND = (ROWB, CHB) (QOUT, W16, W 4, I = 128 QNF + 64; the
+    stream H-split, kernels.md 3.5 E2): one more launcher argument cs after qlimit (compile_stream_prep CSTART's); out
+    is this rank's landing slot instead, uint8 [rows, ROWB] by compact row (sorted block b's valid rows at cs[b] ..: I
+    FP8, then the row's QNF + 1 f32 scales of its 1 x 128 groups, group k's at byte I + 4 k; the last group 64 wide),
+    qsync QNF x QSYNC_WORDS a block (group k's abs-max shared by workgroups 2 k, 2 k + 1; the last group's workgroup
+    alone, no wait), and qscale the chunk counters (int32, midag.compile_ag_send's with BM = BLOCK_M): each workgroup
+    adds 1 to its block's chunk (CHB blocks) once its stores are done."""
     I = N // 2
-    assert QLAND is None or (QOUT and QLAND[0] >= I + 4), QLAND
+    QNF = I // 128
+    assert QLAND is None or (QOUT and I % 128 == 64 and QLAND[0] >= I + 4 * (QNF + 1)), (I, QLAND)
     NB = I // 16 if I_REAL is None else -(-I_REAL // 16)
     PB = I // 16 - NB
     assert 0 <= PB <= NB, f"I_REAL={I_REAL} with I={I}"
@@ -391,6 +394,8 @@ def compile_a8w4_gateup_stream(
         # A wave per 16-row sub-block for the atomics; the W partial maxima of a row are one LDS vector; a
         # generation's G arrivals add up to 16.
         assert not PB and BLOCK_M // 16 <= W and W in (2, 4) and G <= 16, (I_REAL, BLOCK_M, W, G)
+    if QLAND:
+        assert W16 and W == 4 and G == 2 * QNF + 1, (W16, W, G, QNF)  # 64 channels a workgroup: a 128 group is two
     if AG:
         assert AG in (2, 4, 8) and K % 1024 == 0 and ACT_STEPS > 1, (AG, K, ACT_STEPS)
         NP = min(AG_PUSHERS, 64 // AG)
@@ -435,16 +440,23 @@ def compile_a8w4_gateup_stream(
                 lambda p, flag=flag: (tid == 0).select(flag, fx.Int32(_DROP)),
             )
 
-    def q_sync(qargs, blk):
-        # QOUT: this block's arrival count, read before the main loop (it changes only within this call's generation).
+    def q_sync(qargs, blk, group):
+        # QOUT: this block's arrival count (QLAND: its group pair's), read before the main loop (it changes only within
+        # this call's generation; the last group's workgroup never reads its pair's).
+        if QLAND:
+            k = group >> 1
+            k = (k < QNF).select(k, fx.Int32(QNF - 1))
+            sync = _rsrc(_address(qargs[2]), qargs[5] * (QNF * QSYNC_WORDS * 4))
+            return sync, _load(sync, (blk * QNF + k) * (QSYNC_WORDS * 4), 0, 1, aux=SYS)[0]
         sync = _rsrc(_address(qargs[2]), qargs[5] * (QSYNC_WORDS * 4))
         return sync, _load(sync, blk * (QSYNC_WORDS * 4), 0, 1, aux=SYS)[0]
 
     def q_rows(S, values, block, channel, lane, wave, group, M, act_lds, qargs, qs):
         # QOUT: the rows' abs-max over the block's G workgroups (_maxnum_word, atomic max into this generation's half
         # of the block's words), one arrival per workgroup, then this workgroup's channels quantized as row_quant_fp8
-        # quantizes the whole row. A generation adds 16 to the count (group 0 tops up), so count & ~15 is its start
-        # and bit 4 its half; group 0 zeroes the other half for the next one.
+        # quantizes the whole row. A generation adds 16 to the count (the lead tops up), so count & ~15 is its start
+        # and bit 4 its half; the lead zeroes the other half for the next one. QLAND: the same per group pair (the
+        # lead 2 k adds 15, 2 k + 1 adds 1); the last group's workgroup takes its own abs-max.
         p_q, p_qs, p_qsync, p_qerr, qlimit, blocks, blk = qargs[:7]  # QLAND: qargs[7] the compact starts
         sync, seen0 = qs
         t = lane & 15
@@ -452,6 +464,16 @@ def compile_a8w4_gateup_stream(
         base = count & fx.Uint32(0xFFFFFFF0)
         half = fx.Int32((count >> 4) & fx.Uint32(1))
         at = blk * QSYNC_WORDS
+        paired = None
+        if QLAND:
+            k = group >> 1
+            paired = k < QNF
+            at = (blk * QNF + paired.select(k, fx.Int32(QNF - 1))) * QSYNC_WORDS
+
+        def lead():
+            # the workgroup that tops up the generation, writes the scale and clears the next half
+            return (group & 1) == 0 if QLAND else group == 0
+
         rows_at = at + 32 + half * 64
         peaks = [_lanes_max(_maxnum_word(values[s]), (16, 32)) for s in range(S)]
         # The activation ring is free once every wave is past this barrier.
@@ -459,35 +481,53 @@ def compile_a8w4_gateup_stream(
         for s in range(S):
             _lds_store(act_lds + ((s * 16 + t) * W + wave) * 4, [peaks[s]])
         _lds_barrier()
+        local = []
+        if QLAND:  # every wave: each row's word over this workgroup's 64 channels
+            for s in range(S):
+                parts = _lds_vec(act_lds + (s * 16 + t) * (W * 4), W)
+                peak = parts[0]
+                for w in range(1, W):
+                    peak = _umax(peak, parts[w])
+                local.append(peak)
 
         def merge():
             # Wave s < S: rows 16 s .. 16 s + 15; its atomics complete before the workgroup's arrival (by wave 0, after
             # a barrier when S > 1).
-            parts = _lds_vec(act_lds + (wave * 16 + t) * (W * 4), W)
-            peak = parts[0]
-            for w in range(1, W):
-                peak = _umax(peak, parts[w])
+            if QLAND:
+                peak = _pick(local, wave)
+            else:
+                parts = _lds_vec(act_lds + (wave * 16 + t) * (W * 4), W)
+                peak = parts[0]
+                for w in range(1, W):
+                    peak = _umax(peak, parts[w])
             row_at = _address(p_qsync) + fx.Int64((rows_at + wave * 16 + t) * 4)
             live = (lane < 16) & (_pick(block.token, wave) < M)
             _when(live, lambda: _atomic_umax(row_at, peak))
             rocdl.s_waitcnt(vmcnt=0)
 
-        _when(wave < S, merge)
+        _when((wave < S) & paired if QLAND else wave < S, merge)
         if S > 1:
             gpu.barrier()
         step = (group == 0).select(fx.Int32(17 - G), fx.Int32(1))
-        _when(
-            (wave == 0) & (lane == 0),
-            lambda: atomic_add_global_at(_address(p_qsync) + fx.Int64(at * 4), step),
-        )
+        arrive = (wave == 0) & (lane == 0)
+        if QLAND:
+            step = lead().select(fx.Int32(15), fx.Int32(1))
+            arrive = arrive & paired
+        _when(arrive, lambda: atomic_add_global_at(_address(p_qsync) + fx.Int64(at * 4), step))
 
         def pending():
             seen = fx.Uint32(_uniform(fx.Int32(_load(sync, at * 4, 0, 1, aux=SYS)[0])))
+            if QLAND:
+                return paired & ((seen - base) < fx.Uint32(16))
             return (seen - base) < fx.Uint32(16)
 
         err = _rsrc(_address(p_qerr), 4)
         _wave0_wait(pending, qlimit, err, p_qerr, lane, wave, ERR_ENTRY, gave_up=False)
-        amax = [_load(sync, (rows_at + 16 * s + t) * 4, 0, 1, aux=SYS)[0] for s in range(S)]
+        if QLAND:
+            amax = [paired.select(fx.Uint32(_load_if(sync, paired, (rows_at + 16 * s + t) * 4, 1, aux=SYS)[0]),
+                                  local[s]) for s in range(S)]
+        else:
+            amax = [_load(sync, (rows_at + 16 * s + t) * 4, 0, 1, aux=SYS)[0] for s in range(S)]
         q_rsrc = _rsrc(_address(p_q), M * (TOPK * I))
         qs_rsrc = _rsrc(_address(p_qs), M * (TOPK * 4))
         if QLAND:
@@ -508,10 +548,11 @@ def compile_a8w4_gateup_stream(
             if QLAND:
                 # written through: the SDMA reads them from memory
                 live = token < M
-                writer = (group == 0) & (wave == 0) & (lane < 16) & live
+                writer = lead() & (wave == 0) & (lane < 16) & live
                 land_at = (first + 16 * s + t) * QLAND[0]
                 _store(q_rsrc, [word], live.select(land_at + channel, fx.Int32(_DROP)), SYS)
-                _store(q_rsrc, [scale.bitcast(fx.Uint32)], writer.select(land_at + I, fx.Int32(_DROP)), SYS)
+                s_at = land_at + I + 4 * (group >> 1)
+                _store(q_rsrc, [scale.bitcast(fx.Uint32)], writer.select(s_at, fx.Int32(_DROP)), SYS)
                 continue
             row = token * TOPK + block.slot[s]
             live = token < M
@@ -519,7 +560,7 @@ def compile_a8w4_gateup_stream(
             writer = (group == 0) & (wave == 0) & (lane < 16) & live
             _store(qs_rsrc, [scale.bitcast(fx.Uint32)], writer.select(row * 4, fx.Int32(_DROP)))
         _when(
-            (group == 0) & (wave == 0),
+            (lead() & paired if QLAND else lead()) & (wave == 0),
             lambda: _store(sync, [fx.Uint32(0)], (at + 96 - half * 64 + lane) * 4, SYS),
         )
         if QLAND:
@@ -532,7 +573,7 @@ def compile_a8w4_gateup_stream(
 
     def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None, qargs=None):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
-        qs = q_sync(qargs, qargs[6]) if QOUT else None
+        qs = q_sync(qargs, qargs[6], group) if QOUT else None
         expert = block.expert
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
         d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * D_BYTES, D_BYTES)
@@ -2304,9 +2345,17 @@ def compile_a8w4_down_stream(
     )
 
 
-def down_stream_h_lds(K, BLOCK_M, R, W, WORLD=4):
+def land_row_bytes(K):
+    """Bytes of a stream H-split landing row of a K-wide quarter of the mid (compile_a8w4_gateup_stream QLAND,
+    compile_a8w4_down_stream_h): K FP8, then its K // 128 + 1 f32 group scales, padded to an odd multiple of 16 (the
+    Down H's 16-byte LDS reads of 16 rows hit distinct banks)."""
+    pieces = -(-(K + 4 * (K // 128 + 1)) // 16)
+    return 16 * (pieces + 1 - pieces % 2)
+
+
+def down_stream_h_lds(K, BLOCK_M, ROWB=None):
     """LDS bytes of compile_a8w4_down_stream_h with these arguments."""
-    return _LUT_LDS + WORLD * W * R * 64 + BLOCK_M * (K + 16) + 16
+    return _LUT_LDS + BLOCK_M * (ROWB or land_row_bytes(K)) + 16
 
 
 def compile_a8w4_down_stream_h(
@@ -2328,100 +2377,86 @@ def compile_a8w4_down_stream_h(
     SHARED_AUX=0,
     SHARED_XCD=False,
     RXCD=0,
+    ROWB=None,
 ):
     """H-split streaming Down launcher (land, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids,
     num_valid, w_scale, M, flags, epoch, err, rank, slot, limit, cs, [shared_w, shared_scale,] task_num, stream)
     (kernels.md 3.5 E2): land uint8 [WORLD, slot bytes]: slot q rank q's quarter of the mid by compact row (sorted
-    block b's valid rows at cs[b] .., compile_stream_prep CSTART's), K + 16 bytes a row (K FP8, then the row's f32
-    scale of that quarter); w / w_delta / w_scale this rank's N rows of every expert, each quarter q (K q .. K q + K - 1
-    of the whole K) converted on its own in the 8-byte A8W4 layout, one buffer each: [E, WORLD] quarters of this rank's
-    TP weights in that layout (its quarter rank of an expert: their rows rank N ..), then [E, WORLD - 1] of the other
-    ranks' (rank order) -> out BF16 [task_num BLOCK_M, N]
-    by sorted row (padding rows untouched): sorted_weight x the f32 sum in quarter order of their row scale x channel
-    factor x dot product. A block first waits until every other rank's flag of the chunk (CHB blocks) of its next
-    block (its own when last) is this call's epoch (flags[q CH_MAX + chunk], epoch[0]: midag.compile_ag_send's; at
-    most limit, then ERR_ENTRY in err): the SDMA lands a queue's chunks in order, and a block's last landing line may
-    hold the next block's first bytes. SHARED: blocks of expert E take shared_w ([WORLD] x weights.shared_stream_w2 of
-    each quarter [N, K]) and shared_scale f32 [WORLD, N]; SHARED_XCD / RXCD: compile_a8w4_down_stream's launch
-    orders."""
-    assert K % 64 == 0 and N % (16 * R * W) == 0 and R % 2 == 0, (K, N, R, W)
+    block b's valid rows at cs[b] .., compile_stream_prep CSTART's), ROWB bytes a row (default land_row_bytes(K): K FP8,
+    then the row's NF + 1 f32 scales of its 1 x 128 groups, NF = K // 128, the last one 64 wide: the Gate/Up's QLAND);
+    w / w_delta / w_scale this rank's N rows of every expert over the whole K (WORLD K) in the 16-byte layout of
+    common.py, K in down_lm G128's order (quarter q's NF full 128-K groups at blocks NF q .., then the quarters' 64-K
+    tails two a block: the prefill H-split's w2h), w_scale f32 [E, N] -> out BF16 [task_num BLOCK_M, N] by sorted row
+    (padding rows untouched): sorted_weight x channel factor x the f32 sum, in quarter then group order, of each
+    group's dot product x the row's group scale. A block first waits until every other rank's flag of the chunk (CHB
+    blocks) of its next block (its own when last) is this call's epoch (flags[q CH_MAX + chunk], epoch[0]:
+    midag.compile_ag_send's; at most limit, then ERR_ENTRY in err): the SDMA lands a queue's chunks in order, and a
+    block's last landing line may hold the next block's first bytes. SHARED: blocks of expert E take shared_w ([WORLD]
+    x weights.shared_stream_w2 of each quarter [N, K]) and shared_scale f32 [WORLD, N] (each group's dot product x its
+    scale x the quarter's channel factor); SHARED_XCD / RXCD: compile_a8w4_down_stream's launch orders. LA: weight
+    loads in flight a wave in 64-K steps (the routed blocks: LA // 2 128-K units)."""
+    assert K % 128 == 64 and WORLD % 2 == 0, (K, WORLD)
+    assert N % (16 * R * W) == 0 and R % 2 == 0, (N, R, W)
     assert BLOCK_M in (16, 32, 64), BLOCK_M
-    KB, KQ = K // 64, delta_dwords(K)
+    KB = K // 64
     PAIRS = R // 2
-    KP = K + 16  # LDS row stride = a landing row: 16-byte reads of 16 rows hit distinct banks
-    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes(N, K)
-    QUARTERS = E * (2 * WORLD - 1)  # in w / w_delta / w_scale: the TP weights' E WORLD, then the others' E (WORLD - 1)
-    assert QUARTERS * W_BYTES < 1 << 31, (E, N, K)
-    LDS = down_stream_h_lds(K, BLOCK_M, R, W, WORLD)
+    NF = K // 128
+    KP = ROWB or land_row_bytes(K)  # LDS row stride = a landing row
+    assert KP % 16 == 0 and KP >= K + 4 * (NF + 1), (KP, K)
+    LDS = down_stream_h_lds(K, BLOCK_M, KP)
     assert LDS <= LDS_BYTES, LDS
-    REGION = R * 64  # a wave's channel factors of one quarter
     G = N // (16 * R * W)
+    NKC, KDW = WORLD * K // 128, delta_dwords_w16(WORLD * K)
+    LAG = max(1, LA // 2)
 
-    def body(S, lut_lds, scale_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land,
-             p_w, p_d, p_out, p_sorted_weights, p_w_scale, slot, rank=None, shared=False):
+    def kc_of(q, j):
+        # w2h's 128-K block of quarter q's unit j (j < NF: its full group j; NF: the tail block it shares)
+        return NF * q + j if j < NF else WORLD * NF + q // 2
+
+    def body(S, lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land, p_w, p_d,
+             p_out, p_sorted_weights, p_w_scale, slot):
+        # The routed blocks: lane 16 g + i holds channels 4 g .. 4 g + 3 of block b of a pair, row i of sub-block s.
         expert = block.expert
-        if shared:
-            w_rsrc = _rsrc(_address(p_w), WORLD * N * K)
-            ws_rsrc = _rsrc(_address(p_w_scale), WORLD * N * 4)
-        else:
-            w_rsrc = _rsrc(_address(p_w), QUARTERS * W_BYTES)
-            d_rsrc = _rsrc(_address(p_d), QUARTERS * D_BYTES)
-            ws_rsrc = _rsrc(_address(p_w_scale), QUARTERS * (N * 4))
-        slots = {}
-
-        def slot_of(q):
-            # The expert's quarter q in w / w_delta / w_scale: this rank's in its TP weights, another's after them.
-            if q not in slots:
-                peer = E * WORLD + expert * (WORLD - 1) + q - (rank < q).select(fx.Int32(1), fx.Int32(0))
-                slots[q] = (rank == q).select(expert * WORLD + q, peer)
-            return slots[q]
-
+        wb, db = weight_bytes(N, WORLD * K), delta_bytes_w16(N, WORLD * K)
+        w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * wb, wb)
+        d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * db, db)
+        ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
         land = _rsrc(_address(p_land), slot * WORLD)
         sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
         rb0 = (group * W + wave) * R
-        second = (lane >> 3) & 1
-        w_voff = (lane >> 4) * 128 + (lane & 7) * 16 + second * (KB * W_BLOCK_BYTES)
-        d_voff = (lane >> 5) * 64 + (lane & 7) * 8 + second * (KQ * D_BLOCK_BYTES)
-        odd = (lane >> 4) & 1
-        d_voff_pair = d_voff + odd * D_BLOCK_BYTES
-        pair0 = (group * W + wave) * (R // 2)
+        g, r16 = lane >> 4, lane & 15
+        # A tail unit (half h = q % 2 of its block): lane 16 g + i takes K 16 g .. 16 g + 15 of the half = bytes
+        # 8 (g % 2) .. of the piece of lane 16 (2 h + g // 2) + i, with that lane's delta dword.
+        t_voff = [((2 * h + (g >> 1)) * 16 + r16) * 16 + (g & 1) * 8 for h in range(2)]
+        t_doff = [((2 * h + (g >> 1)) * 16 + r16) * 4 for h in range(2)]
 
-        # The weight loads in (quarter, pair, 64-K step) order, LA ahead of their use.
-        order = [(q, u, kb) for q in range(WORLD) for u in range(PAIRS) for kb in range(KB)]
+        # The weight loads in (quarter, pair, unit) order, LAG ahead of their use: [block of the pair] words.
+        order = [(q, u, j) for q in range(WORLD) for u in range(PAIRS) for j in range(NF + 1)]
         pend = {}
 
         def issue(i):
             if i < len(order):
-                q, u, kb = order[i]
-                if shared:
-                    off = q * (N * K) + ((pair0 + u) * KB + kb) * 2048
-                    pend[i] = [_load(w_rsrc, lane * 16, off + x * 1024, 4, SHARED_AUX) for x in range(2)]
+                q, u, j = order[i]
+                base = [((rb0 + 2 * u + b) * NKC + kc_of(q, j)) * W16_BLOCK_BYTES for b in range(2)]
+                if j < NF:
+                    pend[i] = [_load(w_rsrc, lane * 16, base[b], 4, W_AUX) for b in range(2)]
                 else:
-                    off = slot_of(q) * W_BYTES + ((rb0 + 2 * u) * KB + kb) * W_BLOCK_BYTES
-                    pend[i] = _load(w_rsrc, w_voff, off, 4, W_AUX)
+                    pend[i] = [_load(w_rsrc, t_voff[q % 2], base[b], 2, W_AUX) for b in range(2)]
 
         def take(i):
-            issue(i + LA)
+            issue(i + LAG)
             return pend.pop(i)
 
         def load_d(q, u):
-            return [
-                _load(d_rsrc, d_voff_pair if g + 1 < KQ else d_voff,
-                      slot_of(q) * D_BYTES + ((rb0 + 2 * u) * KQ + g) * D_BLOCK_BYTES, 2, W_AUX)
-                for g in range(0, KQ, 2)
-            ]
-
-        def resolve(words2):
-            groups = []
-            for i, words in enumerate(words2):
-                if 2 * i + 1 < KQ:
-                    other = [fx.Float32(w.bitcast(fx.Float32)).shuffle_xor(16, 64).bitcast(fx.Uint32) for w in words]
-                    groups.append([(odd == 0).select(w, o) for w, o in zip(words, other)])
-                    groups.append([(odd == 0).select(o, w) for w, o in zip(words, other)])
-                else:
-                    groups.append(list(words))
-            return groups
+            # {kd: [block of the pair] dword} of quarter q's full groups (the lane's own), "t": its tail's
+            kds = sorted({kc_of(q, j) // 4 for j in range(NF)})
+            d = {kd: [_load(d_rsrc, lane * 4, ((rb0 + 2 * u + b) * KDW + kd) * W16_D_BLOCK_BYTES, 1, W_AUX)[0]
+                      for b in range(2)] for kd in kds}
+            kt = kc_of(q, NF) // 4
+            d["t"] = [_load(d_rsrc, t_doff[q % 2], ((rb0 + 2 * u + b) * KDW + kt) * W16_D_BLOCK_BYTES, 1, W_AUX)[0]
+                      for b in range(2)]
+            return d
 
         # Quarter q's valid rows of the block (contiguous in its slot) -> LDS, 16-byte pieces over the workgroup.
         pieces = S * 16 * KP // 16
@@ -2439,35 +2474,131 @@ def compile_a8w4_down_stream_h(
             for i, ok, words in got:
                 _lds_store(ok.select(act_lds + i * 16, dummy), words)
 
-        act_rd = act_lds + (lane & 15) * KP + (lane >> 4) * 16
+        act_row = act_lds + r16 * KP
+
+        def read_act(s, j):
+            # row 16 s + i: unit j's K of the lane (a full group: 32 g .. 32 g + 31; the tail: 16 g .. 16 g + 15)
+            at = act_row + s * (16 * KP) + 128 * j + (g * 32 if j < NF else g * 16)
+            words = []
+            for h in range(2 if j < NF else 1):
+                y = _lds_vec(at + 16 * h, 4)
+                words += [y[e] for e in range(4)]
+            return [_pack64(words[2 * c], words[2 * c + 1]) for c in range(len(words) // 2)]
+
+        def group_scale(s, j):
+            # group j's scale of row 16 s + i of the quarter
+            return _lds_vec(act_lds + (s * 16 + r16) * KP + K + 4 * j, 1, fx.Float32)[0]
+
+        nxt = act_loads(0)
+        cf = None
+        dl = [load_d(0, u) for u in range(PAIRS)]
+        for i in range(LAG):
+            issue(i)
+        acc = [[[None] * S for _ in range(2)] for _ in range(PAIRS)]
+        i = 0
+        for q in range(WORLD):
+            cur = nxt
+            if q > 0:
+                gpu.barrier()  # every wave is done reading quarter q - 1 from LDS
+            act_store(cur)
+            _lds_barrier()
+            if q + 1 < WORLD:
+                nxt = act_loads(q + 1)
+            deltas = dl
+            if q + 1 < WORLD:
+                dl = [load_d(q + 1, u) for u in range(PAIRS)]
+            else:  # the channel factors (one per row of w2h) for the epilogue, in the last quarter's shadow
+                cf = [[_load(ws_rsrc, g * 16, (rb0 + 2 * u + b) * 64, 4) for b in range(2)] for u in range(PAIRS)]
+            for u in range(PAIRS):
+                for j in range(NF + 1):
+                    wk = take(i)
+                    i += 1
+                    kc = kc_of(q, j)
+                    x = [read_act(s, j) for s in range(S)]
+                    ops = []
+                    for b in range(2):
+                        lut = _lut_at(lut_lds, deltas[u][kc // 4][b] if j < NF else deltas[u]["t"][b], kc % 4)
+                        ops.append([o for c in range(0, len(wk[b]), 2) for o in _decode_pair(wk[b][c : c + 2], lut)])
+                    part = [[None] * S for _ in range(2)]
+                    for c in range(len(ops[0])):
+                        for b in range(2):
+                            for s in range(S):
+                                part[b][s] = _mfma(ops[b][c], x[s][c], _zeros() if c == 0 else part[b][s])
+                    for b in range(2):
+                        for s in range(S):
+                            sv, pv, av = group_scale(s, j), part[b][s], acc[u][b][s]
+                            if av is None:
+                                acc[u][b][s] = Vec.from_elements([pv[e] * sv for e in range(4)], fx.Float32)
+                            else:
+                                acc[u][b][s] = Vec.from_elements(
+                                    [fx.Float32(fx.fma(pv[e], sv, av[e])) for e in range(4)], fx.Float32)
+        sw = [_f32(_load(sw_rsrc, block.position[s] * 4, 0, 1)[0]) for s in range(S)]
+        for u in range(PAIRS):
+            for b in range(2):
+                channel = (rb0 + 2 * u + b) * 16 + g * 4
+                f = [_f32(cf[u][b][v]) for v in range(4)]
+                for s in range(S):
+                    values = [acc[u][b][s][v] * f[v] * sw[s] for v in range(4)]
+                    offset = (block.position[s] * N + channel) * 2
+                    offset = (block.token[s] < M).select(offset, fx.Int32(_DROP))
+                    _store(out_rsrc, [_bf16_pair(values[0], values[1]), _bf16_pair(values[2], values[3])], offset)
+
+    def body_shared(S, lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land, p_w,
+                    p_d, p_out, p_sorted_weights, p_w_scale, slot):
+        # The shared blocks: lane 16 g + i holds elements v of blocks p = channels 8 g + 2 v + p of the pair, a partial
+        # per 128-K group (64-K steps 2 j, 2 j + 1; the tail: step 2 NF), x its scale x the quarter's channel factors
+        # (read from memory a quarter ahead).
+        w_rsrc = _rsrc(_address(p_w), WORLD * N * K)
+        ws_rsrc = _rsrc(_address(p_w_scale), WORLD * N * 4)
+        land = _rsrc(_address(p_land), slot * WORLD)
+        sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
+        out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
+        rb0 = (group * W + wave) * R
+        pair0 = (group * W + wave) * PAIRS
+        g, r16 = lane >> 4, lane & 15
+        order = [(q, u, kb) for q in range(WORLD) for u in range(PAIRS) for kb in range(KB)]
+        pend = {}
+
+        def issue(i):
+            if i < len(order):
+                q, u, kb = order[i]
+                off = q * (N * K) + ((pair0 + u) * KB + kb) * 2048
+                pend[i] = [_load(w_rsrc, lane * 16, off + x * 1024, 4, SHARED_AUX) for x in range(2)]
+
+        def take(i):
+            issue(i + LA)
+            return pend.pop(i)
+
+        def factors(q, u):
+            return [_load(ws_rsrc, g * 32 + 16 * h, (q * N + (rb0 + 2 * u) * 16) * 4, 4) for h in range(2)]
+
+        pieces = S * 16 * KP // 16
+        have = valid * (KP // 16)
+
+        def act_loads(q):
+            got = []
+            for j in range(-(-pieces // (W * 64))):
+                i = wave * 64 + lane + j * (W * 64)
+                ok = i < have
+                got.append((i, ok, _load_if(land, ok, q * slot + first * KP + i * 16, 4)))
+            return got
+
+        def act_store(got):
+            for i, ok, words in got:
+                _lds_store(ok.select(act_lds + i * 16, dummy), words)
+
+        act_rd = act_lds + r16 * KP + g * 16
 
         def read_act(s, kb):
             x = _lds_vec(act_rd + s * (16 * KP) + kb * 64, 4)
             return _pack64(x[0], x[1]), _pack64(x[2], x[3])
 
-        def row_scales():
-            return [_lds_vec(act_lds + (s * 16 + (lane & 15)) * KP + K, 1, fx.Float32)[0] for s in range(S)]
-
-        def channel_factors(q, u):
-            # [v][p]: the factor of element v of block p of pair u in quarter q (the epilogue's channel order)
-            region = scale_lds + (q * W + wave) * REGION
-            ws = [_lds_vec(region + (u * 32 + (lane >> 4) * 8 + 4 * h) * 4, 4, fx.Float32) for h in range(2)]
-            return [[ws[v // 2][2 * (v % 2) + p] for p in range(2)] for v in range(4)]
+        def group_scale(s, j):
+            return _lds_vec(act_lds + (s * 16 + r16) * KP + K + 4 * j, 1, fx.Float32)[0]
 
         nxt = act_loads(0)
-        fq = (lane * 16) // REGION  # the quarter of a lane's 16 bytes of factors
-        fslot = fq
-        if not shared:
-            fslot = slot_of(WORLD - 1)
-            for q in range(WORLD - 2, -1, -1):
-                fslot = (fq == q).select(slot_of(q), fslot)
-        factors = _load_if(ws_rsrc, lane * 16 < WORLD * REGION, fslot * (N * 4) + rb0 * 64 + (lane * 16) % REGION, 4)
-        dl = None if shared else [load_d(0, u) for u in range(PAIRS)]
         for i in range(LA):
             issue(i)
-        fslot = scale_lds + ((((lane * 16) // REGION) * W + wave) * REGION) + (lane * 16) % REGION
-        _lds_store((lane * 16 < WORLD * REGION).select(fslot, dummy), factors)
-        # tot: the quarters' dot products x their channel factors x row scales, added in quarter order.
         tot = [[[None] * S for _ in range(2)] for _ in range(PAIRS)]
         i = 0
         for q in range(WORLD):
@@ -2478,36 +2609,34 @@ def compile_a8w4_down_stream_h(
             _lds_barrier()
             if q + 1 < WORLD:
                 nxt = act_loads(q + 1)
-            deltas = None
-            if not shared:
-                deltas = [resolve(d) for d in dl]
-                if q + 1 < WORLD:
-                    dl = [load_d(q + 1, u) for u in range(PAIRS)]
-            acc = [[[[_zeros() for _ in range(S)] for _ in range(2)] for _ in range(2)] for _ in range(PAIRS)]
+            fq = [factors(q, u) for u in range(PAIRS)]
             for u in range(PAIRS):
-                for kb in range(KB):
-                    wk = take(i)
-                    i += 1
-                    b = [read_act(s, kb) for s in range(S)]
-                    for p in range(2):
-                        if shared:
+                ws = [[_f32(w) for w in h] for h in fq[u]]
+                for j in range(NF + 1):
+                    part = [[None] * S for _ in range(2)]
+                    for kb in ([2 * j, 2 * j + 1] if j < NF else [2 * NF]):
+                        wk = take(i)
+                        i += 1
+                        b = [read_act(s, kb) for s in range(S)]
+                        for p in range(2):
                             ops = [_pack64(wk[p][0], wk[p][1]), _pack64(wk[p][2], wk[p][3])]
-                        else:
-                            ops = _decode_pair(wk[2 * p : 2 * p + 2], _lut_at(lut_lds, deltas[u][kb // 4][p], kb % 4))
-                        for c in range(2):
-                            for s in range(S):
-                                acc[u][p][c][s] = _mfma(ops[c], b[s][c], acc[u][p][c][s])
-            sc = row_scales()
-            for u in range(PAIRS):
-                f = channel_factors(q, u)
-                for p in range(2):
-                    for s in range(S):
-                        fv = Vec.from_elements([f[v][p] * sc[s] for v in range(4)], fx.Float32)
-                        part = (acc[u][p][0][s] + acc[u][p][1][s]) * fv
-                        tot[u][p][s] = part if q == 0 else tot[u][p][s] + part
+                            for c in range(2):
+                                for s in range(S):
+                                    src = _zeros() if part[p][s] is None else part[p][s]
+                                    part[p][s] = _mfma(ops[c], b[s][c], src)
+                    for p in range(2):
+                        f = [ws[v // 2][2 * (v % 2) + p] for v in range(4)]
+                        for s in range(S):
+                            sv, pv, tv = group_scale(s, j), part[p][s], tot[u][p][s]
+                            mv = [f[v] * sv for v in range(4)]
+                            if tv is None:
+                                tot[u][p][s] = Vec.from_elements([pv[v] * mv[v] for v in range(4)], fx.Float32)
+                            else:
+                                tot[u][p][s] = Vec.from_elements(
+                                    [fx.Float32(fx.fma(pv[v], mv[v], tv[v])) for v in range(4)], fx.Float32)
         sw = [_f32(_load(sw_rsrc, block.position[s] * 4, 0, 1)[0]) for s in range(S)]
         for u in range(PAIRS):
-            channel = (rb0 + 2 * u) * 16 + (lane >> 4) * 8
+            channel = (rb0 + 2 * u) * 16 + g * 8
             for s in range(S):
                 values = []
                 for v in range(4):
@@ -2517,13 +2646,14 @@ def compile_a8w4_down_stream_h(
                 offset = (block.token[s] < M).select(offset, fx.Int32(_DROP))
                 _store(out_rsrc, [_bf16_pair(values[2 * v], values[2 * v + 1]) for v in range(4)], offset)
 
-    def run(subs, *args, rank=None, shared=False):
-        lut_lds, scale_lds, act_lds, dummy, block, *rest = args
-        body(subs, lut_lds, scale_lds, act_lds, dummy, _first(block, subs), *rest, rank=rank, shared=shared)
+    def run(subs, *args, shared=False):
+        lut_lds, act_lds, dummy, block, *rest = args
+        (body_shared if shared else body)(subs, lut_lds, act_lds, dummy, _first(block, subs), *rest)
 
     SH_PTR = fx.Pointer if SHARED else fx.Constexpr
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=f"a8w4_down_stream_h_bm{BLOCK_M}" + ("_sh" if SHARED else ""))
+    @flyc.kernel(known_block_size=[64 * W, 1, 1],
+                 name=f"a8w4_down_stream_h_bm{BLOCK_M}" + ("_sh" if SHARED else "") + "_g128")
     def a8w4_down_stream_h(
         p_land: fx.Pointer,
         p_w: fx.Pointer,
@@ -2556,9 +2686,8 @@ def compile_a8w4_down_stream_h(
         if const_expr(SHARED and SHARED_XCD):
             group, blk = _xcd_shared(group, blk, M, BLOCK_M, G, XCDS)
         lut_lds = _lds_base(LDS)
-        scale_lds = lut_lds + _LUT_LDS
         _lut_table(lut_lds, lane)
-        act_lds = scale_lds + WORLD * W * REGION
+        act_lds = lut_lds + _LUT_LDS
         dummy = act_lds + BLOCK_M * KP
         live, block = _block_head(blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows)
         blocks = (_uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0])) + (BLOCK_M - 1)) // BLOCK_M
@@ -2578,19 +2707,19 @@ def compile_a8w4_down_stream_h(
 
         err = _rsrc(_address(p_err), 4)
         _when(live > 0, lambda: _wave0_wait(pending, limit, err, p_err, lane, wave, ERR_ENTRY, gave_up=False))
-        args = (lut_lds, scale_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land)
+        args = (lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land)
         tail = (p_out, p_sorted_weights)
         if const_expr(SHARED):
             routed = block.expert != E
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if (live == subs) & routed:
-                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot, rank=rank)
+                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)
                 if (live == subs) & (block.expert == E):
                     run(subs, *args, p_sw, p_sw, *tail, p_ss, slot, shared=True)
         else:
             for subs in range_constexpr(1, BLOCK_M // 16 + 1):
                 if live == subs:
-                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot, rank=rank)
+                    run(subs, *args, p_w, p_d, *tail, p_w_scale, slot)
 
     def blocks(a):
         return sorted_blocks(a["M"], a["task_num"], TOPK, E)

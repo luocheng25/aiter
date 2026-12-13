@@ -620,11 +620,11 @@ tp2            410   row   a8w4_stream_prep>a8w4_gateup_stream_bm16>a8w4_row_qua
 ds_dp4         65    row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
 ds_dp4         128   row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
 ds_dp4         193   row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
-ds_dp4         256   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh>{HSS}
+ds_dp4         256   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
 mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
 mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
-ds_dp4         401   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
-ds_dp4         704   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
+ds_dp4         401   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
+ds_dp4         704   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 tp2            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 tp4            560   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 ds_layer_tp4   65    row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
@@ -638,8 +638,8 @@ ds_layer_tp4   833   row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_
 ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
 tp2            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
 tp4            1306  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
-ds_dp4         705   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
-ds_dp4         864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh>{HSS}
+ds_dp4         705   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
+ds_dp4         864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 ds_dp4         1409  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1536  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         2049  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
@@ -1082,17 +1082,17 @@ def test_mid_precision_guard(pool):
 # (dp_xag_min_m) grows the workspace by less than HSPLIT_CAP_GROW bytes (its queues' flags: no H-split landing, ~2 GiB).
 # HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1409) likewise takes no landing on its
 # SDMA x batches (M_r 1408: PATHS' last Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first
-# H-split batch. Last column: the H-split w2 copies set_weights builds -- "h" the prefill H-split's, "s" the stream
-# tier's (dp_stream_hsplit, M_r >= 256) -- only for a layer whose max_local_tokens reaches them, none past the 32-bit
-# cap; "s" stores the other ranks' quarters only (this rank's is the TP w2's): the storages holding the TP w2 arrays and
-# "s" are 2 world - 1 quarters of the TP w2's bytes, world quarters without "s" (_w2_bytes).
-# HSPLIT_SMALL: layers below dp_hsplit's first M_r on a stream-tier batch (PATHS' path): max_local_tokens 255 builds
-# neither copy (M_r 193), 256 the stream tier's only (M_r 256, its H-split); neither takes the prefill H-split's
-# landing ("land").
+# H-split batch. Last column: the H-split w2 copy set_weights builds -- "h" w2h, read by the prefill H-split and the
+# stream tier's (dp_stream_hsplit, M_r >= 256) alike -- only for a layer whose max_local_tokens reaches either, none past
+# the 32-bit cap; the TP w2 arrays keep storages of their own, and w2h's FP4 codes are as many bytes as the TP w2's (one
+# more copy of the matrix: H / world rows x the whole I against H rows x this rank's I slice; _w2_bytes).
+# HSPLIT_SMALL: layers below dp_hsplit's first M_r on a stream-tier batch (PATHS' path): max_local_tokens 255 builds no
+# copy (M_r 193), 256 builds w2h for the stream tier's H-split (M_r 256); neither takes the prefill H-split's landing
+# ("land").
 HSPLIT_CAP = ("ds_dp4", 2049, 33947, "")
-HSPLIT_NONE = ("ds_dp4", 1408, 1408, "s")
-HSPLIT_LAZY = ("ds_dp4", 1408, 2049, "hs")
-HSPLIT_SMALL = (("ds_dp4", 193, 255, ""), ("ds_dp4", 256, 256, "s"))
+HSPLIT_NONE = ("ds_dp4", 1408, 1408, "h")
+HSPLIT_LAZY = ("ds_dp4", 1408, 2049, "h")
+HSPLIT_SMALL = (("ds_dp4", 193, 255, ""), ("ds_dp4", 256, 256, "h"))
 HSPLIT_CAP_GROW = 1 << 20
 # HSPLIT_CAP's layer around its stream tier's end (M_r, the reference's mid, path): no H-split there either
 # (dp_stream_hsplit), so the tier keeps R 44 (dp_stream_hsplit_max_rows bounds the H-split's batches only): M_r 401
@@ -1113,11 +1113,13 @@ def _ws_bytes(ws):
 
 
 def _w2_bytes(layer):
-    # (the TP w2 arrays' bytes, the bytes of the storages holding them and the stream tier's H-split w2)
+    # (the TP w2 arrays' bytes, the bytes of the storages holding them, the TP w2's and w2h's FP4 codes' bytes)
     w = layer._weights
     tp = (w.w2, w.w2_delta, w.w2_scale)
-    held = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in (*tp, *(layer._w2s or ()))}
-    return sum(t.numel() * t.element_size() for t in tp), sum(held.values())
+    held = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tp}
+    w2h = layer._w2h_g if layer._w2h_g is not None else layer._w2h
+    codes = 0 if w2h is None else w2h[0].numel() * w2h[0].element_size()
+    return sum(t.numel() * t.element_size() for t in tp), sum(held.values()), w.w2.numel() * w.w2.element_size(), codes
 
 
 def _job_hsplit_cap(state, shape, M, tokens):
@@ -1131,11 +1133,11 @@ def _job_hsplit_cap(state, shape, M, tokens):
         y = big.forward(*args)
         row = _verify(state, shape, M, full, y)[0]
         grew = _ws_bytes(big._ws) - before
-        w2 = "h" * (big._w2h_g is not None or big._w2h is not None) + "s" * (big._w2s is not None)
+        w2 = "h" * (big._w2h_g is not None or big._w2h is not None)
         land = big._ws.gland is not None
-        tp, held = _w2_bytes(big)
+        tp, held, codes, codes_h = _w2_bytes(big)
         rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew, "w2": w2, "land": land,
-                 "w2_tp": tp, "w2_held": held}]
+                 "w2_tp": tp, "w2_held": held, "w2_codes": codes, "w2h_codes": codes_h}]
         if tokens == HSPLIT_CAP[2]:
             for m, mid, _ in HSPLIT_CAP_STREAM:
                 full, args = _batch(state, shape, m, 0)
@@ -1150,13 +1152,12 @@ def _job_hsplit_cap(state, shape, M, tokens):
 def test_hsplit_capacity_falls_back(pool):
     for shape, M, tokens, w2 in (HSPLIT_CAP, HSPLIT_NONE, HSPLIT_LAZY, *HSPLIT_SMALL):
         _skip_wide(pool, shape)
-        world = SHAPES[shape].world
         for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
             assert r["err"] == 0 and r["ok"], r
             if r.get("stream"):
                 assert r["path"] == {m: p for m, _, p in HSPLIT_CAP_STREAM}[r["stream"]], r
                 continue
-            assert r["w2_held"] * world == r["w2_tp"] * (2 * world - 1 if "s" in w2 else world), r
+            assert r["w2_held"] == r["w2_tp"] and r["w2h_codes"] == r["w2_codes"] * ("h" in w2), r
             if (shape, M, tokens, w2) in HSPLIT_SMALL:
                 assert r["path"] == PATH_OF[shape, M][0] and r["w2"] == w2 and not r["land"], r
                 continue
@@ -1168,27 +1169,32 @@ def test_hsplit_capacity_falls_back(pool):
 # relative L2 error to no quantization ("none") is <= that of the per-row one ("bf16"), and the two differ; with the
 # shared expert off (its column -1: the home rank's whole-I shared is not the references' per-slice one), the layer's
 # output is G128_NEAR times nearer (calc_diff) the 1 x 128 reference than the per-row one: the tolerance passes both.
+# M_r 512, the stream tier's H-split (its Down a8w4_down_stream_h..._g128): the output likewise G128_NEAR times nearer
+# "f32g" than "row", the shared expert on (a route of the rank's slice there, grouped by "f32g" too).
 G128_NEAR = 10.0
+G128_GUARD = {2049: ("bf16", "bf16g"), 512: ("row", "f32g")}  # M_r: (the per-row reference's mid, the 1 x 128 one's)
 
 
 def _job_guard_g128(state, shape, M):
     if not state.member(shape):
         return None
     layer, raw, shared = _layer(state, shape)
-    full, refs = _batch(state, shape, M, 0)[0], {}
-    for q in ("none", "bf16", "bf16g"):
-        refs[q] = _group_reference(state, shape, raw, shared, full, q).double()
-    none = refs["none"]
-    rel = {q: ((refs[q] - none).norm() / none.norm()).item() for q in refs}
-    x, tw, ids = full
-    routed = (x, tw, torch.cat([ids[:, :-1], torch.full_like(ids[:, -1:], -1)], dim=1))
+    row_q, group_q = G128_GUARD[M]
+    batch, rel = _batch(state, shape, M, 0)[0], {}
+    if group_q == "bf16g":
+        refs = {q: _group_reference(state, shape, raw, shared, batch, q).double() for q in ("none", row_q, group_q)}
+        none = refs["none"]
+        rel = {q: ((refs[q] - none).norm() / none.norm()).item() for q in refs}
+        rel["differs"] = not torch.equal(refs[row_q], refs[group_q])
+        x, tw, ids = batch
+        batch = (x, tw, torch.cat([ids[:, :-1], torch.full_like(ids[:, -1:], -1)], dim=1))
     rows = slice(state.rank * M, (state.rank + 1) * M)
-    y = layer.forward(*(t[rows] for t in routed))
+    y = layer.forward(*(t[rows] for t in batch))
     path, err = ">".join(layer.last_path), layer.poll_errors()
     near = {}
-    for q in ("bf16", "bf16g"):
-        near[f"near_{q}"] = check(y, _group_reference(state, shape, raw, shared, routed, q)[rows])["calc_diff"]
-    return {**rel, **near, "differs": not torch.equal(refs["bf16"], refs["bf16g"]), "path": path, "err": err}
+    for q in (row_q, group_q):
+        near[f"near_{q}"] = check(y, _group_reference(state, shape, raw, shared, batch, q)[rows])["calc_diff"]
+    return {**rel, **near, "path": path, "err": err}
 
 
 def test_hsplit_g128_precision_guard(pool):
@@ -1200,6 +1206,10 @@ def test_hsplit_g128_precision_guard(pool):
         print(f"rank {r['rank']} calc_diff to bf16 {r['near_bf16']:.3e}, to bf16g {r['near_bf16g']:.3e}")
         assert r["err"] == 0 and "a8w4_down_lm" in r["path"], r
         assert r["near_bf16g"] * G128_NEAR <= r["near_bf16"], r
+    for r in _rows(pool.run("guard_g128", shape="ds_dp4", M=512), "ds_dp4"):
+        print(f"ds_dp4_m512 rank {r['rank']} calc_diff to row {r['near_row']:.3e}, to f32g {r['near_f32g']:.3e}")
+        assert r["err"] == 0 and _stream_g128(r["path"]), r
+        assert r["near_f32g"] * G128_NEAR <= r["near_row"], r
 
 
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------

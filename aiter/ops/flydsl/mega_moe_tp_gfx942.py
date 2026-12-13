@@ -121,9 +121,10 @@ HSPLIT_XAG_WGS = 64
 # with Down C0, not between the Gate/Up and C0) and the wait for the chain before Y, the only kernel reading its rows.
 # False: M7's (the GEMM after its mid, the wait before the Down loop).
 HSPLIT_SH_LATE = True
-# M8 (kernels.md 3.5 E2): the stream tier's H-split (TUNE's dp_stream_hsplit): the mid all-gather's SDMA chunks of
-# that many sorted blocks (a FENCE a chunk serializes its queue), and the H-split Down's (waves, 16-row column blocks a
-# wave, weight loads in flight a wave), by block rows.
+# M8 (kernels.md 3.5 E2): the stream tier's H-split (TUNE's dp_stream_hsplit; HSPLIT_G128: its Gate/Up quantizes the
+# mid per 1 x 128 group of the rank's I slice, its Down H reads w2h): the mid all-gather's SDMA chunks of that many
+# sorted blocks (a FENCE a chunk serializes its queue), and the H-split Down's (waves, 16-row column blocks a wave,
+# weight loads in flight a wave), by block rows.
 STREAM_HSPLIT_CHB = {32: 32, 64: 32}
 STREAM_HSPLIT_DOWN = {32: (4, 2, 4), 64: (8, 2, 8)}
 
@@ -133,16 +134,6 @@ def _g128_order(world, iq):
     nf, q64 = iq // 128, iq // 64
     order = [q * q64 + 2 * j + h for q in range(world) for j in range(nf) for h in range(2)]
     return order + [q * q64 + 2 * nf for q in range(world)]
-
-
-def _after_tp(tp, quarters, world):
-    # One buffer: a TP weight tensor [E, ...] (world quarters an expert), then the other ranks' quarters [E, world - 1]
-    buf = tp.new_empty(tp.numel() // world * (2 * world - 1))
-    buf[: tp.numel()].copy_(tp.view(-1))
-    others = buf[tp.numel() :].view(tp.shape[0], world - 1, -1)
-    for j, q in enumerate(quarters):
-        others[:, j].copy_(q)
-    return buf
 
 
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
@@ -971,7 +962,7 @@ class MegaMoeTPGfx942:
         self.cfg, self.device = cfg, device
         self._weights = self._shared = self._comm = None
         self._w2h = self._w2h_g = self._hsplit_rows = None
-        self._w2s = self._sw2s = None  # the stream tier's H-split Down weights (_hsplit_weights, _gather_shared)
+        self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2h_g)
         self._xag = 0  # this forward's x all-gather by SDMA (HSPLIT_XAG's mode; 0: none)
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
@@ -1068,7 +1059,7 @@ class MegaMoeTPGfx942:
             c2 = _unshuffle_scale(w2_scale, E, H, inter // 32)
             self._weights = self._shared_full = self._shared_rows = None
             self._w2h = self._w2h_g = self._hsplit_rows = None
-            self._w2s = self._sw2s = None
+            self._sw2s = None
             self._weights = prepare_moe_a8w4_ptpc_weight(
                 q1,
                 c1,
@@ -1117,10 +1108,15 @@ class MegaMoeTPGfx942:
         return self._hsplit_ok() and self._reaches(self._tune().dp_hsplit)
 
     def _stream_hsplits(self):
-        # Whether some batch of this layer runs the stream tier's H-split (TUNE's dp_stream_hsplit): set_weights
-        # builds its w2s and shared rows only then.
+        # Whether some batch of this layer runs the stream tier's H-split (TUNE's dp_stream_hsplit; it reads w2h in
+        # down_lm G128's order, so none while HSPLIT_G128 is off): set_weights builds its w2h and shared rows only then.
         t = self._tune()
-        return self._hsplit_ok() and bool(t.stream_fused_shared) and self._reaches(t.dp_stream_hsplit)
+        return (
+            HSPLIT_G128
+            and self._hsplit_ok()
+            and bool(t.stream_fused_shared)
+            and self._reaches(t.dp_stream_hsplit)
+        )
 
     def _stream_hsplit_of(self, M):
         # Whether an M-row ag_rs stream-tier batch with the fused shared expert runs the H-split (TUNE's
@@ -1128,6 +1124,7 @@ class MegaMoeTPGfx942:
         t = self._tune()
         return (
             self._sw2s is not None
+            and self._w2h_g is not None
             and self._fuses(M)
             and bool(_by_batch(t.dp_stream_qout, M))
             and bool(_by_batch(t.dp_stream_hsplit, M))
@@ -1165,9 +1162,9 @@ class MegaMoeTPGfx942:
     def _hsplit_weights(self):
         # Collective (the H-splits some batch of the layer runs): the H-split Downs' w2 of this rank, its rows rank x
         # H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its rows'
-        # slice; the prefill H-split's (_hsplits) in the 16-byte layout, HSPLIT_G128: K in down_lm G128's order
-        # (_g128_order: the full 128-K groups, then the 64-K tails; reordered before the conversion, so a 128-K block
-        # of the layout is 128 K of that order); the stream tier's (_stream_hsplits) per I slice.
+        # slice; in the 16-byte layout, HSPLIT_G128: K in down_lm G128's order (_g128_order: the full 128-K groups,
+        # then the 64-K tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order),
+        # read by the prefill H-split's down_lm and the stream tier's Down H alike (the latter only in that order).
         (q2, c2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H = cfg.world_size, cfg.model_dim
@@ -1181,27 +1178,8 @@ class MegaMoeTPGfx942:
                 parts = recv.view(world, t.shape[0], hn, t.shape[2])
                 got.append(torch.cat(list(parts), dim=2).contiguous())
                 del send, recv, parts
-            self._w2h = self._w2h_g = self._w2s = None
-            if self._stream_hsplits():
-                # the stream tier's H-split Down: each other rank's I slice of these rows converted on its own (the
-                # 8-byte layout of the TP stream Down, the same decoded values), after this rank's TP weights in one
-                # buffer each (their rows rank x H / world .. are its own slice's quarter, bitwise)
-                w = self._weights
-                assert not w.w2_w16 and w.inter == w.inter_padded and w.w2_scale.shape[0] == w.experts
-                kq, kc = got[0].shape[2] // world, got[1].shape[2] // world
-                per = [
-                    _convert(got[0][:, :, q * kq : (q + 1) * kq].contiguous(), got[1][:, :, q * kc : (q + 1) * kc].contiguous())
-                    for q in range(world)
-                    if q != cfg.rank
-                ]
-                tp = (w.w2, w.w2_delta, w.w2_scale)
-                self._w2s = tuple(_after_tp(t, [p[i] for p in per], world) for i, t in enumerate(tp))
-                views = [buf[: t.numel()].view(t.shape) for t, buf in zip(tp, self._w2s)]
-                self._weights = dataclasses.replace(w, **dict(zip(("w2", "w2_delta", "w2_scale"), views)))
-                del w, tp, per, views
-            if not self._hsplits():
-                return
-            if not HSPLIT_G128 or HSPLIT_BOTH:
+            self._w2h = self._w2h_g = None
+            if self._hsplits() and (not HSPLIT_G128 or HSPLIT_BOTH):
                 self._w2h = _convert(got[0], got[1], layout=_to_w16_layout)
             if HSPLIT_G128 or HSPLIT_BOTH:
                 e_, n_, k2 = got[0].shape
@@ -1461,12 +1439,14 @@ class MegaMoeTPGfx942:
         self._prefill(x, tw, ids, out, home, xs, fold)
         return True
 
-    def _q_sync(self, blocks):
+    def _q_sync(self, blocks, attr="_qsyncs"):
         # The stream Gate/Up's QOUT words of `blocks` sorted blocks (stream.QSYNC_WORDS each, carried from call to
         # call): zero when allocated, grown by doubling; the old ones are kept (a captured graph keeps the address).
-        held = getattr(self, "_qsyncs", None)
+        # attr "_qsyncs_g": the stream H-split's group pairs' words (QLAND), apart from the row ones.
+        held = getattr(self, attr, None)
         if held is None:
-            held = self._qsyncs = []
+            held = []
+            setattr(self, attr, held)
         words = blocks * stream.QSYNC_WORDS
         if not held or held[-1].numel() < words:
             n = max(words, 2 * held[-1].numel()) if held else words
@@ -1708,7 +1688,8 @@ class MegaMoeTPGfx942:
         cols = topk + int(fused)
         # ag_rs with the fused shared expert (TUNE's dp_stream_qout): the Gate/Up writes the FP8 mid and its row scales.
         qout = home is not None and fused and not atomic and bool(_by_batch(t.dp_stream_qout, M))
-        # The H-split (TUNE's dp_stream_hsplit, kernels.md 3.5 E2): the deterministic sort with compact block starts.
+        # The H-split (TUNE's dp_stream_hsplit, kernels.md 3.5 E2): the deterministic sort with compact block starts,
+        # the mid quantized per 1 x 128 group of the I slice into the landing (QLAND).
         hs = qout and self._stream_hsplit_of(M)
         sort, loc_ids, xq, xs = self._prep(
             x, tw, ids, block_m, out, atomic, xs, fused=fused, det=hs, cstart=hs, entry=entry
@@ -1742,7 +1723,7 @@ class MegaMoeTPGfx942:
             waves=dict(t.stream_gateup_waves).get(block_m, 0) if fused else 0,
             rxcd=rxcd,
             qout=qout,
-            qland=(I + 16, STREAM_HSPLIT_CHB[block_m]) if hs else None,
+            qland=(stream.land_row_bytes(I), STREAM_HSPLIT_CHB[block_m]) if hs else None,
         )
         sh = "_sh" if fused else ""
         sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
@@ -1751,7 +1732,8 @@ class MegaMoeTPGfx942:
         if hs:
             # this rank's landing slot by compact row (the Gate/Up quantizes into it, the SDMA sends it on)
             land = self._stream_hsplit_send(M, block_m, sort, limit)
-            quant = (self._ws.gcnt, self._q_sync(task_num), self._err, limit, self._cs)
+            qsync = self._q_sync(task_num * (I // 128), "_qsyncs_g")
+            quant = (self._ws.gcnt, qsync, self._err, limit, self._cs)
             mid = land
         elif qout:
             mq = torch.empty((M * cols, I), dtype=torch.float8_e4m3fnuz, device=dev)
@@ -1867,7 +1849,7 @@ class MegaMoeTPGfx942:
         cfg, ws, dev, I = self.cfg, self._ws, self.device, self._weights.inter_padded
         ws.add_xag()
         ws.add_gcnt(midag.CH_MAX + self._midag_rows() // midag.ROWS)
-        rowb, cap = I + 16, self._stream_hsplit_rows()
+        rowb, cap = stream.land_row_bytes(I), self._stream_hsplit_rows()
         ws.add_hland(cap * rowb)
         chunks = -(-sort[2].numel() // STREAM_HSPLIT_CHB[block_m])
         assert M * self._width() <= cap and chunks <= midag.CH_MAX, (cap, chunks)
@@ -1891,14 +1873,14 @@ class MegaMoeTPGfx942:
 
     def _stream_hsplit(self, M, block_m, sort, loc, home, limit, aux, rxcd):
         # After the H-split's Gate/Up: the Down of this rank's H / world columns over the whole K (every rank's
-        # quarter of the mid from the landing, each block once its chunks landed), the other ranks' tokens' route sums
-        # (X), pushed by SDMA to their home ranks, then Y: this rank's tokens' sums + the pushed ones (the fused shared
-        # expert is a route of both).
+        # quarter of the mid from the landing, each block once its chunks landed; the routed rows' w2h, the shared
+        # ones' _sw2s), the other ranks' tokens' route sums (X), pushed by SDMA to their home ranks, then Y: this
+        # rank's tokens' sums + the pushed ones (the fused shared expert is a route of both).
         cfg, w, ws, dev, t = self.cfg, self._weights, self._ws, self.device, self._tune()
         world, rank, H, I = cfg.world_size, cfg.rank, cfg.model_dim, w.inter_padded
         hn, m, cols = H // world, M // world, loc.shape[1]
         task_num = sort[2].numel()
-        rowb = I + 16
+        rowb = stream.land_row_bytes(I)
         waves, r, la = STREAM_HSPLIT_DOWN[block_m]
         down = _kernel(
             stream.compile_a8w4_down_stream_h,
@@ -1920,12 +1902,13 @@ class MegaMoeTPGfx942:
             SHARED_AUX=aux,
             SHARED_XCD=STREAM_SHARED_XCD_DOWN,
             RXCD=rxcd,
+            ROWB=rowb,
         )
         routes = torch.empty((task_num * block_m, hn), dtype=torch.bfloat16, device=dev)
-        w2s, sw2s = self._w2s, self._sw2s
-        args = (ws.hland, w2s[0], w2s[1], routes, *sort, w2s[2], M, ws.gflags, ws.gepoch, self._err, rank,
-                self._stream_hsplit_rows() * rowb, limit, self._cs, *sw2s, task_num)
-        self._launch(f"a8w4_down_stream_h_bm{block_m}_sh", down, *args)
+        w2h = self._w2h_g
+        args = (ws.hland, w2h[0], w2h[1], routes, *sort, w2h[2], M, ws.gflags, ws.gepoch, self._err, rank,
+                self._stream_hsplit_rows() * rowb, limit, self._cs, *self._sw2s, task_num)
+        self._launch(f"a8w4_down_stream_h_bm{block_m}_sh_g128", down, *args)
         ws.add_push(cfg.max_local_tokens * hn * 2)
         need = cfg.max_local_tokens * world * hn
         if getattr(self, "_hs_stage", None) is None or self._hs_stage.numel() < need:
@@ -2418,7 +2401,7 @@ class MegaMoeTPGfx942:
     def close(self) -> None:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = self._shared_full = self._shared_rows = None
-        self._w2h = self._w2h_g = self._w2s = self._sw2s = None
+        self._w2h = self._w2h_g = self._sw2s = None
         if self._ws is not None:
             host.release(self._ws_key)
             self._ws = None
