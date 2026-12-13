@@ -4,10 +4,11 @@
 
 Region 1, basic tests (``pytest <file> -m basic``): every path of the layer, one row each (PATHS; the TP8 shapes' paths
 again). Region 2, other tests (``-m "not basic"``): the other rows of PATHS (the MTP layer's, TP4's), then what no
-shape covers. Region 3, the benchmark (``python <file>``): 100 cases (the 66 SPEC ones first) against a8w4_ptpc, then
-the DeepSeek-V4-Pro cases (DP8 also against ROCm/aiter#8530's EP8 MegaMoEGfx942). Every rank of a group gets the same
-inputs and its own weight slice; the reference is independent FP32 torch summed over the group; min(8, GPUs) pool
-processes run it (rank r: GPU r; the TP8 rows skip on fewer than 8).
+shape covers. Region 3, the benchmark (``python <file>``): 101 cases (the 66 SPEC ones and ds_dp4 M_r 1280 first)
+against a8w4_ptpc, then
+the DeepSeek-V4-Pro cases (DP8 also against ROCm/aiter#8530's EP8 MegaMoEGfx942), then CUDA graph cases (sglang's
+decode). Every rank of a group gets the same inputs and its own weight slice; the reference is independent FP32 torch
+summed over the group; min(8, GPUs) pool processes run it (rank r: GPU r; the TP8 rows skip on fewer than 8).
 """
 
 import argparse
@@ -62,9 +63,14 @@ START_TIMEOUT, JOB_TIMEOUT, GRACE = 300, 900, 30
 
 
 def parse_case(name):
-    shape, m = name.rsplit("_m", 1)
-    assert shape in SHAPES, f"unknown shape in case {name!r}"
-    return shape, int(m)
+    """(shape, M) of a case <shape>_m<M>, or of a CUDA graph one <shape>_g<M> (graph_case, Region 3)."""
+    hit = re.fullmatch(r"(.+)_[mg](\d+)", name)
+    assert hit and hit[1] in SHAPES, f"unknown shape in case {name!r}"
+    return hit[1], int(hit[2])
+
+
+def graph_case(name):
+    return re.fullmatch(r".+_g\d+", name) is not None
 
 
 def weight_seed(shape, rank, variant=0):
@@ -480,15 +486,21 @@ def _batch(state, shape, M, g, masked=False):
     return full, mine if dp else full
 
 
-def _reference_g(x, w1, s1, w2, s2, topk_weight, topk_ids, limit):
-    """``reference`` whose _swiglu is quantized from its BF16 rounding per 1 x 128 group of the rank's slice, the last
-    group narrower (128 x 4 + 64 for 576): M6's H-split intermediate (HSPLIT_G128)."""
+def _quant_slice_groups(t):
+    """quant_rows_fp8 of each row's 1 x 128 groups of the rank's I slice, the last group narrower (128 x 4 + 64 for
+    576)."""
+    return torch.cat([quant_rows_fp8(g) for g in t.split(128, dim=-1)], dim=-1)
+
+
+def _reference_g(x, w1, s1, w2, s2, topk_weight, topk_ids, limit, bf16=True):
+    """``reference`` whose _swiglu is quantized per 1 x 128 group of the rank's slice (_quant_slice_groups): from its
+    BF16 rounding, M6's H-split intermediate (HSPLIT_G128), or (``bf16`` False) from its f32 values."""
     xa, rows = quant_rows_fp8(x), {}
     act = x.new_zeros((*topk_ids.shape, w1.shape[1] // 2), dtype=torch.float32)
     for e in topk_ids[topk_ids >= 0].unique().tolist():
         t, s = rows[e] = (topk_ids == e).nonzero(as_tuple=True)
         act[t, s] = _swiglu(xa[t] @ dequant_mxfp4(w1[e], s1[e]).T, limit)
-    act = torch.cat([quant_rows_fp8(g) for g in act.bfloat16().float().split(128, dim=-1)], dim=-1)
+    act = _quant_slice_groups(act.bfloat16().float() if bf16 else act)
     out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
     for e, (t, s) in rows.items():
         y = act[t, s] @ dequant_mxfp4(w2[e], s2[e]).T
@@ -497,28 +509,39 @@ def _reference_g(x, w1, s1, w2, s2, topk_weight, topk_ids, limit):
 
 
 def _group_reference(state, shape, raw, shared, inputs, mid):
-    """group_reference, also of mid "bf16g" (_reference_g; its shared expert as reference_rank's). Collective."""
-    if mid != "bf16g":
+    """group_reference, also of mid "bf16g" (_reference_g; its shared expert as reference_rank's) and "f32g" (the
+    stream tier's H-split's: _reference_g of the f32 intermediate, the shared expert's quantized so too). Collective."""
+    if mid not in ("bf16g", "f32g"):
         return group_reference(state, shape, raw, shared, inputs, mid)
     s, (x, topk_weight, topk_ids) = SHAPES[shape], inputs
     k, limit = s.topk, LIMIT if s.ds else 0.0
     w = (raw["w1"], raw["w1_scale"], raw["w2"], raw["w2_scale"])
-    ref = _reference_g(x, *w, topk_weight[:, :k], topk_ids[:, :k], limit)
+    ref = _reference_g(x, *w, topk_weight[:, :k], topk_ids[:, :k], limit, bf16=mid == "bf16g")
     if shared is not None:
         h = quant_rows_fp8(x) @ dequant_fp8(*shared[:2]).T
-        y = quant_rows_fp8(_swiglu(h, limit)) @ dequant_fp8(*shared[2:]).T
+        quant = _quant_slice_groups if mid == "f32g" else quant_rows_fp8
+        y = quant(_swiglu(h, limit)) @ dequant_fp8(*shared[2:]).T
         live = (topk_ids[:, 0] >= 0) & (topk_ids[:, -1] == s.E)
         ref += y * torch.where(live, topk_weight[:, -1].float(), 0.0).unsqueeze(-1)
     dist.all_reduce(ref, group=state.tp[s.world][0])
     return ref
 
 
+def _stream_g128(path):
+    """Whether path ran the stream tier's H-split Down on a mid per 1 x 128 group: its label
+    a8w4_down_stream_h_bm{BM}[_sh]_g128."""
+    return any(k.startswith("a8w4_down_stream_h") and k.endswith("_g128") for k in path.split(">"))
+
+
 def _mid(shape, M, path):
     """The reference's intermediate of PATHS row (shape, M) that ran path: the H-split's (its Down a8w4_down_lm) is per
-    1 x 128 group of each rank's slice ("bf16g") while the layer's HSPLIT_G128 is on (M6), else the row's column."""
+    1 x 128 group of each rank's slice ("bf16g") while the layer's HSPLIT_G128 is on (M6), the stream tier's H-split's
+    so from its f32 values ("f32g") where its Down says so (_stream_g128), else the row's column."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
 
     q = PATH_OF[shape, M][1]
+    if _stream_g128(path):
+        return "f32g"
     return "bf16g" if q == "bf16" and "a8w4_down_lm" in path and L.HSPLIT_G128 else q
 
 
@@ -1311,10 +1334,11 @@ def test_decode_fused_bitwise(pool):
 # single-GPU flydsl_moe_a8w4_ptpc from $MEGA_TP_REF_SRC (an aiter tree at that commit, TreeLoader) with frozen
 # collectives (RefComm): ar the op, then an all-reduce; ag_rs an all-gather, the op on every rank's rows, then a
 # reduce-scatter. Cases: {tp2, tp4, ds_layer_tp4} x M in {1, 2, 4, ..., 32768, 48} (ar), ds_dp4 x M_r in {1, 2, 4, ...,
-# 8192, 12} (ag_rs) -- the 66 SPEC cases --, then ds_layer_tp4 M 1280 (its streamed Down_tp tier, M 1025-1536, between
+# 8192, 12} (ag_rs) -- the 66 SPEC cases -- and ds_dp4 M_r 1280 (sglang's padded prefill rows; Down_tp below the
+# H-split's M_r 1409), then ds_layer_tp4 M 1280 (its streamed Down_tp tier, M 1025-1536, between
 # the powers of 2), mtp_layer_tp4 x M in {1, 2, 4, ..., 32768} and mtp_dp4 x M_r in {1, 2, 4, ..., 8192}, then the MTP
 # tiers between the powers of 2: mtp_layer_tp4 M 1152 (streamed blocks of 32 with Down_tp, M 1025-1194) and 1280 (blocks
-# of 64 with Down_tp, M 1195-1365), mtp_dp4 M_r 320 (eight-wave streamed blocks of 64, M_r 299-341): 100 cases, run in
+# of 64 with Down_tp, M 1195-1365), mtp_dp4 M_r 320 (eight-wave streamed blocks of 64, M_r 299-341): 101 cases, run in
 # this order (a setup per run of one shape's cases); then DeepSeek-V4-Pro on 8 GPUs (skipped on fewer): pro_layer_tp8 x
 # M in {1, 2, 4, ..., 32768, 1280 (its streamed Down_tp tier, M 1025-1536)} and pro_dp8 x M_r in {1, 2, 4, ..., 4096}.
 # On pro_dp8 also EP_REF (printed after a8w4_ptpc's MF_REF, so not mf's column): ROCm/aiter#8530's MegaMoEGfx942 a8w4
@@ -1327,27 +1351,40 @@ def test_decode_fused_bitwise(pool):
 # every timed call a 512 MiB flush, an idle gap longer than any implementation's host issue time and a 128-byte custom
 # all-reduce aligning the ranks; one call = forward with its cross-rank sum; per call the slowest rank; median of ITERS
 # calls over GROUPS input groups; the implementations alternate call by call. Every timed output of every rank must pass
-# the acceptance against the FP32 reference ("row"; H-split: "bf16g"), ar bitwise the same on every rank, ag_rs a second
-# call bitwise the first (the references' Down adds atomically: exempt), else FAIL. flops per rank and call: 6 * rows *
-# H * (topk + 1 with a shared expert) * I; bytes: the weights of the experts the batch selects and of the shared expert
-# (the op's layout), x read and y written. Side streams: HIP binds a stream at its first launch to the least used of
-# GPU_MAX_HW_QUEUES (4) hardware queues, so one first launched after others (RCCL's, ...) may share the main stream's
-# and run behind it (a8w4_ptpc's shared_fork 2-22% slower after the 100 cases than alone); each worker therefore
-# launches on ours' and a8w4_ptpc's side streams first, right after the main stream, and checks they run beside it.
+# the acceptance against the FP32 reference ("row"; H-split: "bf16g"; the stream tier's H-split with its Down labeled
+# _g128: "f32g"), ar bitwise the same on every rank, ag_rs a second call bitwise the first (the references' Down adds
+# atomically: exempt), else FAIL. flops per rank and call: 6 * rows * H * (topk + 1 with a shared expert) * I; bytes:
+# the weights of the experts the batch selects and of the shared expert (the op's layout), x read and y written. Side
+# streams: HIP binds a stream at its first launch to the least used of GPU_MAX_HW_QUEUES (4) hardware queues, so one
+# first launched after others (RCCL's, ...) may share the main stream's and run behind it (a8w4_ptpc's shared_fork 2-22%
+# slower after the 100 cases than alone); each worker therefore launches on ours' and a8w4_ptpc's side streams first,
+# right after the main stream, and checks they run beside it.
+# CUDA graph cases (GRAPH_TOKENS, after the others: ds_layer_tp4_g<M>, M 1-136, as sglang's decode runs the ar instance
+# under CUDA graph): ours (after prepare()), then a8w4_ptpc, each on its own -- WARMUP eager calls on every input group,
+# its GROUPS calls (call g on input group g, its own routing) captured into one graph (a8w4_ptpc's custom all-reduce
+# copies in; where a rank cannot capture a8w4_ptpc: no MF_REF), replayed back to back (no flush, idle gap or alignment
+# between replays) after an alignment, two untimed, then GRAPH_REPLAYS timed, the graph freed --; per call: the median
+# over those of the slowest rank's replay time / GROUPS (bursts of slow replays spread the medians of 30 by up to 9%, of
+# 120 by up to 2%); flops and bytes as the eager case of that M. The last replay's outputs pass the acceptance as the
+# eager ones (ar: bitwise the same on every rank), no error bits; INFO shows the captured paths (inside capture ds M
+# 13-16 take the stream tier: TUNE's decode_max_m_graph). --kernels skips them.
 # --kernels (off by default): after a case's timing, KERNEL_CALLS more calls of ours and a8w4_ptpc each with the same
 # protocol under torch.profiler: per GPU op the slowest rank's median device time with kernel_cost's FLOPs, HBM and
 # XGMI bytes against PEAK_* (spec) and REACH_* (measured here; XGMI per link) (MF_KERNEL lines, not metrics; a table).
 OURS, REF = "mega_moe_tp_gfx942", "a8w4_ptpc"
 BENCH_SHAPES = ("tp2", "tp4", "ds_layer_tp4", "ds_dp4")
 TOKENS = {s: sorted({1 << i for i in range(16)} | {48}) for s in BENCH_SHAPES[:3]}
-TOKENS["ds_dp4"] = sorted({1 << i for i in range(14)} | {12})
+TOKENS["ds_dp4"] = sorted({1 << i for i in range(14)} | {12, 1280})
 CASES = [f"{s}_m{m}" for s in BENCH_SHAPES for m in TOKENS[s]]
 CASES += ["ds_layer_tp4_m1280", *(f"mtp_layer_tp4_m{1 << i}" for i in range(16))]
 CASES += [f"mtp_dp4_m{1 << i}" for i in range(14)]
 CASES += ["mtp_layer_tp4_m1152", "mtp_layer_tp4_m1280", "mtp_dp4_m320"]
 CASES += [f"pro_layer_tp8_m{m}" for m in sorted({1 << i for i in range(16)} | {1280})]
 CASES += [f"pro_dp8_m{1 << i}" for i in range(13)]
+GRAPH_TOKENS = {"ds_layer_tp4": (1, 2, 4, 8, 13, 16, 32, 64, 136)}  # the CUDA graph cases, after the others
+CASES += [f"{s}_g{m}" for s, ms in GRAPH_TOKENS.items() for m in ms]
 WARMUP, ITERS, GROUPS = 3, 30, 4
+GRAPH_REPLAYS = 120  # timed replays of a CUDA graph case
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
 KERNEL_CALLS = 10
 # MI300X spec: FP8 dense (1216 SIMD x 1024 FLOP/clk x 2.1 GHz), HBM
@@ -1730,7 +1767,6 @@ def _job_bench(state, case, warmup, iters):
     layer, raw, shared = state.layers[shape]
     group, cpu = state.tp[s.world]
     comm, dp = bench["comm"], s.mode == "ag_rs"
-    rows = s.world * M if dp else M
     last, paths = {n: [None] * GROUPS for n in impls}, {}
 
     def aligned(impl, g):  # one call after the ranks' alignment, its output kept
@@ -1770,18 +1806,20 @@ def _job_bench(state, case, warmup, iters):
     # every timed output: against the FP32 reference; ar: bitwise the same on every rank; ag_rs: a second call's bits
     flags = {impl: [0.0] * 5 for impl in impls}  # failed, not same, diff, ratio, bits
     # Ours' H-split (_mid's rule: its Down a8w4_down_lm, HSPLIT_G128 on) quantizes the intermediate per 1 x 128 group
-    # of each rank's slice (M6): checked against that reference ("bf16g") as in the tests, not the per-row one, which
+    # of each rank's slice (M6), the stream tier's H-split so from its f32 values where its Down is labeled _g128
+    # (_stream_g128): checked against those references ("bf16g", "f32g") as in the tests, not the per-row one, which
     # models another quantization and eats into the same tolerance; the other paths and implementations keep theirs.
     # paths[OURS]: the warmup's, the same on every rank (the layer picks the H-split by the whole batch's M), so every
     # rank runs the same collective references.
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
 
     g128 = "a8w4_down_lm" in paths[OURS] and L.HSPLIT_G128
+    mid = "f32g" if _stream_g128(paths[OURS]) else "bf16g" if g128 else None
     for g, full in enumerate(fulls):
         want = group_reference(state, shape, raw, shared, full)[mine]
         ours = want
-        if g128:
-            ours = _group_reference(state, shape, raw, shared, full, "bf16g")[mine]
+        if mid:
+            ours = _group_reference(state, shape, raw, shared, full, mid)[mine]
         routed = None  # EP_REF's: its quantization, no shared expert
         if len(impls) > 2:
             routed = group_reference(state, shape, raw, None, full, "g128")[mine]
@@ -1808,14 +1846,117 @@ def _job_bench(state, case, warmup, iters):
         st |= {"p10": q[0], "p90": q[-1], "ok": not bad, "same": not differs}
         st |= {"calc_diff": diff, "err_ratio": ratio, "error_flag": int(bits)}
         st["host_us"] = host[impl]
-    sizes = {n: t.nbytes for n, t in vars(bench["ref"]).items() if torch.is_tensor(t)}
+    flops, nbytes = _bench_cost(state, shape, M, fulls)
+    return {"flops": flops, "bytes": nbytes, "idle_us": idle_us, "impls": res}
+
+
+def _bench_cost(state, shape, M, fulls):
+    """(flops, bytes) per rank and call of a case on its input groups ``fulls`` (the header's; bench_setup has run)."""
+    s, ref = SHAPES[shape], state.bench["ref"]
+    rows = s.world * M if s.mode == "ag_rs" else M
+    sizes = {n: t.nbytes for n, t in vars(ref).items() if torch.is_tensor(t)}
     shared_bytes = sum(b for n, b in sizes.items() if n.startswith("shared_"))
-    per_expert = (sum(sizes.values()) - shared_bytes) / bench["ref"].experts
+    per_expert = (sum(sizes.values()) - shared_bytes) / ref.experts
     picked = [full[2][:, : s.topk].unique().numel() for full in fulls]
     io = M * s.H * 4  # x read, y written (BF16)
     nbytes = statistics.mean(n * per_expert + shared_bytes + io for n in picked)
-    flops = 6 * rows * s.H * (s.topk + int(s.ds)) * s.I
-    return {"flops": flops, "bytes": nbytes, "idle_us": idle_us, "impls": res}
+    return 6 * rows * s.H * (s.topk + int(s.ds)) * s.I, nbytes
+
+
+def _job_bench_graph(state, case, warmup, replays):
+    """A CUDA graph case (the header's), ours then a8w4_ptpc, each on its own: ``warmup`` eager calls on every input
+    group (ours after prepare()), its GROUPS calls (input group g: call g) captured into one graph and replayed back to
+    back, the last replay's outputs checked, the graph freed. -> per-call times, checks and captured paths."""
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
+
+    shape, M = parse_case(case)
+    if not state.member(shape):
+        return None
+    fulls, mine, impls = _bench_calls(state, case)
+    bench, ref_op = state.bench, load_ref()[0]
+    s, dev = SHAPES[shape], state.device
+    layer, raw, shared = state.layers[shape]
+    group, cpu = state.tp[s.world]
+    comm, cur = bench["comm"], torch.cuda.current_stream(dev)
+    assert s.mode == "ar" and list(impls) == [OURS, REF], "CUDA graph cases: ar shapes, ours and a8w4_ptpc"
+    flops, nbytes = _bench_cost(state, shape, M, fulls)
+    res, wants, side = {}, {}, torch.cuda.Stream(device=dev)
+
+    def settle():
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=cpu)
+
+    def path(impl):
+        return ">".join(layer.last_path if impl == OURS else [*comm.path[0], *ref_op.last_path, *comm.path[1]])
+
+    layer.prepare([-(-M // s.world)])
+    for impl, call in impls.items():
+        settle()
+        for _ in range(warmup):
+            for g in range(GROUPS):
+                comm.barrier()
+                call(g)
+            settle()
+        graph, ys, seen, why = torch.cuda.CUDAGraph(), [], set(), None
+        try:
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):  # a warm-up on a side stream, as capture wants
+                for g in range(GROUPS):
+                    call(g)
+            cur.wait_stream(side)
+            torch.cuda.synchronize(dev)
+            with torch.cuda.graph(graph):
+                for g in range(GROUPS):
+                    ys.append(call(g))
+                    seen.add(path(impl))
+        except Exception as e:  # noqa: BLE001 (reported)
+            why = f"{type(e).__name__}: {e}"[:200]
+        torch.cuda.synchronize(dev)
+        whys = [None] * s.world
+        dist.all_gather_object(whys, why, group=cpu)
+        if any(whys):  # no rank replays a graph another rank could not capture
+            res[impl] = {"why": "; ".join(f"rank {r}: {w}" for r, w in enumerate(whys) if w)}
+            if impl == OURS:
+                break
+            continue
+        settle()
+        for _ in range(2):
+            comm.barrier()
+            graph.replay()
+        events = [[torch.cuda.Event(enable_timing=True) for _ in range(2)] for _ in range(replays)]
+        settle()
+        comm.barrier()
+        for _ in range(2):  # untimed: the first replays after the alignment
+            graph.replay()
+        for start, end in events:  # back to back: no flush, idle gap or alignment between replays
+            start.record()
+            graph.replay()
+            end.record()
+        torch.cuda.synchronize(dev)
+        # the last replay's outputs: against the FP32 reference (ours': _job_bench's rule), bitwise equal on every rank
+        flags, paths = [0.0] * 4, "|".join(sorted(seen))  # failed, not same, diff, ratio
+        g128 = impl == OURS and "a8w4_down_lm" in paths and L.HSPLIT_G128
+        mid = "f32g" if impl == OURS and _stream_g128(paths) else "bf16g" if g128 else None
+        for g, full in enumerate(fulls):
+            if g not in wants:
+                wants[g] = group_reference(state, shape, raw, shared, full)[mine]
+            r = check(ys[g], _group_reference(state, shape, raw, shared, full, mid)[mine] if mid else wants[g])
+            new = (not r["ok"], not identical(ys[g], group), r["calc_diff"], r["err_ratio"])
+            flags = [max(a, float(b)) for a, b in zip(flags, new)]
+        bits = max(layer.error_flag().abs().max().item(), layer.poll_errors()) if impl == OURS else 0
+        local = torch.tensor([a.elapsed_time(b) * 1e3 / GROUPS for a, b in events], dtype=torch.float64, device=dev)
+        every = [torch.empty_like(local) for _ in range(s.world)]
+        dist.all_gather(every, local, group=group)
+        worst = torch.stack(every).max(0).values.tolist()
+        worse = torch.tensor([*flags, bits], dtype=torch.float64, device=dev)
+        dist.all_reduce(worse, op=dist.ReduceOp.MAX, group=group)  # the worst rank's
+        bad, differs, diff, ratio, err = worse.tolist()
+        q = statistics.quantiles(worst, n=10, method="inclusive")
+        res[impl] = {"us": statistics.median(worst), "p10": q[0], "p90": q[-1], "ok": not bad, "same": not differs}
+        res[impl] |= {"calc_diff": diff, "err_ratio": ratio, "error_flag": int(err), "path": paths}
+        del ys
+        graph.reset()
+    return {"flops": flops, "bytes": nbytes, "calls": GROUPS, "replays": replays, "impls": res}
 
 
 def _job_kernels(state, case, idle_us):
@@ -1937,6 +2078,34 @@ def report(case, r, failures):
     print(
         f"INFO case={case} path={ours['path']} {times} calc_diff={ours['calc_diff']:.2e} "
         f"err_ratio={ours['err_ratio']:.2%} idle_us={r['idle_us']:.0f} path_{REF}={ref['path']}",
+        flush=True,
+    )
+
+
+def report_graph(case, r, failures):
+    """report() of a CUDA graph case (no host time, no idle gap); MF_REF where every rank captured a8w4_ptpc."""
+    ours, ref = r["impls"].get(OURS, {}), r["impls"].get(REF, {})
+    tail = f"unit=us flops={r['flops']} bytes={r['bytes']:.0f}"
+    if "us" in ours and ours["ok"] and ours["same"] and not ours["error_flag"]:
+        print(f"MF_METRIC case={case} value={ours['us']:.2f} {tail}", flush=True)
+    else:
+        failures.append(case)
+        print(f"FAIL case={case} impl={OURS} {ours}", flush=True)
+    if "us" in ref:
+        ok = ref["ok"] and ref["same"]
+        if not ok:
+            failures.append(f"{case}:{REF}")
+            print(f"FAIL case={case} impl={REF} {ref}", flush=True)
+        ratio = (f"ratio={ours['us'] / ref['us']:.3f}" if "us" in ours else "") + ("" if ok else " ok=0")
+        print(f"MF_REF case={case} impl={REF} value={ref['us']:.2f} {tail} {ratio}")
+    times = " ".join(
+        f"{n}={st['us']:.2f}us(p10={st['p10']:.2f},p90={st['p90']:.2f})" for n, st in r["impls"].items() if "us" in st
+    )
+    nan = float("nan")
+    print(
+        f"INFO case={case} path={ours.get('path', '-')} {times} calc_diff={ours.get('calc_diff', nan):.2e} "
+        f"err_ratio={ours.get('err_ratio', nan):.2%} graph={r['calls']}x{r['replays']} "
+        f"path_{REF}={ref['path'] if 'us' in ref else 'not captured (' + ref.get('why', '-') + ')'}",
         flush=True,
     )
 
@@ -2167,11 +2336,15 @@ def bench_main(argv=None):
                 setup = p.run("bench_setup", shape=shape)[0]
                 print(f"INFO setup shape={shape} {setup}", flush=True)
             t0 = time.time()
-            r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
-            report(case, r, failures)
-            if args.kernels:
-                k = p.run("kernels", case=case, idle_us=r["idle_us"])
-                report_kernels(case, k, r)
+            if graph_case(case):
+                r = p.run("bench_graph", case=case, warmup=args.warmup, replays=GRAPH_REPLAYS)[0]
+                report_graph(case, r, failures)
+            else:
+                r = p.run("bench", case=case, warmup=args.warmup, iters=args.iters)[0]
+                report(case, r, failures)
+                if args.kernels:
+                    k = p.run("kernels", case=case, idle_us=r["idle_us"])
+                    report_kernels(case, k, r)
             print(f"INFO case={case} took={time.time() - t0:.0f}s", flush=True)
         p.close()
     finally:
