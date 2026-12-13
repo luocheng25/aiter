@@ -282,6 +282,22 @@ def _block_head(
 
 # QOUT words per sorted block: its arrival count (a 128 B line of its own), then two halves of 64 row abs-max words.
 QSYNC_WORDS = 160
+# The ar stream H-split's landing bytes nothing wrote yet (QPUSH, the Down H's AR): four FP8 NaN of e4m3fnuz, never a
+# quantized mid word (_pack_fp8x4 maps 0x80 to 0) nor a (positive) row scale.
+AR_SENTINEL = 0x80808080
+
+
+def ar_land_row_bytes(K):
+    """Bytes of an ar stream H-split landing row (compile_a8w4_gateup_stream QPUSH, compile_a8w4_down_stream_h AR): K
+    FP8, then 16 bytes of the row's f32 scale and zeros; an odd multiple of 16 (16-byte LDS reads of 16 rows hit
+    distinct banks) for K // 16 even."""
+    assert K % 32 == 0, K
+    return K + 16
+
+
+def ar_ptab_words(WORLD):
+    """int32 words of compile_a8w4_gateup_stream QPUSH's peer table (an int64 a peer, padded to whole scalar loads)."""
+    return 4 * -(-2 * (WORLD - 1) // 4)
 
 
 def compile_a8w4_gateup_stream(
@@ -312,6 +328,7 @@ def compile_a8w4_gateup_stream(
     RXCD=0,
     QOUT=False,
     QLAND=None,
+    QPUSH=None,
 ):
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
     x_scale, M, [shared_w, shared_scale,] task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route
@@ -343,7 +360,14 @@ def compile_a8w4_gateup_stream(
     FP8, then the row's QNF + 1 f32 scales of its 1 x 128 groups, group k's at byte I + 4 k; the last group 64 wide),
     qsync QNF x QSYNC_WORDS a block (group k's abs-max shared by workgroups 2 k, 2 k + 1; the last group's workgroup
     alone, no wait), and qscale the chunk counters (int32, midag.compile_ag_send's with BM = BLOCK_M): each workgroup
-    adds 1 to its block's chunk (CHB blocks) once its stores are done."""
+    adds 1 to its block's chunk (CHB blocks) once its stores are done. QPUSH = (ROWB, WORLD) (QOUT, no QLAND, W16, W 4;
+    the ar stream H-split, kernels.md 3.5 E3): launcher args ptab, ppar, qpar after qlimit; out is this rank's slot of
+    its own landing (ar_land_row_bytes rows: route (token, slot)'s at row token TOPK + slot, I FP8 then the row's f32
+    scale, row_quant_fp8's bits as QOUT), every landing store also to the WORLD - 1 peers' landings (ptab int64 [peer]
+    as int32, ar_ptab_words: each peer's address of this rank's slot), all at qpar x ppar[0] bytes past those addresses
+    (the call's parity), with system scope and no flag (the data is the flag: AR_SENTINEL until written, every byte of
+    a row written: the scale's 16 bytes zero-padded); a workgroup's 64 channels of a row go out as one 64-byte run;
+    qscale unread."""
     I = N // 2
     QNF = I // 128
     assert QLAND is None or (QOUT and I % 128 == 64 and QLAND[0] >= I + 4 * (QNF + 1)), (I, QLAND)
@@ -396,6 +420,11 @@ def compile_a8w4_gateup_stream(
         assert not PB and BLOCK_M // 16 <= W and W in (2, 4) and G <= 16, (I_REAL, BLOCK_M, W, G)
     if QLAND:
         assert W16 and W == 4 and G == 2 * QNF + 1, (W16, W, G, QNF)  # 64 channels a workgroup: a 128 group is two
+    if QPUSH:
+        ROWB, PEERS = QPUSH[0], QPUSH[1] - 1
+        assert QOUT and not QLAND and W16 and W == 4 and QPUSH[1] in (2, 4, 8), (QOUT, QLAND, W16, W, QPUSH)
+        assert I % 16 == 0 and ROWB == I + 16, (ROWB, I)  # the row's last 16 bytes: its scale, then zeros
+        assert ACT_LDS >= BLOCK_M * (W * 4 + 64), (ACT_LDS, BLOCK_M)  # the rows' peaks, then the 64-byte runs
     if AG:
         assert AG in (2, 4, 8) and K % 1024 == 0 and ACT_STEPS > 1, (AG, K, ACT_STEPS)
         NP = min(AG_PUSHERS, 64 // AG)
@@ -533,6 +562,14 @@ def compile_a8w4_gateup_stream(
         if QLAND:
             q_rsrc = _rsrc(_address(p_q), blocks * (BLOCK_M * QLAND[0]))
             first = _uniform(fx.Int32(_load(_rsrc(_address(qargs[7]), (blocks + 1) * 4), blk * 4, 0, 1)[0]))
+        lands, staged = [], []
+        if QPUSH:
+            # this call's parity of this rank's slot in every landing: its own first, then the peers'
+            span = M * (TOPK * ROWB)
+            poff = fx.Int64(fx.Int32(_s_load(qargs[9], 0))) * fx.Int64(qargs[10])
+            tab = [w for q in range(0, ar_ptab_words(PEERS + 1), 4) for w in _s_load(qargs[8], q, count=4)]
+            lands = [_rsrc(_address(p_q) + poff, span)]
+            lands += [_rsrc(_pack64(fx.Uint32(tab[2 * k]), fx.Uint32(tab[2 * k + 1])) + poff, span) for k in range(PEERS)]
         for s in range(S):
             scale = _row_scale(_maxnum_of_word(amax[s]))
             fast = _markstein(scale)
@@ -554,6 +591,16 @@ def compile_a8w4_gateup_stream(
                 s_at = land_at + I + 4 * (group >> 1)
                 _store(q_rsrc, [scale.bitcast(fx.Uint32)], writer.select(s_at, fx.Int32(_DROP)), SYS)
                 continue
+            if QPUSH:
+                # the row's last 16 bytes now (one lane a row: the scale, then zeros), the FP8 words below as 64-byte
+                # runs
+                live = token < M
+                writer = (group == 0) & (wave == 0) & (lane < 16) & live
+                s_at = writer.select((token * TOPK + block.slot[s]) * ROWB + I, fx.Int32(_DROP))
+                for land in lands:
+                    _store(land, [scale.bitcast(fx.Uint32)] + [fx.Uint32(0)] * 3, s_at, SYS)
+                staged.append(word)
+                continue
             row = token * TOPK + block.slot[s]
             live = token < M
             _store(q_rsrc, [word], live.select(row * I + channel, fx.Int32(_DROP)))
@@ -570,6 +617,25 @@ def compile_a8w4_gateup_stream(
             gpu.barrier()
             cnt_at = _address(p_qs) + fx.Int64((blk // QLAND[1]) * 4)
             _when((wave == 0) & (lane == 0), lambda: atomic_add_global_at(cnt_at, 1))
+        if QPUSH:
+            # The workgroup's 64 channels of each row through LDS (past the peaks): wave s % W stores sub-block s,
+            # 4 lanes a row of 16 bytes each, to every landing.
+            stage = act_lds + BLOCK_M * (W * 4)
+            for s in range(S):
+                _lds_store(stage + (s * 16 + t) * 64 + (channel - group * 64), [staged[s]])
+            _lds_barrier()
+            r, piece = lane >> 2, lane & 3
+            for s in range(S):
+
+                def put(s=s):
+                    words = _lds_vec(stage + (s * 16 + r) * 64 + piece * 16, 4)
+                    token = _bpermute(r * 4, block.token[s])
+                    at = (token * TOPK + _bpermute(r * 4, block.slot[s])) * ROWB + group * 64 + piece * 16
+                    at = (token < M).select(at, fx.Int32(_DROP))
+                    for land in lands:
+                        _store(land, [words[e] for e in range(4)], at, SYS)
+
+                _when(wave == s % W, put)
 
     def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None, qargs=None):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
@@ -888,8 +954,11 @@ def compile_a8w4_gateup_stream(
     QP = fx.Pointer if QOUT else fx.Constexpr
     QI = fx.Int32 if QOUT else fx.Constexpr
     QLP = fx.Pointer if QLAND else fx.Constexpr
+    QPP = fx.Pointer if QPUSH else fx.Constexpr
+    QPI = fx.Int32 if QPUSH else fx.Constexpr
     NAME = "a8w4_gateup_stream" + ("_sh" if SHARED else "") + ("_ag" if AG else "") + ("_q" if QOUT else "")
     NAME += "_h" if QLAND else ""
+    NAME += "_h_ar" if QPUSH else ""
 
     @flyc.kernel(
         known_block_size=[64 * W, 1, 1],
@@ -921,6 +990,9 @@ def compile_a8w4_gateup_stream(
         p_qerr: QP = None,
         qlimit: QI = None,
         p_qcs: QLP = None,
+        p_ptab: QPP = None,
+        p_ppar: QPP = None,
+        qpar: QPI = None,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
@@ -965,6 +1037,8 @@ def compile_a8w4_gateup_stream(
         qargs = None
         if const_expr(QOUT):
             qargs = (p_out, p_qs, p_qsync, p_qerr, qlimit, rows // BLOCK_M, blk, p_qcs)
+            if const_expr(QPUSH):
+                qargs = (*qargs, p_ptab, p_ppar, qpar)
         if const_expr(SHARED):
             ptrs_s = (p_x, p_sw, p_sw, p_out, p_ss, p_x_scale)
             routed = block.expert != E
@@ -2378,6 +2452,7 @@ def compile_a8w4_down_stream_h(
     SHARED_XCD=False,
     RXCD=0,
     ROWB=None,
+    AR=False,
 ):
     """H-split streaming Down launcher (land, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids,
     num_valid, w_scale, M, flags, epoch, err, rank, slot, limit, cs, [shared_w, shared_scale,] task_num, stream)
@@ -2394,24 +2469,68 @@ def compile_a8w4_down_stream_h(
     block's last landing line may hold the next block's first bytes. SHARED: blocks of expert E take shared_w ([WORLD]
     x weights.shared_stream_w2 of each quarter [N, K]) and shared_scale f32 [WORLD, N] (each group's dot product x its
     scale x the quarter's channel factor); SHARED_XCD / RXCD: compile_a8w4_down_stream's launch orders. LA: weight
-    loads in flight a wave in 64-K steps (the routed blocks: LA // 2 128-K units)."""
+    loads in flight a wave in 64-K steps (the routed blocks: LA // 2 128-K units).
+    AR (the ar stream H-split, kernels.md 3.5 E3; flags and cs unread): land is the landing every rank's Gate/Up QPUSH
+    writes, uint8 [2 parities, WORLD slots of slot bytes] (epoch[0]: this call's parity), route (token, slot)'s row at
+    token TOPK + slot of each slot, ROWB (default ar_land_row_bytes(K)) bytes: K FP8 then the row's f32 scale; a
+    quarter's rows loaded with system scope and re-read until no data word is AR_SENTINEL (at most limit -- none once err
+    is set --, then ERR_ENTRY in err); each quarter's dot product (its groups in one f32 chain) x the row's scale."""
     assert K % 128 == 64 and WORLD % 2 == 0, (K, WORLD)
     assert N % (16 * R * W) == 0 and R % 2 == 0, (N, R, W)
     assert BLOCK_M in (16, 32, 64), BLOCK_M
     KB = K // 64
     PAIRS = R // 2
     NF = K // 128
+    if AR:
+        ROWB = ROWB or ar_land_row_bytes(K)
     KP = ROWB or land_row_bytes(K)  # LDS row stride = a landing row
-    assert KP % 16 == 0 and KP >= K + 4 * (NF + 1), (KP, K)
+    assert KP % 16 == 0 and (KP == K + 16 if AR else KP >= K + 4 * (NF + 1)), (KP, K)
     LDS = down_stream_h_lds(K, BLOCK_M, KP)
     assert LDS <= LDS_BYTES, LDS
     G = N // (16 * R * W)
     NKC, KDW = WORLD * K // 128, delta_dwords_w16(WORLD * K)
     LAG = max(1, LA // 2)
+    ar = {}  # AR: the call's landing parity offset, wait limit and err pointer (set before the bodies)
 
     def kc_of(q, j):
         # w2h's 128-K block of quarter q's unit j (j < NF: its full group j; NF: the tail block it shares)
         return NF * q + j if j < NF else WORLD * NF + q // 2
+
+    def ar_pieces(S, block, lane, wave, M):
+        # AR: the offset in a slot of each 16-byte piece the lane loads (rows by route), -1: none
+        out = []
+        for j in range(-(-(S * 16 * KP // 16) // (W * 64))):
+            i = wave * 64 + lane + j * (W * 64)
+            r = i // (KP // 16)
+            at = (r & 15) * 4
+            token = _pick([_bpermute(at, block.token[s]) for s in range(S)], r >> 4)
+            slot = _pick([_bpermute(at, block.slot[s]) for s in range(S)], r >> 4)
+            ok = (i < S * 16 * (KP // 16)) & (token < M)
+            out.append(ok.select((token * TOPK + slot) * KP + (i - r * (KP // 16)) * 16, fx.Int32(-1)))
+        return out
+
+    def ar_fill(got, q, land, slot, pieces, act_lds, dummy, lane):
+        # AR: re-read the quarter's pieces holding a sentinel word until none does, into LDS again (the Gate/Up
+        # writes every byte of a row: no word of a loaded piece is padding)
+        def missing(vals):
+            hit = None
+            for off, v in zip(pieces, vals):
+                for w in range(4):
+                    h = (off >= 0) & (v[w] == fx.Uint32(AR_SENTINEL))
+                    hit = h if hit is None else hit | h
+            return hit
+
+        def again():
+            def poll():
+                # every round's pieces into LDS: the last round's are complete
+                vals = [_load_if(land, off >= 0, q * slot + off, 4, aux=SYS) for off in pieces]
+                for (i, ok, _), v in zip(got, vals):
+                    _lds_store(ok.select(act_lds + i * 16, dummy), v)
+                return _ballot_any(missing(vals))
+
+            _report_timeout(_spin(poll, ar["limit"]) & (lane == 0), ar["err"], ERR_ENTRY)
+
+        _when(_ballot_any(missing([v for _, _, v in got])), again)
 
     def body(S, lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land, p_w, p_d,
              p_out, p_sorted_weights, p_w_scale, slot):
@@ -2421,7 +2540,7 @@ def compile_a8w4_down_stream_h(
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * wb, wb)
         d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * db, db)
         ws_rsrc = _rsrc(_address(p_w_scale) + fx.Int64(expert) * (N * 4), N * 4)
-        land = _rsrc(_address(p_land), slot * WORLD)
+        land = _rsrc(_address(p_land) + ar["off"], slot * WORLD) if AR else _rsrc(_address(p_land), slot * WORLD)
         sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
         rb0 = (group * W + wave) * R
@@ -2461,11 +2580,16 @@ def compile_a8w4_down_stream_h(
         # Quarter q's valid rows of the block (contiguous in its slot) -> LDS, 16-byte pieces over the workgroup.
         pieces = S * 16 * KP // 16
         have = valid * (KP // 16)
+        routed = ar_pieces(S, block, lane, wave, M) if AR else None
 
         def act_loads(q):
             got = []
             for j in range(-(-pieces // (W * 64))):
                 i = wave * 64 + lane + j * (W * 64)
+                if AR:
+                    ok = routed[j] >= 0
+                    got.append((i, ok, _load_if(land, ok, q * slot + routed[j], 4, aux=SYS)))
+                    continue
                 ok = i < have
                 got.append((i, ok, _load_if(land, ok, q * slot + first * KP + i * 16, 4)))
             return got
@@ -2489,6 +2613,13 @@ def compile_a8w4_down_stream_h(
             # group j's scale of row 16 s + i of the quarter
             return _lds_vec(act_lds + (s * 16 + r16) * KP + K + 4 * j, 1, fx.Float32)[0]
 
+        def merge(u, b, s, pv, sv):
+            av = acc[u][b][s]
+            if av is None:
+                acc[u][b][s] = Vec.from_elements([pv[e] * sv for e in range(4)], fx.Float32)
+            else:
+                acc[u][b][s] = Vec.from_elements([fx.Float32(fx.fma(pv[e], sv, av[e])) for e in range(4)], fx.Float32)
+
         nxt = act_loads(0)
         cf = None
         dl = [load_d(0, u) for u in range(PAIRS)]
@@ -2501,6 +2632,8 @@ def compile_a8w4_down_stream_h(
             if q > 0:
                 gpu.barrier()  # every wave is done reading quarter q - 1 from LDS
             act_store(cur)
+            if AR:
+                ar_fill(cur, q, land, slot, routed, act_lds, dummy, lane)
             _lds_barrier()
             if q + 1 < WORLD:
                 nxt = act_loads(q + 1)
@@ -2510,6 +2643,7 @@ def compile_a8w4_down_stream_h(
             else:  # the channel factors (one per row of w2h) for the epilogue, in the last quarter's shadow
                 cf = [[_load(ws_rsrc, g * 16, (rb0 + 2 * u + b) * 64, 4) for b in range(2)] for u in range(PAIRS)]
             for u in range(PAIRS):
+                chain = [[None] * S for _ in range(2)]  # AR: the quarter's groups in one MFMA chain
                 for j in range(NF + 1):
                     wk = take(i)
                     i += 1
@@ -2519,6 +2653,13 @@ def compile_a8w4_down_stream_h(
                     for b in range(2):
                         lut = _lut_at(lut_lds, deltas[u][kc // 4][b] if j < NF else deltas[u]["t"][b], kc % 4)
                         ops.append([o for c in range(0, len(wk[b]), 2) for o in _decode_pair(wk[b][c : c + 2], lut)])
+                    if AR:
+                        for c in range(len(ops[0])):
+                            for b in range(2):
+                                for s in range(S):
+                                    src = _zeros() if chain[b][s] is None else chain[b][s]
+                                    chain[b][s] = _mfma(ops[b][c], x[s][c], src)
+                        continue
                     part = [[None] * S for _ in range(2)]
                     for c in range(len(ops[0])):
                         for b in range(2):
@@ -2526,12 +2667,12 @@ def compile_a8w4_down_stream_h(
                                 part[b][s] = _mfma(ops[b][c], x[s][c], _zeros() if c == 0 else part[b][s])
                     for b in range(2):
                         for s in range(S):
-                            sv, pv, av = group_scale(s, j), part[b][s], acc[u][b][s]
-                            if av is None:
-                                acc[u][b][s] = Vec.from_elements([pv[e] * sv for e in range(4)], fx.Float32)
-                            else:
-                                acc[u][b][s] = Vec.from_elements(
-                                    [fx.Float32(fx.fma(pv[e], sv, av[e])) for e in range(4)], fx.Float32)
+                            merge(u, b, s, part[b][s], group_scale(s, j))
+                if AR:
+                    rs = [_lds_vec(act_lds + (s * 16 + r16) * KP + K, 1, fx.Float32)[0] for s in range(S)]
+                    for b in range(2):
+                        for s in range(S):
+                            merge(u, b, s, chain[b][s], rs[s])
         sw = [_f32(_load(sw_rsrc, block.position[s] * 4, 0, 1)[0]) for s in range(S)]
         for u in range(PAIRS):
             for b in range(2):
@@ -2550,7 +2691,7 @@ def compile_a8w4_down_stream_h(
         # (read from memory a quarter ahead).
         w_rsrc = _rsrc(_address(p_w), WORLD * N * K)
         ws_rsrc = _rsrc(_address(p_w_scale), WORLD * N * 4)
-        land = _rsrc(_address(p_land), slot * WORLD)
+        land = _rsrc(_address(p_land) + ar["off"], slot * WORLD) if AR else _rsrc(_address(p_land), slot * WORLD)
         sw_rsrc = _rsrc(_address(p_sorted_weights), rows * 4)
         out_rsrc = _rsrc(_address(p_out), rows * (N * 2))
         rb0 = (group * W + wave) * R
@@ -2574,11 +2715,16 @@ def compile_a8w4_down_stream_h(
 
         pieces = S * 16 * KP // 16
         have = valid * (KP // 16)
+        routed = ar_pieces(S, block, lane, wave, M) if AR else None
 
         def act_loads(q):
             got = []
             for j in range(-(-pieces // (W * 64))):
                 i = wave * 64 + lane + j * (W * 64)
+                if AR:
+                    ok = routed[j] >= 0
+                    got.append((i, ok, _load_if(land, ok, q * slot + routed[j], 4, aux=SYS)))
+                    continue
                 ok = i < have
                 got.append((i, ok, _load_if(land, ok, q * slot + first * KP + i * 16, 4)))
             return got
@@ -2596,6 +2742,13 @@ def compile_a8w4_down_stream_h(
         def group_scale(s, j):
             return _lds_vec(act_lds + (s * 16 + r16) * KP + K + 4 * j, 1, fx.Float32)[0]
 
+        def merge(u, p, s, pv, mv):
+            tv = tot[u][p][s]
+            if tv is None:
+                tot[u][p][s] = Vec.from_elements([pv[v] * mv[v] for v in range(4)], fx.Float32)
+            else:
+                tot[u][p][s] = Vec.from_elements([fx.Float32(fx.fma(pv[v], mv[v], tv[v])) for v in range(4)], fx.Float32)
+
         nxt = act_loads(0)
         for i in range(LA):
             issue(i)
@@ -2606,14 +2759,17 @@ def compile_a8w4_down_stream_h(
             if q > 0:
                 gpu.barrier()  # every wave is done reading quarter q - 1 from LDS
             act_store(cur)
+            if AR:
+                ar_fill(cur, q, land, slot, routed, act_lds, dummy, lane)
             _lds_barrier()
             if q + 1 < WORLD:
                 nxt = act_loads(q + 1)
             fq = [factors(q, u) for u in range(PAIRS)]
             for u in range(PAIRS):
                 ws = [[_f32(w) for w in h] for h in fq[u]]
+                chain = [[None] * S for _ in range(2)]  # AR: the quarter's groups in one MFMA chain
                 for j in range(NF + 1):
-                    part = [[None] * S for _ in range(2)]
+                    part = chain if AR else [[None] * S for _ in range(2)]
                     for kb in ([2 * j, 2 * j + 1] if j < NF else [2 * NF]):
                         wk = take(i)
                         i += 1
@@ -2624,16 +2780,19 @@ def compile_a8w4_down_stream_h(
                                 for s in range(S):
                                     src = _zeros() if part[p][s] is None else part[p][s]
                                     part[p][s] = _mfma(ops[c], b[s][c], src)
+                    if AR:
+                        continue
                     for p in range(2):
                         f = [ws[v // 2][2 * (v % 2) + p] for v in range(4)]
                         for s in range(S):
-                            sv, pv, tv = group_scale(s, j), part[p][s], tot[u][p][s]
-                            mv = [f[v] * sv for v in range(4)]
-                            if tv is None:
-                                tot[u][p][s] = Vec.from_elements([pv[v] * mv[v] for v in range(4)], fx.Float32)
-                            else:
-                                tot[u][p][s] = Vec.from_elements(
-                                    [fx.Float32(fx.fma(pv[v], mv[v], tv[v])) for v in range(4)], fx.Float32)
+                            sv = group_scale(s, j)
+                            merge(u, p, s, part[p][s], [f[v] * sv for v in range(4)])
+                if AR:
+                    rs = [_lds_vec(act_lds + (s * 16 + r16) * KP + K, 1, fx.Float32)[0] for s in range(S)]
+                    for p in range(2):
+                        f = [ws[v // 2][2 * (v % 2) + p] for v in range(4)]
+                        for s in range(S):
+                            merge(u, p, s, chain[p][s], [f[v] * rs[s] for v in range(4)])
         sw = [_f32(_load(sw_rsrc, block.position[s] * 4, 0, 1)[0]) for s in range(S)]
         for u in range(PAIRS):
             channel = (rb0 + 2 * u) * 16 + g * 8
@@ -2653,7 +2812,7 @@ def compile_a8w4_down_stream_h(
     SH_PTR = fx.Pointer if SHARED else fx.Constexpr
 
     @flyc.kernel(known_block_size=[64 * W, 1, 1],
-                 name=f"a8w4_down_stream_h_bm{BLOCK_M}" + ("_sh" if SHARED else "") + "_g128")
+                 name=f"a8w4_down_stream_h_bm{BLOCK_M}" + ("_sh" if SHARED else "") + ("_ar" if AR else "_g128"))
     def a8w4_down_stream_h(
         p_land: fx.Pointer,
         p_w: fx.Pointer,
@@ -2690,23 +2849,31 @@ def compile_a8w4_down_stream_h(
         act_lds = lut_lds + _LUT_LDS
         dummy = act_lds + BLOCK_M * KP
         live, block = _block_head(blk, BLOCK_M, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows)
-        blocks = (_uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0])) + (BLOCK_M - 1)) // BLOCK_M
-        cs = _rsrc(_address(p_cs), (rows // BLOCK_M + 1) * 4)
-        first = _uniform(fx.Int32(_load(cs, blk * 4, 0, 1)[0]))
-        valid = _uniform(fx.Int32(_load(cs, blk * 4 + 4, 0, 1)[0])) - first
-        # Every other rank's chunk of the next block (this one's when last) landed: one wait a live workgroup.
-        flags = _rsrc(_address(p_flags), WORLD * CH_MAX * 4)
-        want = fx.Int32(_uniform(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0]))
-        nxt_blk = blk + 1
-        chunk = (nxt_blk < blocks).select(nxt_blk, blk) // CHB
-        peer = (lane < WORLD) & (lane != rank)
+        if const_expr(AR):
+            # the landing's parity of this call; no wait once some wait gave up
+            err = _rsrc(_address(p_err), 4)
+            ar["off"] = fx.Int64(fx.Int32(_s_load(p_epoch, 0))) * fx.Int64(slot * WORLD)
+            failed = fx.Int32(_load(err, 0, 0, 1, aux=SYS)[0]) != 0
+            ar["limit"], ar["err"] = failed.select(fx.Int32(0), limit), p_err
+            first = valid = fx.Int32(0)
+        else:
+            blocks = (_uniform(fx.Int32(_load(_rsrc(_address(p_num_valid), 4), 0, 0, 1)[0])) + (BLOCK_M - 1)) // BLOCK_M
+            cs = _rsrc(_address(p_cs), (rows // BLOCK_M + 1) * 4)
+            first = _uniform(fx.Int32(_load(cs, blk * 4, 0, 1)[0]))
+            valid = _uniform(fx.Int32(_load(cs, blk * 4 + 4, 0, 1)[0])) - first
+            # Every other rank's chunk of the next block (this one's when last) landed: one wait a live workgroup.
+            flags = _rsrc(_address(p_flags), WORLD * CH_MAX * 4)
+            want = fx.Int32(_uniform(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0]))
+            nxt_blk = blk + 1
+            chunk = (nxt_blk < blocks).select(nxt_blk, blk) // CHB
+            peer = (lane < WORLD) & (lane != rank)
 
-        def pending():
-            seen = fx.Int32(_load_if(flags, peer, (lane * CH_MAX + chunk) * 4, 1, aux=SYS)[0])
-            return _ballot_any(peer & (((seen - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)))
+            def pending():
+                seen = fx.Int32(_load_if(flags, peer, (lane * CH_MAX + chunk) * 4, 1, aux=SYS)[0])
+                return _ballot_any(peer & (((seen - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)))
 
-        err = _rsrc(_address(p_err), 4)
-        _when(live > 0, lambda: _wave0_wait(pending, limit, err, p_err, lane, wave, ERR_ENTRY, gave_up=False))
+            err = _rsrc(_address(p_err), 4)
+            _when(live > 0, lambda: _wave0_wait(pending, limit, err, p_err, lane, wave, ERR_ENTRY, gave_up=False))
         args = (lut_lds, act_lds, dummy, block, lane, wave, group, M, rows, blk, first, valid, p_land)
         tail = (p_out, p_sorted_weights)
         if const_expr(SHARED):

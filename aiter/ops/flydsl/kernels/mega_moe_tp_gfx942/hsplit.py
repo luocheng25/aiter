@@ -3,29 +3,37 @@
 
 """H-split Down helpers (kernels.md 3.5 E): lm_tiles, the row tiles of down_lm from the sort (on the device, no host
 sync); route_sum, this rank's route sums of its H slice for the other ranks' tokens (X); compile_y, the home output
-of this rank's tokens: its own route sums, then what the other ranks pushed (Y)."""
+of this rank's tokens: its own route sums, then what the other ranks pushed (Y); compile_cat_lamport, the ar stream
+H-split's exit a8w4_hsplit_cat_lamport (kernels.md 3.5 E3)."""
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import gpu
+from flydsl.expr import gpu, rocdl
 
+from ..communication_ops_utils import atomic_add_global_at
 from . import midag
 from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
+    ERR_SUM,
     SYS,
     _address,
     _ballot_any,
+    _bf16_pair,
     _bpermute,
+    _keep,
     _load,
     _load_if,
     _loop,
+    _pack64,
     _perm,
+    _pick,
     _report_timeout,
     _rsrc,
+    _s_load,
     _spin,
     _store,
     _store_if,
@@ -33,12 +41,21 @@ from .common import (
     _when,
     launcher,
 )
-from .stream import _lds_base, _lds_put, _lds_word
+from .cross_rank import _canonical, _missing
+from .stream import AR_SENTINEL, _lds_base, _lds_put, _lds_word
 
 ROWS = 64  # rows of a sorted block
 LM_TILES_NAME = "a8w4_lm_tiles"
 ROUTE_SUM_NAME = "a8w4_route_sum_h"
 Y_NAME = "a8w4_hsplit_y"
+CAT_NAME = "a8w4_hsplit_cat_lamport"
+CAT_UNIT_COLS = 256  # an exit unit: one token's 256 columns of a rank's H / WORLD, 4 BF16 (8 bytes) a lane
+CAT_UNIT_BYTES = 2 * CAT_UNIT_COLS
+
+
+def cat_inbox_words(UNITS, WORLD):
+    """int32 words of compile_cat_lamport's inbox: [2 parities, WORLD sources, UNITS units of CAT_UNIT_BYTES]."""
+    return 2 * WORLD * UNITS * (CAT_UNIT_BYTES // 4)
 
 
 @functools.cache
@@ -265,3 +282,117 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, RS=True, WGS=1216, TW=Tr
             _loop(g, (WORLD - 1) * m * CH, WGS * 256, piece)
 
     return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1))
+
+
+@functools.cache
+def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
+    """Launcher (loc, routes, out, tab, parity, err, M, rank, limit, land, lpar, slot, stream): the ar stream
+    H-split's exit (kernels.md 3.5 E3), out BF16 [M, WORLD NP] on every rank: columns q NP .. q NP + NP - 1 of token t
+    rank q's route sum over the slots s < COLS of routes_q[loc[t, s]] (routes BF16 [rows, NP] by sorted row, loc int32
+    [M, COLS], < 0: none; f32 adds in slot order, rounded to nearest even once). A wave a unit (token t, CAT_UNIT_COLS
+    columns of this rank's NP): its sum (0xFFFF halves -> 0x7FFF: never the sentinel) -> out and every peer's inbox
+    slot (parity[u], rank, unit) with system scope; token t's rows of every slot of the landing's parity lpar[0] (uint8
+    [2 parities, WORLD slots of slot bytes], ROWB-byte rows at t COLS ..: compile_a8w4_gateup_stream QPUSH's, this
+    rank's Down H done with them) back to AR_SENTINEL; then every peer's piece of the unit from this rank's inbox -> out
+    (at most limit -- none once err is set --, then ERR_SUM in err), those slots back to the sentinel (all ones), the
+    unit's parity flipped. The workgroup arriving last at lpar[1] flips lpar[0] and zeroes lpar[1]. tab int64 [WORLD]
+    (as int32): every rank's inbox (cat_inbox_words, all ones when allocated); parity int32 [UNITS], lpar int32 [2]
+    (zero when allocated); M NP / CAT_UNIT_COLS <= UNITS."""
+    assert WORLD in (2, 4, 8) and NP % CAT_UNIT_COLS == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
+    CU = NP // CAT_UNIT_COLS
+    INBOX = cat_inbox_words(UNITS, WORLD) * 4
+    ROW = WORLD * NP * 2
+    PIECES = COLS * ROWB // 16  # a token's 16-byte pieces of a landing slot
+    ONES = [fx.Uint32(0xFFFFFFFF)] * 2
+    SENT = [fx.Uint32(AR_SENTINEL)] * 4
+
+    def unit(u, lane, M, rank, limit, land, slot, p_loc, p_src, p_out, p_tab, p_parity, p_err):
+        t = u // CU
+        c = u - t * CU
+        col = c * CAT_UNIT_COLS + lane * 4
+        state = [_s_load(p_parity, u), _s_load(p_err, 0)]
+        for q in range(0, 2 * WORLD, 4):
+            row = _s_load(p_tab, q, count=4)
+            state += [fx.Int32(row[i]) for i in range(4)]
+        loc_rsrc = _rsrc(_address(p_loc), M * (COLS * 4))
+        locs = fx.Int32(_load_if(loc_rsrc, lane < COLS, t * (COLS * 4) + lane * 4, 1)[0])
+        src = _rsrc(_address(p_src), fx.Int32(_DROP - 0x100))
+        rows = []
+        for s in range(COLS):
+            r = fx.Int32(rocdl.readlane(fx.Int32.ir_type, locs.ir_value(), fx.Int32(s).ir_value()))
+            rows.append(_load_if(src, r >= 0, r * (NP * 2) + col * 2, 2))
+        _keep(state)
+        acc = None
+        for words in rows:
+            vals = []
+            for w in words:
+                vals += [(w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)]
+            acc = vals if acc is None else [a + b for a, b in zip(acc, vals)]
+        sent = _canonical([_bf16_pair(acc[0], acc[1]), _bf16_pair(acc[2], acc[3])])
+        buf, err = state[0], state[1]
+        bases = [_pack64(fx.Uint32(state[2 + 2 * i]), fx.Uint32(state[3 + 2 * i])) for i in range(WORLD)]
+        out = _rsrc(_address(p_out), M * ROW)
+        _store(out, sent, t * ROW + (rank * NP + col) * 2)
+        own = _rsrc(_pick(bases, rank), INBOX)
+        peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
+
+        def at(s):
+            return ((buf * WORLD + s) * UNITS + u) * CAT_UNIT_BYTES + lane * 8
+
+        for p in peers:
+            _store(_rsrc(_pick(bases, p), INBOX), sent, at(rank), SYS)
+        for q in range(WORLD):
+            for i in range(-(-PIECES // (CU * 64))):
+                k = c * 64 + lane + i * (CU * 64)
+                _store_if(land, SENT, k < PIECES, q * slot + t * (COLS * ROWB) + k * 16, SYS)
+
+        def poll():
+            words, miss = [], None
+            for s in peers:
+                got = _load(own, at(s), 0, 2, aux=SYS)
+                words += got
+                m = _missing(got)
+                miss = m if miss is None else miss | m
+            return _ballot_any(miss), words
+
+        late, words = _spin(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=2 * (WORLD - 1),
+                            cast=fx.Uint32)
+        for k, s in enumerate(peers):
+            _store(out, words[2 * k : 2 * k + 2], t * ROW + (s * NP + col) * 2)
+            _store(own, ONES, at(s), SYS)
+        _report_timeout(late & (lane == 0), p_err, ERR_SUM)
+        _store_if(_rsrc(_address(p_parity), UNITS * 4), [buf ^ fx.Int32(1)], lane == 0, u * 4)
+
+    @flyc.kernel(name=CAT_NAME, known_block_size=[256, 1, 1])
+    def kernel(
+        p_loc: fx.Pointer,
+        p_src: fx.Pointer,
+        p_out: fx.Pointer,
+        p_tab: fx.Pointer,
+        p_parity: fx.Pointer,
+        p_err: fx.Pointer,
+        M: fx.Int32,
+        rank: fx.Int32,
+        limit: fx.Int32,
+        p_land: fx.Pointer,
+        p_lpar: fx.Pointer,
+        slot: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        u = _uniform(fx.Int32(gpu.block_id("x")) * 4 + (tid >> 6))
+        par = fx.Int32(_s_load(p_lpar, 0))
+        land = _rsrc(_address(p_land) + fx.Int64(par) * fx.Int64(slot * WORLD), slot * WORLD)
+        args = (p_loc, p_src, p_out, p_tab, p_parity, p_err)
+        _when(u < M * CU, lambda: unit(u, lane, M, rank, limit, land, slot, *args))
+        # Every workgroup read lpar[0] before it arrives: the last one may flip it.
+        gpu.barrier()
+
+        def arrive():
+            old = fx.Int32(atomic_add_global_at(_address(p_lpar) + fx.Int64(4), 1))
+            flip = [fx.Uint32(par ^ fx.Int32(1)), fx.Uint32(0)]
+            _when(old == (M * CU + 3) // 4 - 1, lambda: _store(_rsrc(_address(p_lpar), 8), flip, fx.Int32(0), SYS))
+
+        _when(tid == 0, arrive)
+
+    return launcher(kernel, lambda a: ((a["M"] * CU + 3) // 4, 1, 1), (256, 1, 1))

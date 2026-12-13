@@ -9,9 +9,10 @@ import math
 import torch
 import torch.distributed as dist
 
-from . import cross_rank, decode, down_tp, midag, sdma
+from . import cross_rank, decode, down_tp, hsplit, midag, sdma, stream
 
 AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
+_AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
 
 
@@ -159,6 +160,7 @@ class Workspace:
         self.dfheap = self.dland = self.dgpar = self.ddpar = None
         self.dhheap = self.dhland = self.dhexit = self.dhltab = self.dhxtab = self.dhgpar = self.dhdpar = None
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
+        self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
 
         # Sized for both owner maps (tile i -> rank i % world, OWN_HOME); down_tp owners keep their own partials.
         tiers = [(m, tile_tokens(m, H)) for m in {min(m_max, 1023), m_max}]
@@ -292,6 +294,32 @@ class Workspace:
         )
         self.dheheap, self.dheflags = heap, flags
 
+    def add_har(self, rows, rowb, units):
+        """Collective: the ar stream H-split's state (stream.compile_a8w4_gateup_stream QPUSH, hsplit.compile_cat_lamport),
+        once, on a heap of its own (uncached; peers write into both): arland uint8 [2 parities, world slots of rows x
+        rowb bytes] (stream.AR_SENTINEL) and arbox int32 [hsplit.cat_inbox_words(units, world)] (all ones); arptab int64
+        [stream.ar_ptab_words / 2] as int32 (each peer's address of this rank's slot, rank + 1 + k's at k), arxtab
+        (every rank's arbox, int64 [world] as int32), arlpar int32 [2] (the landing's parity, its exit's arrivals) and
+        arupar int32 [units] (the exit units' parities), zero; a no-op when they exist (for the same sizes)."""
+        if self.arland is not None:
+            assert self.arland.shape == (2, self.world, rows * rowb), (self.arland.shape, rows, rowb)
+            assert self.arupar.numel() == units, (self.arupar.numel(), units)
+            return
+        heap, (land, box) = self._heap(
+            ((2 * self.world * rows * rowb // 4,), torch.int32, _AR_SENTINEL_I32),
+            ((hsplit.cat_inbox_words(units, self.world),), torch.int32, -1),
+        )
+        dev, slot = self.comm.device, rows * rowb
+        bases = heap.p2p_table(land)
+        ptab = torch.zeros(stream.ar_ptab_words(self.world) // 2, dtype=torch.int64, device=dev)
+        for k in range(self.world - 1):
+            ptab[k] = bases[(self.rank + 1 + k) % self.world] + self.rank * slot
+        self.arptab = ptab.view(torch.int32)
+        self.arxtab = heap.p2p_table(box).view(torch.int32)
+        self.arlpar = torch.zeros(2, dtype=torch.int32, device=dev)
+        self.arupar = torch.zeros(units, dtype=torch.int32, device=dev)
+        self.arheap, self.arland, self.arbox = heap, land.view(torch.uint8).view(2, self.world, slot), box
+
     def add_xag(self):
         """Collective: the SDMA x all-gather's buffers (midag.compile_x_send / compile_x_wait), once: gflags
         (midag.FLAG_WORDS), gepoch, gtab int64 [2, world] as int32 (row 1: every rank's gflags; row 0: add_midag's
@@ -359,13 +387,14 @@ class Workspace:
         """Collective (after add_xag): the stream tier's H-split landing hland uint8 [world, nbytes] (slot r: rank r's
         quarter of the mid) in fine-grained memory (the Down's re-reads stay in L2), htab (every rank's hland, gflags),
         once; a larger request (a w2h_only layer's longer stream tier after another layer's first batch) builds a
-        larger one, the old one kept until close (a captured graph keeps its address)."""
+        larger one, the old heap and htab kept until close (a captured graph keeps both addresses: its ag_send reads
+        that htab, its Gate/Up and Down that landing)."""
         old = getattr(self, "hland", None)
         if old is not None and old.shape[1] >= nbytes:
             return
         heap, (land,) = self._heap(((self.world, nbytes), torch.uint8, 0), memory="finegrained")
         if old is not None:
-            self.hold = [*getattr(self, "hold", []), self.hheap]
+            self.hold = [*getattr(self, "hold", []), (self.hheap, self.htab)]
         self.hheap, self.hland = heap, land
         self.htab = torch.stack([heap.p2p_table(land), self.gheap.p2p_table(self.gflags)]).view(torch.int32)
 
@@ -428,6 +457,11 @@ class Workspace:
             self.dheflags.zero_()
             self.dhecnt.zero_()
             self.dhpcnt.zero_()
+        if self.arland is not None:
+            self.arland.view(torch.int32).fill_(_AR_SENTINEL_I32)
+            self.arbox.fill_(-1)
+            self.arlpar.zero_()
+            self.arupar.zero_()
         if self.qinbox is not None:
             self.qflags.zero_()
             self.qepoch.zero_()
@@ -451,6 +485,9 @@ class Workspace:
         if self.dheheap is not None:
             self.dheheap.close()
             self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
+        if self.arheap is not None:
+            self.arheap.close()
+            self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
         if self.qheap is not None:
             self.qheap.close()
         if self.gpheap is not None:
@@ -469,7 +506,7 @@ class Workspace:
                     heap.close()
             self.gheap.close()
             if getattr(self, "hheap", None) is not None:
-                for heap in (*getattr(self, "hold", []), self.hheap):
+                for heap in (*(old for old, _ in getattr(self, "hold", [])), self.hheap):
                     heap.close()
                 self.hheap = self.hland = self.htab = None
                 self.hold = []
