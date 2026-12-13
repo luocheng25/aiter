@@ -153,6 +153,9 @@ _MAX_BYTES = 1 << 31
 class LayerTune:
     decode_max_m: int  # at most decode.MAX_M
     prefill: object  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them
+    # ar inside CUDA graph capture (and prepare()'s warm-up of those batches): the decode tier up to this M instead
+    # (at most decode_max_m; None: decode_max_m); the stream tier past it (kernels.md 1.4).
+    decode_max_m_graph: int | None = None
     stream: object = None  # the ar stream tier's Down_tp fields (None: none)
     dp_prefill: object = dataclasses.field(default_factory=dict)
     mid_max_m: int = 0  # ar: moesum_lamport up to this M
@@ -267,6 +270,10 @@ TUNE = {
     # DeepSeek-V4.1: fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
     (4, 5120): LayerTune(
         decode_max_m=16,
+        # In CUDA graph capture the stream tier from M 13 (same window against the decode tier, graph 4 calls back to
+        # back / aligned / cold: M13 0.903 / 0.930 / 0.963, M16 0.820 / 0.846 / 0.883; cold M9 1.05, M12 1.011);
+        # eagerly decode up to 16: its host issue is half the stream tier's (back to back M13 1.2-1.3x).
+        decode_max_m_graph=12,
         prefill=(
             (8192, _down_fields(10, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
             (None, _down_fields(10, 32, 16, 4, GX=8, GY=4)),
@@ -966,6 +973,7 @@ class MegaMoeTPGfx942:
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
+        self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (TUNE decode_max_m_graph)
         self.set_weights(
             w1=w1,
             w1_scale=w1_scale,
@@ -1241,6 +1249,8 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
+        ar inside CUDA graph capture: batches past TUNE's ``decode_max_m_graph`` (DeepSeek-V4.1: M 13-16) take the
+        stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise.
 
         Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
         another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, an ``out``
@@ -1431,8 +1441,8 @@ class MegaMoeTPGfx942:
         # _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded. ag: (rows per rank,
         # chunks quant_ag HEAD sent) of a stream-tier batch whose Gate/Up sends the rest of this rank's rows. entry:
         # the quant_ag of _quant_gather(sort=True), launched with the stream tier's sort (_prep).
-        M, t = x.shape[0], self._tune()
-        if M <= t.decode_max_m:
+        M = x.shape[0]
+        if self._decodes(M):
             self._decode(x, tw, ids, out, home, xs)
             return True
         stream = self._streams(M, home is not None)
@@ -1463,6 +1473,16 @@ class MegaMoeTPGfx942:
     def _fused_shared(self, M):
         # Whether an M-row stream-tier batch runs the shared expert fused into the routed kernels (TUNE).
         return bool(self._shared and _by_batch(self._tune().stream_fused_shared, M))
+
+    def _decodes(self, M):
+        # Whether an M-row batch runs the decode tier (TUNE's decode_max_m; ar inside CUDA graph capture or
+        # prepare()'s warm-up of it, decode_max_m_graph).
+        t = self._tune()
+        if M > t.decode_max_m:
+            return False
+        if t.decode_max_m_graph is None or M <= t.decode_max_m_graph or self.cfg.comm_mode != "ar":
+            return True
+        return not (self._graph_tier or torch.cuda.is_current_stream_capturing())
 
     def _streams(self, M, dp):
         # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
@@ -2312,16 +2332,17 @@ class MegaMoeTPGfx942:
         warmup: bool = True,
     ) -> None:
         """Collective, before serving or CUDA graph capture: compile and run once every kernel of the batches of
-        these local token counts (ar: every M with ceil(M / world_size) in ``local_tokens``; ag_rs: every M_r in
-        it), building the workspace buffers their tiers take on a first batch (the H-splits'), then check every
-        rank's watchdog, ``reset()`` and retry once on a timeout. Raises ValueError for a fused tail and RuntimeError
-        when the warm-up launches time out twice.
+        these local token counts (ar: every M with ceil(M / world_size) in ``local_tokens``, on both tiers where
+        capture changes it -- TUNE's ``decode_max_m_graph``; ag_rs: every M_r in it), building the workspace buffers
+        their tiers take on a first batch (the H-splits'), then check every rank's watchdog, ``reset()`` and retry
+        once on a timeout. Raises ValueError for a fused tail and RuntimeError when the warm-up launches time out
+        twice.
         """
         if tail or tail_bf16:
             raise ValueError("MegaMoeTPGfx942: no fused tail (gfx950 ag_rs only)")
         if not warmup:
             return
-        cfg = self.cfg
+        cfg, tune = self.cfg, self._tune()
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
         tp = cfg.world_size
         if cfg.comm_mode == "ag_rs":
@@ -2329,9 +2350,18 @@ class MegaMoeTPGfx942:
         else:
             ms = {m for t in ts for m in range((t - 1) * tp + 1, t * tp + 1) if m > 0}
             batches = [(0, m) for m in sorted(ms)]
+        # ar: the batches that leave the decode tier inside CUDA graph capture, once more on the stream tier
+        lo = tune.decode_max_m_graph if cfg.comm_mode == "ar" else None
+        graph = [(s, m) for s, m in batches if lo is not None and lo < m <= tune.decode_max_m]
         for _ in range(2):
             for start, m in batches:
                 self.forward(*self._balanced_batch(start, m))
+            self._graph_tier = True
+            try:
+                for start, m in graph:
+                    self.forward(*self._balanced_batch(start, m))
+            finally:
+                self._graph_tier = False
             torch.cuda.synchronize(self.device)
             errs = [None] * tp
             dist.all_gather_object(errs, self.poll_errors(), group=self._comm.cpu_group)

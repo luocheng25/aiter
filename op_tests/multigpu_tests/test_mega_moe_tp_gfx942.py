@@ -577,6 +577,8 @@ ds_layer_tp4   3     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   4     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   6     row   a8w4_decode_fused_ar>shared_mixed
 ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
+ds_layer_tp4   13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 ds_dp4         2     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
 ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
@@ -757,9 +759,10 @@ def test_workspace_garbage(pool, shape, M):
 # fused / folded bounds (stream_fused_shared, by W * M_r; Pro folds 257-832): pro_layer_tp8 256, pro_dp8 32 / 104 / 105;
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
 # DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 864: the stream H-split's R 54; 704 / 705, the sides
-# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), its
-# whole-layer decode kernel's (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of
-# two, 7 the two kernels again), its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
+# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), M 12 / 13
+# (eagerly decode: the rows GRAPH captures on both sides of decode_max_m_graph), its whole-layer decode kernel's
+# (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of two, 7 the two kernels again),
+# its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3),
 # its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
 # 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1249): ds_dp4 1536,
 # 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this rank's rows first anyway), the last
@@ -854,8 +857,12 @@ def test_rejected_arguments(pool):
 # 865 / 1248 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
 # itself, and waited for (x_wait), the shared expert local on the side stream. ds_dp4 128 (dp_entry_sort,
 # dp_stream_qout): the sort in the entry's launch and the Gate/Up's mid quantization, their arrival counts carried from
-# call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64).
+# call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64). ds 12 / 13: the last decode
+# and the first stream batch inside capture (TUNE's decode_max_m_graph; eagerly both decode, PATHS): GRAPH_PATH holds
+# the captured path where it is not the row's of PATHS. Then the last batch eagerly on its second group: the path of
+# PATHS, the output bitwise the replay's (but for Qwen3.8's atomic streaming Down and GRAPH_PATH's other tier).
 GRAPH = [("tp2", 1), ("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
+GRAPH += [("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
 GRAPH += [("tp2", 7), ("tp4", 1306), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
 GRAPH += [("mtp_dp4", 1), ("ds_dp4", 865)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
@@ -868,6 +875,10 @@ GRAPH += [("ds_dp4", 128), ("ds_dp4", 256)]
 # capture before any eager run of it raises on every rank, before any of its collectives; prepare() builds them, then
 # both graphs replay right (the first one's tables updated in place).
 GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1248), ("ds_dp4", 256, 256, 128)]
+GRAPH_PATH = {
+    ("ds_layer_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
+    "a8w4_moesum_ar_lamport",
+}
 
 
 def _job_graph(state, shape, M, tokens=0, first=0):
@@ -916,6 +927,11 @@ def _job_graph(state, shape, M, tokens=0, first=0):
                     row = _verify(state, shape, m, full, out)[0]
                 rows.append({**row, "M": m, "refused": refused})
             graph.reset()
+        # then the last batch eagerly on its last group: the eager path, bitwise the replay where capture keeps it
+        static, out = graphs[-1][2:4]
+        y = layer.forward(*static).clone()
+        err = rows[-1]["err"] | layer.poll_errors()
+        rows[-1] |= {"eager": ">".join(layer.last_path), "bits": torch.equal(y, out), "err": err}
         return rows
     finally:
         if tokens:
@@ -930,9 +946,13 @@ def _job_graph(state, shape, M, tokens=0, first=0):
 def test_cuda_graph(pool, shape, M, tokens, first):
     _skip_wide(pool, shape)
     for r in _rows(pool.run("graph", shape=shape, M=M, tokens=tokens, first=first), shape):
-        path = PATH_OF[shape, r["M"]][0]
+        eager = PATH_OF[shape, r["M"]][0]
+        path = GRAPH_PATH.get((shape, r["M"])) or eager
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
         assert r["refused"] is (True if first else None), r
+        if "eager" in r:  # Qwen3.8's streaming Down adds atomically (test_basic)
+            atomic = not SHAPES[shape].ds and "a8w4_down_stream" in eager
+            assert r["eager"] == eager and (r["bits"] or atomic or path != eager), r
 
 
 # --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
