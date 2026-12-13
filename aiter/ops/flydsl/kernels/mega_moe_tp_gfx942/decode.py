@@ -3,7 +3,7 @@
 
 """Decode-tier kernels (#1-#3), design in kernels.md 3.2 A, 3.3, 3.4 A-B, 3.5 A and 2.2: Gate/Up a8w4_gateup_decode,
 a8w4_row_quant, the Down a8w4_down_decode[_pq][_mixed]_{ar,rs} and both in one launch, a8w4_decode_fused_ar (on the
-H-split w2, a8w4_decode_fused_h_ar)."""
+H-split w2, a8w4_decode_fused_h_{ar,rs})."""
 
 import functools
 
@@ -708,7 +708,9 @@ def _gateup_decode_parts(
     # compile_a8w4_gateup_decode_mixed's (SharedStorage, body, grid x, grid rows per token, threads): body(kernel
     # arguments, hooks=None) is its kernel's work. hooks (compile_decode_fused; W16, SHARED, BLOCKS 1): tid, j, y and
     # lds (xq, part, red, lut bases) given; begin(token, s, j) after the table, put(row, channel, value) for the mid's
-    # stores, end() last.
+    # stores, end() last; with AG (compile_decode_fused_h "dp"): rotate, and after begin want, flag_bytes and flag_at
+    # (the task's entry flag), push_flags(flags, tid, x) for the pushers' flags, put_route(meta, lane, token, lead) in
+    # place of ids_out / tw_out.
     I = N // 2
     assert (
         I % 16 == 0 and K % 512 == 0 and TOPK >= (2 if SHARED else 1)
@@ -822,7 +824,7 @@ def _gateup_decode_parts(
             j, y = hooks.j, hooks.y
         token = y // SLOTS
         s = y - token * SLOTS
-        if const_expr(AG):
+        if const_expr(AG and (hooks is None or hooks.rotate)):
             # This rank's tokens first (their rows land first); rank r's rows sit at r * m of the batch and inbox.
             token = token + rank * m
             token = (token >= M).select(token - M, token)
@@ -849,7 +851,10 @@ def _gateup_decode_parts(
             tid32 = fx.Int32(tid)
             lane32 = tid32 & 63
             tab = _rsrc(_address(p_tab), 2 * AG * 8)
-            want = (fx.Int32(_s_load(p_epoch, EPOCH_AT)) + 1) & _EPOCH_BITS
+            if const_expr(hooks is None):
+                want = (fx.Int32(_s_load(p_epoch, EPOCH_AT)) + 1) & _EPOCH_BITS
+            else:
+                want = hooks.want
 
             def push():
                 # Push first, never wait before: every rank's rows go out whatever the peers do.
@@ -866,17 +871,24 @@ def _gateup_decode_parts(
                     K,
                     TOPK,
                 )
-                _flag_peers(
-                    [_rsrc(_entry(tab, AG, 1, dst), FLAG_BYTES)],
-                    lambda: [want],
-                    lambda p: (tid32 == 0).select(
-                        (rank + ag_decode_flag0(AG)) * 4, fx.Int32(_DROP)
-                    ),
-                )
+                if const_expr(hooks is None):
+                    _flag_peers(
+                        [_rsrc(_entry(tab, AG, 1, dst), FLAG_BYTES)],
+                        lambda: [want],
+                        lambda p: (tid32 == 0).select(
+                            (rank + ag_decode_flag0(AG)) * 4, fx.Int32(_DROP)
+                        ),
+                    )
+                else:
+                    hooks.push_flags(_rsrc(_entry(tab, AG, 1, dst), hooks.flag_bytes), tid32, j)
 
             _when((y == 0) & (j < AG), push)
-            own_flags = _rsrc(_entry(tab, AG, 1, rank), FLAG_BYTES)
-            flag_at = (token // m + ag_decode_flag0(AG)) * 4
+            if const_expr(hooks is None):
+                own_flags = _rsrc(_entry(tab, AG, 1, rank), FLAG_BYTES)
+                flag_at = (token // m + ag_decode_flag0(AG)) * 4
+            else:
+                own_flags = _rsrc(_entry(tab, AG, 1, rank), hooks.flag_bytes)
+                flag_at = hooks.flag_at
 
             def pending():
                 seen = fx.Int32(_load(own_flags, flag_at, 0, 1, aux=SYS)[0])
@@ -905,20 +917,23 @@ def _gateup_decode_parts(
 
             scale = meta_word(0).bitcast(fx.Float32)
             ag_first, ag_last, ag_route = meta_word(1), meta_word(1 + R), meta_word(1 + s)
-            # The token's routing for the Down (slot 0, x 0): lanes 1 .. TOPK ids, then the weights.
-            lead = (j == 0) & (s == 0)
-            _store_if(
-                _rsrc(_address(p_ido), M * (TOPK * 4)),
-                [meta],
-                lead & (lane32 >= 1) & (lane32 <= TOPK),
-                (token * TOPK + lane32 - 1) * 4,
-            )
-            _store_if(
-                _rsrc(_address(p_two), M * (TOPK * 4)),
-                [meta],
-                lead & (lane32 > TOPK) & (lane32 < MW),
-                (token * TOPK + lane32 - (1 + TOPK)) * 4,
-            )
+            if const_expr(hooks is not None):
+                _hook(hooks, "put_route", meta, lane32, token, (j == 0) & (s == 0))
+            if const_expr(hooks is None):
+                # The token's routing for the Down (slot 0, x 0): lanes 1 .. TOPK ids, then the weights.
+                lead = (j == 0) & (s == 0)
+                _store_if(
+                    _rsrc(_address(p_ido), M * (TOPK * 4)),
+                    [meta],
+                    lead & (lane32 >= 1) & (lane32 <= TOPK),
+                    (token * TOPK + lane32 - 1) * 4,
+                )
+                _store_if(
+                    _rsrc(_address(p_two), M * (TOPK * 4)),
+                    [meta],
+                    lead & (lane32 > TOPK) & (lane32 < MW),
+                    (token * TOPK + lane32 - (1 + TOPK)) * 4,
+                )
         elif const_expr(PREQUANT):
             x_prow = _global_ptr(p_x, fx.Int64, 16) + fx.Int64(token) * (K // 8)
             x_pieces = []
@@ -1396,7 +1411,9 @@ def down_decode_mixed_partials(
     barrier). SHARED: last column = the shared FP8 expert (p_shared, p_shared_scale). W_AUX: the weight loads' cache
     policy bits. W16 (SHARED, K % 128 == 0): the routed weights in the 16-byte layout (common.py), all loads issued
     first. hooks (compile_decode_fused; 8-byte layout): tid, j, token and lds (mq, part, lut bases) given, p_mid
-    unread: mids(row, lane) returns this lane's values of mid row `row` after the wave's weight loads are issued.
+    unread: mids(row, lane) returns this lane's values of mid row `row` after the wave's weight loads are issued; with
+    a route(col, lane, wave) (every wave calls it) the column's (expert, weight, first id) come from it, p_ids and
+    p_topk_weight unread.
     W2H = WORLD (compile_decode_fused_h; hooks, SHARED, K % 512 == 64): the routed weights are w2h (16-byte layout of
     WORLD x K in down_lm G128's K order: every slice's full 128-K blocks, then the slices' 64-K tails, two a block)
     and K is slice hooks.z of it: its full blocks and its tail's half, all loads issued first."""
@@ -1423,15 +1440,20 @@ def down_decode_mixed_partials(
         )
     _lut_table_init(lut_base, lane)
 
-    ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
-    tws = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weight))
+    route = None if hooks is None else getattr(hooks, "route", None)
+    if const_expr(route is None):
+        ids = fx.recast_iter(fx.Int32, fxh._as_ptr(p_ids))
+        tws = fx.recast_iter(fx.Float32, fxh._as_ptr(p_topk_weight))
     row = token * TOPK
     col = wave
     if const_expr(SPLIT):
         col = (wave < R).select(wave, fx.Int32(R))
-    expert = ids[row + col]
-    weight = tws[row + col]
-    first = ids[row]
+    if const_expr(route is None):
+        expert = ids[row + col]
+        weight = tws[row + col]
+        first = ids[row]
+    else:
+        expert, weight, first = route(col, lane, wave)
     x_off = (lane // 16) * 16
     # Each branch loads its own row: code common to both would be hoisted above the branch and delay the weight loads.
     shared = ((wave >= R) if SPLIT else (wave == R)) if SHARED else _never()
@@ -2074,16 +2096,39 @@ def fused_parity_words(TOPK, I, H):
 FUSED_H_NAME = "a8w4_decode_fused_h_ar"
 
 
+def fused_h_name(DEST, AG=0):
+    # compile_decode_fused_h's symbol and label: FUSED_H_NAME ("ar"), a8w4_decode_fused_h[_ag]_rs ("dp"; AG: the entry
+    # fused in).
+    return tp_name("a8w4_decode_fused_h" + ("_ag" if AG else ""), DEST)
+
+
 def fused_h_landing_words(TOPK, I, WORLD):
-    # compile_decode_fused_h's mid landing: [2 (parity), WORLD (source rank), MAX_M * TOPK rows, I] f32, SENTINEL where
-    # empty.
-    return 2 * WORLD * MAX_M * TOPK * I
+    # compile_decode_fused_h's mid landing: [2 (parity), WORLD (source rank), MAX_M * TOPK rows, I] f32, then (the "dp"
+    # entry, AG) the tokens' routing [2 (parity), MAX_M, 2 TOPK] (ids + 1, weights); SENTINEL where empty.
+    return 2 * WORLD * MAX_M * TOPK * I + 2 * MAX_M * 2 * TOPK
 
 
 def fused_h_exit_words(H, WORLD):
     # compile_decode_fused_h's exit slots: [2 (parity), WORLD (source rank), MAX_M, H / WORLD / 16, WORLD (slice), 16]
     # f32, SENTINEL where empty.
     return 2 * WORLD * MAX_M * H
+
+
+# compile_decode_fused_h AG's entry flags in every rank's flag buffer: word p * (MAX_M / WORLD) + i = row i of rank p's
+# m rows landed (the value: its call counter of that row).
+FUSED_FLAG_BYTES = MAX_M * 4
+
+
+def fused_entry_words(TOPK, I, WORLD):
+    # compile_decode_fused_h AG's call counters (0 at first): per Gate/Up task of a source row (rank p, row i < MAX_M /
+    # WORLD; TOPK + 1 rows x I / 16 channel blocks), then per pusher x (into rank rank + x) and row i.
+    return MAX_M * (TOPK + 1) * (I // 16), MAX_M
+
+
+def _fused_pair(token, m, WORLD):
+    # (source rank, row) of a token of an ag_rs batch of m rows a rank, as one index.
+    src = token // m
+    return src * (MAX_M // WORLD) + token - src * m
 
 
 def _spin_from(init, poll, limit, sleep=1):
@@ -2125,15 +2170,60 @@ class _GateUpLand:
     # compile_decode_fused's Gate/Up hooks (_gateup_decode_parts): the mid's values go to the landing [par, row, I]
     # (data is the flag; a computed SENTINEL goes as 0x7FFFFFFF, also NaN) and the other parity's same words back to
     # SENTINEL (read by the previous call: done, kernels run in order); par = the task's gpar word (by token, slot,
-    # channel block), flipped by end().
-    def __init__(self, tid, j, y, lds, land, p_gpar, NJ, SLOTS, LROWS, I):
+    # channel block), flipped by end(). entry = (p_ecnt, p_pcnt, m, rank, WORLD) (compile_decode_fused_h AG): the flag
+    # value a task waits for is its call counter of its token's source row (rank p, row i) + 1; pushers flag rows i < m
+    # with their own counters of row i + 1 (no counter is shared within a call: later workgroups would read it bumped).
+    rotate = False
+
+    def __init__(self, tid, j, y, lds, land, p_gpar, NJ, SLOTS, LROWS, I, entry=None):
         self.tid, self.j, self.y, self.lds = tid, j, y, lds
         self._land, self._gpar, self._nj, self._slots, self._lrows, self._i = land, p_gpar, NJ, SLOTS, LROWS, I
+        self._entry = entry
+        self.flag_bytes = FUSED_FLAG_BYTES
 
     def begin(self, token, s, j):
         self._blk = (token * self._slots + s) * self._nj + j
         self._par = fx.Int32(_s_load(self._gpar, self._blk))
-        _keep([self._par])
+        if self._entry is None:
+            _keep([self._par])
+            return
+        p_ecnt, _, m, _, WORLD = self._entry
+        pair = _fused_pair(token, m, WORLD)
+        self._cblk = (pair * self._slots + s) * self._nj + j
+        self._cnt = fx.Int32(_s_load(p_ecnt, self._cblk))
+        _keep([self._par, self._cnt])
+        self.want = (self._cnt + 1) & _EPOCH_BITS
+        self.flag_at = pair * 4
+
+    def push_flags(self, flags, tid, x):
+        # Pusher x (into rank (rank + x)'s inbox): lane i < m flags row i of this rank with its counter (x, i) + 1.
+        _, p_pcnt, m, rank, WORLD = self._entry
+        rows = MAX_M // WORLD
+        live = tid < m
+        cnt = _rsrc(_address(p_pcnt), WORLD * rows * 4)
+        seen = fx.Int32(_load_if(cnt, live, (x * rows + tid) * 4, 1)[0]) + 1
+        _flag_peers(
+            [flags], lambda: [seen & _EPOCH_BITS], lambda p: live.select((rank * rows + tid) * 4, fx.Int32(_DROP))
+        )
+        _store_if(cnt, [seen], live, (x * rows + tid) * 4)
+
+    def put_route(self, meta, lane, token, lead):
+        # The token's lead task (slot 0, x 0): its routing from the inbox record (lanes 1 .. 2 TOPK: ids, then weights)
+        # to the routing words after the landing [par, token] as ids + 1 and weight bits (data is the flag), the other
+        # parity's back to SENTINEL.
+        W = 2 * (self._slots - 1)
+        base = self._land + fx.Int64(2 * self._lrows * self._i) * 4
+
+        def word(par):
+            return base + fx.Int64((par * MAX_M + token) * W + lane - 1) * 4
+
+        def store():
+            bits = (lane <= W // 2).select(meta + 1, meta)
+            bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
+            store_i32_global_system_monotonic(word(self._par), bits)
+            store_i32_global_system_monotonic(word(self._par ^ fx.Int32(1)), fx.Int32(SENTINEL))
+
+        _when(lead & (lane >= 1) & (lane <= W), store)
 
     def _word(self, par, row, ch):
         return self._land + fx.Int64((par * self._lrows + row) * self._i + ch) * 4
@@ -2147,14 +2237,22 @@ class _GateUpLand:
 
     def end(self):
         _when(self.tid == 0, lambda: _flip(self._gpar, self._blk, self._par))
+        if self._entry is not None:
+            ecnt = fx.recast_iter(fx.Int32, fxh._as_ptr(self._entry[0]))
+
+            def bump():
+                ecnt[self._cblk] = self._cnt + 1
+
+            _when(self.tid == 0, bump)
 
 
 class _GateUpPush(_GateUpLand):
     # compile_decode_fused_h's Gate/Up hooks: this rank's landing words of the other parity, every source's, back to
     # SENTINEL (read by the previous call reaching the token: done), then the value (as _GateUpLand's) to every rank's
-    # landing [par, rank, row, I] (land: this rank's landing; tab: int64 [WORLD] every rank's, as int32).
-    def __init__(self, tid, j, y, lds, land, tab, p_gpar, NJ, SLOTS, LROWS, I, WORLD, rank):
-        super().__init__(tid, j, y, lds, land, p_gpar, NJ, SLOTS, WORLD * LROWS, I)
+    # landing [par, rank, row, I] (land: this rank's landing; tab: int64 [WORLD] every rank's, as int32); entry: as
+    # _GateUpLand's (its routing words after this rank's landing).
+    def __init__(self, tid, j, y, lds, land, tab, p_gpar, NJ, SLOTS, LROWS, I, WORLD, rank, entry=None):
+        super().__init__(tid, j, y, lds, land, p_gpar, NJ, SLOTS, WORLD * LROWS, I, entry)
         self._tab, self._world, self._rank, self._rows = tab, WORLD, rank, LROWS
 
     def begin(self, token, s, j):
@@ -2180,10 +2278,29 @@ class _GateUpPush(_GateUpLand):
 class _DownLand:
     # compile_decode_fused's Down hooks (down_decode_mixed_partials): mid row r polled at rows + r K f32 (system scope,
     # one word a lane until none is SENTINEL, then the row), bounded by limit (ERR_DECODE); z: compile_decode_fused_h's
-    # slice of K.
-    def __init__(self, tid, j, token, lds, rows, K, limit, p_err, z=None):
+    # slice of K. route (AG: the token's routing words at that address, 2 TOPK: ids + 1, weights) makes route() poll
+    # them (data is the flag) instead of reading topk_ids / topk_weight.
+    def __init__(self, tid, j, token, lds, rows, K, limit, p_err, z=None, route=None):
         self.tid, self.j, self.token, self.lds, self.z = tid, j, token, lds, z
         self._rows, self._k, self._limit, self._err = rows, K, limit, p_err
+        self._route_at = route
+        if route is not None:
+            self.route = self._route
+
+    def _route(self, col, lane, wave):
+        at, TOPK = self._route_at
+        rsrc = _rsrc(at, 2 * TOPK * 4)
+
+        def poll():
+            return [fx.Int32(_load_if(rsrc, lane < 2 * TOPK, lane * 4, 1, aux=SYS)[0])]
+
+        words, late = _spin_from(poll(), poll, self._limit)
+        _report_timeout(late & (lane == 0), self._err, ERR_DECODE)
+
+        def word(i):
+            return fx.Int32(rocdl.readlane(fx.Int32.ir_type, words[0].ir_value(), fx.Int32(i).ir_value()))
+
+        return word(col) - 1, word(TOPK + col).bitcast(fx.Float32), word(0) - 1
 
     def mids(self, row, lane):
         K = self._k
@@ -2369,8 +2486,62 @@ def _exit_quarters(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank,
     _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
 
+def _exit_home(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, N, WORLD, M):
+    # _exit_quarters for a token of the ag_rs batch (M = WORLD m rows, token t's home rank t // m): only lane group
+    # g = home sends y to the home's slot [par, rank, token, jj, z, c]; only the home rank's workgroups take, reset and
+    # sum the 4 slices (in order) and store out[token, z N + jj 16 + c]: the other ranks never wait here.
+    NB = N // 16
+    words = [_s_load(p_err, 0)]
+    for q in range(0, 2 * WORLD, 4):
+        row = _s_load(p_xtab, q, count=4)
+        words += [fx.Int32(row[i]) for i in range(4)]
+    y = partial()
+    _keep(words)
+    err = words[0]
+    bases = [_pack64(fx.Uint32(words[1 + 2 * d]), fx.Uint32(words[2 + 2 * d])) for d in range(WORLD)]
+    g, c = lane // 16, lane % 16
+    home = _home(token, M, WORLD)
+
+    def slot(src, q):
+        return fx.Int64(((((par * WORLD + src) * MAX_M + token) * NB + jj) * WORLD + q) * 16 + c) * 4
+
+    other = (g != rank) | (z != rank)
+    bits = y.bitcast(fx.Int32)
+    bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
+    send = (g == home) & ((home != rank) | (z != rank))
+    _when(send, lambda: store_i32_global_system_monotonic(_pick(bases, g) + slot(rank, z), bits))
+
+    def take():
+        own = _pick(bases, rank) + slot(z, g)
+
+        def poll():
+            v = fx.Int32(load_i32_global_system(own))
+            return _ballot_any(other & (v == fx.Int32(SENTINEL))), [v]
+
+        late, seen = _spin(poll, (fx.Int32(err) != fx.Int32(0)).select(fx.Int32(0), limit), carry=1)
+        _when(other, lambda: store_i32_global_system_monotonic(own, fx.Int32(SENTINEL)))
+        mine = other.select(seen[0], y.bitcast(fx.Int32))
+        total = None
+        for q in range(WORLD):
+            v = fx.Int32(gpu.shuffle_idx(mine, fx.Int32(16 * q) + c, 64)).bitcast(fx.Float32)
+            total = v if total is None else total + v
+
+        def store_out():
+            out = fx.make_view(
+                fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token) * (WORLD * N), fx.make_layout(WORLD * N, 1)
+            )
+            out[z * N + jj * 16 + c] = fxh._f32_to_bf16(total)
+
+        _when(g == 0, store_out)
+        _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
+
+    _when(home == rank, take)
+
+
 @functools.cache
-def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0):
+def compile_decode_fused_h(
+    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", PREQUANT=False, AG=0
+):
     """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2h, w2h_delta,
     w2h_scale, shared_w2h, shared_w2h_scale, out, M, land, ltab, xtab, err, rank, limit, gpar, dpar, stream): the ar
     decode layer with the shared FP8 expert (last TOPK column) on the H-split w2 in one launch of 512-thread
@@ -2387,10 +2558,24 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
     [fused_parity_words(TOPK, I, H)] (0 at first), as compile_decode_fused's. Outputs bitwise compile_decode_fused's
     on the TP w2 of the same weights (the mid quantized per row of each rank's I as there) where every 32-K group's
     E8M0 code is within MAX_DELTA of its w2h row's largest. Deadlock-free by launch order: a Gate/Up task never
-    waits, a Down waits on Gate/Up tasks (lower ids) and on the slices of its (j, t) (adjacent ids)."""
+    waits, a Down waits on Gate/Up tasks (lower ids) and on the slices of its (j, t) (adjacent ids).
+    DEST "dp" (the ag_rs decode tier; symbol fused_h_name("dp")): x / topk_ids / topk_weight are every rank's M = WORLD
+    m rows (quant_ag's), token t's slices go to its home rank t // m only, which alone sums them into out (its tokens'
+    rows of [M, H]); outputs bitwise the ag_rs decode tier's two kernels. PREQUANT: x FP8 [M, H] with x_scale f32 [M]
+    (one more launch argument after dpar). AG = WORLD ("dp", not PREQUANT): the ag_rs entry fused in as
+    compile_a8w4_gateup_decode_mixed AG's (x, topk_ids, topk_weight: this rank's m rows; M = AG m; four more launch
+    arguments after dpar: etab int64 [2, WORLD] as int32 -- every rank's quant_ag inbox and entry flags
+    (FUSED_FLAG_BYTES, 0 at first) --, ecnt / pcnt int32 [fused_entry_words(TOPK, I, WORLD)] (0 at first), m), but
+    each flag word is one source row's (rank p, row i) and holds a call counter of that row: per Gate/Up task and per
+    pusher, each bumped by its own work in every call reaching that row; a token's lead task (slot 0, x 0) puts its
+    routing after this rank's landing (parity as the mid rows'), which the token's Down workgroups poll before their
+    weight loads. A Gate/Up task then waits for its row's entry flag; the pushers (the first AG tasks) push first."""
+    assert DEST in DESTS, DEST
+    assert not AG or (AG == WORLD and DEST == "dp" and not PREQUANT), (AG, WORLD, DEST, PREQUANT)
     LROWS = MAX_M * TOPK
     _, gu_body, NJ, SLOTS, THREADS = _gateup_decode_parts(
-        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, W_AUX=GU_W_AUX, W16=True
+        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, PREQUANT=PREQUANT, W_AUX=GU_W_AUX,
+        W16=True, AG=AG
     )
     SPLIT, WAVES = _down_mixed_waves(I, TOPK, True)
     N = H // WORLD
@@ -2409,7 +2594,11 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
     class FusedStorage:
         buf: fx.Array[fx.Uint8, max(GUW * GU_BYTES, DN_BYTES), 16]
 
-    @flyc.kernel(name=FUSED_H_NAME)
+    XS = fx.Pointer if PREQUANT else fx.Constexpr
+    AGP = fx.Pointer if AG else fx.Constexpr
+    AGI = fx.Int32 if AG else fx.Constexpr
+
+    @flyc.kernel(name=fused_h_name(DEST, AG))
     def kernel(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,
@@ -2434,6 +2623,11 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
         limit: fx.Int32,
         p_gpar: fx.Pointer,
         p_dpar: fx.Pointer,
+        p_xs: XS = None,
+        p_etab: AGP = None,
+        p_ecnt: AGP = None,
+        p_pcnt: AGP = None,
+        m: AGI = None,
     ):
         b = fx.Int32(gpu.block_idx.x)
         tid = fx.Int32(gpu.thread_idx.x)
@@ -2450,12 +2644,18 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
             def run():
                 t = GUW * b + h
                 bases = [at(h * GU_BYTES + o) for o in GU_OFF] if GUW > 1 else [at(o) for o in GU_OFF]
+                entry = (p_ecnt, p_pcnt, m, rank, WORLD) if AG else None
                 hooks = _GateUpPush(
-                    tid - h * 256, t % NJ, t // NJ, bases, land, p_ltab, p_gpar, NJ, SLOTS, LROWS, I, WORLD, rank
+                    tid - h * 256, t % NJ, t // NJ, bases, land, p_ltab, p_gpar, NJ, SLOTS, LROWS, I, WORLD, rank,
+                    entry
                 )
-                gu_body(
-                    p_x, p_ids, p_w1, p_w1_delta, p_w1_scale, p_land, p_shared_w1, p_shared_w1_scale, M, hooks=hooks
-                )
+                head = (p_x, p_ids, p_w1, p_w1_delta, p_w1_scale, p_land, p_shared_w1, p_shared_w1_scale, M)
+                if const_expr(AG):
+                    gu_body(*head, None, p_tw, None, None, p_etab, None, p_err, m, rank, limit, hooks=hooks)
+                elif const_expr(PREQUANT):
+                    gu_body(*head, p_xs, hooks=hooks)
+                else:
+                    gu_body(*head, hooks=hooks)
 
             if const_expr(GUW == 2):
                 run()
@@ -2469,7 +2669,12 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
             rest = d // WORLD
             par = fx.Int32(_s_load(p_dpar, d))
             rows = land + fx.Int64((par * WORLD + z) * (LROWS * I)) * 4
-            hooks = _DownLand(tid, rest % NJD, rest // NJD, [at(o) for o in DN_OFF], rows, I, limit, p_err, z=z)
+            route = None
+            if const_expr(AG):
+                route = (land + fx.Int64(2 * WORLD * LROWS * I + (par * MAX_M + rest // NJD) * 2 * TOPK) * 4, TOPK)
+            hooks = _DownLand(
+                tid, rest % NJD, rest // NJD, [at(o) for o in DN_OFF], rows, I, limit, p_err, z=z, route=route
+            )
             shared = (
                 _to_ptr_global(_address(p_shared_w2h) + fx.Int64(z) * (N * KP), fx.Uint8, 16),
                 _to_ptr_global(_address(p_shared_w2h_scale) + fx.Int64(z) * (N * 4), fx.Uint8, 16),
@@ -2486,7 +2691,11 @@ def compile_decode_fused_h(*, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1,
                 def partial():
                     return down_decode_mixed_sum(TOPK, part_base, sub * 16 + lane % 16)
 
-                _exit_quarters(partial, lane, 2 * j + sub, token, z, par, p_out, p_xtab, p_err, rank, limit, N, WORLD)
+                tail = (partial, lane, 2 * j + sub, token, z, par, p_out, p_xtab, p_err, rank, limit, N, WORLD)
+                if const_expr(DEST == "dp"):
+                    _exit_home(*tail, M)
+                else:
+                    _exit_quarters(*tail)
 
             _when(tid < 128, wave)
             _when(tid == 0, lambda: _flip(p_dpar, d, par))
@@ -2519,4 +2728,13 @@ def fused_h_compile_arms(zt):
           "DOWN_W_AUX": 2}
     head = [zt(bf16), zt(i32), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8),
             zt(f32), zt(bf16), 4, zt(i32), zt(i32), zt(i32), zt(i32), 0, 50000, zt(i32), zt(i32)]
-    return {"fused_h_ar1": ({**ds, "GUW": 1}, head), "fused_h_ar2": ({**ds, "GUW": 2}, head)}
+    dp = [zt(fp8), *head[1:], zt(f32)]
+    ag = [*head, zt(i32), zt(i32), zt(i32), 1]
+    return {
+        "fused_h_ar1": ({**ds, "GUW": 1}, head),
+        "fused_h_ar2": ({**ds, "GUW": 2}, head),
+        "fused_h_rs1": ({**ds, "GUW": 1, "DEST": "dp", "PREQUANT": True}, dp),
+        "fused_h_rs2": ({**ds, "GUW": 2, "DEST": "dp", "PREQUANT": True}, dp),
+        "fused_h_ag1": ({**ds, "GUW": 1, "DEST": "dp", "AG": 4}, ag),
+        "fused_h_ag2": ({**ds, "GUW": 2, "DEST": "dp", "AG": 4}, ag),
+    }
