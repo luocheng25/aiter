@@ -44,7 +44,6 @@ from .common import (
 )
 
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
-SYS_NT = SYS | 2  # SYS + non-temporal: the route stores of large batches
 NSPLIT_MAX = 16  # fixed: calls with another NSPLIT find the same flag / epoch slots
 TILE_TOKENS = (4, 8)  # the workspace sizes its slots and inbox rows for all of them
 
@@ -60,11 +59,10 @@ def _wait(p_err, limit, poll):
 @dataclass(frozen=True)
 class DownTP:
     """Streamed cross-rank sum of the prefill / streaming Down: compute (C), reduce (X) and owner (Y) workgroups in one
-    grid. WORLD 2 / 4 / 8 ranks, H, TOPK = loc's columns (a folded shared expert's included), TT tokens per tile, NSPLIT
+    grid. WORLD 4 / 8 ranks, H, TOPK = loc's columns (a folded shared expert's included), TT tokens per tile, NSPLIT
     column blocks (CW: their widths in 512 columns); NX / NY (NXT / NYT in the last block) X / Y workgroups per block,
-    GX / GY tiles per flag group, UX units per X step; ROUTE_AUX: the route stores' cache policy; COPY: the atomic
-    Down summed the routes into routes [M, H]; OWNER: OWN_TILE or OWN_HOME (no all-gather); XS: X applies the row
-    scales (C rounds route rows RTA)."""
+    GX / GY tiles per flag group; OWNER: OWN_TILE or OWN_HOME (no all-gather); XS: X applies the row scales (C rounds
+    route rows RTA). The route stores (C) are SYS."""
 
     WORLD: int
     H: int
@@ -77,9 +75,6 @@ class DownTP:
     NYT: int = 128
     GX: int = 4
     GY: int = 2
-    UX: int = 0
-    ROUTE_AUX: int = SYS
-    COPY: int = 0
     CW: tuple = ()
     OWNER: int = OWN_TILE
     XS: int = 0
@@ -88,15 +83,14 @@ class DownTP:
     AY: int = 6
 
     def __post_init__(self):
-        assert self.WORLD in (2, 4, 8), self.WORLD
+        assert self.WORLD in (4, 8), self.WORLD
         assert 0 <= self.AX <= self.AY <= 8, (self.AX, self.AY)
         if self.CW:
             assert (
                 len(self.CW) == self.NSPLIT
                 and min(self.CW) >= 1
                 and 512 * sum(self.CW) == self.H
-                and not self.COPY
-            ), (self.CW, self.NSPLIT, self.H, self.COPY)
+            ), (self.CW, self.NSPLIT, self.H)
         else:
             assert self.H % (512 * self.NSPLIT) == 0, (self.H, self.NSPLIT)
         assert self.NSPLIT <= NSPLIT_MAX, self.NSPLIT
@@ -112,13 +106,10 @@ class DownTP:
         )
         assert 1 <= self.GX <= 8 and 1 <= self.GY <= 8, (self.GX, self.GY)
         for w in set(self._widths()):
-            upw = self._upw(w)
-            assert upw * self._rows() <= 64, (self.TT, self.TOPK, self.COPY, w)
-            assert self.UX >= 0 and upw % (self.UX or upw) == 0, (self.UX, w)
+            assert self._upw(w) * self.TOPK <= 64, (self.TT, self.TOPK, w)
         assert self.GY * self.WORLD <= 64, (self.GY, self.WORLD)
         assert self.OWNER in (OWN_TILE, OWN_HOME), self.OWNER
         assert self.XS in (0, 1), self.XS
-        assert not (self.XS and self.COPY), (self.XS, self.COPY)
 
     @property
     def AG(self):
@@ -133,9 +124,6 @@ class DownTP:
 
     def gather_name(self):
         return tp_name("a8w4_down", self.dest, "_gather" if self.AG else "_wait")
-
-    def _rows(self):
-        return 1 if self.COPY else self.TOPK
 
     def _upw(self, w=None):
         return -(-self.TT * (w or self.H // self.NSPLIT // 512) // 4)
@@ -297,12 +285,10 @@ class DownTP:
         return units
 
     def _reduce(self, a, q, j, w=None):
-        W, TT, TOPK, G = self.WORLD, self.TT, self._rows(), self.GX
+        W, TT, TOPK, G = self.WORLD, self.TT, self.TOPK, self.GX
         CH = w or self.H // self.NSPLIT // 512
         UNITS = TT * CH
         UPW = self._upw(w)
-        UX = self.UX or UPW
-        STEPS = UPW // UX
         g = self._geometry(a.M, a.tpq, a.p_tab, a.rank)
         ROW, rps, tab, tiles = g["ROW"], g["rps"], g["tab"], g["tiles"]
         tid = fx.Int32(gpu.thread_id("x"))
@@ -312,8 +298,7 @@ class DownTP:
         inbox_addr = [_entry(tab, W, 1, p) for p in range(W)]
         flags = [_rsrc(_entry(tab, W, 2, p), g["flag_bytes"]) for p in range(W)]
         ep_rsrc = _rsrc(_address(a.p_epoch), g["slots"] * 4)
-        if not self.COPY:
-            loc_rsrc = _rsrc(_address(a.p_loc), M * (TOPK * 4))
+        loc_rsrc = _rsrc(_address(a.p_loc), M * (TOPK * 4))
         if self.XS:
             TR = a.topk
             sc_rsrc = _rsrc(_address(a.p_a_scale), M * (TR * 4))
@@ -321,7 +306,6 @@ class DownTP:
             sw_rsrc = _rsrc(_address(a.p_weights), _DROP)
         ctr_rsrc = _rsrc(_address(a.p_ctr), self.NSPLIT * 4)
         src_base = _address(a.p_routes)
-        src_rsrc = _rsrc(src_base, g["out_bytes"]) if self.COPY else None
         cnt = self._counts(q)[0]
         n = (tiles - j + (cnt - 1)) // cnt
 
@@ -347,8 +331,6 @@ class DownTP:
             return token, (self._col0(q) + (idx % CH) * 512 + lane * 8) * 2, ok
 
         def loc_load(i):
-            if self.COPY:
-                return fx.Int32(0)
             idx = wave + 4 * lu
             t0, end, _ = self._span(tile_of(i), g, M)
             token = t0 + idx // CH
@@ -378,13 +360,10 @@ class DownTP:
                 )
             )
 
-        def step_loads(i, s, slots):
+        def step_loads(i, slots):
             words = []
-            for u in range(s * UX, (s + 1) * UX):
-                token, col2, ok = unit(i, u)
-                if self.COPY:
-                    words += _load_if(src_rsrc, ok, token * ROW + col2, 4, aux=SYS)
-                    continue
+            for u in range(UPW):
+                _, col2, ok = unit(i, u)
                 rows = _lane_rows(src_base, slots, u * TOPK, TOPK, ok, col2, ROW, SYS)
                 words += [w for row in rows for w in row]
             return words
@@ -415,47 +394,27 @@ class DownTP:
             region = (rank + (W - 1) - owner) & (W - 1)
             base = region * rps + i_own * TT - t0
             dest = _rsrc(_pick(inbox_addr, owner), g["inbox_bytes"])
-            loc_far = None
             sc_next = []
-            for s in range(STEPS):
-                rows = [
-                    [fx.Uint32(w) for w in words[4 * m : 4 * m + 4]]
-                    for m in range(UX * TOPK)
+            rows = [[fx.Uint32(w) for w in words[4 * m : 4 * m + 4]] for m in range(UPW * TOPK)]
+            if self.XS:
+                partials = [
+                    _sum_bf16(rows[v * TOPK : (v + 1) * TOPK], [lane_word(scales, v * TOPK + k) for k in range(TOPK)])
+                    for v in range(UPW)
                 ]
-                if self.COPY:
-                    partials = rows
-                elif self.XS:
-                    partials = [
-                        _sum_bf16(
-                            rows[v * TOPK : (v + 1) * TOPK],
-                            [
-                                lane_word(scales, (s * UX + v) * TOPK + k)
-                                for k in range(TOPK)
-                            ],
-                        )
-                        for v in range(UX)
-                    ]
-                else:
-                    partials = [
-                        _sum_bf16(rows[v * TOPK : (v + 1) * TOPK]) for v in range(UX)
-                    ]
-                if s + 1 < STEPS:
-                    words = step_loads(i, s + 1, loc_i)  # next step of this tile
-                else:
-                    if self.XS:
-                        sc_next = scale_load(i + 1, loc_next)  # the next tile's scales
-                    words = step_loads(
-                        i + 1, 0, loc_next
-                    )  # first step of the next tile
-                    loc_far = loc_load(i + 2)
-                for v in range(UX):
-                    token, col2, ok = unit(i, s * UX + v)
-                    _store_if(dest, partials[v], ok, (base + token) * ROW + col2, SYS)
+            else:
+                partials = [_sum_bf16(rows[v * TOPK : (v + 1) * TOPK]) for v in range(UPW)]
+            if self.XS:
+                sc_next = scale_load(i + 1, loc_next)  # the next tile's scales
+            words = step_loads(i + 1, loc_next)  # the next tile's routes
+            loc_far = loc_load(i + 2)
+            for v in range(UPW):
+                token, col2, ok = unit(i, v)
+                _store_if(dest, partials[v], ok, (base + token) * ROW + col2, SYS)
             _when((i % G == G - 1) | (i == n - 1), lambda: release(i))
             return words + [loc_next, loc_far] + sc_next
 
         loc0 = loc_load(fx.Int32(0))
-        start = step_loads(fx.Int32(0), 0, loc0) + [loc0, loc_load(fx.Int32(1))]
+        start = step_loads(fx.Int32(0), loc0) + [loc0, loc_load(fx.Int32(1))]
         if self.XS:
             start += scale_load(fx.Int32(0), loc0)
         # Nothing in flight into the loop: its waits count only the previous iteration's memory operations.

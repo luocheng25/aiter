@@ -1576,6 +1576,34 @@ def test_borrowed_weights_outlive_lender(pool):
         assert r["err"] == 0 and r["lent"] and r["moved"] and r["same"] == [True] * 3 * len(BORROW_CALLS_M), r
 
 
+# --- 2.8 a communicator's own gloo group across close: the shapes' layers stay open until the pool exits -------------
+# The ON_DEFAULT_GROUPS layer spanning the pool (no cpu_group: its communicator made its own gloo group) runs a batch
+# and closes mid-session: the last instance on that communicator, so every rank waits on the group, then destroys it.
+# The layer built again the same way (a new own group) gives the same bits; every rank answering: no close hung.
+OWN_GROUP_M = 7
+
+
+def _job_own_group(state, shape):
+    args = _batch(state, shape, OWN_GROUP_M, 0)[1]
+    layer = _layer(state, shape)[0]
+    comm, want, path = layer._comm, layer.forward(*args).clone(), ">".join(layer.last_path)
+    own, err = comm._own_cpu_group is not None, layer.poll_errors()
+    state.layers.pop(shape)[0].close()
+    closed = comm._own_cpu_group is None
+    layer = _layer(state, shape)[0]
+    same = torch.equal(layer.forward(*args), want) and ">".join(layer.last_path) == path
+    own = own and layer._comm is not comm and layer._comm._own_cpu_group is not None
+    return {"own": own, "closed": closed, "same": same, "err": err | layer.poll_errors()}
+
+
+def test_own_gloo_group_close(pool):
+    shape = next((s for s in ON_DEFAULT_GROUPS if SHAPES[s].world == pool.world), None)
+    if shape is None:
+        pytest.skip(f"no layer of ON_DEFAULT_GROUPS spans the pool's {pool.world} GPUs")
+    for r in _rows(pool.run("own_group", shape=shape), shape):
+        assert r["err"] == 0 and r["own"] and r["closed"] and r["same"], r
+
+
 # ==== Region 3: benchmark (python <this file> [--cases ...]), after the last test ====================================
 # Baseline (mf's baseline column): the layer of mega-tp-a8w4-slim M6 (14e8de3085) plus this benchmark, frozen by the
 # commit that adds this benchmark; the layer is called as

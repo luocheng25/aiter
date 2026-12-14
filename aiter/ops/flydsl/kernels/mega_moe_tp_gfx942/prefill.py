@@ -19,6 +19,7 @@ from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
 from .common import (
     D_BLOCK_BYTES,
+    SYS,
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
@@ -178,7 +179,6 @@ def compile_a8w4_gemm1(
     KB = K // 64
     KQ = delta_dwords(K)
     KB_PER_TILE = TILE_K // 64
-    A_AHEAD = 2 if K <= 2560 else 1  # two A slots up to K 2560 (larger K spills)
     WAVES_PER_EU = 4  # pinned occupancy: 128 VGPRs
     W_BYTES = weight_bytes(N, K)
     D_BYTES = delta_bytes(N, K)
@@ -339,10 +339,7 @@ def compile_a8w4_gemm1(
             a_tensor, TILE_M_LD, TILE_K, a_index_frag, a_mem_cp_g2r, tid
         )
         a_mem_thr = a_mem_cp_g2r.get_slice(tid).partition_S(a_tile)
-        a_cp_frag = [
-            fx.make_fragment_like(a_mem_thr[None, None, None, 0])
-            for _ in range(A_AHEAD)
-        ]
+        a_cp_frag = fx.make_fragment_like(a_mem_thr[None, None, None, 0])
 
         # All indices must be captured before a_ping reuses sorted_lds.
         gpu.barrier()
@@ -357,7 +354,7 @@ def compile_a8w4_gemm1(
             a_r2s.get_slice(tid).partition_D(a_ping),
             a_r2s.get_slice(tid).partition_D(a_pong),
         ]
-        a_cp_frag_retile = [a_r2s.get_slice(tid).retile(frag) for frag in a_cp_frag]
+        a_cp_frag_retile = a_r2s.get_slice(tid).retile(a_cp_frag)
         a_lds_r = [
             fx.make_tiled_copy_B(uni_cp_atom, tiled_mma)
             .get_slice(tid)
@@ -517,23 +514,14 @@ def compile_a8w4_gemm1(
         ]
         if const_expr(W16):
             w_vmem_cnt = [4 * _m_reps, 2 * _m_reps]
-        # 64 rows, two A slots: no global loads in a stage's first half (> 128 VGPRs: LLVM reverts it to source order).
-        late_vmem = TILE_M == 64 and A_AHEAD == 2
 
-        def hot_loop_scheduler(issue_a, has_next, n_w):
+        def hot_loop_scheduler(has_next, n_w):
             valu = 0x002
-            n_a = a_vmem_cnt * int(issue_a and (late_vmem or not W16))
+            n_a = a_vmem_cnt * int(has_next and not W16)
             n_dswr = a_vmem_cnt * int(has_next)
             last0 = (k_iters - 1) * mfma_per_ki
-            if const_expr(late_vmem):
-                n_wq = min(n_w, _m_reps * k_iters)
-                tail = last0 + mfma_per_ki // 2
-                at = [last0 + i for i in range_constexpr(n_wq)]
-                at += [tail + i for i in range_constexpr(n_w - n_wq)]
-                at += [tail + i for i in range_constexpr(n_a)]
-            else:
-                at = [i for i in range_constexpr(n_a)]
-                at += [last0 + i for i in range_constexpr(n_w)]
+            at = [i for i in range_constexpr(n_a)]
+            at += [last0 + i for i in range_constexpr(n_w)]
             vmem = [at.count(g) for g in range_constexpr(k_iters * mfma_per_ki)]
             rocdl.sched_dsrd(dsrd_per_ki)
             for ki in range_constexpr(k_iters):
@@ -557,20 +545,11 @@ def compile_a8w4_gemm1(
         def pipeline_stage(read_i, k_cur, k_next, has_next, ahead=None):
             # W(k + 2) reuses this tile's weight slot: issued once its last block is decoded.
             write_i = read_i ^ 1
-            issue_a = (ahead is not None) if A_AHEAD == 2 else has_next
-
-            def load_a():
-                if const_expr(issue_a):
-                    if const_expr(A_AHEAD == 2):
-                        a_idx.copy(buf_cp_atom_r, ahead, a_cp_frag[read_i])
-                    else:
-                        a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag[0])
-
-            if const_expr(not late_vmem):
-                load_a()
-                if const_expr(W16):
-                    # A(k + 1) first in the stage: its LDS write ends the stage (else the solver may issue it last).
-                    rocdl.sched_barrier(0)
+            if const_expr(has_next):
+                a_idx.copy(buf_cp_atom_r, k_next, a_cp_frag)
+            if const_expr(W16):
+                # A(k + 1) first in the stage: its LDS write ends the stage (else the solver may issue it last).
+                rocdl.sched_barrier(0)
             for ki in range_constexpr(k_iters):
                 fx.copy(
                     uni_cp_atom,
@@ -581,8 +560,6 @@ def compile_a8w4_gemm1(
                     decode_weights(read_i, read_i, ki)
                 if const_expr(ki + 1 == k_iters and ahead is not None):
                     load_weights(read_i, ahead)
-                if const_expr(ki + 1 == k_iters and late_vmem):
-                    load_a()  # after the W loads: the VMEM groups take loads in program order
                 for n in range_constexpr(_n_reps):
                     for m in range_constexpr(_m_reps):
                         for k in range_constexpr(2):
@@ -602,22 +579,16 @@ def compile_a8w4_gemm1(
                             )
             if const_expr(has_next):
                 decode_weights(write_i, write_i, 0, k_next)
-                fx.copy(
-                    uni_cp_atom, a_cp_frag_retile[write_i % A_AHEAD], a_lds_w[write_i]
-                )
-            hot_loop_scheduler(
-                issue_a, has_next, w_vmem_cnt[read_i] if ahead is not None else 0
-            )
+                fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[write_i])
+            hot_loop_scheduler(has_next, w_vmem_cnt[read_i] if ahead is not None else 0)
             rocdl.sched_barrier(0)
             gpu.barrier()
 
-        a_idx.copy(buf_cp_atom_r, fx.Int32(0), a_cp_frag[0])
+        a_idx.copy(buf_cp_atom_r, fx.Int32(0), a_cp_frag)
         load_weights(0, fx.Int32(0))
         rocdl.s_waitcnt(vmcnt=0)
         load_weights(1, fx.Int32(1))
-        fx.copy(uni_cp_atom, a_cp_frag_retile[0], a_lds_w[0])
-        if const_expr(A_AHEAD == 2):
-            a_idx.copy(buf_cp_atom_r, fx.Int32(1), a_cp_frag[1])
+        fx.copy(uni_cp_atom, a_cp_frag_retile, a_lds_w[0])
         decode_weights(0, 0, 0)
         gpu.barrier()
 
@@ -1833,7 +1804,7 @@ def compile_a8w4_gemm2(
     fp8 = fx.Float8E4M3FNUZ
     flyobj = fxh.FlyObjCache()
     XS = TP.XS
-    STORE_AUX = TP.ROUTE_AUX
+    STORE_AUX = SYS  # the route stores
     # Block n+1's loads in issue order (each delta dword before the weights it decodes, channel factors last), spread
     # over block n's steps.
     LOAD_ORDER = []
@@ -2403,7 +2374,7 @@ def compile_a8w4_gemm2(
                 _buffer_rsrc(p_loc, fx.Int64(M) * (LOC_TOPK * 4)),
                 fx.Int32(e_idx) * BM + row,
                 first.select((token < M).select(route, past), past),
-                TP.ROUTE_AUX,
+                SYS,
             )
 
         if active:

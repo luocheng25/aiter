@@ -2,12 +2,12 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """The mid all-gather of the H-split Down (kernels.md 3.5 E): every rank's mid quarter, by sorted row (the sorted
-blocks are the same on every rank), to the other ranks by SDMA while the Gate/Up quantizes it (QOUT: each block's
-waves count it in its chunk of CHB sorted blocks). ag_send (before the Gate/Up) has one SDMA queue per peer POLL each
+blocks are the same on every rank), to the other ranks by SDMA while the Gate/Up quantizes it (gateup_lm, the stream
+Gate/Up's QLAND: each block's stores counted in its chunk of CHB sorted blocks). ag_send (before the Gate/Up) has one SDMA queue per peer POLL each
 chunk's count, COPY its rows into the peer's landing slot of this rank and FENCE the peer's chunk flag, then its done
 flag; push sends the route sums to their home ranks on the same queues, ag_wait waits for the peers' push flags.
 x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes (x_wait: until they landed;
-x_order: in the order of their least routed expert, with the tables gateup_lm XRDY takes them by).
+x_order: in the order of their least routed expert, with the tables gateup_lm takes them by).
 Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows); x_send / x_wait alone:
 Workspace.add_xag (the queues and flags, no landing)."""
 
@@ -262,8 +262,8 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
 @functools.cache
 def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False):
     """Launcher (desc, num_valid, cnt, tab, epoch, err, rank, rows, limit, stream), one workgroup of 256 threads before
-    the Gate/Up (QOUT: NB counts per sorted block): epoch[0] += 1 (e); the chunk counters cnt int32 [chunks]
-    and the Gate/Up's block counters cnt[CH_MAX + b] zeroed; wave k of queue k of desc (sdma.SdmaQueues to rank + 1 +
+    the Gate/Up (it adds NB to a chunk's counter per sorted block): epoch[0] += 1 (e); the chunk counters cnt int32
+    [chunks] zeroed (BM 64: cnt[CH_MAX + b] per block too, read by nothing); wave k of queue k of desc (sdma.SdmaQueues to rank + 1 +
     k, idle, else waits up to limit) submits per chunk c of CHB sorted blocks (blocks: ceil(num_valid / 64)): POLL
     cnt[c] == NB x its blocks (every IV x 16 engine clocks), COPY its rows (ROWB bytes each) of this rank's slot -> the
     peer's slot of this rank, FENCE the peer's flags[rank * CH_MAX + c] = e; then the peer's flags[DONE + rank] = e and
@@ -300,7 +300,7 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False)
         gpu.barrier()
         cnt = _rsrc(_address(p_cnt), (CH_MAX + blocks) * 4)
         _loop(tid, n_chunks, 256, lambda c: _store_if(cnt, [fx.Uint32(0)], c >= 0, c * 4, SYS))
-        if BM == ROWS:  # the prefill Gate/Up's block counters (the stream tier's count chunks only)
+        if BM == ROWS:  # per-block counters: no reader left (kept: a8w4_midag_send's ISA)
             _loop(tid, blocks, 256, lambda b: _store_if(cnt, [fx.Uint32(0)], b >= 0, (CH_MAX + b) * 4, SYS))
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()

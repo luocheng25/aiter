@@ -520,7 +520,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 | decode 交换的 f32 `inbox`（两套） | 3.5 A | `2·W·32·H·4`（最多 32 行） | DS 5.2 MB、Pro 14.7 MB |
 | 整层单 kernel 的 `mid` 落地区（两套；不缓存，但只有本卡读写；建了 `decode_fused` 的 AR 层才建，建层时） | 3.2 A 整层单 kernel | `2·32·槽列·I·4` | DS 1.0 MB |
 | `moesum_lamport` 的 `inbox` + `landing`（两套） | 3.5 B | `2·(W+1)·mid_m·H·2`（`mid_m` = `moesum_lamport` 的行上限，DS / Pro AR 1024） | DS 105 MB、Pro 264 MB |
-| `reduce_flag` / `Down_tp` 的 `inbox`、`landing`（各一套，epoch 旗） | 3.5 C、D | 各约 `m_max·H·2` | DS `m_max` 32768：各 335 MB |
+| `reduce_flag` / `Down_tp` 共用的 `inbox`、`landing`（各一套，epoch 旗；只有 AR 的 `Down_tp` 写 `landing`） | 3.5 C、D | 各约 `m_max·H·2` | DS `m_max` 32768：各 335 MB |
 | DP 入口的 `inbox` | 3.1 A | `m_max·(H + 128)`（≥ 2^31 时不建，3.1 A） | — |
 | H 切 `mid` 的落地槽与段计数（第一次走 H 切的批次才建） | 3.5 E | `W` 个槽 × 排序块上界 × 64 行 × 约 596 B | DS `max_local_tokens` 2048 / 8192：175 / 526 MB |
 | stream 档 H 切的落地槽（第一次走这一档的批次才建） | 3.5 E2 | `W` 个槽 × `W`·min(`max_local_tokens`, 864)·7 行 × 624 B（864 = `R` 54 的批；不建 H 切的层没有这一项） | DS `max_local_tokens` 256 / 512 / ≥ 864：18 / 36 / 60 MB；`w2h_only` 的 DP 层按 1120（`R` 70）：≥ 1120 为 78 MB（与默认层共用工作区时按大者重建，旧槽与它的指针表 `htab` 留到 `close`：之前捕获的 graph 仍按它们的地址重放） |
@@ -606,7 +606,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 **跨调用不覆盖：epoch 协议与 H 切的缓冲**：
 - `reduce_flag` / `Down_tp`：
   - 非 owner 下次写 owner 的 `inbox` 之前，本次 kernel 必已等到 owner 的 AG 旗（owner 读完 `inbox` 才发；DP 不拷也要等）。
-  - owner 下次写某卡的 `landing` 之前，必已收到那张卡下次的 RS（那张卡拷完本次 `landing` 才发）。
+  - AR 的 `Down_tp`：owner 下次写某卡的 `landing` 之前，必已收到那张卡下次的 RS（那张卡拷完本次 `landing` 才发）。
   - `Down_tp` 的旗槽按（列块，tile）固定，换列块数的调用也落在同一个槽。
 - DP 入口：下次写对方 `inbox` 之前，本次出口的 reduce-scatter 必已收齐各卡数据，而对方是在自己入口拷贝结束之后才发的。直写变体没有拷，靠的是对方读完本次入口输出才发：读它的排序、Gate/Up 与侧流 shared 都在发送的 kernel 之前结束（侧流在此前汇合）；decode 档的 Down 在同一个 kernel 里一边读路由一边发送，不满足，所以 decode 档仍拷。
 - decode 入口并进 Gate/Up（3.2 A 的 AG 变体）：Gate/Up 直接读本卡 `inbox`，路由另抄一份给 Down；下次写对方 `inbox` 之前，本卡 Down 的交换必已收到对方的 partial，而对方发它时自己的 Gate/Up（全部读 `inbox`）已结束。旗的 epoch 不能由 Gate/Up 自己加（同一 kernel 里晚开的 WG 会读到加过的值），改用 decode 交换奇偶位数组末尾的一个字：Gate/Up 只读（本次 = 存的 + 1），`dp` 的 Down 末尾加 1；旗按来源卡一字、每次调用每张卡都写，不会读到更早一次的同值。
@@ -2998,14 +2998,14 @@ for 每一项
   x 按排序行连续是前提：按路由取行时 K 循环被访存等待卡住（vmcnt 8.1% 对 0.9%），只快 1.11–1.15×。
 - **试过：每片一个 scale（行 scale 版）**：Gate/Up 按每卡四分之一行 amax / 240 量化（与 `Down_tp` 路径同网格、`mid` 逐位相同，精度与之
   一致）；Down 在片界（两张卡的 `I` 切片在 K 上的交界：K128 步 4 的后半、9 的开头、13 的后半）把累加器乘 s_q / s_q+1，末片 scale 写进
-  rscale 留给 X 乘。每包每 wave 32 条 VALU 乘，片界的 scale 提前 2 个阶段读；重标定占单卡 C 的 4–6%（去掉重标定对比）。现行的 1×128
+  一个行 scale 缓冲留给 X 乘。每包每 wave 32 条 VALU 乘，片界的 scale 提前 2 个阶段读；重标定占单卡 C 的 4–6%（去掉重标定对比）。现行的 1×128
   单卡周期与它持平、时钟与能量略差（下一条），层内连同 Gate/Up 收尾按组量化更快、误差更小（3.5 E）。
   试过按 K 步链式重标定合并的 1×64 / 1×128 分块 scale（Down 每个 K64 / K128 合并一次 scale）：C 慢 16–53%（部分累加器溢出、或乘与
   重分发的 VALU），不用；E8M0 分块 scale 过不了容差。1×128 要用下一条的部分累加器写法才不慢。
 - **1×128 组 scale 的合并**：照 hybrid kloop 的写法（issue_pairs / retire_tail）——K 重排（每卡 4 个整 128 组各占一个 K128 块，
   4 个 64 尾组两两并进最后 2 块；w2 同序重排，建层时做），单元 = 1 个 M 片 × 2 个 N 片 × 一组 K，部分累加器 2 槽，下一单元每条 MFMA
   后并进 1–2 个元素（尾组 2 个；项的 K128 步 0 用乘；acc = fma(part, s, acc)），sched_barrier + 空 asm 钉住次序；不片界重标定、
-  不写 rscale（route_sum 不乘 scale）。落地槽按 64 行一块（块内 FP8 行后接 [组][64 行] 的 scale，第 r 与 r+32 行相邻，一次 8 B 读两行的
+  不写行 scale 缓冲（X 不乘 scale）。落地槽按 64 行一块（块内 FP8 行后接 [组][64 行] 的 scale，第 r 与 r+32 行相邻，一次 8 B 读两行的
   scale）。单卡：周期与按片重标定持平（−1.3…+0.6%），每条 MFMA 后多出的 1–2 条 FMA 让功耗墙下的时钟低约 4%，背靠背能量 +3.4–4.1%；
   层内与 Gate/Up 收尾按组量化一起算更快（3.5 E「关键设计」里的同窗数）。计算部分的优先级取 0：3 → 0 在 BM 128 快 5%、BM 256 快 1–2%
   （并进的 FMA 与另一组内存部分的 W 解码争 VALU 发射口）。
@@ -3224,7 +3224,7 @@ owner
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>4 卡：<code>moesum_rs_flag</code>（DS / MTP）</td><td>#5（DP <code>M_r</code> 26–384，MTP 到 341）</td><td>7（SGPR）</td><td>54–56 → 8，SGPR 106 再限到 7</td><td>0</td><td>1 个 tile（<code>TT</code> 个 token × <code>H</code> 列，`MODELS` 的层都是 1 个 token），一次一个</td><td>4</td><td>1 → 7</td><td>1×4</td><td>轮流取这个 tile 的 512 列单元</td></tr>
+<tr><td>4 卡：<code>moesum_rs_flag</code>（DS / MTP）</td><td>#5（DP <code>M_r</code> 26–384，MTP 到 341）</td><td>7（SGPR）</td><td>54–56 → 8，SGPR 106 再限到 7</td><td>0</td><td>1 个 tile（1 个 token × <code>H</code> 列），一次一个</td><td>4</td><td>1 → 7</td><td>1×4</td><td>轮流取这个 tile 的 512 列单元</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#5） · 主路径</summary><pre>第一遍：tile = 本 WG 号起，每次加 grid 大小
   读本 tile 的 epoch（本次值 = 存的 + 1）
   → 每个单元：读 loc 这一行 → 等 → 发读各槽 routes 行 → 等 → 按槽号序相加、舍入 bf16
@@ -3289,8 +3289,8 @@ owner
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
 - #5 覆盖 DP stream 档：DS `M_r` 26–255（256–864 走 H 切，3.5 E2；层不建 H 切时到 400，401–704 融进 Down，3.5 D）、MTP 26–341、Pro 10–352。寄存器只要 54–56 个，是 SGPR（106 个）把每 SIMD 限在 7 个 wave。
-- tile 大小：`M < 1024` 时 1 个 token 一个，否则约 10 KB bf16 一个（`H` 5120 一个）。tile 大则寄存器多、在途的 WG 少；约 10 KB 的 tile 在 DS TP4 比 4 个 token 的快 1.5–1.9%。
-- DP 不写 `landing`，AG 照发：告诉送出方「你的 partial 我读完了」，下次调用才能覆盖（2.4）。
+- tile = 1 个 token（`H` 5120 为 10 KB bf16）：tile 大则寄存器多、在途的 WG 少；约 10 KB 的 tile 在 DS TP4 比 4 个 token 的快 1.5–1.9%。
+- 只送 home 卡、不写 `landing`，AG 照发：告诉送出方「你的 partial 我读完了」，下次调用才能覆盖（2.4）。
 - 不会死锁：各卡同号 WG 以相同顺序处理相同的 tile，加上按 XCD 编号派发。
 - 为什么 DP 的 stream 档（块 32）不融进 Down：每卡只有 `M_r` 行，X / Y 的开销摊不开（融进 Down 是对照的 1.014–1.059×，`Down → reduce_flag` 是 0.979–0.996×，1.4）；DS DP4 块 64（`M_r` 401–704）融进后快 2–8%（1.4 ⑤；现在只在不建 H 切的层用，其余走 3.5 E2）。
 

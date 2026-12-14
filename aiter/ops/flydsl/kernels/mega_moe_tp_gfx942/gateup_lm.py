@@ -479,7 +479,8 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
 
         def out_of(nt, b0, nb):
             # landing blocks b0 .. b0 + nb - 1 (nb 0: every store dropped); FP8 of packet p's row 16 r + r16 at
-            # qvo[p] + 16 r I, its scale (wave 0, K group 0) at svo[p] + its SX2 position
+            # qvo[p] + 16 r I, its scale (wave 0, K group 0) at svo[p] + word 32 (r % 2) + r // 2 (row R at 2 (R % 32)
+            # + R // 32: rows R, R + 32 adjacent for down_lm's 8-byte scale loads)
             cb = nt * BNC + wave
             okc = cb < I16
             rs = _rsrc(_address(p_land) + fx.Int64(b0) * GBLK, P * GBLK)

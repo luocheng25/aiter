@@ -180,12 +180,12 @@ def _route_rsrcs(p_r, p_loc, p_tw, M, COLS):
 
 @functools.cache
 def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, TW=True):
-    """Launcher (routes, loc, rscale, tw, out, M, rank, stream): the H-split's X for columns COL0 .. COL0 + N - 1 of
+    """Launcher (routes, loc, tw, out, M, rank, stream): the H-split's X for columns COL0 .. COL0 + N - 1 of
     routes (BF16 [rows, PITCH or N] by sorted row, down_lm's: scaled already; loc int32 [M, COLS], < 0: none) and the
     other ranks' tokens (t // (M / WORLD) != rank): token t's sum over the routed slots s < TOPK of routes[loc[t, s]] x
     tw[t, s] (f32 sums in slot order, rounded to nearest even BF16), 16-byte pieces over WGS workgroups of 256
     threads, into out BF16 [M, N] (written through: the push's source; rank's own block untouched, compile_y sums
-    those); rscale unread. TW False: tw not read, as if all ones (the stream tier's routes carry their weights)."""
+    those). TW False: tw not read, as if all ones (the stream tier's routes carry their weights)."""
     assert N % 8 == 0, N
     CH = N // 8
     NP = PITCH or N
@@ -209,20 +209,21 @@ def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, TW=T
 
         _loop(g, (M - m) * CH, WGS * 256, piece)
 
-    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1))
+    # p_ms: unread (tw passed again), keeps the kernel argument layout
+    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1), derived={"p_ms": lambda a: a["p_tw"]})
 
 
 @functools.cache
 def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS=1216, TW=True, SH=True):
-    """Launcher (land, shared, home, flags, epoch, err, routes, loc, rscale, tw, M, rank, limit, stream): the H-split's
+    """Launcher (land, shared, home, flags, epoch, err, routes, loc, tw, M, rank, limit, stream): the H-split's
     home output of rank's tokens (home, shared BF16 [M / WORLD, WORLD NP]; f32 adds rounded to nearest even), one
     launch after the last push, WGS workgroups of 256 threads: first rank's own NP columns, home[t, rank NP + c] =
     the route sum of global token rank M / WORLD + t (compile_route_sum's, PITCH NP, from column 0) + shared[t, the
     same]; then per column group of GROUPS ((COL0, COLS, OFF, AT) each, in order) wave 0 of every workgroup waits
     until every other rank's flags[AT + src] is this call's epoch (compile_ag_wait's, at most limit, then ERR_ENTRY in
     err) and the workgroup adds what they pushed (compile_push's landing: rank q's block [M / WORLD, COLS] BF16 at
-    land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c]. TW, rscale:
-    as compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
+    land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c]. TW: as
+    compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
     assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _, _ in GROUPS), (WORLD, GROUPS)
     CHO = NP // 8
 
@@ -276,7 +277,7 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS=1216, TW=True, SH=Tr
 
             _loop(g, (WORLD - 1) * m * CH, WGS * 256, piece)
 
-    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1))
+    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1), derived={"p_ms": lambda a: a["p_tw"]})  # as route_sum
 
 
 @functools.cache

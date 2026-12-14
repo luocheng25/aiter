@@ -19,7 +19,6 @@ from .common import (
     ERR_REDUCE,
     ERR_SUM,
     OWN_HOME,
-    OWN_TILE,
     POISON,
     SYS,
     _abs_bits_max,
@@ -238,24 +237,20 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
     return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1), extra=("nwg",))
 
 
-def reduce_flag_name(TOPK, DEST):
-    return tp_name("a8w4_moesum" if TOPK else "a8w4", DEST, "_flag")
+REDUCE_FLAG_NAME = tp_name("a8w4_moesum", "dp", "_flag")
 
 
 @functools.cache
-def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
-    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = the sum over WORLD (2, 4
-    or 8) ranks of their BF16 partials, rounded once, bitwise equal on every rank. TOPK > 0: partial = sum_k
-    src[loc[t, k]] (BF16 routes by sorted row, loc int32 [M, TOPK], < 0: none); TOPK == 0: partial = src BF16 [M, H]
-    (may be out). H % 512 == 0, TT tokens per tile (1, 2 or 4); tab int64 [3, WORLD] (as int32) landing / inbox /
-    flags; epoch int32 [slots], slots >= tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads.
-    OWN_HOME ("dp"): out is this rank's [M / WORLD, H]; the owners do not broadcast."""
+def compile_reduce_flag(*, WORLD, H, TOPK):
+    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = this rank's [M / WORLD, H]
+    of the sum over WORLD (2, 4 or 8) ranks of their BF16 partials sum_k src[loc[t, k]] (BF16 routes by sorted row,
+    loc int32 [M, TOPK], < 0: none), rounded once; a tile is a token, summed by its home rank (OWN_HOME, no
+    broadcast). H % 512 == 0; tab int64 [3, WORLD] (as int32) landing / inbox / flags; epoch int32 [slots], slots >=
+    tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads."""
     assert WORLD in (2, 4, 8), WORLD
     assert H % 512 == 0, H
-    assert TT in (1, 2, 4), TT
-    assert 0 <= TOPK <= 64, TOPK
-    assert OWNER in (OWN_TILE, OWN_HOME), OWNER
-    AG = OWNER == OWN_TILE
+    assert 0 < TOPK <= 64, TOPK
+    TT = 1  # tokens per tile
     ROW = 2 * H  # bytes of a BF16 row
     CH = H // 512  # 512-column chunks of a row
     ITEMS = TT * CH  # (token, chunk) items of a tile
@@ -266,26 +261,20 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
         lane = tid & 63
         wave = _uniform(tid >> 6)
         first = fx.Int32(gpu.block_id("x"))
-        tiles, rps, home, _ = _tiles(M, TT, WORLD, OWNER)
-        out_bytes = M * ROW
+        tiles, rps, home, _ = _tiles(M, TT, WORLD, OWN_HOME)
         inbox_bytes = rps * ((WORLD - 1) * ROW)
         flag_bytes = slots * ((WORLD + 1) * 4)
         ag0 = slots * WORLD
         tab = _rsrc(_address(p_tab), 3 * WORLD * 8)
-        landing = [_rsrc(_entry(tab, WORLD, 0, p), out_bytes) for p in range(WORLD)]
         inbox_addr = [_entry(tab, WORLD, 1, p) for p in range(WORLD)]
         flags = [_rsrc(_entry(tab, WORLD, 2, p), flag_bytes) for p in range(WORLD)]
-        own_landing = _rsrc(_entry(tab, WORLD, 0, rank), out_bytes)
         own_inbox = _rsrc(_entry(tab, WORLD, 1, rank), inbox_bytes)
         own_flags = _rsrc(_entry(tab, WORLD, 2, rank), flag_bytes)
-        out_rsrc = _rsrc(_address(p_out), out_bytes if AG else home * ROW)
+        out_rsrc = _rsrc(_address(p_out), home * ROW)
         ep_rsrc = _rsrc(_address(p_epoch), slots * 4)
         err_rsrc = _rsrc(_address(p_err), 4)
         src_base = _address(p_src)
-        if TOPK > 0:
-            loc_rsrc = _rsrc(_address(p_loc), M * (TOPK * 4))
-        else:
-            src_rsrc = _rsrc(src_base, out_bytes)
+        loc_rsrc = _rsrc(_address(p_loc), M * (TOPK * 4))
 
         def place(tile):
             owner = _uniform(tile % WORLD)
@@ -308,26 +297,15 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
             return fx.Int32(_uniform(_load(ep_rsrc, tile * 4, 0, 1)[0])) + 1
 
         def tile_body(tile):
-            if OWNER == OWN_TILE:
-                t0 = tile * TT
-                owner = _uniform(tile % WORLD)
-                end = M
-                base = (tile // WORLD) * TT - t0
-            else:
-                owner, t0, end = place(tile)
-                base = (tile // WORLD) * TT - t0
+            owner, t0, end = place(tile)
+            base = (tile // WORLD) * TT - t0
             epoch = epoch_of(tile)
 
             items = []
             for j in range(IPW):
                 token, col2, ok = item(t0, j, end)
-                if TOPK > 0:
-                    rows = _token_rows(
-                        src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW
-                    )
-                    partial = _sum_bf16(rows)
-                else:
-                    partial = _load_if(src_rsrc, ok, token * ROW + col2, 4)
+                rows = _token_rows(src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW)
+                partial = _sum_bf16(rows)
                 items.append((partial, token, col2, ok))
                 rocdl.sched_barrier(0)
 
@@ -347,17 +325,7 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
                             [(rank == s).select(w, g) for w, g in zip(partial, got)]
                         )
                     total = _sum_bf16(parts)
-                    row_out = token if AG else token - owner * home
-                    _store_if(out_rsrc, total, ok, row_out * ROW + col2)
-                    if AG:
-                        for p in range(WORLD):
-                            _store_if(
-                                landing[p],
-                                total,
-                                ok & (rank != p),
-                                token * ROW + col2,
-                                SYS,
-                            )
+                    _store_if(out_rsrc, total, ok, (token - owner * home) * ROW + col2)
                     rocdl.sched_barrier(0)
                 _flag_peers(
                     flags,
@@ -385,38 +353,22 @@ def compile_reduce_flag(*, WORLD, H, TOPK, TT, OWNER=OWN_TILE):
             _when(owner == rank, owner_part)
             _when(owner != rank, peer_part)
 
-        def copy_body(tile):
-            if OWNER == OWN_HOME:
-                owner, home_t0, home_end = place(tile)
+        def wait_body(tile):
+            # A tile's other ranks wait for its owner's flag (no rows come back: OWN_HOME).
+            owner = place(tile)[0]
 
-            def copy():
-                if OWNER == OWN_TILE:
-                    t0, end = tile * TT, M
-                else:
-                    t0, end = home_t0, home_end
+            def wait_owner():
                 epoch = epoch_of(tile)
                 want = epoch & _EPOCH_BITS
                 wait(_ag_pending(own_flags, ag0, tile, want, p_err, lane))
-                rows = []
-                for j in range(IPW if AG else 0):
-                    token, col2, ok = item(t0, j, end)
-                    offset = ok.select(token * ROW + col2, fx.Int32(_DROP))
-                    rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
-                for words, offset in rows:
-                    _store(out_rsrc, words, offset)
                 _store_if(ep_rsrc, [epoch], tid == 0, tile * 4)
 
-            if OWNER == OWN_TILE:
-                owner = _uniform(tile % WORLD)
-            _when(owner != rank, copy)
+            _when(owner != rank, wait_owner)
 
         _loop(first, tiles, nwg, tile_body)
-        _loop(first, tiles, nwg, copy_body)
+        _loop(first, tiles, nwg, wait_body)
 
-    @flyc.kernel(
-        name=reduce_flag_name(TOPK, "dp" if OWNER == OWN_HOME else "ar"),
-        known_block_size=[256, 1, 1],
-    )
+    @flyc.kernel(name=REDUCE_FLAG_NAME, known_block_size=[256, 1, 1])
     def kernel(
         p_loc: fx.Pointer,
         p_src: fx.Pointer,

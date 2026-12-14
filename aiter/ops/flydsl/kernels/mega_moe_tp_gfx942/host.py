@@ -12,21 +12,10 @@ from . import cross_rank, decode, down_tp, hsplit, midag, sdma, stream
 _AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
 
 
-def _align_ipc_pool_seq(cpu_group):
-    from aiter.dist.device_communicators.custom_all_reduce import IPCBufferPool
-
-    # CustomAllreduce keys its store exchange on this counter: ranks with different values hang (TP2 + TP4 layers).
-    seq = torch.tensor([IPCBufferPool._pool_seq], dtype=torch.int64)
-    dist.all_reduce(seq, op=dist.ReduceOp.MAX, group=cpu_group)
-    IPCBufferPool._pool_seq = int(seq.item())
-
-
 class Comm:
-    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca)."""
+    """A TP group's communicator (group, its gloo cpu_group)."""
 
     def __init__(self, group, cpu_group, device):
-        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
-
         if cpu_group is None:
             ranks = (
                 dist.get_process_group_ranks(group)
@@ -40,18 +29,10 @@ class Comm:
             self._own_cpu_group = None
         self.group, self.cpu_group, self.device = group, cpu_group, device
         self.world = dist.get_world_size(group=group)
-        _align_ipc_pool_seq(cpu_group)
-        ca = CustomAllreduce(group=cpu_group, device=device)
-        self.ca = None if ca.disabled else ca
 
     def close(self):
-        if self.ca is not None:
-            # Collective: no peer may still read this rank's buffers when they are freed.
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.cpu_group)
-            self.ca.close()
-            self.ca = None
         if self._own_cpu_group is not None:
+            dist.barrier(group=self._own_cpu_group)  # collective: every rank is done with the group
             dist.destroy_process_group(self._own_cpu_group)
             self._own_cpu_group = None
 
@@ -78,13 +59,6 @@ def release(key):
         entry[0].close()
 
 
-def tile_tokens(m, H):
-    """Tokens per reduce_flag tile of an m-row batch: both the workspace sizes and the layer's launches use it."""
-    if m < 1024:
-        return 1
-    return 4 if H <= 1280 else 2 if H <= 2560 else 1
-
-
 def _table(heap, *bufs):
     # Every rank's address of each buffer: int64 [len(bufs), world], viewed as int32.
     return torch.stack([heap.p2p_table(t) for t in bufs]).view(torch.int32)
@@ -109,10 +83,9 @@ class Workspace:
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
 
-        # Sized for both owner maps (tile i -> rank i % world, OWN_HOME); down_tp owners keep their own partials.
-        tiers = [(m, tile_tokens(m, H)) for m in {min(m_max, 1023), m_max}]
-        self.slots = max(world * -(-m // (world * tt)) for m, tt in tiers)
-        rps = max((-(-m // tt) + world - 1) // world * tt for m, tt in tiers)
+        # reduce_flag's tiles (a token each) and inbox rows per source rank; down_tp owners keep their own partials.
+        self.slots = world * -(-m_max // world)
+        rps = -(-m_max // world)
         local = -(-m_max // world)
         self.tpq = world * -(-local // min(down_tp.TILE_TOKENS))
         self.slots2 = down_tp.NSPLIT_MAX * self.tpq

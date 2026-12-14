@@ -127,8 +127,8 @@ def compile_a8w4_down_lm(
     TRIM=False,
 ):
     """Build a8w4_down_lm<64 P>_h, the H-split Down's C; returns launch(land, w, w_delta, out, sorted_ids,
-    sorted_expert_ids, w_scale, tiles, n_tiles, flags, epoch, err, rscale, M, rank, rows, limit, stream) (n_tiles int32
-    [1] on the device: hsplit.compile_lm_tiles' count; sorted_ids, M and rscale unused).
+    sorted_expert_ids, w_scale, tiles, n_tiles, flags, epoch, err, M, rank, rows, limit, stream) (n_tiles int32
+    [1] on the device: hsplit.compile_lm_tiles' count; sorted_ids and M unused).
 
     x is the mid all-gather's landing uint8 [WORLD, ...] (midag.py; slot q: rank q's quarter of K, IQ = K / WORLD = 128
     NF + 64, in blocks of 64 sorted rows: the block's FP8 rows of IQ bytes, then their f32 scales of its 1 x 128 groups
@@ -603,7 +603,7 @@ def compile_a8w4_down_lm(
         p_flags: fx.Pointer,
         p_epoch: fx.Pointer,
         p_err: fx.Pointer,
-        p_rscale: fx.Pointer,
+        p_rscale: fx.Pointer,  # unread (the launcher passes w_scale): keeps the kernel argument layout
         M: fx.Int32,
         rank: fx.Int32,
         rows: fx.Int32,
@@ -620,4 +620,6 @@ def compile_a8w4_down_lm(
     def grid(a):
         return (CUS, 1, 1)
 
-    return launcher(a8w4_down_lm_h, grid, (512, 1, 1), packed_fp32=False)
+    return launcher(
+        a8w4_down_lm_h, grid, (512, 1, 1), derived={"p_rscale": lambda a: a["p_w_scale"]}, packed_fp32=False
+    )
