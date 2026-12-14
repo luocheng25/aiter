@@ -2268,7 +2268,6 @@ class MegaMoeTPGfx942:
         self._launch(midag.SEND_NAME, send, *args, rank, ws.grows, limit)
         land = ws.gland.view(-1)[rank * ws.grows * rowb :]
         cus = _cu_count(dev)
-        assert gateup_lm.items_per_wg(2 * I, grid, HSPLIT_GU_XCD_CH, t.xcds, cus) <= gateup_lm.TW_MAX, grid
         gateup = _kernel(
             gateup_lm.compile_a8w4_gateup_lm,
             dev.index,

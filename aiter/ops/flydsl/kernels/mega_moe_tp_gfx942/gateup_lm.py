@@ -62,12 +62,12 @@ Q_SET = 64 * 8 * 4  # per row of a packet the 8 waves' |x| maxima
 Q_LDS = 2 * Q_SET  # two packets in flight (parity)
 NW = 10  # words of a wave's raw W block: gate 16 B, up 16 B, gate / up delta dwords
 E_MAX = 512  # experts of the tile map (one a thread)
-TW_MAX = 1024  # tile words of a workgroup's items
+TW_MAX = 1024  # unused words past the tile map (they keep XR_AT and the LDS size)
 T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4  # tile map: experts' first / last block, tiles before them; wave totals; words
-TICK_Q = 16  # DYN: words from one XCD queue's ticket counter to the next (64 B apart)
-TICK_WORDS = TICK_Q * 9  # DYN: the 8 queues' ticket counters, then the count of workgroups done taking (zero between
+TICK_Q = 16  # words from one XCD queue's ticket counter to the next (64 B apart)
+TICK_WORDS = TICK_Q * 9  # the 8 queues' ticket counters, then the count of workgroups done taking (zero between
 # launches: the last workgroup done resets them)
-# DYN, stages of an item (its K block s // P, packet s % P; counted back from its end S) of the next item's ticket:
+# Stages of an item (its K block s // P, packet s % P; counted back from its end S) of the next item's ticket:
 # taken, resolved (thread 0; a queue out of tickets: the others' in turn), read by every wave with the tile search (two
 # ballots), the tile's expert and sorted ids, its x offsets and W descriptors (before the next item's first loads)
 TK_END = (12, 9, 8, 7, 6)
@@ -76,12 +76,6 @@ TK_END = (12, 9, 8, 7, 6)
 def kernel_name(P=2):
     """Symbol of a8w4_gateup_lm<64 P>_g128, also the layer's path label of its launch."""
     return f"a8w4_gateup_lm{64 * P}_g128"
-
-
-def items_per_wg(N, blocks, XCD_CH=40, XCDS=8, CUS=304):
-    """Upper bound of a workgroup's items for a sort of at most `blocks` blocks (must stay <= TW_MAX)."""
-    chunks = -(-(-(-(N // 2) // 128) * blocks) // XCD_CH)
-    return -(-(-(-chunks // XCDS) * XCD_CH) // (CUS // XCDS))
 
 
 def _stage_end():
@@ -163,19 +157,18 @@ def _decode16(raw4, delta, j):
 
 
 def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_CH=40, XCDS=8, CUS=304, PF=2, WPF=None,
-                           SKIP=2, IL=None, PK=0, DYN=1, TKS=None, WORLD=4):
+                           SKIP=2, IL=None, PK=0, TKS=None, WORLD=4):
     """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, xrow,
     xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_gateup_lm<64 P>_g128 on CUS persistent workgroups of 512
-    threads (DYN; M8: x arrives while it runs).
+    threads (M8: x arrives while it runs).
 
     x FP8 [M, K] by token, x_scale f32 [M]; w / w_delta: the 16-byte A8W4 layout of [E, N, K] (N = 2 I: gate rows, then
     up rows; I % 64 == 0, K % 512 == 0); w_scale f32 [E, N]; sorted_ids int32 token | slot << 24 (token >= M: padding
     row), sorted_expert_ids int32 per 64-row sorted block (experts ascending, E <= E_MAX), num_valid int32 [1] (blocks:
     ceil(num_valid / 64)). Tiles: every expert's blocks P at a time in block order (hsplit.compile_lm_tiles's, built
     in every workgroup's LDS); item = tile x 128-column group (NT = ceil(I / 128) a tile, the last one I % 128 wide);
-    the items in sorted order, in chunks of XCD_CH dealt to the XCDS XCDs: DYN 1 their queues, workgroup L takes
-    tickets of XCD L % XCDS's in order, then of the others' (tick int32 [TICK_WORDS]: zero at the launch, zero again
-    at its end); DYN 0 a fixed share each (items_per_wg(...) <= TW_MAX).
+    the items in sorted order, in chunks of XCD_CH dealt to the XCDS XCDs' queues: workgroup L takes tickets of XCD L %
+    XCDS's in order, then of the others' (tick int32 [TICK_WORDS]: zero at the launch, zero again at its end).
 
     land uint8 [blocks, 64, QOUT] (QOUT = I + 4 NT; the rows of a tile's blocks, every one of them): a block's 64 x I
     FP8 by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32): mid = BF16 of SiLU(gate) * up (acc *
@@ -190,7 +183,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     W block k + 1 decoded in block k's (gate half at packet 0, up half at 1), the previous item's epilogue one 16-row
     block a stage (block b = (r, p): SwiGLU in stage b, its |max| exchange in the memory part of b + 1, the 8 waves'
     maxima read in b + 2, the FP8 and scale in stage b + 2). IL 0: W decoded in the memory stages, the epilogue in two
-    phases a packet in the next item's first stages. DYN: the next item's ticket in the stages TKS (default S - TK_END,
+    phases a packet in the next item's first stages. The next item's ticket in the stages TKS (default S - TK_END,
     S = 2 NBLK: in the peeled end).
 
     x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs, flags[XAG
@@ -220,12 +213,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     HEAD = KB_CNT + 1  # peeled K blocks at an item's start
     tk_take, tk_resolve, tk_search, tk_tile, tk_ctx = TKS or [NBLK * P - b for b in TK_END]
     TAIL = max(2, RS)  # peeled K blocks at its end (loads for the next item, this item's epilogue table)
-    assert DYN and tk_take >= NBLK * P // 2, (DYN, TKS)
-    if DYN and tk_take >= NBLK * P // 2:
-        TAIL = max(TAIL, NBLK - tk_take // P)  # the next item's ticket in the peeled end
-        assert tk_ctx + 1 < (NBLK - 2) * P, TKS  # its context (x rows a stage later) before its first loads
-    elif DYN:
-        HEAD = max(HEAD, -(-(tk_ctx + 1) // P))  # the next item's ticket in peeled stages
+    assert tk_take >= NBLK * P // 2, TKS
+    TAIL = max(TAIL, NBLK - tk_take // P)  # the next item's ticket in the peeled end
+    assert tk_ctx + 1 < (NBLK - 2) * P, TKS  # its context (x rows a stage later) before its first loads
     HEAD += (NBLK - HEAD - TAIL) % RS
     MID = NBLK - HEAD - TAIL
     assert MID > 0 and MID % RS == 0 and PF + 1 <= TAIL * P
@@ -233,8 +223,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     NA = PF + 1  # x packets in registers at an item's start: its stages 0 .. PF
     NR = RS - 1 if IL else RS  # raw W blocks carried at a K block's start (IL: the next one already decoded)
     NH = 16 if IL else 0  # IL: the decoded W words carried (gate 8, up 8)
-    NDYN = 4 if DYN else 0  # DYN: the item loop also carries the next item, its queue, the items done, more to come
-    CPX = CUS // XCDS
+    NDYN = 4  # the item loop also carries the next item, its queue, the items done, more to come
     KEYS = [(p, r, gu) for p in range(P) for r in range(4) for gu in range(2)]
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
@@ -261,7 +250,6 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
         # Tile map: every expert's first / last sorted block (one writer each), its tiles before it (a scan).
         first_at, last_at, before_at = lds + TM, lds + TM + 4 * E_MAX, lds + TM + 8 * E_MAX
         wtot_at, dummy = lds + TM + 12 * E_MAX, lds + TM + 12 * E_MAX + 32
-        tw_at = lds + TM + (3 * E_MAX + 16) * 4
         _lds_put(first_at + tid * 4, 0)
         _lds_put(last_at + tid * 4, -1)
         gpu.barrier()
@@ -296,7 +284,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             n_tiles = n_tiles + t_
         n_tiles = _uniform(n_tiles)
 
-        xcd, j0 = L % XCDS, L // XCDS
+        xcd = L % XCDS
         n_items = n_tiles * NT
         full = n_items // (XCDS * XCD_CH)
 
@@ -309,22 +297,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             # the item of XCD x's t-th
             return ((t // XCD_CH) * XCDS + x) * XCD_CH + t % XCD_CH
 
-        n_x = q_len(xcd)
-        n_k = (n_x - j0 + (CPX - 1)) // CPX
-        n_k = (n_x > j0).select(n_k, fx.Int32(0))
-
-        def item_of(k):
-            return q_item(xcd, j0 + k * CPX)
-
         gpu.barrier()
-
-        def search(t, e, steps, uni=lambda v: v):
-            # steps of the binary search for the last expert with tiles before it <= tile t
-            for step in steps:
-                e = uni((_lds_word(before_at + (e + step) * 4) <= t).select(e + step, e))
-            return e
-
-        STEPS = [E_MAX >> (i + 1) for i in range(E_MAX.bit_length() - 1)]
 
         def tile_of(t, e, uni=lambda v: v):
             # (first block, blocks) of tile t of expert e: its first block + P (t - its tiles before), min(P, left)
@@ -342,14 +315,6 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             e8 = _uniform(last(_lds_word(before_at + lane * 32) <= t) * 8)
             return _uniform(e8 + last((lane < 8) & (_lds_word(before_at + (e8 + (lane & 7)) * 4) <= t)))
 
-        def tile_word(k):
-            # one item a thread
-            t = item_of(k) // NT
-            b0, nb = tile_of(t, search(t, fx.Int32(0), STEPS))
-            _lds_put(tw_at + k * 4, b0 | (nb << 24))
-
-        if not DYN:
-            _loop(tid, n_k, 512, tile_word)
         # every rank's need per expert into LDS; the rows of each source seen landed so far (-1: none yet)
         p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit = xr
         xrow_rsrc = _rsrc(_address(p_xrow), M * 4)
@@ -389,7 +354,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
 
             _when(wave == 0, wave0)
 
-        # DYN: tickets. Queue x's counter at word TICK_Q x of tick, the workgroups done taking at TICK_Q XCDS; the
+        # Tickets. Queue x's counter at word TICK_Q x of tick, the workgroups done taking at TICK_Q XCDS; the
         # resolved (queue, item) of the next ticket for the waves at tk_at (the wave totals, free past the tile map).
         tk = _address(p_tk)
         tk_rsrc = _rsrc(tk, TICK_WORDS * 4)
@@ -435,10 +400,6 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                 _when(n == CUS - 1, last)
 
             _when(tid == 0, fn)
-
-        def split(item, word):
-            w = _uniform(fx.Int32(word))
-            return item - (item // NT) * NT, w & 0xFFFFFF, w >> 24
 
         def sid_loads(b0):
             return [_load(ids_rsrc, (b0 * 64 + 64 * p + a_row) * 4, 0, 1)[0] for p in range(P)]
@@ -741,44 +702,32 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                     st["raw"].append(load_w(nxt["cx"], NBLK - TAIL + tail + RS - NBLK))
                 else:
                     st["raw"].append(load_w(cx, kb + RS))
-            if DYN:
-                # the next item: its ticket, the tile search, the tile's expert / sorted ids, offsets, descriptors
-                if s_g == tk_take:
-                    kn["t"] = _if_vals(tid == 0, lambda: [_raw(tk_add(kn["q"]))], lambda: [_raw(fx.Int32(0))],
-                                       [T.i32])[0]
-                elif s_g == tk_resolve:
-                    t_k = fx.Int32(kn.pop("t"))
-                    _when(tid == 0, lambda: resolve(kn["q"], t_k))
-                elif s_g == tk_search:
-                    # none left: the next item is this one again, its loads harmless, the loop ends
-                    q2, it2 = ticket_read()
-                    live = it2 >= 0
-                    nxt["q"], nxt["valid"] = q2, live.select(fx.Int32(1), fx.Int32(0))
-                    nxt["item"] = live.select(it2, kn["item"])
-                    t_n = nxt["item"] // NT
-                    e_n = search_wave(t_n)
-                    x_wait(e_n)
-                    nxt["b0"], nxt["nb"] = tile_of(t_n, e_n, _uniform)
-                    nxt["nt"] = nxt["item"] - t_n * NT
-                elif s_g == tk_tile:
-                    nxt["e"] = _load(se_rsrc, nxt["b0"] * 4, 0, 1)[0]
-                    nxt["sids"] = sid_loads(nxt["b0"])
-                elif s_g == tk_ctx:
-                    nxt["e"] = _uniform(fx.Int32(nxt["e"]))
-                    nxt["rows"] = row_loads(nxt["nb"], nxt["sids"])
-                    nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
-                elif s_g == tk_ctx + 1:
-                    nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"], nxt.pop("rows"))
-            elif s_g == 0:
-                nxt["word"] = _lds_word(tw_at + kn[0] * 4)
-            elif s_g == 1:
-                nxt["nt"], nxt["b0"], nxt["nb"] = split(kn[1], nxt["word"])
+            # the next item: its ticket, the tile search, the tile's expert / sorted ids, offsets, descriptors
+            if s_g == tk_take:
+                kn["t"] = _if_vals(tid == 0, lambda: [_raw(tk_add(kn["q"]))], lambda: [_raw(fx.Int32(0))], [T.i32])[0]
+            elif s_g == tk_resolve:
+                t_k = fx.Int32(kn.pop("t"))
+                _when(tid == 0, lambda: resolve(kn["q"], t_k))
+            elif s_g == tk_search:
+                # none left: the next item is this one again, its loads harmless, the loop ends
+                q2, it2 = ticket_read()
+                live = it2 >= 0
+                nxt["q"], nxt["valid"] = q2, live.select(fx.Int32(1), fx.Int32(0))
+                nxt["item"] = live.select(it2, kn["item"])
+                t_n = nxt["item"] // NT
+                e_n = search_wave(t_n)
+                x_wait(e_n)
+                nxt["b0"], nxt["nb"] = tile_of(t_n, e_n, _uniform)
+                nxt["nt"] = nxt["item"] - t_n * NT
+            elif s_g == tk_tile:
                 nxt["e"] = _load(se_rsrc, nxt["b0"] * 4, 0, 1)[0]
                 nxt["sids"] = sid_loads(nxt["b0"])
-            elif s_g == 2:
+            elif s_g == tk_ctx:
                 nxt["e"] = _uniform(fx.Int32(nxt["e"]))
-                nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"])
+                nxt["rows"] = row_loads(nxt["nb"], nxt["sids"])
                 nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
+            elif s_g == tk_ctx + 1:
+                nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"], nxt.pop("rows"))
             if tail == TAIL - 2 and p == 0:  # this item's epilogue table: sorted ids / channel factors, x scales, LDS
                 st["e1"] = etab_load(st["b0"], st["nt"], cx["ws"])
             if tail == TAIL - 1 and p == 0:
@@ -875,11 +824,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             rocdl.s_waitcnt(lgkmcnt=0)
             _stage_end()
             _when(grp == 1, _stage_end)  # group 1 one barrier behind
-            if DYN:
-                kn = dict(item=_uniform(fx.Int32(vals[-NDYN])), q=_uniform(fx.Int32(vals[1 - NDYN])))
-            else:
-                k_n = (k + 1 < n_k).select(k + 1, k)  # the last item prefetches itself again (harmless)
-                kn = (k_n, item_of(k_n))
+            kn = dict(item=_uniform(fx.Int32(vals[-NDYN])), q=_uniform(fx.Int32(vals[1 - NDYN])))
             nxt = {}
             for kb in range(HEAD):
                 for p in range(P):
@@ -914,8 +859,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             if IL:
                 out += _u32s([w for h in st["held"] for w in h])
             out += pack_old(st["acc"], (nt, b0, nb))
-            if DYN:
-                out += [_raw(fx.Int32(v)) for v in (nxt["item"], nxt["q"], k + 1, nxt["valid"])]
+            out += [_raw(fx.Int32(v)) for v in (nxt["item"], nxt["q"], k + 1, nxt["valid"])]
             return out
 
         def pack_old(acc, ctx3):
@@ -927,16 +871,13 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             nt_o, b0_o, nb_o = [_uniform(fx.Int32(v)) for v in vals[n:]]
             return acc, tab, out_of(nt_o, b0_o, nb_o)
 
-        def run(q0=None, it0=None):
-            if DYN:
-                t0 = it0 // NT
-                e0 = search_wave(t0)
-                x_wait(e0)
-                gpu.barrier()
-                b00, nb0 = tile_of(t0, e0, _uniform)
-                nt0 = it0 - t0 * NT
-            else:
-                nt0, b00, nb0 = split(item_of(fx.Int32(0)), _lds_word(tw_at))
+        def run(q0, it0):
+            t0 = it0 // NT
+            e0 = search_wave(t0)
+            x_wait(e0)
+            gpu.barrier()
+            b00, nb0 = tile_of(t0, e0, _uniform)
+            nt0 = it0 - t0 * NT
             e0 = _uniform(fx.Int32(_load(se_rsrc, b00 * 4, 0, 1)[0]))
             sids0 = sid_loads(b00)
             aoff0 = a_offs(nb0, sids0, row_loads(nb0, sids0))
@@ -955,13 +896,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             # no previous item: nb 0 drops every store and count
             z = fx.Int32(0)
             init += pack_old({}, (z, z, z))
-            if DYN:
-                init += [_raw(fx.Int32(v)) for v in (it0, q0, 0, 1)]
-                vals = _while(init, lambda v: fx.Int32(v[-1]) != 0, lambda v: item(fx.Int32(v[-2]), v))
-                last = fx.Int32(vals[-2]) - 1
-            else:
-                vals = _carry(0, n_k, init, item)
-                last = n_k - 1
+            init += [_raw(fx.Int32(v)) for v in (it0, q0, 0, 1)]
+            vals = _while(init, lambda v: fx.Int32(v[-1]) != 0, lambda v: item(fx.Int32(v[-2]), v))
+            last = fx.Int32(vals[-2]) - 1
             old = unpack_old(vals[4 + P + 4 * NA + NW * NR + NH : len(vals) - NDYN], lds + A_LDS + (last & 1) * E_SET)
             for p in range(P):
                 xb = q_phase1(old, p)
@@ -972,15 +909,12 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             _stage_end()
             count(old[2])
 
-        if DYN:
-            _when(tid == 0, lambda: resolve(xcd, tk_add(xcd)))
-            rocdl.s_waitcnt(lgkmcnt=0)
-            gpu.barrier()
-            q0, it0 = ticket_read()
-            _when(it0 >= 0, lambda: run(q0, it0))
-            finish()
-        else:
-            _when(n_k > 0, run)
+        _when(tid == 0, lambda: resolve(xcd, tk_add(xcd)))
+        rocdl.s_waitcnt(lgkmcnt=0)
+        gpu.barrier()
+        q0, it0 = ticket_read()
+        _when(it0 >= 0, lambda: run(q0, it0))
+        finish()
 
     def entry(ptrs, M, xr):
         tid = fx.Int32(gpu.thread_id("x"))
