@@ -52,7 +52,7 @@ WAIT_S = 10.0
 FIRST_WAIT_S = 300.0
 _TIMER_HZ = 100e6  # s_memrealtime on gfx942
 
-# Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of SUPPORTED only.
+# Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of MODELS only.
 FUSED_MIN_BYTES = {2: 2 << 20, 4: 1 << 20, 8: 1 << 20}
 DECODE_TP_PREQUANT_MIN_M = 3
 DECODE_SHARED_MIXED_TP_MAX_WORK = 10368
@@ -69,9 +69,9 @@ STREAM_GATEUP_W_AUX = 2
 STREAM_GATEUP_SHARED_WAVES = {16: 7, 32: 5, 64: 4}
 STREAM_SHARED_SPREAD = 0  # fused shared blocks' launch order: 0 first, 1 interleaved, 2 last
 STREAM_SHARED_NT_MAX_BLOCKS = 8  # fused shared weight loads non-temporal up to this many shared blocks, else cached
-STREAM_SHARED_XCD = True  # fused shared blocks' Gate/Up launches taken XCD by XCD (TUNE's xcds): slices share an L2
+STREAM_SHARED_XCD = True  # fused shared blocks' Gate/Up launches taken XCD by XCD (tune.xcds): slices share an L2
 STREAM_SHARED_XCD_DOWN = True  # the same for the fused shared blocks of the Down (not Down_tp)
-STREAM_TP_XCD = True  # TUNE's dp_stream_xcd_chunk also for the streamed Down_tp's compute workgroups
+STREAM_TP_XCD = True  # tune.dp_stream_xcd_chunk also for the streamed Down_tp's compute workgroups
 STREAM_GATEUP_ACT_BYTES_H5120 = 16
 GATEUP_XCD_CHUNK_H5120 = 1
 DOWN_XCD_CHUNK_H5120 = 4
@@ -83,7 +83,7 @@ GATHER_ITEMS = 4
 GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 SHARED_MID_WAVE_ROW_MAX_M = 512
-# M5 (kernels.md 3.5 E): the ag_rs prefill tier's H-split Down (TUNE's dp_hsplit): down_lm row tiles of 64 HSPLIT_P
+# M5 (kernels.md 3.5 E): the ag_rs prefill tier's H-split Down (tune.dp_hsplit): down_lm row tiles of 64 HSPLIT_P
 # rows over K = world x I and this rank's H / world columns, the mid all-gather's rows of HSPLIT_ROWB bytes (I FP8 +
 # the row's f32 scale of this rank's quarter) in SDMA chunks of HSPLIT_CHB sorted blocks.
 HSPLIT_P = ((16384, 2), (None, 4))
@@ -124,7 +124,7 @@ HSPLIT_XAG_WGS = 64
 # with Down C0, not between the Gate/Up and C0) and the wait for the chain before Y, the only kernel reading its rows.
 # False: M7's (the GEMM after its mid, the wait before the Down loop).
 HSPLIT_SH_LATE = True
-# M8 (kernels.md 3.5 E2): the stream tier's H-split (TUNE's dp_stream_hsplit; HSPLIT_G128: its Gate/Up quantizes the
+# M8 (kernels.md 3.5 E2): the stream tier's H-split (tune.dp_stream_hsplit; HSPLIT_G128: its Gate/Up quantizes the
 # mid per 1 x 128 group of the rank's I slice, its Down H reads w2h): the mid all-gather's SDMA chunks of that many
 # sorted blocks (a FENCE a chunk serializes its queue), and the H-split Down's (waves, 16-row column blocks a wave,
 # weight loads in flight a wave), by block rows (16: a w2h_only ag_rs layer's smallest stream batches only).
@@ -151,6 +151,9 @@ _MAX_BYTES = 1 << 31
 
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
+    """A model layer's dispatch tuning (``ModelLayer.tune``): a field given as pairs (largest batch or None, value)
+    takes the first one M fits."""
+
     decode_max_m: int  # at most decode.MAX_M
     prefill: object  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them
     # ar inside CUDA graph capture (and prepare()'s warm-up of those batches): the decode tier up to this M instead
@@ -270,23 +273,52 @@ SHARED_GEMM = {
     (6144, 7168): ((1024, (128, 192, 128)),),
     (7168, 3072): ((1024, (128, 192, 128)),),
 }
-# TUNE[(world size, hidden size)], or [(world size, hidden size, experts)] for a layer sharing the first two with
-# another (DeepSeek-V4.1's MTP layer); a field given as pairs (largest batch or None, value) takes the first one M fits.
-TUNE = {
-    (2, 2560): LayerTune(
-        decode_max_m=6,
-        prefill=_down_fields(5, 32, 16, 8, UX=1, XS=1),
-        stream=_STREAM_TIER_TP,
-        stream_slim=True,
-    ),
-    (4, 2560): LayerTune(
-        decode_max_m=10,
-        prefill=((8192, _PREFILL_TP4), (None, _PREFILL_TP4_LARGE)),
-        stream=((384, None), (None, _STREAM_TIER_TP)),
-        stream_max_rows=56,  # the stream -> prefill crossover (routes per expert) of Qwen TP4
-    ),
-    # DeepSeek-V4.1: fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
-    (4, 5120): LayerTune(
+
+
+@dataclasses.dataclass(frozen=True)
+class Serving:
+    """How sglang runs a model layer in one comm mode: its instance's ``max_local_tokens`` and the largest batch --
+    ar: M, ag_rs: M_r -- it runs eagerly and under CUDA graph (None: none captured)."""
+
+    max_local_tokens: int
+    max_m: int
+    graph_max_m: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelLayer:
+    """A row of ``MODELS``: a model layer's name, ``MegaMoeTPConfig`` shape (``world_size``, ``model_dim``, routed
+    ``experts``, ``topk``, this rank's ``inter_dim``), whether it has an FP8 shared expert, its comm modes, how sglang
+    runs it by comm mode (empty: unknown) and its tuning."""
+
+    name: str
+    world: int
+    hidden: int
+    experts: int
+    topk: int
+    inter: int
+    shared: bool
+    modes: tuple
+    serving: dict
+    tune: LayerTune
+
+    @property
+    def shape(self):
+        """(world_size, model_dim, experts, topk, inter_dim, a shared expert)."""
+        return (self.world, self.hidden, self.experts, self.topk, self.inter, self.shared)
+
+
+# The model layers (README 1), supported in their comm modes at any batch within max_local_tokens; any other layer is
+# rejected. The rows of one (world_size, model_dim) share a workspace (host.Workspace). serving, what sglang runs:
+# DeepSeek-V4.1-Flash on 8x MI325X as two 4-GPU instances (luocheng25/sglang deepseek_v4.1_mi325, scheme C; both
+# layers w2h_only), prefill (attention CP4) on the ag_rs layer, decode (attention TP4) on an ar layer on its weights
+# (weights_from); the deployment of its MTP layer and of DeepSeek-V4-Pro is unknown.
+MODELS = (
+    # Fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
+    ModelLayer("DeepSeek-V4.1-Flash TP4", 4, 5120, 384, 6, 576, True, ("ar", "ag_rs"), serving={
+        "ar": Serving(max_local_tokens=256, max_m=256, graph_max_m=136),
+        "ag_rs": Serving(max_local_tokens=8192, max_m=4096),
+    }, tune=LayerTune(
         decode_max_m=16,
         # In CUDA graph capture the stream tier from M 10, as a w2h_only layer's (kernels.md 1.4: inside a decode step,
         # between an attention stand-in and its all-reduce, the MoE at M 10 / 11 / 12 takes 0.93 / 0.89 / 0.88 of the
@@ -382,9 +414,9 @@ TUNE = {
         dp_hsplit=((5632, False), (None, True)),
         # Every Down_tp batch's x all-gathered by SDMA (M_r 768-992: bench 0.960-0.965, back to back 0.950-0.964).
         dp_xag_min_m=1,
-    ),
+    )),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
-    (4, 5120, 128): LayerTune(
+    ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), serving={}, tune=LayerTune(
         decode_max_m=6,
         prefill=_down_fields(5, 32, 16, 4, GX=8, GY=4, CW=(3, 3, 2, 1, 1)),
         stream=_down_fields(5, 16, 8, 8, NXT=128, NYT=64),
@@ -392,10 +424,10 @@ TUNE = {
         mid_max_m=1024,
         stream_max_rows=32,
         stream_slim=True,
-    ),
+    )),
     # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
     # takes equal widths).
-    (8, 7168): LayerTune(
+    ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), serving={}, tune=LayerTune(
         decode_max_m=22,
         prefill=(
             (8192, _down_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
@@ -420,16 +452,8 @@ TUNE = {
         dp_decode_ag=True,
         shared_in_downtp_min_m=8192,
         stream_fused_shared=((256, True), (832, False), (None, True)),
-    ),
-}
-# (world_size, model_dim, experts, topk, this rank's inter_dim, a shared expert) -> comm modes; others are rejected.
-SUPPORTED = {
-    (2, 2560, 513, 11, 320, False): ("ar",),  # Qwen3.8 TP2
-    (4, 2560, 513, 11, 160, False): ("ar",),  # Qwen3.8 TP4
-    (4, 5120, 384, 6, 576, True): ("ar", "ag_rs"),  # DeepSeek-V4.1 TP4
-    (4, 5120, 128, 3, 576, True): ("ar", "ag_rs"),  # DeepSeek-V4.1's MTP layer TP4
-    (8, 7168, 384, 6, 384, True): ("ar", "ag_rs"),  # DeepSeek-V4-Pro TP8
-}
+    )),
+)
 
 
 def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
@@ -437,16 +461,18 @@ def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
     return (get_gfx_runtime() if gfx is None else gfx) == "gfx942"
 
 
-def _check_supported(cfg, shared):
-    key = (cfg.world_size, cfg.model_dim, cfg.experts, cfg.topk, cfg.inter_dim, shared)
-    if cfg.comm_mode in SUPPORTED.get(key, ()):
-        return
-    listed = "; ".join(f"{k} -> {' / '.join(v)}" for k, v in SUPPORTED.items())
+def _model_of(cfg, shared):
+    # The row of MODELS of this layer (shared: with a shared expert), else ValueError listing them.
+    shape = (cfg.world_size, cfg.model_dim, cfg.experts, cfg.topk, cfg.inter_dim, shared)
+    for model in MODELS:
+        if model.shape == shape and cfg.comm_mode in model.modes:
+            return model
+    listed = "; ".join(f"{m.name} {m.shape} -> {' / '.join(m.modes)}" for m in MODELS)
     raise ValueError(
         f"MegaMoeTPGfx942: unsupported layer world_size={cfg.world_size}, model_dim={cfg.model_dim}, "
         f"experts={cfg.experts}, topk={cfg.topk}, inter_dim={cfg.inter_dim}, shared expert={shared}, "
-        f"comm_mode={cfg.comm_mode!r}; supported shapes (world_size, model_dim, experts, topk, inter_dim, "
-        f"shared expert) -> comm modes: {listed}"
+        f"comm_mode={cfg.comm_mode!r}; supported model layers: name (world_size, model_dim, experts, topk, "
+        f"inter_dim, shared expert) -> comm modes: {listed}"
     )
 
 
@@ -858,7 +884,7 @@ class _SharedFold:
 
 
 class _SharedLocal:
-    # The ag_rs prefill tier (TUNE's dp_shared_local): the whole shared expert on this rank's M_r rows (kernels.md 3.6),
+    # The ag_rs prefill tier (tune.dp_shared_local): the whole shared expert on this rank's M_r rows (kernels.md 3.6),
     # on a side stream from before the entry on: created before quant_ag (records the dependency), launch -- before the
     # front end -- allocates routes (the sorted rows, then M_r shared rows) and loc and issues the chain: loc's last
     # column -1, row quant of x, Gate/Up GEMM, shared_local_mid (loc's last column of this rank's tokens: the
@@ -872,7 +898,7 @@ class _SharedLocal:
         self.ready.record(self.current)
         self.routes = None
         self.down_args = None  # (mq, ms, rows): the Down GEMM not issued yet
-        self.xq = None  # this rank's rows quantized by the entry (TUNE's dp_shared_preq), else here
+        self.xq = None  # this rank's rows quantized by the entry (tune.dp_shared_preq), else here
 
     def quantized(self, xq, xs):
         # This rank's rows as the entry quantized them on the current stream: the chain starts after that.
@@ -950,7 +976,7 @@ class _SharedLocal:
 
 class MegaMoeTPGfx942:
     """One rank of a tensor-parallel MoE layer on gfx942 with ``MegaMoeTP``'s interface, for the layers of
-    ``SUPPORTED``: every rank holds every expert and its slice of ``inter_dim``; the ranks' partial outputs are summed
+    ``MODELS``: every rank holds every expert and its slice of ``inter_dim``; the ranks' partial outputs are summed
     in f32 in rank order and rounded to BF16 once, fused into the last kernels (over hipIpc symmetric memory) from
     ``FUSED_MIN_BYTES`` of output on, else by an all-reduce after them.
 
@@ -958,7 +984,7 @@ class MegaMoeTPGfx942:
     every rank. ``comm_mode="ag_rs"`` (data-parallel attention in front): every rank passes its own M_r tokens (the
     same M_r on every rank) and gets their output. The constructor, ``forward``, ``prepare``, ``reset`` and ``close``
     are collectives: every rank calls them the same number of times in the same order; ``set_weights`` too where an
-    ag_rs layer runs its shared expert whole on each rank (TUNE's ``dp_shared_local``: Pro, DeepSeek-V4.1).
+    ag_rs layer runs its shared expert whole on each rank (``LayerTune.dp_shared_local``: Pro, DeepSeek-V4.1).
     """
 
     def __init__(
@@ -979,7 +1005,7 @@ class MegaMoeTPGfx942:
         w2h_only: bool = False,
         weights_from: MegaMoeTPGfx942 | None = None,
     ):
-        """``cfg``: a layer of ``SUPPORTED`` (``inter_dim``: this rank's slice), activation Silu, ``swiglu_limit`` L
+        """``cfg``: a layer of ``MODELS`` (``inter_dim``: this rank's slice), activation Silu, ``swiglu_limit`` L
         (None / inf: off; else SiLU(gate.clamp(max=L)) * up.clamp(-L, L), the shared expert's too), the gfx950 fields
         at their defaults; the collectives are BF16 whatever ``comm_dtype`` says. ``w1``, ``w1_scale``, ``w2``,
         ``w2_scale`` (required) and ``shared_*``: as ``set_weights``; a shared expert takes the last routing column.
@@ -987,7 +1013,7 @@ class MegaMoeTPGfx942:
         created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
         point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
         a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. ``w2h_only``
-        (the layers of TUNE's ``decode_w2h``: DeepSeek-V4.1 TP4): ``w2`` kept only as the H-split w2h (this rank's
+        (the layers with ``LayerTune.decode_w2h``: DeepSeek-V4.1 TP4): ``w2`` kept only as the H-split w2h (this rank's
         ``model_dim / world_size`` rows over every rank's ``inter_dim``), no TP-layout copy, read by every tier (README
         2, 3.1: the decode tier's whole-layer kernel, past it the stream tier's H-split; an ar layer's batches past its
         stream tier in chunks of it, an ag_rs layer's on the prefill H-split); ``set_weights`` is collective and an ar
@@ -1000,12 +1026,12 @@ class MegaMoeTPGfx942:
         ``set_weights`` gives it weights of its own; ``close`` of one leaves the other's.
 
         Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
-        ``swiglu_limit``, a layer outside ``SUPPORTED``, ``w2h_only`` on a layer without ``decode_w2h`` (another model)
+        ``swiglu_limit``, a layer outside ``MODELS``, ``w2h_only`` on a layer without ``decode_w2h`` (another model)
         or an ag_rs one whose ``max_local_tokens`` takes the H-split past its 32-bit offsets, and a cfg rank /
         world_size other than the group's; and as ``set_weights``. With ``weights_from``: ValueError for weights given
         too, a closed instance or another layer, group, device or ``w2h_only``, and for converted weights it does not
         hold that this layer's batches read (an ag_rs layer's whole shared expert or H-split w2 from an ar one, an ar
-        layer's shared rows of ``w2_scale`` -- batches of ``TUNE``'s ``shared_in_downtp_min_m`` rows -- from an ag_rs
+        layer's shared rows of ``w2_scale`` -- batches of ``LayerTune.shared_in_downtp_min_m`` rows -- from an ag_rs
         one); TypeError for no weights and no ``weights_from``.
         """
         if not mega_moe_tp_gfx942_supported():
@@ -1023,7 +1049,7 @@ class MegaMoeTPGfx942:
             raise TypeError("MegaMoeTPGfx942: w1, w1_scale, w2 and w2_scale are required (or weights_from)")
         else:
             has_shared = any(t is not None for t in shared)
-        _check_supported(cfg, has_shared)
+        self._model = _model_of(cfg, has_shared)
         rank, world = dist.get_rank(group=group), dist.get_world_size(group=group)
         if (cfg.rank, cfg.world_size) != (rank, world):
             raise ValueError(
@@ -1042,9 +1068,8 @@ class MegaMoeTPGfx942:
             has_shared and tune.decode_w2h and tune.w1_w16 and not tune.w2_w16 and (cfg.comm_mode == "ar" or dp)
         ):
             raise ValueError(
-                f"MegaMoeTPGfx942: w2h_only is for the layers of TUNE's decode_w2h (DeepSeek-V4.1 TP4), got "
-                f"comm_mode={cfg.comm_mode!r} for (world_size, model_dim, experts) "
-                f"{(cfg.world_size, cfg.model_dim, cfg.experts)}: the other layers read the TP-layout w2"
+                f"MegaMoeTPGfx942: w2h_only is for the layers with LayerTune.decode_w2h (DeepSeek-V4.1 TP4), got "
+                f"comm_mode={cfg.comm_mode!r} for {self._model.name}: the other layers read the TP-layout w2"
             )
         if self._w2h_only and cfg.comm_mode == "ag_rs" and not self._hsplit_ok():
             raise ValueError(
@@ -1063,7 +1088,7 @@ class MegaMoeTPGfx942:
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
-        self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (TUNE decode_max_m_graph)
+        self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (tune.decode_max_m_graph)
         if weights_from is not None:
             self._borrow(weights_from)
         else:
@@ -1080,9 +1105,8 @@ class MegaMoeTPGfx942:
         )
         try:
             H, m_max = cfg.model_dim, cfg.max_local_tokens * world
-            # The layers of one (world, H) share the workspace: sized for their largest mid_max_m.
-            tunes = [t for k, t in TUNE.items() if k[:2] == (world, H)]
-            mid_m = min(m_max, max(t.mid_max_m for t in tunes))
+            # The model layers of one (world, H) share the workspace: sized for their largest mid_max_m.
+            mid_m = min(m_max, max(m.tune.mid_max_m for m in MODELS if (m.world, m.hidden) == (world, H)))
             self._ws_key = (self._comm_key, H, m_max)
             self._ws = host.acquire(
                 self._ws_key,
@@ -1133,7 +1157,7 @@ class MegaMoeTPGfx942:
         [N, 1]) or E8M0 scales of 32x32 blocks ([N/32, K/32]) or 128x128 blocks ([N/128, K/128], N and K multiples
         of 128), folded to per-row scales. The previous weights are released first; the routed experts are converted
         a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
-        right after. An ag_rs layer with TUNE's ``dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's
+        right after. An ag_rs layer with ``LayerTune.dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's
         shared slice into the whole shared expert, a layer with the H-split w2 (an ag_rs one reaching an H-split tier,
         or ``w2h_only``) exchanges ``w2``'s rows (``w2h_only``: and the shared expert's w2 rows) with every rank:
         collective.
@@ -1251,7 +1275,7 @@ class MegaMoeTPGfx942:
             setattr(self, name, getattr(other, name) if on else None)
 
     def _hsplit_ok(self):
-        # An ag_rs layer with the local shared expert and TUNE's dp_hsplit whose sorted rows of max_local_tokens keep
+        # An ag_rs layer with the local shared expert and tune.dp_hsplit whose sorted rows of max_local_tokens keep
         # the H-split's landing [world, rows, HSPLIT_ROWB] and route sums [rows, H / world] within the kernels' 32-bit
         # offsets: else Down_tp throughout, and no stream-tier H-split either.
         cfg, t = self.cfg, self._tune()
@@ -1262,7 +1286,7 @@ class MegaMoeTPGfx942:
         return cfg.comm_mode == "ag_rs" and t.dp_shared_local and any(f for _, f in tiers) and fits
 
     def _reaches(self, spec):
-        # Whether a batch of this layer (M <= world x max_local_tokens) falls into an open tier of spec (TUNE's by
+        # Whether a batch of this layer (M <= world x max_local_tokens) falls into an open tier of spec (the tune's by
         # batch: a tier from the M past the bound before it).
         m_max = self.cfg.world_size * self.cfg.max_local_tokens
         tiers = spec if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple) else ((None, spec),)
@@ -1270,12 +1294,12 @@ class MegaMoeTPGfx942:
         return any(bool(on) and low < m_max for low, (_, on) in zip(lows, tiers))
 
     def _hsplits(self):
-        # Whether some batch of this layer runs the prefill H-split Down (TUNE's dp_hsplit): set_weights builds its
+        # Whether some batch of this layer runs the prefill H-split Down (tune.dp_hsplit): set_weights builds its
         # w2h (and the batch its landing) only then.
         return self._hsplit_ok() and self._reaches(self._tune().dp_hsplit)
 
     def _stream_hsplits(self):
-        # Whether some batch of this layer runs the stream tier's H-split (TUNE's dp_stream_hsplit; it reads w2h in
+        # Whether some batch of this layer runs the stream tier's H-split (tune.dp_stream_hsplit; it reads w2h in
         # down_lm G128's order, so none while HSPLIT_G128 is off; a w2h_only ag_rs layer: every stream batch):
         # set_weights builds its w2h and shared rows only then.
         t, cfg = self._tune(), self.cfg
@@ -1289,7 +1313,7 @@ class MegaMoeTPGfx942:
         )
 
     def _stream_hsplit_of(self, M):
-        # Whether an M-row ag_rs stream-tier batch with the fused shared expert runs the H-split (TUNE's
+        # Whether an M-row ag_rs stream-tier batch with the fused shared expert runs the H-split (the tune's
         # dp_stream_hsplit over dp_stream_qout; a w2h_only layer: every such batch): its own deterministic sort
         # (CSTART), never the entry's (dp_entry_sort).
         t = self._tune()
@@ -1304,7 +1328,7 @@ class MegaMoeTPGfx942:
         )
 
     def _hsplit_of(self, M):
-        # Whether an M-row prefill-tier batch with the local shared expert runs the H-split (TUNE's dp_hsplit; a
+        # Whether an M-row prefill-tier batch with the local shared expert runs the H-split (tune.dp_hsplit; a
         # w2h_only layer: every such batch).
         w2h = self._w2h_g if HSPLIT_G128 else self._w2h
         return w2h is not None and (self._w2h_only or bool(_by_batch(self._tune().dp_hsplit, M)))
@@ -1395,7 +1419,7 @@ class MegaMoeTPGfx942:
                 self._w2h_g = convert(True)
 
     def _gather_shared(self):
-        # Collective: every rank's shared slice, in rank order -> the whole shared expert (TUNE's dp_shared_local).
+        # Collective: every rank's shared slice, in rank order -> the whole shared expert (tune.dp_shared_local).
         world, group = self.cfg.world_size, self._comm.group
         rows, self._shared_rows, parts = self._shared_rows, None, []
         with torch.no_grad():
@@ -1434,7 +1458,7 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
-        ar inside CUDA graph capture: batches past TUNE's ``decode_max_m_graph`` (a ``w2h_only`` layer's
+        ar inside CUDA graph capture: batches past ``LayerTune.decode_max_m_graph`` (a ``w2h_only`` layer's
         ``decode_w2h_max_m_graph``; DeepSeek-V4.1: M 10-16 both) take the stream tier, not the decode tier eager calls
         take; their outputs agree within the acceptance, not bitwise. A ``w2h_only`` ar layer's stream tier (and
         batches past it) agree with the default layer's within the acceptance (another summation order); its decode
@@ -1589,9 +1613,7 @@ class MegaMoeTPGfx942:
         return m
 
     def _tune(self):
-        cfg = self.cfg
-        key = (cfg.world_size, cfg.model_dim)
-        return TUNE.get((*key, cfg.experts)) or TUNE[key]
+        return self._model.tune
 
     def _width(self):
         return self.cfg.topk + (1 if self._shared else 0)
@@ -1604,7 +1626,7 @@ class MegaMoeTPGfx942:
         )
 
     def _fused_decode_layer(self):
-        # Whether some ar decode batch of this layer runs the whole-layer kernel (TUNE): its state built with the layer.
+        # Whether some ar decode batch of this layer runs the whole-layer kernel (tune): its state built with the layer.
         w, spec = self._weights, self._tune().decode_fused
         specs = [v for _, v in spec] if isinstance(spec, tuple) else [spec]
         tp = self.cfg.comm_mode == "ar" and not self._w2h_only
@@ -1665,11 +1687,11 @@ class MegaMoeTPGfx942:
         return held[-1]
 
     def _fused_shared(self, M):
-        # Whether an M-row stream-tier batch runs the shared expert fused into the routed kernels (TUNE).
+        # Whether an M-row stream-tier batch runs the shared expert fused into the routed kernels (tune).
         return bool(self._shared and _by_batch(self._tune().stream_fused_shared, M))
 
     def _graph_max_m(self):
-        # The ar decode tier's last M inside CUDA graph capture (TUNE's decode_max_m_graph; w2h_only:
+        # The ar decode tier's last M inside CUDA graph capture (tune.decode_max_m_graph; w2h_only:
         # decode_w2h_max_m_graph, else that), None: no other bound.
         t = self._tune()
         if self._w2h_only and t.decode_w2h_max_m_graph is not None:
@@ -1677,7 +1699,7 @@ class MegaMoeTPGfx942:
         return t.decode_max_m_graph
 
     def _decodes(self, M):
-        # Whether an M-row batch runs the decode tier (TUNE's decode_max_m; ar inside CUDA graph capture or
+        # Whether an M-row batch runs the decode tier (tune.decode_max_m; ar inside CUDA graph capture or
         # prepare()'s warm-up of it, _graph_max_m).
         t, bound = self._tune(), self._graph_max_m()
         if M > t.decode_max_m:
@@ -1691,7 +1713,7 @@ class MegaMoeTPGfx942:
         return M * self.cfg.topk <= self._stream_rows(M, dp) * self._weights.experts
 
     def _stream_rows(self, M, dp):
-        # The stream tier's routes per expert at most for an M-row batch (TUNE; dp: ag_rs): dp_stream_hsplit_max_rows
+        # The stream tier's routes per expert at most for an M-row batch (tune; dp: ag_rs): dp_stream_hsplit_max_rows
         # on the stream H-split's batches (a w2h_only layer's: dp_w2h_stream_max_rows), else capped by _stream_max_rows.
         t = self._tune()
         if dp and t.dp_stream_hsplit_max_rows and self._fused_shared(M) and self._stream_hsplit_of(M):
@@ -1702,7 +1724,7 @@ class MegaMoeTPGfx942:
         return _stream_max_rows(self.cfg.model_dim, self._weights.inter_padded, rows)
 
     def _entry_rows(self, M):
-        # The rows an ag_rs batch reads TUNE's entry fields (dp_entry_wgs, dp_entry_sort but on a w2h_only layer) at: a
+        # The rows an ag_rs batch reads the entry fields (dp_entry_wgs, dp_entry_sort but on a w2h_only layer) at: a
         # w2h_only layer's stream batch past the other layers' stream tier (dp_stream_hsplit_max_rows) takes that
         # tier's last batch's entry.
         t = self._tune()
@@ -1941,15 +1963,15 @@ class MegaMoeTPGfx942:
         # Below STREAM_ROUTES_MIN_I the Down adds the routes into out with BF16 atomics (not bitwise repeatable); with a
         # shared expert it writes them by sorted row for the summing kernel, which adds the shared row too.
         atomic = I < STREAM_ROUTES_MIN_I and not self._shared
-        # Fused shared expert (TUNE's stream_fused_shared): the last column of mid, blocks of expert E in both kernels.
+        # Fused shared expert (tune.stream_fused_shared): the last column of mid, blocks of expert E in both kernels.
         fused = self._fused_shared(M)
         spread = int(STREAM_SHARED_SPREAD) if fused else 0
         # Few shared blocks stream their weights like the routed ones; many re-read them from the caches.
         aux = 2 if fused and -(-M // block_m) <= STREAM_SHARED_NT_MAX_BLOCKS else 0
         cols = topk + int(fused)
-        # ag_rs with the fused shared expert (TUNE's dp_stream_qout): the Gate/Up writes the FP8 mid and its row scales.
+        # ag_rs with the fused shared expert (tune.dp_stream_qout): the Gate/Up writes the FP8 mid and its row scales.
         qout = home is not None and fused and not atomic and bool(_by_batch(t.dp_stream_qout, M))
-        # The H-split (TUNE's dp_stream_hsplit, kernels.md 3.5 E2): the deterministic sort with compact block starts,
+        # The H-split (tune.dp_stream_hsplit, kernels.md 3.5 E2): the deterministic sort with compact block starts,
         # the mid quantized per 1 x 128 group of the I slice into the landing (QLAND).
         hs = qout and self._stream_hsplit_of(M)
         sort, loc_ids, xq, xs = self._prep(
@@ -2028,7 +2050,7 @@ class MegaMoeTPGfx942:
         if fuses and home is None:
             spec = self._down_tp(t.stream, M, COPY=int(atomic))
         elif fuses and _by_batch(t.dp_stream_tp, M):
-            # ag_rs (TUNE's dp_stream_tp): the cross-rank sum in the Down too, owned by the tokens' home ranks.
+            # ag_rs (tune.dp_stream_tp): the cross-rank sum in the Down too, owned by the tokens' home ranks.
             over = _by_batch(t.dp_stream_tp, M)
             over = {**_HOME_OWNERS, **(over if isinstance(over, dict) else {})}
             spec = self._down_tp(t.stream, M, COPY=int(atomic), **over)
@@ -2372,7 +2394,7 @@ class MegaMoeTPGfx942:
         self._gather(M, spec, dst, limit)
 
     def _prefill_hsplit(self, M, xq, xs, sort, loc, tw, routes, home, fold, limit):
-        # M5 (TUNE's dp_hsplit; kernels.md 3.5 E), x all-gathered by SDMA before it (_quant_gather, HSPLIT_XAG):
+        # M5 (tune.dp_hsplit; kernels.md 3.5 E), x all-gathered by SDMA before it (_quant_gather, HSPLIT_XAG):
         # ag_send (an SDMA queue to each other rank POLLs the chunk counts, COPYs this rank's rows of its landing slot
         # to theirs, FENCEs their flags), the Gate/Up quantizing this rank's I slice of the mid into the slot, counting
         # the chunks: gateup_lm (HSPLIT_GU_LM: items of two sorted blocks of an expert x one 128-column group in sorted
@@ -2548,7 +2570,7 @@ class MegaMoeTPGfx942:
         self._path.append("hsplit_y")
 
     def _down_tp(self, tiers, M, **over):
-        # The Down_tp of a TUNE field for an M-row batch, over: more fields (None: the field has none).
+        # The Down_tp of a tune field for an M-row batch, over: more fields (None: the field has none).
         fields, cfg = _by_batch(tiers, M), self.cfg
         if fields is None:
             return None
@@ -2579,7 +2601,7 @@ class MegaMoeTPGfx942:
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
     def _quant_gather(self, M, x_local, ids, tw, local=None, head=None, sort=False):
-        # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (TUNE's
+        # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (the tune's
         # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
         # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too;
         # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest; HSPLIT_XAG on an
@@ -2669,7 +2691,7 @@ class MegaMoeTPGfx942:
     ) -> None:
         """Collective, before serving or CUDA graph capture: compile and run once every kernel of the batches of
         these local token counts (ar: every M with ceil(M / world_size) in ``local_tokens``, on both tiers where
-        capture changes it -- TUNE's ``decode_max_m_graph``; ag_rs: every M_r in it), building the workspace buffers
+        capture changes it -- ``LayerTune.decode_max_m_graph``; ag_rs: every M_r in it), building the workspace buffers
         their tiers take on a first batch (the H-splits'), then check every rank's watchdog, ``reset()`` and retry
         once on a timeout. Raises ValueError for a fused tail and RuntimeError when the warm-up launches time out
         twice.

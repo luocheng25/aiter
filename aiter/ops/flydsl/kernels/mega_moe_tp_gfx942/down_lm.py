@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_down_lm<BM>_h: the H-split Down of the DS DP4 prefill tier (TUNE's dp_hsplit; kernels.md 3.4 E), large row
+"""a8w4_down_lm<BM>_h: the H-split Down of the DS DP4 prefill tier (LayerTune.dp_hsplit; kernels.md 3.4 E), large row
 tiles: hybrid-eval large_M's K loop on common.py's 16-byte MXFP4 layout, x the mid all-gather's landing."""
 
 import flydsl.compiler as flyc
