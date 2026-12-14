@@ -148,6 +148,10 @@ class LayerTune:
     xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
     w1_w16: bool = False  # w1 in that layout (the Gate/Up of Pro and DeepSeek-V4.1)
+    # w2 only as the H-split w2h (this rank's H / world rows over every rank's I: _hsplit_weights), whatever
+    # MegaMoeTPGfx942's w2h_only says, read by every tier (the paths of its w2h_only layers: decode_w2h's decode
+    # kernel, then the stream H-split, ag_rs past it the prefill H-split).
+    w2h: bool = False
     # (block rows, waves per EU) of the stream Gate/Up with the fused shared expert where STREAM_GATEUP_SHARED_WAVES
     # does not fit (DeepSeek-V4.1's 16-byte block 16: 7 waves spill).
     stream_gateup_waves: tuple = ()
@@ -312,6 +316,7 @@ MODELS = (
         decode_w_aux=(2, 2),
         xcds=8,
         w1_w16=True,
+        w2h=True,
         stream_gateup_waves=((16, 6),),
         # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1696 (W * M_r > 6780), which only a layer without
         # the H-split reaches (dp_hsplit's batches start at M_r 1409): the 4-wave one is not slower anywhere in M_r
@@ -938,28 +943,30 @@ class MegaMoeTPGfx942:
         ``group``: the TP process group (None: the default group); ``cpu_group``: a gloo group of its ranks (None:
         created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
         point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
-        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. ``w2h_only``
-        (the layers with ``LayerTune.decode_w2h``: DeepSeek-V4.1 TP4): ``w2`` kept only as the H-split w2h (this rank's
-        ``model_dim / world_size`` rows over every rank's ``inter_dim``), no TP-layout copy, read by every tier (README
-        2, 3.1: the decode tier's whole-layer kernel, past it the stream tier's H-split; an ar layer's batches past its
-        stream tier in chunks of it, an ag_rs layer's on the prefill H-split); ``set_weights`` is collective and an ar
-        layer's workspace holds its stream H-split's landing and exit inbox.
+        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. The layers with
+        ``LayerTune.w2h`` (DeepSeek-V4.1-Flash TP4) keep ``w2`` only as the H-split w2h (this rank's ``model_dim /
+        world_size`` rows over every rank's ``inter_dim``), no TP-layout copy, read by every tier (README 2, 3.1: the
+        decode tier's whole-layer kernel, past it the stream tier's H-split; an ar layer's batches past its stream tier
+        in chunks of it, an ag_rs layer's on the prefill H-split); their ``set_weights`` is collective and an ar
+        layer's workspace holds its stream H-split's landing and exit inbox. ``w2h_only``: no effect there (kept for
+        the callers that pass it), ValueError on the other layers.
 
         ``weights_from`` (no weights given then): another open instance of the same layer -- the same ``world_size``,
-        ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group``, ``device`` and
-        ``w2h_only`` -- whose converted weights this one reads too, without converting or copying them (e.g. the ar
+        ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group`` and ``device`` -- whose
+        converted weights this one reads too, without converting or copying them (e.g. the ar
         instance of a model's layer from its ag_rs one, README 2); the workspace stays its own. Either instance's
         ``set_weights`` gives it weights of its own; ``close`` of one leaves the other's.
 
         Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
-        ``swiglu_limit``, a layer outside ``MODELS``, ``w2h_only`` on a layer without ``decode_w2h`` (another model)
-        or an ag_rs one whose ``max_local_tokens`` takes the H-split past its 32-bit offsets, a cfg rank /
+        ``swiglu_limit``, a layer outside ``MODELS``, ``w2h_only`` on a layer without ``LayerTune.w2h``, an ag_rs layer
+        with it whose ``max_local_tokens`` takes the H-split past its 32-bit offsets (at most 33946 for
+        DeepSeek-V4.1-Flash TP4), a cfg rank /
         world_size other than the group's, and an ag_rs layer whose entry inbox -- ``world_size`` x
         ``max_local_tokens`` rows of ``model_dim`` + 128 bytes -- reaches 2**31 bytes (``max_local_tokens`` at most
         102300 for DeepSeek-V4.1-Flash TP4 and its MTP layer, 36792 for DeepSeek-V4-Pro TP8); and as ``set_weights``.
-        With ``weights_from``: ValueError for weights given too, a closed instance or another layer, group, device or
-        ``w2h_only``, and for converted weights it does not hold that this layer's batches read (an ag_rs layer's whole
-        shared expert or H-split w2 from an ar one, an ar layer's shared rows of ``w2_scale`` -- batches of
+        With ``weights_from``: ValueError for weights given too, a closed instance or another layer, group or device,
+        and for converted weights it does not hold that this layer's batches read (an ag_rs layer's whole shared
+        expert from an ar one, an ar layer's shared rows of ``w2_scale`` -- batches of
         ``LayerTune.shared_in_downtp_min_m`` rows -- from an ag_rs one); TypeError for no weights and no
         ``weights_from``.
         """
@@ -998,22 +1005,16 @@ class MegaMoeTPGfx942:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
-        self._w2h_only = bool(w2h_only)
-        tune = self._tune()
-        # ag_rs: every tier on the H-split (the local shared expert, the stream tier's fused one quantizing its mid)
-        dp = tune.dp_shared_local and bool(tune.stream_fused_shared) and bool(tune.dp_stream_qout)
-        if self._w2h_only and not (
-            has_shared and tune.decode_w2h and tune.w1_w16 and not tune.w2_w16 and (cfg.comm_mode == "ar" or dp)
-        ):
+        self._w2h_only = self._tune().w2h  # whatever w2h_only says
+        if w2h_only and not self._w2h_only:
             raise ValueError(
-                f"MegaMoeTPGfx942: w2h_only is for the layers with LayerTune.decode_w2h (DeepSeek-V4.1 TP4), got "
+                f"MegaMoeTPGfx942: w2h_only is for the layers with LayerTune.w2h (DeepSeek-V4.1 TP4), got "
                 f"comm_mode={cfg.comm_mode!r} for {self._model.name}: the other layers read the TP-layout w2"
             )
         if self._w2h_only and cfg.comm_mode == "ag_rs" and not self._hsplit_ok():
             raise ValueError(
-                f"MegaMoeTPGfx942(w2h_only=True): max_local_tokens {cfg.max_local_tokens} takes the H-split's landing "
-                "and route sums past 32-bit byte offsets (the TP-layout w2's tiers, which this layer does not hold, "
-                "would run there)"
+                f"MegaMoeTPGfx942: max_local_tokens {cfg.max_local_tokens} takes the H-split's landing and route sums "
+                f"past 32-bit byte offsets ({self._model.name}: w2 only as the H-split's, LayerTune.w2h)"
             )
         if weights_from is not None:
             self._check_lender(weights_from, group)
@@ -1037,7 +1038,7 @@ class MegaMoeTPGfx942:
                 w2_scale=w2_scale,
                 **dict(zip(SHARED_NAMES, shared)),
             )
-        self._comm_key, self._ws = (id(group), id(cpu_group), device.index), None
+        self._comm_key, self._ws, self._dh = (id(group), id(cpu_group), device.index), None, None
         self._comm = host.acquire(
             self._comm_key, lambda: host.Comm(group, cpu_group, device)
         )
@@ -1055,7 +1056,9 @@ class MegaMoeTPGfx942:
             if self._fused_decode_layer():
                 self._ws.add_dfused(self._width(), self._weights.inter_padded)
             if self._w2h_only:
-                self._ws.add_dhsplit(self._width(), self._weights.inter_padded)
+                # the decode tier's whole-layer kernel: the state of its DEST, shared by the workspace's layers of it
+                dest = "dp" if cfg.comm_mode == "ag_rs" else "ar"
+                self._dh = self._ws.add_dhsplit(self._width(), self._weights.inter_padded, dest)
                 if cfg.comm_mode == "ag_rs":
                     self._ws.add_dhsplit_entry(self._width(), self._weights.inter_padded)
                 else:
@@ -1677,8 +1680,8 @@ class MegaMoeTPGfx942:
                 **dp,
                 **({"PRE": True} if pre else {}),
             )
-            sw1, err = (w.shared_w1, w.shared_w1_scale), (self._err, cfg.rank, self._limit_of(M))
-            state = (ws.dhland, ws.dhltab, ws.dhxtab, *err, ws.dhgpar, ws.dhdpar)
+            sw1, err, dh = (w.shared_w1, w.shared_w1_scale), (self._err, cfg.rank, self._limit_of(M)), self._dh
+            state = (dh.land, dh.ltab, dh.xtab, *err, dh.gpar, dh.dpar)
             if entry:
                 state += (ws.dhetab, ws.dhecnt, ws.dhpcnt, m)
             name = decode.fused_h_name(dest, entry)
@@ -2076,7 +2079,12 @@ class MegaMoeTPGfx942:
         step, limit = -(-M // chunks), self._limit_of(M)
         for r in range(0, M, step):
             part = slice(r, min(M, r + step))
-            self._stream_ar_batch(x[part], tw[part], ids[part], out[part], limit)
+            w, i = tw[part], ids[part]
+            if chunks > 1 and r + step >= M:
+                # stream_prep reads the routing in 16-byte pieces: the last chunk's copied, its last piece not past
+                # the batch's tensors
+                w, i = w.clone(), i.clone()
+            self._stream_ar_batch(x[part], w, i, out[part], limit)
         return True
 
     def _stream_ar_batch(self, x, tw, ids, out, limit):
@@ -2571,7 +2579,7 @@ class MegaMoeTPGfx942:
         self._w2h = self._w2h_g = self._sw2s = self._sw2h = None
         if self._ws is not None:
             host.release(self._ws_key)
-            self._ws = None
+            self._ws = self._dh = None
         if self._comm is not None:
             host.release(self._comm_key)
             self._comm = None

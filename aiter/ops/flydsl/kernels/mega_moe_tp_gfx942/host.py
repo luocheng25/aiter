@@ -4,12 +4,18 @@
 """Host side of MegaMoeTPGfx942, shared per communicator (kernels.md 2.4): Comm, the TP group's communicator, and
 Workspace, the fused sums' symmetric buffers."""
 
+import collections
+
 import torch
 import torch.distributed as dist
 
 from . import cross_rank, decode, down_tp, hsplit, midag, sdma, stream
 
 _AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
+
+# decode.compile_decode_fused_h's state of one DEST (Workspace.add_dhsplit): its heap, mid landing and exit slots, their
+# tables (every rank's address, int64 [world] as int32) and the Gate/Up and Down parity words.
+DecodeH = collections.namedtuple("DecodeH", "heap land exit ltab xtab gpar dpar")
 
 
 class Comm:
@@ -79,7 +85,7 @@ class Workspace:
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
         self.gpheap = self.gpush = self.gptab = None
         self.dfheap = self.dland = self.dgpar = self.ddpar = None
-        self.dhheap = self.dhland = self.dhexit = self.dhltab = self.dhxtab = self.dhgpar = self.dhdpar = None
+        self.dh = {}  # DEST ("ar" / "dp") -> DecodeH (add_dhsplit)
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
 
@@ -181,25 +187,26 @@ class Workspace:
         self.ddpar = torch.zeros(d, dtype=torch.int32, device=self.comm.device)
         self.dfheap, self.dland = heap, land
 
-    def add_dhsplit(self, topk, inter):
-        """Collective: decode.compile_decode_fused_h's state, once, on a heap of its own (uncached; peers write into
-        both): dhland int32 [decode.fused_h_landing_words] and dhexit int32 [decode.fused_h_exit_words] (SENTINEL),
-        their tables dhltab / dhxtab (every rank's address, int64 [world] as int32) and the parity words dhgpar /
-        dhdpar (0); a no-op when they exist (for the same topk and inter)."""
+    def add_dhsplit(self, topk, inter, dest):
+        """Collective: decode.compile_decode_fused_h's state of DEST dest ("ar" / "dp"), once, on a heap of its own
+        (uncached; peers write into both) -> dh[dest]: land int32 [decode.fused_h_landing_words] and exit int32
+        [decode.fused_h_exit_words] (SENTINEL), ltab / xtab and the parity words gpar / dpar (0); the existing one for
+        the same topk and inter. One per DEST: both kernels flip the parity words of the tokens they reach, but only
+        "dp" writes (and resets) the routing words after the landing -- on one state an "ar" call between two "dp"
+        ones would leave the second's routing words of its parity holding the first's, read before its own land."""
         words = decode.fused_h_landing_words(topk, inter, self.world)
-        if self.dhland is not None:
-            assert self.dhland.numel() == words, (self.dhland.numel(), words)
-            return
+        if dest in self.dh:
+            assert self.dh[dest].land.numel() == words, (self.dh[dest].land.numel(), words)
+            return self.dh[dest]
         xwords = decode.fused_h_exit_words(self.H, self.world)
         heap, (land, xslots) = self._heap(
             ((words,), torch.int32, decode.SENTINEL), ((xwords,), torch.int32, decode.SENTINEL)
         )
-        g, d = decode.fused_parity_words(topk, inter, self.H)
-        self.dhgpar = torch.zeros(g, dtype=torch.int32, device=self.comm.device)
-        self.dhdpar = torch.zeros(d, dtype=torch.int32, device=self.comm.device)
-        self.dhltab = heap.p2p_table(land).view(torch.int32)
-        self.dhxtab = heap.p2p_table(xslots).view(torch.int32)
-        self.dhheap, self.dhland, self.dhexit = heap, land, xslots
+        dev = self.comm.device
+        g, d = (torch.zeros(n, dtype=torch.int32, device=dev) for n in decode.fused_parity_words(topk, inter, self.H))
+        tabs = (heap.p2p_table(t).view(torch.int32) for t in (land, xslots))
+        self.dh[dest] = DecodeH(heap, land, xslots, *tabs, g, d)
+        return self.dh[dest]
 
     def add_dhsplit_entry(self, topk, inter):
         """Collective (after add_entry and add_dhsplit): decode.compile_decode_fused_h AG's entry flags dheflags
@@ -370,11 +377,11 @@ class Workspace:
             self.dland.fill_(decode.SENTINEL)
             self.dgpar.zero_()
             self.ddpar.zero_()
-        if self.dhland is not None:
-            self.dhland.fill_(decode.SENTINEL)
-            self.dhexit.fill_(decode.SENTINEL)
-            self.dhgpar.zero_()
-            self.dhdpar.zero_()
+        for dh in self.dh.values():
+            dh.land.fill_(decode.SENTINEL)
+            dh.exit.fill_(decode.SENTINEL)
+            dh.gpar.zero_()
+            dh.dpar.zero_()
         if self.dheflags is not None:
             self.dheflags.zero_()
             self.dhecnt.zero_()
@@ -401,9 +408,9 @@ class Workspace:
         if self.dfheap is not None:
             self.dfheap.close()
             self.dfheap = self.dland = self.dgpar = self.ddpar = None
-        if self.dhheap is not None:
-            self.dhheap.close()
-            self.dhheap = self.dhland = self.dhexit = self.dhltab = self.dhxtab = self.dhgpar = self.dhdpar = None
+        for dh in self.dh.values():
+            dh.heap.close()
+        self.dh = {}
         if self.dheheap is not None:
             self.dheheap.close()
             self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None

@@ -9,23 +9,38 @@
 
 ### 1.1 一次调用：五步 × 三档
 
-`W` 张卡各算中间维的 1/`W`（本卡 `I` 切片），得出整层输出的一份 partial，`W` 份相加即结果。一次调用分五步，按批大小分三档：档决定本卡怎么算，输出字节 `M·H·2` 决定 ⑤ 怎么做（各形状的档界见 [README 3.1](README.md#31-分档与跨卡求和)）。格子是这一步的 kernel（省略前缀 `a8w4_`，链到第 3 节）：
+`W` 张卡各算中间维的 1/`W`（本卡 `I` 切片），得出整层输出的一份 partial，`W` 份相加即结果。一次调用分五步，按批大小分三档：档决定本卡怎么算，输出字节 `M·H·2` 决定 ⑤ 怎么做（各形状的档界见 [README 3.1](README.md#31-分档与跨卡求和)）。
+DS（Flash 主干）的层只存 H 切的 w2（w2h，2.1）：Gate/Up 仍算本卡 `I` 切片，`mid` 送到各卡，Down 改由每卡算整层输出的 `H`/4 列、走整个 `K`（H 切），跨卡只送本卡列；MTP / Pro 读 TP 排法的 w2。
+格子是这一步的 kernel（省略前缀 `a8w4_`，链到第 3 节）：
 
 | 档 | ① 前端 | ② Gate/Up | ③ 行量化 | ④ Down | ⑤ 跨卡求和 |
 |---|---|---|---|---|---|
-| decode（#1、#2） | 不排序；DP 先过 [`quant_ag`](#a-dp-入口)（Pro、DS 的 DP 并进 ②：[`gateup_decode_ag`](#a-decode)） | [`gateup_decode`](#a-decode)，核内量化 `x`（DS AR M 2–6：②④⑤ 在一个 kernel，[`decode_fused_ar`](#整层单-kernel)） | 并进 ④ | [`down_decode_mixed_{ar,rs}`](#a-decode-混合) | 融在 ④ 末步：[decode 交换](#a-decode-交换) |
-| stream（#3–#6） | [`stream_prep`](#b-排序与量化)（DP：`stream_sort`；DS DP4 `M_r` 16–864 的排序并进入口：[`quant_ag[_head]_sort[_det]`](#a-dp-入口)，256–864 是 H 切的确定性排序，另发全收集；`w2h_only` 的 DP 层 5–1120 全是后者） | [`gateup_stream_bmB`](#b-stream)（DS DP4 `M_r` 401–864：`_ag` 版，入口的行汇集并进来；256–864 收尾写进 H 切落地槽：`_h`） | [`row_quant_fp8`](#33-行量化)（DS DP4 并进 ②：`_q` 版） | [`down_stream_bmB`](#b-stream-档)（DS DP4 `M_r` 256–864：H 切的 `down_stream_h_bmB_sh_g128`） | #3、#4 [`moesum_{ar,rs}_lamport`](#b-路由求和与跨卡求和合一)；#5 [`moesum_rs_flag`](#c-down-之后单独规约)；#6 [流式 `Down_tp`](#d-求和藏进-down-的列块)，与 ④ 同一 kernel；DS DP4 `M_r` 256–864 走 [H 切](#e2-stream-档的-h-切)：`route_sum_h_s` → `hsplit_push` → `hsplit_y_s`（层不建 H 切时 401–704 的 #5 用 `down_stream_bm64_rs_sh` → `down_rs_wait`） |
-| prefill（#7、#8） | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_{ar,rs}`](#c-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
+| decode（#1、#2）：MTP / Pro | 不排序；DP 先过 [`quant_ag`](#a-dp-入口)（Pro 的 DP 并进 ②：[`gateup_decode_ag`](#a-decode)） | [`gateup_decode`](#a-decode)，核内量化 `x` | 并进 ④ | [`down_decode_mixed_{ar,rs}`](#a-decode-混合) | 融在 ④ 末步：[decode 交换](#a-decode-交换) |
+| decode：DS | 不排序；DP 的入口并进 ② | ②④⑤ 在一个 kernel：[`decode_fused_h_{ar,ag_rs}`](#读-w2h-的整层单-kernel)（读 w2h 的整层单 kernel）；Gate/Up 任务核内量化 `x`（DP 由入口并进），把 `mid` 推给各卡 | 并进 ④ | 同一 kernel：每个 WG 算一个 token 的本卡 32 列 × 一张卡的 `I` 片 | 同一 kernel 的出口：各卡收本卡列的 4 片、按片序相加（DP 只送 home 卡） |
+| stream（#3–#6）：MTP / Pro | [`stream_prep`](#b-排序与量化)（DP：`stream_sort`） | [`gateup_stream_bmB`](#b-stream) | [`row_quant_fp8`](#33-行量化) | [`down_stream_bmB`](#b-stream-档) | #3、#4 [`moesum_{ar,rs}_lamport`](#b-路由求和与跨卡求和合一)；#5 [`moesum_rs_flag`](#c-down-之后单独规约)；#6 [流式 `Down_tp`](#d-求和藏进-down-的列块)，与 ④ 同一 kernel |
+| stream：DS（H 切） | AR：`stream_prep`；DP：确定性排序并进入口，[`quant_ag[_head]_sort_det`](#a-dp-入口) | AR：[`gateup_stream_bmB_sh_q_h_ar`](#b-stream)；DP：`gateup_stream_bmB_sh[_ag]_q_h` | 并进 ②（AR 按行，DP 按 1×128 组） | 本卡 `H`/4 列、整个 `K`：AR [`down_stream_h_bmB_sh_ar`](#e3-ar-层-stream-档的-h-切)；DP [`down_stream_h_bmB_sh_g128`](#e2-stream-档的-h-切) | AR：`hsplit_cat_lamport`；DP：`midag_send_bmB_cs`（`mid` 的 SDMA 全收集）、`route_sum_h_s` → `hsplit_push` → `hsplit_y_s` |
+| prefill（#7、#8）：MTP / Pro | `stream_prep`（DP：`stream_sort`） | [`gateup_prefill_bm64_bn128_tk128`](#c-prefill-4-wave-版)；路由多时换[持久化版](#d-prefill-持久化乒乓版) | `row_quant_fp8` | [`down_prefill_bm64_{ar,rs}`](#c-prefill) | 与 ④ 同一 kernel：[`Down_tp` + gather](#d-求和藏进-down-的列块) |
+| prefill：DS DP（H 切；DS AR 没有这一档） | 确定性排序：`stream_sort_det_count` → `stream_sort_det`；`x` 行由 SDMA 全收集 | [`gateup_lm128_g128`](#e-prefill-大行-tile-版h-切)（大行 tile） | 并进 ②（1×128 组） | [`down_lm{128,256}_h_c04` / `_c41`](#d-prefill-h-切) | [`route_sum_h_wt_rs_c*` → `hsplit_push[_g1]`](#e-h-切的全收集与推送)，最后 `hsplit_y` |
 
-- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销；最好 MI300X 2.62 TB/s（DS TP4 M16，占峰值 49% / 占可达 58%；DS DP4 `M_r` 4 为 2.60），MI308X 1.35 TB/s（25%，旧测量）；MI300X 的数都取自 README 第 4 节的生成块（现行代码），下同。
-- **stream**：瓶颈是读一遍权重的带宽；最好 MI300X 3.76 TB/s（DS TP4 M128，71% / 83%），MI308X 2.70 TB/s（51%，旧代码的 DS M128）。
-- **prefill**：瓶颈是 MFMA 吞吐；`Down_tp` 最好 MI300X 446 TFLOPS（DS TP4 M32768，占峰值 17.0%），MI308X 297 TFLOPS（占 606 的 49%，旧代码的 DS DP `M_r` 8192）；H 切见下一条。
-- **H 切**（#8 的 DS DP4 `M_r` ≥ 1409）：② 换[大行 tile 版](#e-prefill-大行-tile-版h-切)（同 expert 两块一 tile × 一个 128 列组，按排序顺序；收尾按 1×128 组量化，③ 并进 ②），④⑤ 换 [H 切 Down](#d-prefill-h-切) 与 [全收集与推送](#e-h-切的全收集与推送)：每卡用 128 / 256 行大 tile（`M_r` ≤ 4096 / 更大）算 `H` 的四分之一列、整个 `K`，跨卡只推本卡列的 token 和。瓶颈是 MFMA 与功耗墙：稳态顶着约 750 W，时间 ≈ 每次调用的能量 ÷ 墙功率（[1.5](#15-功耗墙与两种口径)），H 切省的是读 W 与写回、读回整 `H` partial 的能量；`M_r` 8192 701 TFLOPS（占峰值 27% / 占本机可达 62%，MI300X）。
-- **stream 档的 H 切**（#5 的 DS DP4 `M_r` 256–864）：② 收尾把 `mid` 按每卡 `I` 切片的 1×128 组量化进落地槽（[Ⓠ](#b-stream)），④⑤ 换 [stream 版 H 切](#e2-stream-档的-h-切)：每卡读与 prefill H 切同一份的 w2h，算 `H` 的四分之一列、整个 `K`，跨卡改成 `mid` 全收集加 token 和推送；排序并进入口（[Ⓓ](#a-dp-入口)）。瓶颈是读一遍权重的带宽加功耗墙（小批每次调用的能量）；`M_r` 512 2.22 TB/s（42% / 49%，MI300X）。
-- **峰值与分母**（四个 TFLOPS 分母各属一台机器、一种精度）：606 = MI308X 的 FP8 峰值（MI308X 的旧数用它，带宽 5.3 TB/s）；2614.9 = MI300X 的 FP8 稠密 spec 峰值（MI300X「占峰值」，带宽 5.3 TB/s）；1135 = MI300X 本机实测的 FP8 GEMM 可达（「占本机可达」，HBM 读 4.55 TB/s；上面 MI300X 的数与 H 切两行，括号里是「占峰值 / 占可达」）；1307.4 = MI300X 的 BF16 稠密峰值，只有 README 第 4 节旧 100 例的生成块用它算占比（同一 TFLOPS 的占比是 2614.9 口径的两倍），跨块比较先换成同一分母；TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，字节与 FLOPs 按本卡 `I` 算。
+- **decode**：瓶颈是读权重的延迟与指令数、kernel 与 WG 的固定开销。
+  - MTP / Pro：Gate/Up 与混合 Down 两个 kernel；最好 MI300X Pro 2.81 TB/s（占峰值 53% / 占本机可达 62%），MI308X 1.35 TB/s（25%，旧代码的 DS / MTP）。
+  - DS：读 w2h 的整层单 kernel，一次 launch；最好 MI300X AR M8 2.67 TB/s（50.4% / 59%；M16 2.54），CUDA graph M8 2.70（51.0% / 59%），DP `M_r` 4 2.48 TB/s（46.9% / 55%）。
+  - MI300X 的数都取自 README 第 4 节的生成块（现行代码），下同。
+- **stream**：瓶颈是读一遍权重的带宽。
+  - MTP / Pro：最好 MI300X Pro 3.87 TB/s（73% / 85%），MI308X 2.70 TB/s（51%，旧代码的 DS M128）。
+  - DS 走 stream 档的 H 切（下面第二条）：最好 MI300X AR M128 3.70 TB/s（69.7% / 81%）、DP `M_r` 32 3.57 TB/s（67.3% / 78%）；DP `M_r` 512 2.22 TB/s（41.8% / 49%）。
+- **prefill**：瓶颈是 MFMA 吞吐。
+  - MTP / Pro 的 `Down_tp`：最好 MI300X Pro 506 TFLOPS（19% / 45%），MI308X 297 TFLOPS（占 606 的 49%，旧代码的 DS DP `M_r` 8192）。
+  - DS DP 走 H 切（下一条）；DS AR 没有 prefill 档：过 2816 行的批均分成至多 2816 行的段，每段一次完整的 stream 档 H 切，M32768 266 TFLOPS（10.2% / 23%）。
+- **H 切**（DS DP 的 prefill 档，`M_r` ≥ 1121）：① 用确定性排序，`x` 行由 SDMA 按 token 最小 routed expert 号的顺序全收集；② 换[大行 tile 版](#e-prefill-大行-tile-版h-切)（同 expert 两块一 tile × 一个 128 列组，按排序顺序；收尾按 1×128 组量化，③ 并进 ②），④⑤ 换 [H 切 Down](#d-prefill-h-切) 与 [全收集与推送](#e-h-切的全收集与推送)：每卡用 128 / 256 行大 tile（`M_r` ≤ 4096 / 更大）算 `H` 的四分之一列、整个 `K`，跨卡只推本卡列的 token 和。瓶颈是 MFMA 与功耗墙：稳态顶着约 750 W，时间 ≈ 每次调用的能量 ÷ 墙功率（[1.5](#15-功耗墙与两种口径)），H 切省的是读 W 与写回、读回整 `H` partial 的能量；`M_r` 8192 700 TFLOPS（26.8% / 62%，MI300X）。
+- **stream 档的 H 切**（DS 的整个 stream 档：AR M 17–2816、CUDA graph 捕获里 10 起；DP `M_r` 5–1120）：每卡读与 prefill H 切同一份的 w2h，算 `H` 的四分之一列、整个 `K`。瓶颈是读一遍权重的带宽加功耗墙（小批每次调用的能量）。
+  - DP 版（[3.5 E2](#e2-stream-档的-h-切)）：确定性排序并进入口（[Ⓓ](#a-dp-入口)）；② 收尾把 `mid` 按每卡 `I` 切片的 1×128 组量化进落地槽（[Ⓠ](#b-stream)），SDMA 边算边全收集；跨卡只推对端 token 在本卡列上的和。
+  - AR 版（[3.5 E3](#e3-ar-层-stream-档的-h-切)）：② 收尾按行量化 `mid`，CU 远端写进 4 张卡的落地区；出口按 token 加路由行、拼各卡的列。
+  - AR 过 2816 行：均分成至多 2816 行的段（M4096 2 段、8192 3 段、32768 12 段），每段一次完整的 stream 档 H 切（自己的排序与奇偶）。
+- **峰值与分母**（四个 TFLOPS 分母各属一台机器、一种精度）：606 = MI308X 的 FP8 峰值（MI308X 的旧数用它，带宽 5.3 TB/s）；2614.9 = MI300X 的 FP8 稠密 spec 峰值（MI300X「占峰值」，带宽 5.3 TB/s）；1135 = MI300X 本机实测的 FP8 GEMM 可达（「占本机可达」，HBM 读 4.55 TB/s；上面 MI300X 的数，括号里是「占峰值 / 占本机可达」）；1307.4 = MI300X 的 BF16 稠密峰值，只有 README 第 4 节旧 100 例的生成块用它算占比（同一 TFLOPS 的占比是 2614.9 口径的两倍），跨块比较先换成同一分母；TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，字节与 FLOPs 按本卡 `I` 算。
 - **排序块 `BM`**（标签里 `bmB` 的 B）：stream 档按 `R` 取，`R ≤ 12` 取 16、`≤ 28` 取 32、否则 64（DS AR 的两个界是 1 / 13、DP 1 / 25，Pro AR 0.75 / 13、DP 0.75 / 25）；prefill 固定 64。
 - **末步带求和**：层在各档末步（decode / prefill 的 Down，stream 的 Down 或末次求和）直接发带跨卡求和的 kernel，所以 ④⑤ 常是同一个 kernel；shared 见 [3.6](#36-shared-expert)。
-- **`Down_tp`**：指跨卡求和融进 Down 的那一族 kernel（`a8w4_down_stream_bmB_ar`、`a8w4_down_prefill_bm64_{ar,rs}`（Pro AR M ≥ 8192、DS AR M ≥ 8192 为多算 shared Down 的 `_ar_sc`）加 `a8w4_down_ar_gather` / `a8w4_down_rs_wait`；流式的有 AR 版与 DS DP4 `M_r` 401–704 的 `_rs` 版（只在层不建 H 切时），其余 DP stream 档在 Down 之后单独求和或走 H 切），模块 down_tp.py。
+- **`Down_tp`**：指跨卡求和融进 Down 的那一族 kernel（`a8w4_down_stream_bmB_ar`、`a8w4_down_prefill_bm64_{ar,rs}`（Pro AR M ≥ 8192 为多算 shared Down 的 `_ar_sc`）加 `a8w4_down_ar_gather` / `a8w4_down_rs_wait`），模块 down_tp.py；只有 MTP / Pro 发（DS 的各档走 H 切）；流式的只有 AR 版，DP 的 stream 档在 Down 之后单独求和（流式的 DP 版 `_rs` 现行各层不发）。
 
 <details><summary>算的是什么 · 为什么分三档 · 离峰值多远 · 软件分层</summary>
 
@@ -75,12 +90,12 @@ Down     对每个 token t：                     out[t] = Σ_k w[t, k] · ( W2[
 
 ```text
 TP 层（mega_moe_tp_gfx942.py）
-  · 建层：查模型档案 MODELS；权重反 shuffle 后由 weights.py 转成私有布局（2.1）；按「通信器 + H + 批上限」共享
+  · 建层：查模型档案 MODELS；权重反 shuffle 后由 weights.py 转成私有布局（2.1；DS 的 w2 只转成 H 切的 w2h，各卡交换）；按「通信器 + H + 批上限」共享
     hipIpc 对称工作区（inbox / landing / 旗 / epoch / 奇偶位）；拥有调参 LayerTune（MODELS 每行一份）、等待超时的错误位与集体重置
   · 每次调用：校验参数（两种模式同一份）→ DP 先发入口 kernel（3.1 A）→ 按 M 与 R 选档、依次发本档的 kernel
     （无 host 同步，可被 CUDA graph 捕获）；DS、Pro 的 stream 档按 M 把 shared 并进 routed（3.6 C），
     其余 stream 档的折叠 shared 放侧流（3.6 A），
-    Pro DP8 prefill 档的本地 shared 从入口之前就在侧流上（3.6 B）
+    Pro DP8 与 DS DP 的 prefill 档的本地 shared 从入口之前就在侧流上（3.6 B）
   · 各档末步直接发带跨卡求和的 kernel（3.5）
 kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求和（down_tp.py、cross_rank.py）+ 共用原语（common.py）
   · 各档共用的计算原语（MXFP4 解码、MFMA、16 B 权重读、FP8 量化）只在 common.py 写一份
@@ -98,6 +113,9 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | 路由、槽、槽列 | token `t` 的第 `k` 条路由 `(t, k)` 叫槽 `k`；路由张量 `[M, 槽列数]` 的第 `k` 列叫**槽列** `k`：槽列数 = `TOPK` + 1，末槽列是 FP8 shared（id = `E`）；id −1 = 屏蔽，按 0 算 |
 | `R` | `M·TOPK/E`：每个 expert 平均分到的路由数（不含 FP8 shared），分档的主要依据 |
 | 排序块、`BM`、排序行、子块 | 路由按 expert 分组、每个 expert 补齐到 `BM`（16 / 32 / 64）行的整块，同块同属一个 expert，有效行在前、填充行在后；块里一行叫排序行，每 16 行一个子块 |
+| 确定性排序 | 每个 expert 内按路由号（token × 槽列数 + 槽）排、只由路由决定的排序：各卡的排序行号相同、块内行序固定（代码里叫 DET，[3.1 B](#b-排序与量化) Ⓒ）；DS DP 的两种 H 切用它（各卡按同一排序行收发 `mid`），其余排序块内同一 expert 各行的先后不定 |
+| Gate/Up 按项等 x | prefill H 切的大行 tile Gate/Up（3.2 E）不等 `x` 全部到齐：`x` 行按 token 最小 routed expert 号的顺序送来，每一项开工前只等它的 expert 要的行在各来源卡的到达计数；这是这个 kernel 唯一的做法 |
+| `lm_tiles` | H 切的单 WG 小 kernel（标签 `a8w4_lm_tiles`）：输入确定性排序的块表（各 64 行排序块的 expert 号与总行数）→ 输出 down_lm 的行 tile 表（每个 expert 的相邻排序块按 2 / 4 块一组，记首块号与块数）与 tile 数；gateup_lm 在自己的 LDS 里按同法建同一张表（3.2 E、3.4 D） |
 | `x` → `xq`、`xs`；`mid` → `mq`、`ms` | 输入 bf16 `[M, H]`；Gate/Up 的输出，每条路由一行、按 `(token, 槽)` 存 → 按行量化成的 FP8 与每行 scale |
 | `routes`、`loc`、`out` | Down 按排序行写的 bf16 行；`loc[t, k]` = 路由 `(t, k)` 在 `routes` 里的行号（< 0：没有）；本卡输出 bf16 `[M, H]` |
 | partial、owner、home | 一张卡在本卡 `I` 切片上算出的整层输出；负责把 `W` 份 partial 相加的卡；DP 中 token 所属的卡（`home = t // M_r`） |
@@ -124,7 +142,7 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | `EXTRA` / `TRIM`（down_lm） | 整轮：行 tile 数除以 CU 数的余数那几个 tile，末组的列块挪进前一组（`EXTRA` = 挪进来的列块号，`TRIM` = 末组不算它们） | H 切两个列组开 |
 | `EPI_NEXT`（down_lm） | 1 = 上一项的收尾摊进下一项的 K128 步 0（第三块 LDS 暂存）；0 = 收尾在项末、借 x 环暂存 | 1；BM 256 为 0 |
 | `ORD` | 只在一次探查里用过的块内按列分组，不在现行代码里 | — |
-| `RXCD`（stream Gate/Up 与 Down） | routed 排序块按 XCD 分组发射：每 RXCD 个连续排序块一组，组内各通道组（Down：各列组）都落在同一个 XCD，同 expert 的相邻块共用一个 L2 | DS DP4 `M_r` 65–864 为 4（`LayerTune.dp_stream_xcd_chunk`），其余 0 |
+| `RXCD`（stream Gate/Up 与 Down） | routed 排序块按 XCD 分组发射：每 RXCD 个连续排序块一组，组内各通道组（Down：各列组）都落在同一个 XCD，同 expert 的相邻块共用一个 L2 | DS 的 stream 档 H 切：DP `M_r` 65–1120、AR M 257–2816 为 4（`LayerTune.dp_stream_xcd_chunk`），其余 0 |
 
 编号：A<n> = mf 记录的一次尝试（实验提交）；L<n> / P<n> = 实现 / 探查 lane；M<n> = 里程碑（README 第 7 节路线图）；
 「冻结 M20」= 上一阶段的冻结基线（tag `mega-tp-v4pro-M20`）。正文里能换成描述的已换掉，折叠里的实测记录保留编号以便查提交信息。
@@ -140,7 +158,6 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | A49 | L23：A48（L22 的 M7 第二版集成）+ L16 的 gateup_lm 动态取项（取票、空了偷别的队列）→ M7 |
 | A52 | L26：DS DP4 stream 档的 routed 块与块 64 段流式 `Down_tp` 都按 XCD 4 块一组 → M7 |
 | A59 | L29：VALU 精简（gateup_lm 解码改 64 位移位、route_sum 去 rscale 等）→ M7 |
-| A80 | L45 的终版，即 M15 的代码与分档（stream 档上限 `R` 44、x 从 `M_r` 1024 起走 SDMA、1025 起持久化 Gate/Up、1536 起 H 切）：M16 定界的臂在它的树上测，验收的两臂在 M16 的树上把调参还原成它的分档 |
 
 </details>
 
@@ -160,27 +177,27 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 | `moesum_lamport`：按 token 加 `routes` 与 all-reduce 合成一个 kernel | ⑤ | 两趟通信变一趟往返 | 0.97–0.99×（对 all-reduce） | [3.5 B](#b-路由求和与跨卡求和合一) |
 | `Down_tp`：求和 WG 插在后续列块的计算 WG 之间 | ④⑤ | 单独求和时通信露出 12–21%（DS TP4） | M ≥ 4096 藏住其中 28–61% | [3.5 D](#d-求和藏进-down-的列块) |
 | DP 入口：各卡只量化自己的行，FP8 推给各卡 | 入口 | 汇集字节减半、不重复量化 | DP 约快 6% | [3.1 A](#a-dp-入口) |
-| DP decode 档：入口并进 Gate/Up（序言里推本卡行、等旗） | 入口、② | 多一个 kernel 与它和 Gate/Up 之间的边界、拷贝 | Pro DP8 `M_r` 1 / 2 0.922 / 0.956×（同窗） | [3.2 A](#a-decode) |
-| prefill 的 shared Down 不单独发 GEMM，作 `Down_tp` 每列块的 C_s 任务（Pro 16 B、DS 8 B 布局） | ④ | shared Down GEMM 串在关键路径上 | 整层 Pro M32768 0.937×、DS M16384 0.960×（同窗） | [3.4 C](#c-prefill)、[3.6 A](#a-折叠) |
+| DP decode 档：入口并进 Gate/Up（序言里推本卡行、等旗；DS 并进读 w2h 的整层单 kernel） | 入口、② | 多一个 kernel 与它和 Gate/Up 之间的边界、拷贝 | Pro DP8 `M_r` 1 / 2 0.922 / 0.956×（同窗） | [3.2 A](#a-decode) |
+| DS 的 decode 档：②④⑤ 合成一个 kernel，Gate/Up 任务把 `mid` 推给各卡，Down 每个 WG 算本卡 `H`/4 列里的 32 列 × 一张卡的 `I` 片（读 w2h） | ②④⑤ | 两个 kernel 之间的边界；层只存一份 w2（w2h） | 对 TP 排法的 decode 档（同 DS 形状）graph M 2–8 持平（±1%）；sglang 两实例每层每卡 1782 MB（TP 排法 2378 MB） | [读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) |
+| prefill 的 shared Down 不单独发 GEMM，作 `Down_tp` 每列块的 C_s 任务（Pro AR M ≥ 8192；DS 形状的 8 B 版现行各层不发） | ④ | shared Down GEMM 串在关键路径上 | 整层 Pro M32768 0.937×、DS M16384 0.960×（同窗） | [3.4 C](#c-prefill)、[3.6 A](#a-折叠) |
 | shared：decode 并进 routed 的 kernel，其余折叠成一条路由 | ②④ | 不为 shared 另做求和 | DS AR M4 混合是折叠的 0.91× | [3.6](#36-shared-expert) |
 | shared：DS、Pro 的 stream 档按 `M` 当 expert `E` 的块并进流式 Gate/Up 与 Down，权重预排成解码后的样子 | ①②④ | 侧流折叠要在求和或 `Down_tp` 前等汇合 | Pro TP M1024 0.975×、DS 0.960×（同窗） | [3.6 C](#c-并进-routedstream-档) |
-| DS DP4 prefill 的 Down 按 `H` 切（1×4）：Gate/Up 收尾按 1×128 组量化（大行 tile 版）、SDMA 在 Gate/Up 期间全收集 FP8 `mid` 与组 scale，每卡用 128 / 256 行大 tile 算整个 `K` 的 `H`/4 列，按 token 加后只推本卡列 | ②④⑤ | `Down_tp` 每列块重取激活、M64 小 tile；跨卡送的是整 `H` 的 partial | `M_r` 8192 整层 0.931×（背靠背 0.933×、能量 0.927×），4096 0.963×（同窗） | [3.4 D](#d-prefill-h-切)、[3.5 E](#e-h-切的全收集与推送) |
-| DS DP4 stream 档：Gate/Up 收尾自己量化 `mid`（同块各通道组 WG 原子合并行最大，与 `row_quant_fp8` 逐位相同） | ②③ | 每 token 7 行 f32 `mid` 写出再读回 | 能量 `M_r` 128 / 256 / 512 0.986 / 0.972 / 0.980×（同窗） | [3.2 B](#b-stream) |
-| DS DP4 stream 档 `M_r` 256–864 的 Down 按 `H` 切：`mid` 按紧凑行由 SDMA 全收集，每卡算整个 `K` 的 `H`/4 列 | ②④⑤ | 每条路由写整 `H` 的 partial 再读回（功耗墙下的能量大头） | `M_r` 512 bench 0.969×、背靠背 0.968×（同窗） | [3.5 E2](#e2-stream-档的-h-切) |
-| DS DP4 stream 档：排序并进入口（先推路由，排序 WG 等齐就排），入口至多 64 个 WG（每 WG 至少 4 行） | 入口、① | 排序串在入口之后；入口受本卡行的量化限 | `M_r` 16–512 bench 0.977–0.994×（同窗） | [3.1 A](#a-dp-入口) |
+| DS DP prefill 档（`M_r` ≥ 1121）的 Down 按 `H` 切（1×4）：Gate/Up 收尾按 1×128 组量化（大行 tile 版）、SDMA 在 Gate/Up 期间全收集 FP8 `mid` 与组 scale，每卡用 128 / 256 行大 tile 算整个 `K` 的 `H`/4 列，按 token 加后只推本卡列 | ②④⑤ | `Down_tp` 每列块重取激活、M64 小 tile；跨卡送的是整 `H` 的 partial | `M_r` 8192 整层 0.931×（背靠背 0.933×、能量 0.927×），4096 0.963×（对 `Down_tp`，同窗） | [3.4 D](#d-prefill-h-切)、[3.5 E](#e-h-切的全收集与推送) |
+| DS 的 stream 档：Gate/Up 收尾自己量化 `mid`（同块各通道组 WG 原子合并最大值；AR 按行，与 `row_quant_fp8` 逐位相同；DP 按每卡 `I` 切片的 1×128 组） | ②③ | 每 token 7 行 f32 `mid` 写出再读回 | 能量 `M_r` 128 / 256 / 512 0.986 / 0.972 / 0.980×（TP 排法上对单独发 `row_quant_fp8`，同窗） | [3.2 B](#b-stream) |
+| DS 的 stream 档的 Down 按 `H` 切：`mid` 送到各卡（DP 按紧凑行由 SDMA 全收集，AR 由 Gate/Up 按路由行写进 4 张卡），每卡算整个 `K` 的 `H`/4 列 | ②④⑤ | 每条路由写整 `H` 的 partial 再读回（功耗墙下的能量大头） | DP `M_r` 512 bench 0.969×、背靠背 0.968×（对 TP 排法，同窗） | [3.5 E2](#e2-stream-档的-h-切)、[3.5 E3](#e3-ar-层-stream-档的-h-切) |
+| DS DP 的 stream 档：确定性排序并进入口（先推路由，排序 WG 等齐就排），入口至多 64 个 WG（每 WG 至少 4 行） | 入口、① | 排序串在入口之后；入口受本卡行的量化限 | `M_r` 5–15 bench 0.968–0.981×、16–512 0.977–0.994×（同窗对单独 launch 的排序） | [3.1 A](#a-dp-入口) |
 | Pro DP8 与 DS DP：prefill 档的 shared 每卡只算本卡 `M_r` 行、在侧流上与入口并行（本卡行由主流先量化、入口只推送）；Pro DP8 过了 decode 档入口直写消费者布局、只用 16 个 WG（DS DP4 的 prefill 档 x 行走 SDMA，入口 64 个 WG 只推 scale 与路由） | 入口、shared | 折叠的 shared 串在入口之后；入口拷一遍 | `M_r` 1024–4096 0.88–0.93×；先量化再 0.98–0.99× | [3.1 A](#a-dp-入口)、[3.6 B](#b-本地) |
 
 ### 1.4 分档边界与确定性
 
 分档规则与各形状落到的 M 区间见 [README 3.1](README.md#31-分档与跨卡求和)，常量在 `MODELS` 各行的调参 `LayerTune`。边界按实测或规则定（MTP 在 MI308X，DS 在 4×MI300X、Pro 在 8×MI300X），没有可移植的成本模型；有的只知道落在哪两个测点之间（如持久化门槛），排序块的界 12 / 28 依据未记录（Pro 的是实测交叉点，DS 的见下一段），实测逐条见折叠里的表；换形状要重测（清单也在折叠里）。调参按模型层一行（`MODELS`；DS 主干与它的 MTP 层各一行）。
 
-DS DP4 各界（`M_r`）按依据分五种，不都是交叉点：
+DS 各界按依据分四种，不都是交叉点：
 
-- 实测交叉点：864 / 865（均匀路由，两侧逐点同窗；864 两种口径都快，880 起背靠背慢，按背靠背取舍）。
-- 两种路由最坏损失相近处：1408 / 1409（均匀与 Zipf 0.7 两种路由下两条路径互有输赢，取两边最坏多花的相近处）、`w2h_only` 层的 1120 / 1121（同法）。
-- 采用门槛（背靠背 ≤ 0.99 才开）：255 / 256（256 并进确定性排序后 0.978；192 只测过排序单独发的，0.994；129–255 没复测，界可能偏高）。
-- 仍快的最大测点，再往上没测：decode 4 / 5（与 AR 同一条规则 `M = 4·M_r ≤ 16`，界上 `M_r` 4 仍快，5–8 没测）；入口并进 Gate/Up 2 / 3（4 慢，3 没测）；排序并进入口 15 / 16（测点取 2 的幂，8 没过背靠背门槛，9–15 没测）；排序块 16 / 32 的 16 / 17（16 用块 16 是 0.989×）。
-- 规则或沿用：25 / 26（输出 1 MiB 的规则）；排序块 32 / 64 的 400 / 401（`R` 25，沿用 Pro DP 的交叉点，DS 上没测）。DS AR 的 CUDA graph 界 9 按层间上下文测量取（下表「decode → stream」一行）。
+- 实测交叉点：AR 在 CUDA graph 捕获里 decode 的界 9 / 10（它的 stream 档 H 切 ÷ 它的 decode 档：M9 冷缓存慢、M10 三种口径都快；下表「decode → stream」一行）。
+- 两种路由最坏损失相近处：DP 的 stream → prefill 1120 / 1121（交叉点均匀约 1056、Zipf 0.7 约 1250，取两种路由下最坏多花的相近处；下表）。
+- 仍快的最大测点，或沿用 TP 排法上测的界：AR eager 的 decode 界 16 / 17（没在 w2h 上重调：读 w2h 的 decode 在 M13–16 比 TP 排法的两 kernel decode 慢约 4%，3.2 A）；DP decode 4 / 5（与 AR 同一条规则 `M = 4·M_r ≤ 16`，界上 `M_r` 4 仍快，5–8 没测）；排序块 16 / 32 的 DP 16 / 17（16 用块 16 是 0.989×）；prefill H 切的大行 tile 在 4096 / 4097 由 BM 128 换 256（4096 用 BM 256 慢 2.2%，3.4 D）。
+- 规则或沿用：排序块 32 / 64 的 DP 400 / 401（`R` 25，沿用 Pro DP 的交叉点，DS 上没测；入口只发首块也从 401 起）；AR 的排序块界 64 / 65、832 / 833（`R` 1 / 13）与分段长度 2816（`R` 44，TP 排法 stream 档的上限）。
 
 Pro（8 卡）的调参按 8×MI300X 实测拟合（同进程轮换计时的 A/B）：
 
@@ -195,23 +212,22 @@ Pro（8 卡）的调参按 8×MI300X 实测拟合（同进程轮换计时的 A/B
 
 DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮换计时的 A/B；MTP 层另起一行，保持 MI308X 的值）：
 
-- decode 到 M16（DP `M_r` ≤ 4），全程混合 Down，DP4 `M_r` ≤ 2 的入口并进 Gate/Up（3.2 A Ⓐ）；权重非临时读（同 Pro）。AR 在 CUDA graph 捕获里 decode 只到 M9（`LayerTune.decode_max_m_graph`，层按 `torch.cuda.is_current_stream_capturing()` 选），10–16 走 stream 档；eager 仍到 16（依据见下表「decode → stream」一行）；`w2h_only` 的 AR 层（3.5 E3）捕获里同样 decode 到 M9（`decode_w2h_max_m_graph`），10–16 走它的 stream 档 H 切，eager 同样到 16；它的 decode 档在 M1 让 Down 等 mid 之前先解码 w2h（`decode_w2h_pre`，3.2 A 读 w2h 的整层单 kernel）。AR M 2–6 走整层单 kernel（3.2 A 末的整层单 kernel，`LayerTune.decode_fused`：2–3 每 WG 一个 Gate/Up 任务、4–6 两个）：同窗对两 kernel，CUDA graph 三种口径与 bench 协议都不慢（M4 graph 0.942–0.954×、bench 0.933–0.940×）；M1 冷缓存慢 1.1–1.5%、M7 bench 慢 0.3–0.5%、M8 起对齐口径慢，不开；DP 测过不开（整层单 kernel 的折叠层）。
-- stream 上限 AR / DP 都是 `R` 44（M2816）；DP 的 stream 档 H 切批次放到 `R` 54（`M_r` 864，`LayerTune.dp_stream_hsplit_max_rows`：它的 Down 是 H 切的，不受 `I` ≥ 512 的 44 封顶；不建 H 切的层仍是 44）；排序块 AR `R ≤ 1` 用 16、`≤ 13` 用 32、其后 64，DP 的界 1 / 25。
-- AR 的 `moesum_lamport` 到 M512，之后流式 `Down_tp`（10 × 512 列，X / Y 16 / 8）；prefill `Down_tp` AR 与 DP 都是 10 × 512 列：`M ≤ 8192`（DP `M_r` ≤ 2048）X / Y 32 / 16、排在下一列块计算 WG 的 4/8 与末尾（同 Pro），更大 M AR 32 / 16、DP 64 / 32；末列块 X / Y 都是 256 / 128，只有 DP `M_r` ≤ 2048 用 64 / 32（3.5 D）。
-- XCD 分组按 8 个；DP 的 prefill 档 shared 在本卡整块算（3.6 B；两个 GEMM 从 `M_r` 1024 起换 128 行的 tile），同 Pro；prefill 档的 x 行由 SDMA 全收集，入口只推 scale 与路由（3.1 A，64 个 WG）。
-- Gate/Up 的权重 w1 用 16 B 布局（2.1，`K` = `H` 5120），decode、stream、prefill 的 Gate/Up 都按它读；Down 的 w2 仍是 8 B 布局（`I` 576 不是 16 B 布局要的 128 的倍数）。stream 档块 16 的 Gate/Up（并进 shared）按每 EU 6 个 wave 编（`LayerTune.stream_gateup_waves`，3.2 B）：7 个 wave 时 72 个寄存器装不下，溢出 4 个，kernel 慢 6–10%；6 个 wave 时 76 个、不溢出，比 8 B 布局快 2.5–3.6%。
-- stream 档的 shared：全部并进 routed（3.6 C）；DP 同 Pro 按行数同界。
-- DP4 stream 档的块 64 段（`M_r` 401–864）入口的行汇集并进 Gate/Up（3.2 B Ⓐ）：入口只发每行首 1 KiB 与 scale、路由（3.1 A Ⓒ），其余由 Gate/Up 边算边推。
-- DP4 stream 档（`M_r` 5–864）：入口直写至多 64 个 WG（min(64, ⌈`M_r`/4⌉)，每 WG 至少 4 行）；`mid` 在 Gate/Up 收尾量化（3.2 B Ⓠ）；`M_r` 16–864 的排序并进入口（3.1 A Ⓓ）；256–864 走 H 切（3.5 E2），`max_local_tokens` > 33946 的层不建 H 切、留 TP 路径（stream 档到 704）。
-- `w2h_only` 的 DP4 层（不建 TP 排法的 w2，全档读 w2h）：decode 档（`M_r` 1–4）走读 w2h 的整层单 kernel 的 DP 版，入口并进（3.2 A 读 w2h 的整层单 kernel）；stream 档全走 H 切（`M_r` 5–16 块 16、17–400 块 32、其后块 64，块界同 DP 的 1 / 25；不看输出是否过 1 MiB），上限放到 `R` 70（`M_r` 1120，`dp_w2h_stream_max_rows`；864 之后入口按 864 的设置：64 个 WG）；确定性排序全并进入口（5–15 也是，`dp_w2h_entry_sort`：同窗对单独 launch，`M_r` 5 / 8 / 12 / 15 bench 均匀 0.968 / 0.976 / 0.981 / 0.978×、Zipf 0.7 0.960 / 0.968 / 0.972 / 0.976×，背靠背 5 / 8 为 0.95–0.96×、12 / 15 在噪声内）；其上走 prefill 档 H 切（不看 `dp_hsplit`）。界的实测见下表「`w2h_only` DP：stream H 切 → prefill H 切」一行。
-- prefill 档的 shared：AR M ≥ 8192 作 `Down_tp` 的 C_s 任务（8 B 布局，3.4 C Ⓣ）；DP 本地 shared 的本卡行在 `M_r` ≤ 2048 与 > 4096 由主流先量化（3.6 B），x 走 SDMA 全收集的（全部 `Down_tp` 档与 H 切档）也先量化，所以 DS 的 prefill 档全部先量化（3.1 A）。
+- w2 只存 H 切的 w2h（`LayerTune.w2h`），各档都读它，不建 TP 排法的 w2：构造参数 `w2h_only` 对它无效（MTP、Pro 传 True 报 ValueError）；ag_rs 层 `max_local_tokens` > 33946 时 H 切的落地槽与路由和超 32 位偏移，构造报 ValueError。
+- decode 到 M16（DP `M_r` ≤ 4），走读 w2h 的整层单 kernel（3.2 A）：Gate/Up 任务每 WG 在 M 1–2 一个、3–8 两个、9–16 一个（`LayerTune.decode_w2h`；DP 按 M = 4·`M_r` 取）；AR M1 的 Down 等 `mid` 之前先解码 w2h（`decode_w2h_pre`）；DP 的入口并进这个 kernel；权重非临时读（同 Pro）。
+- AR 在 CUDA graph 捕获里（与 `prepare` 的预热）decode 只到 M9（`LayerTune.decode_w2h_max_m_graph`），10–16 走 stream 档 H 切；eager 到 16（依据见下表「decode → stream」一行）。
+- stream 档全走 H 切：AR M 17–2816（捕获里 10 起），过 2816 均分成至多 2816 行的段、每段一次完整的 stream 档 H 切（3.5 E3）；DP `M_r` 5–1120（`R` ≤ 70，`dp_w2h_stream_max_rows`：它的 Down 是 H 切的，不受 `I` ≥ 512 的 `R` 44 封顶；不看输出是否过 1 MiB，3.5 E2）。
+- 排序块 AR `R ≤ 1` 用 16、`≤ 13` 用 32、其后 64（M ≤ 64 / ≤ 832 / 更大），DP 的界 1 / 25（`M_r` 5–16 / 17–400 / 401–1120）；routed 块按 XCD 4 块一组：AR M > 256、DP `M_r` ≥ 65（`dp_stream_xcd_chunk`）。
+- DP 的 stream 档：入口直写至多 64 个 WG（min(64, ⌈`M_r`/4⌉)，每 WG 至少 4 行；864 之后按 864 的设置取，仍 64 个）；确定性排序全并进入口（`dp_w2h_entry_sort`；同窗对单独 launch，`M_r` 5 / 8 / 12 / 15 bench 均匀 0.968 / 0.976 / 0.981 / 0.978×、Zipf 0.7 0.960 / 0.968 / 0.972 / 0.976×，背靠背 5 / 8 为 0.95–0.96×、12 / 15 在噪声内）；`M_r` 401–1120 入口只发每行首 1 KiB 与 scale、路由（3.1 A Ⓒ），其余由 Gate/Up 边算边推（3.2 B Ⓐ，`dp_stream_ag`）。
+- DP 的 prefill 档（`M_r` ≥ 1121）全走 H 切（3.5 E）：本卡行由主流先量化，`x` 行由 SDMA 按 token 最小 routed expert 号的顺序全收集，入口 64 个 WG 只推 scale 与路由（3.1 A）；down_lm 的大行 tile `M_r` ≤ 4096 用 BM 128、更大用 BM 256；shared 在 home 卡本地算、在侧流上（3.6 B）。
+- w1 与 w2h 都用 16 B 布局（2.1；w1 的 `K` = `H` 5120，w2h 的 `K` 按 1×128 组重排），各档的 Gate/Up 与 Down 都按它读。stream 档块 16 的 Gate/Up（并进 shared）按每 EU 6 个 wave 编（`LayerTune.stream_gateup_waves`，3.2 B）：7 个 wave 时 72 个寄存器装不下，溢出 4 个，kernel 慢 6–10%；6 个 wave 时 76 个、不溢出，比 8 B 布局快 2.5–3.6%。
+- stream 档的 shared：全部并进 routed，是 H 切的第 7 条路由（3.6 C）。
 
 | 性质 | 成立范围 | 例外与说明 |
 |---|---|---|
-| 各卡逐位一致 | 全部路径 | 按卡号序在 f32 里相加、只舍入一次，谁来加都一样（DP 指 home 卡这样加） |
+| 各卡逐位一致 | 全部路径 | 按卡号序在 f32 里相加、只舍入一次，谁来加都一样（DP 指 home 卡这样加）；H 切每列只由一张卡算 |
 | 两次调用逐位一致 | 全部路径 | 每个和都按固定次序在 f32 里加（各路径见折叠里的舍入次数表），与排序块内的行序无关 |
-| DP 与 AR 逐位相同 | decode 与流式档（#2、#4、#5），DS DP4 `M_r` 256–864 除外 | DS DP4 stream 档 `M_r` 256–864 的 H 切每卡算整个 `K` 的 `H`/4 列，求和次序与 AR 不同；DS AR 在 CUDA graph 捕获里 M 10–16 走 stream 档，与 DP 的 decode 档（`M_r` 3–4）只在判据内一致；prefill 的 #8 与 #7 只在容差内一致：`Down_tp` 路径把行 scale 移到求和时乘；DS DP4 H 切按每卡切片 1×128 组量化 `mid`、组 scale 在 Down 的 K 循环里合并；Pro DP8 与 DS DP 的 #8 另把 shared 放在 home 卡整个算（3.6 B）；decode 档 x 全为 ±inf 的行两层各出一组有限值、不逐位（原因未查） |
-| CUDA graph 重放与 eager 逐位相同 | 除 DS AR M 10–16 外全部 | DS AR M 10–16 在捕获里走 stream 档（`decode_max_m_graph`；`w2h_only` 层同界），eager 走 decode 档：两档的求和次序与 bf16 舍入次数不同（decode 1 次；stream 3 次：路由行、本卡 partial、跨卡和），只在判据内一致（M13 / 16 重放对 eager：calc_diff 5.2e-6、误差 ≤ 0.72%·max\|ref\|；对 FP32 参考 stream 档 4.2–4.3e-6 / ≤ 0.54%，decode 档 1.4–1.5e-6 / ≤ 0.32%，M 10–13）；同一档的重放与 eager 逐位相同 |
+| DP 与 AR 逐位相同 | 三种层的 decode 档（#2 对 #1）；MTP / Pro 的 stream 档（#4、#5 对同 M 的 AR） | DS 的 stream 档与 prefill 档只在判据内一致：DP 的 `mid` 按每卡 `I` 切片的 1×128 组量化（AR 按行），prefill 另由大行 tile 的 Down 在 K 循环里合并组 scale、shared 在 home 卡整个算；DS AR 在 CUDA graph 捕获里 M 10–16 走 stream 档，与 DP 的 decode 档（`M_r` 3–4）只在判据内一致；MTP / Pro 的 #8 与 #7 只在容差内一致：`Down_tp` 路径把行 scale 移到求和时乘，Pro DP8 另把 shared 放在 home 卡整个算（3.6 B）；decode 档 x 全为 ±inf 的行两层各出一组有限值、不逐位（原因未查） |
+| CUDA graph 重放与 eager 逐位相同 | 除 DS AR M 10–16 外全部 | DS AR M 10–16 在捕获里走 stream 档 H 切（`decode_w2h_max_m_graph`），eager 走 decode 档：两档的量化与求和次序不同、输出 bf16 舍入 2 次对 1 次，只在判据内一致（stream 档 H 切对 FP32 参考 calc_diff 2.8e-6–3.0e-6、err_ratio 0.39–0.69%，3.5 E3 折叠）；同一档的重放与 eager 逐位相同 |
 | 前提 | 没有等待超时 | 超时那次输出作废、置错误位，集体重置前之后的调用也可能错（[2.4](#24-跨卡同步)） |
 
 <details><summary>边界的实测 · 换形状重测清单 · 舍入次数 · DP 与 AR 的其余差别</summary>
@@ -220,28 +236,28 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 
 | 边界 | 规则 | 依据（实测） |
 |---|---|---|
-| decode → stream | `M ≤ decode_max_m`（`LayerTune` 按层：DS 16、MTP 6、Pro 22）；DS AR 在 CUDA graph 捕获里 `M ≤ decode_max_m_graph`（9；`w2h_only` 层的 `decode_w2h_max_m_graph` 也是 9；`prepare` 把界后到 16 的批两档都跑一遍）；decode 交换缓冲最多 32 行 | 切 `I` 后 stream 更早反超 decode：带 shared 的 DS 层 M7–10 走 stream + `moesum_lamport` 比 decode 快 6–10%（提交信息）；Pro（decode 权重非临时读之后）decode 是 stream 的 M8 0.76×、M16 0.90×、M20 0.95×、M24 1.02×，DP8 `M_r` 1 / 2 / 3 为 0.80 / 0.90 / 1.01×；DS（MI300X，权重非临时读）decode 是 stream 的 M8 0.907×，到 M16（DP `M_r` 4）是 1.087×，界先取 M12；decode 上限放到 M16（全程混合 Down）再测（同窗 ×3）：TP4 M16 0.963×、DP4 `M_r` 4 0.955×，界改 M16（MI300X 同窗 A/B）；DS AR 按 CUDA graph 重测（M18 之后，同窗 stream ÷ decode，graph 4 次调用一图背靠背 / 重放前对齐 / 重放前冲缓存，3–6 个进程）：M9 0.99 / 1.01 / 1.05、M10 0.91 / 0.93 / 0.99、M11 0.93 / 0.96 / 0.99、M12 0.91 / 0.99 / 1.011（冷缓存 6 个进程都 > 1.004，同进程的空臂 1.003）、M13 0.903 / 0.930 / 0.963、M14 0.877 / 0.886 / 0.921、M15 0.853 / 0.883 / 0.906、M16 0.820 / 0.846 / 0.883，孤立口径三种都不慢的只有 13 起；sglang 一步 decode 里 MoE 夹在 attention 与它的 all-reduce 之间，按层间上下文再测（一图 8 层：attention 替身 + custom all-reduce + MoE，MoE 部分 = 减去无 MoE 臂的同轮差；界 9 ÷ 界 12，3 进程）：M10 / 11 / 12 0.933 / 0.890 / 0.878（每层各一组权重的全冷 0.936 / 0.888 / 0.876），K 0.93 / 0.93 / 0.91、B 0.92 / 0.94 / 0.96，只有冷缓存的单次调用（F）M12 慢 0.8–1.1%（两个窗口；M10 / 11 快 1.0 / 1.4%），M9、13、16 两界同路、差 ≤ 0.4%；界 8 的 M9 上下文快 3% 而 F 慢 6%，不取：孤立口径三种都不慢的规则只到 13，sglang 的 decode 一步一张图、MoE 夹在 attention 与它的 all-reduce 之间，改按层间上下文取，捕获里取 9（同 `w2h_only` 层）；eager 同窗 bench 协议 M10 0.98–0.99、M13 0.92–0.94、M16 0.84，背靠背却受主机下发限（stream 档每次调用下发约 130–320 µs、decode 档约 100 µs）：M9–12 1.5–2.4×、M13 1.2–1.3×、M14 1.03、M15 0.96–1.87、M16 0.94，两种 eager 口径不一致，eager 的界留 16；`w2h_only` 层（M21，同窗：它的 stream 档 H 切 ÷ 它读 w2h 的 decode 档，graph 三种口径，3 个进程）：M9 0.955 / 0.973 / 1.033、M10 0.890 / 0.901 / 0.967、M11 0.903 / 0.919 / 0.976、M12 0.867 / 0.943 / 0.983，冷缓存 M9 慢，界取 9（对默认构造：M10–12 默认在捕获里也走 stream 档，K / B / F 为 0.989–0.999 / 0.975–0.982 / 0.966–0.995，3.5 E3） |
-| stream → prefill | `R ≤ 44`（`LayerTune` 按层：Pro AR 56，MTP 32）；DS DP 的 stream 档 H 切批次 `R ≤ 54`（`dp_stream_hsplit_max_rows`，不受下一行的封顶；不建 H 切的层仍是 44） | DS R24 / 26 0.97 / 1.00×；Pro（`I` 384，24 行的规则按 DS 定、不套）stream 是 prefill 的 TP8 R32 / 40 / 48 / 56 / 64 = 0.84 / 0.90 / 0.96 / 0.98 / 1.09×，DP8 R32 / 40 / 48 = 0.89 / 0.94 / 1.03×；DS 在 MI300X 上 R32（M2048）stream 是 prefill 的 0.808×、DP R32（`M_r` 512）0.873×，原来「路由 ≥ 4096 时 `R ≤ 24`」的规则（MI308X）去掉；R48 / 56 仍快（0.881 / 0.938×），但 `I ≥ 512` 时上限另由模块常量封顶在 44（下一行），没放宽（MI300X 同窗 A/B）；DS DP 的 H 切批次（M16，同窗 ÷ A80，bench / 背靠背）：stream 档 H 切对 `Down_tp`（x 走 SDMA）768 0.910 / 0.901 对 0.965 / 0.964×、864 0.946 / 0.943 对 0.962 / 0.956×、872 0.951 / 0.957 对 0.960 / 0.957×、880 0.955 / 0.963 对 0.961 / 0.955×、896 0.961 / 0.965 对 0.963 / 0.953×、960 0.982 / 0.997 对 0.963 / 0.954×：864 两口径都快，880 起背靠背慢（按背靠背取舍）→ `R` 54。越界变慢是因为 stream Gate/Up 随排序块数涨：`R` 60 时 28% 的 expert 溢出到第 2 块、`R` 64 时 47%（P24） |
-| 同上，`I ≥ 512` | 块 64 的 stream Down 要能把整块激活放进 LDS（`I ≤ 960`），否则上限 28（模块常量 `STREAM_MAX_ROWS` / `STREAM_BM32_ROWS`，按 TP stream Down 定；DS DP 的 stream 档 H 切批次换 H 切的 Down，不套） | MTP R32（M1365）stream 是 prefill 的 0.96×；MTP 的上限 32 行（M1366 起 prefill）是原来「`H ≥ 5120`、`I ≥ 512` 且路由 ≥ 4096 时 24 行」规则在 MTP 上的分界（拆行时换成这一行的上限，分界不变）：24 行的规则按 DS 定，M1365 仍快 4%，边界可能偏早 |
-| 排序块 `BM` | `R ≤ 12` 用 16、`≤ 28` 用 32、否则 64；DS AR 的界 1 / 13，Pro AR 0.75 / 13，DS DP 1 / 25，Pro DP 0.75 / 25 | 约每 expert 一行时块 32 要为一两行算整个 32 行 tile：Qwen M48 块 16 是块 32 的 0.82–0.88×；12、28 两个界在 `MODELS` 的层上依据未记录；另一单卡任务在 MiMo 形状上记过界附近：块 16 的界放宽到 17 行时 M512 慢 12–24%，M1024 改用块 32 慢 2–5%；Pro 块 32 是块 16 的 R0.5 1.019×、R1–12 0.92–0.99×，DP 块 64 是块 32 的 R24 1.035×、R26 0.985×、R28 0.955×；DS（MI300X）由 12 / 28 改 0.75 / 13 时 M1280 0.962×，AR 第一个界取 1（M64 仍走块 16）、配 `moesum_lamport` 到 M512 后 M64 1.002×、M1024 0.952×（MI300X 同窗 A/B）；DS DP 的第一个界由 0.75 改 1（`M_r` 13–16 回块 16）：`M_r` 16 0.989×（同窗 ×3）；AR 的块 64 只配流式 `Down_tp`（见 ⑤ DS / MTP / Pro 一行） |
-| ⑤ DS / MTP / Pro：`moesum_lamport` → 融合 | AR `M ≤ 1024`（DS 512、Pro 832）用 `moesum_lamport`；DP 输出 < 1 MiB（`M_r ≤ 25`，Pro `≤ 9`）用 `moesum_lamport`；更大：AR 融进 Down，DP 的 stream 档用 `reduce_flag`（DS DP4 `M_r` 256–864 走 H 切，见下面「DP stream：H 切」；层不建 H 切时 401–704 的块 64 融进 Down：流式 `Down_tp`，5 个列块、每 tile 4 个 token，owner 是 home 卡）、prefill 融进 Down | `moesum_lamport` 是 all-reduce 的 0.97–0.99×，AR 1024 行内也快过融进 Down（0.98–0.99×，M1536 1.014×）；DP stream 档融进 Down 是对照的 1.014–1.059×，`Down → reduce_flag` 0.979–0.996×：每卡只有 `M_r` 行，X / Y 的开销摊不开（提交信息）；L21 重测 DS DP4（同窗对 `Down → reduce_flag`）：块 64 融进 `M_r` 448 / 512 / 640 bench 0.953 / 0.926 / 0.917、背靠背 0.982 / 0.981 / 0.976、能量 0.984 / 0.975 / 0.974，块 32 仍不快（`M_r` 256 1.017 / 1.031，384 0.975 / 0.998；10 个列块、每 tile 8 个 token 在 `M_r` 64–256 慢 1.20–1.35×）；Pro 的流式 `Down_tp`（块 64）是 `moesum_lamport`（块 32）的 M768 1.019×、M832 1.001×、M896 0.993×、M1024 0.973×，块 32 的 `Down_tp` 是 1.06–1.16×；DS（MI300X）`moesum_lamport` 只到 M512 时 M1024 0.941×（MI300X 同窗 A/B） |
-| ② 持久化版 | `H ≥ 5120`、`E ≥ 256` 且路由 ≥ 98304，`H` 要是 512 的倍数；DS DP4 的 `Down_tp` 档另从 `M_r` 1696 起用（`LayerTune.dp_gateup_persist`：`W·M_r` > 6780；只有不建 H 切的层走得到，建了 H 切的层 `Down_tp` 只到 1408；16 B 布局，M7 时测点 `M_r` 2048：层内 bench 1.00×、背靠背 0.97×、能量 0.97×；AR M8192 bench 1.01× 不用）；1025–1695 用 4 wave 版（M16 起到 1535，M23 延到 1695）：同窗 ÷ 持久化 1040 / 1088 / 1152 / 1216 / 1280 bench 0.967 / 0.959 / 0.953 / 0.951 / 0.953×、背靠背 0.983 / 0.971 / 0.966 / 0.963 / 0.961×，1535 0.976–0.981 / 0.995–1.003×（P24）；M23 在 1249–2048（均匀与 Zipf 0.7 三个排列，每点 2–4 对）bench 0.953–0.999×、背靠背 0.973–1.015×：持久化处处不比 4 wave 快，1696 不是交叉点（2048 也是 bench 0.985–0.989×），2048 以上没测 | Gate/Up 耗时对 4 wave 版：DS M8192（49152）1.02×、M16384（98304）0.94×（不满的块也算整 64 行）；MTP（`E` 128）0.99–1.02×，不用。门槛取在输、赢两点之间，中间没测（3.2 D） |
-| ②④ 按 XCD 分块 | `H ≥ 5120` 且路由 ≥ 16384；XCD 数 DS 与 Pro 8（MI300X）、MTP 4（MI308X） | 同一排序块的各通道格与同 expert 的相邻块共用一个 XCD 的 L2：DS M32768 0.96×；Pro 按 4 个 XCD 分时，同一块被拆到两个 XCD：DP8 `M_r` 512–4096 慢 0.7–3.8%、TP8 M4096 慢 1.3%；DS 改按 8 个：TP4 M16384 0.966–0.972×、DP4 `M_r` 8192 0.976–0.977×（Down_tp −4.5%、Gate/Up −5.8%，MI300X 同窗 A/B） |
+| decode → stream | `M ≤ decode_max_m`（`LayerTune` 按层：DS 16、MTP 6、Pro 22）；DS AR 在 CUDA graph 捕获里（与 `prepare` 的预热）`M ≤ decode_w2h_max_m_graph`（9；`prepare` 把界后到 16 的批两档都跑一遍）；decode 交换缓冲最多 32 行 | DS（同窗：它的 stream 档 H 切 ÷ 它读 w2h 的 decode 档，graph 三种口径 K 四次调用一图背靠背 / B 重放前对齐 / F 重放前冲缓存，3 个进程）：M9 0.955 / 0.973 / 1.033、M10 0.890 / 0.901 / 0.967、M11 0.903 / 0.919 / 0.976、M12 0.867 / 0.943 / 0.983，冷缓存 M9 慢，捕获里取 9；eager 的界 16 是在 TP 排法（同 DS 形状）上定的，没在 w2h 上重调（读 w2h 的 decode 在 M13–16 比 TP 排法的两 kernel decode 慢约 4%，3.2 A 折叠）。以下是 TP 排法上的依据。切 `I` 后 stream 更早反超 decode：带 shared 的 DS 层 M7–10 走 stream + `moesum_lamport` 比 decode 快 6–10%（提交信息）；Pro（decode 权重非临时读之后）decode 是 stream 的 M8 0.76×、M16 0.90×、M20 0.95×、M24 1.02×，DP8 `M_r` 1 / 2 / 3 为 0.80 / 0.90 / 1.01×；DS（MI300X，权重非临时读）decode 是 stream 的 M8 0.907×，到 M16（DP `M_r` 4）是 1.087×，界先取 M12；decode 上限放到 M16（全程混合 Down）再测（同窗 ×3）：TP4 M16 0.963×、DP4 `M_r` 4 0.955×，界改 M16（MI300X 同窗 A/B）；DS AR 按 CUDA graph 测（同窗 stream ÷ decode，graph 三种口径，3–6 个进程）：M9 0.99 / 1.01 / 1.05、M10 0.91 / 0.93 / 0.99、M11 0.93 / 0.96 / 0.99、M12 0.91 / 0.99 / 1.011（冷缓存 6 个进程都 > 1.004，同进程的空臂 1.003）、M13 0.903 / 0.930 / 0.963、M14 0.877 / 0.886 / 0.921、M15 0.853 / 0.883 / 0.906、M16 0.820 / 0.846 / 0.883，孤立口径三种都不慢的只有 13 起；sglang 一步 decode 里 MoE 夹在 attention 与它的 all-reduce 之间，按层间上下文再测（一图 8 层：attention 替身 + custom all-reduce + MoE，MoE 部分 = 减去无 MoE 臂的同轮差；界 9 ÷ 界 12，3 进程）：M10 / 11 / 12 0.933 / 0.890 / 0.878（每层各一组权重的全冷 0.936 / 0.888 / 0.876），K 0.93 / 0.93 / 0.91、B 0.92 / 0.94 / 0.96，只有冷缓存的单次调用（F）M12 慢 0.8–1.1%（两个窗口；M10 / 11 快 1.0 / 1.4%），M9、13、16 两界同路、差 ≤ 0.4%；界 8 的 M9 上下文快 3% 而 F 慢 6%，不取：孤立口径三种都不慢的规则只到 13，sglang 的 decode 一步一张图、MoE 夹在 attention 与它的 all-reduce 之间，改按层间上下文取，捕获里取 9；eager 同窗 bench 协议 M10 0.98–0.99、M13 0.92–0.94、M16 0.84，背靠背却受主机下发限（stream 档每次调用下发约 130–320 µs、decode 档约 100 µs）：M9–12 1.5–2.4×、M13 1.2–1.3×、M14 1.03、M15 0.96–1.87、M16 0.94，两种 eager 口径不一致，eager 的界留 16 |
+| stream → prefill | `R ≤ 44`（`LayerTune` 按层：Pro AR 56，MTP 32）；DS DP `R ≤ 70`（`dp_w2h_stream_max_rows`：H 切的 Down 不受下一行的封顶，界见「DS DP：stream H 切 → prefill H 切」一行）；DS AR 没有 prefill 档（过 `R` 44 分段，3.5 E3） | DS R24 / 26 0.97 / 1.00×；Pro（`I` 384，24 行的规则按 DS 定、不套）stream 是 prefill 的 TP8 R32 / 40 / 48 / 56 / 64 = 0.84 / 0.90 / 0.96 / 0.98 / 1.09×，DP8 R32 / 40 / 48 = 0.89 / 0.94 / 1.03×；DS 在 MI300X 上 R32（M2048）stream 是 prefill 的 0.808×、DP R32（`M_r` 512）0.873×；R48 / 56 仍快（0.881 / 0.938×），但 `I ≥ 512` 时上限另由模块常量封顶在 44（下一行），没放宽（MI300X 同窗 A/B；以上都是 TP 排法）。stream 档的上限再往上越来越慢：stream Gate/Up 的耗时随 64 行排序块数涨，`R` 60 时 28% 的 expert 溢出到第 2 块、`R` 64 时 47%（DS DP 的 H 切另按「DS DP：stream H 切 → prefill H 切」一行定到 `R` 70，3.5 E2 折叠） |
+| 同上，`I ≥ 512` | 块 64 的 stream Down 要能把整块激活放进 LDS（`I ≤ 960`），否则上限 28（模块常量 `STREAM_MAX_ROWS` / `STREAM_BM32_ROWS`，按 TP stream Down 定；DS DP 的 stream 档换 H 切的 Down，不套；DS AR 的分段长度仍按 44 取） | MTP R32（M1365）stream 是 prefill 的 0.96×；MTP 的上限 32 行（M1366 起 prefill）是原来「`H ≥ 5120`、`I ≥ 512` 且路由 ≥ 4096 时 24 行」规则在 MTP 上的分界（拆行时换成这一行的上限，分界不变）：24 行的规则按 DS 定，M1365 仍快 4%，边界可能偏早 |
+| 排序块 `BM` | `R ≤ 12` 用 16、`≤ 28` 用 32、否则 64；DS AR 的界 1 / 13，Pro AR 0.75 / 13，DS DP 1 / 25，Pro DP 0.75 / 25 | 约每 expert 一行时块 32 要为一两行算整个 32 行 tile：Qwen M48 块 16 是块 32 的 0.82–0.88×；12、28 两个界在 `MODELS` 的层上依据未记录；另一单卡任务在 MiMo 形状上记过界附近：块 16 的界放宽到 17 行时 M512 慢 12–24%，M1024 改用块 32 慢 2–5%；Pro 块 32 是块 16 的 R0.5 1.019×、R1–12 0.92–0.99×，DP 块 64 是块 32 的 R24 1.035×、R26 0.985×、R28 0.955×；DS（MI300X）由 12 / 28 改 0.75 / 13 时 M1280 0.962×，AR 第一个界取 1（M64 仍走块 16）、配 `moesum_lamport` 到 M512 后 M64 1.002×、M1024 0.952×（MI300X 同窗 A/B）；DS DP 的第一个界由 0.75 改 1（`M_r` 13–16 回块 16）：`M_r` 16 0.989×（同窗 ×3）；TP 排法里 AR 的块 64 只配流式 `Down_tp`（见 ⑤ 一行）；DS 的 stream 档 H 切沿用这组界 |
+| ⑤ MTP / Pro：`moesum_lamport` → 融合 | AR `M ≤ 1024`（Pro 832）用 `moesum_lamport`；DP 输出 < 1 MiB（`M_r ≤ 25`，Pro `≤ 9`）用 `moesum_lamport`；更大：AR 融进 Down，DP 的 stream 档用 `reduce_flag`、prefill 融进 Down；DS 的各档走 H 切，不看这一条（DS 行里的 TP 排法字段：AR 512，DP 的块 64 段融进 Down，5 个列块、每 tile 4 个 token，现行各层走不到） | `moesum_lamport` 是 all-reduce 的 0.97–0.99×，AR 1024 行内也快过融进 Down（0.98–0.99×，M1536 1.014×）；DP stream 档融进 Down 是对照的 1.014–1.059×，`Down → reduce_flag` 0.979–0.996×：每卡只有 `M_r` 行，X / Y 的开销摊不开（提交信息）；DS DP4 形状上（同窗对 `Down → reduce_flag`）：块 64 融进 `M_r` 448 / 512 / 640 bench 0.953 / 0.926 / 0.917、背靠背 0.982 / 0.981 / 0.976、能量 0.984 / 0.975 / 0.974，块 32 仍不快（`M_r` 256 1.017 / 1.031，384 0.975 / 0.998；10 个列块、每 tile 8 个 token 在 `M_r` 64–256 慢 1.20–1.35×）；Pro 的流式 `Down_tp`（块 64）是 `moesum_lamport`（块 32）的 M768 1.019×、M832 1.001×、M896 0.993×、M1024 0.973×，块 32 的 `Down_tp` 是 1.06–1.16×；DS（MI300X）`moesum_lamport` 只到 M512 时 M1024 0.941×（MI300X 同窗 A/B） |
+| ② 持久化版 | `H ≥ 5120`、`E ≥ 256` 且路由 ≥ 98304，`H` 要是 512 的倍数：Pro（MTP 的 `E` 128 不用）；DS 的各档不走（AR 分段跑 stream 档，DP 的 prefill 档用 H 切的大行 tile Gate/Up） | Gate/Up 耗时对 4 wave 版（DS 形状，TP 排法）：M8192（49152）1.02×、M16384（98304）0.94×（不满的块也算整 64 行）；MTP（`E` 128）0.99–1.02×，不用。门槛取在输、赢两点之间，中间没测（3.2 D）；DS 形状的 DP `Down_tp` 档在 `M_r` 1040–2048 持久化处处不比 4 wave 版快（4 wave ÷ 持久化 bench 0.951–0.999×、背靠背 0.961–1.015×，均匀与 Zipf 0.7） |
+| ②④ 按 XCD 分块 | `H ≥ 5120` 且路由 ≥ 16384（prefill 的 Gate/Up 与 `Down_tp`）；XCD 数 Pro 8（MI300X）、MTP 4（MI308X）；DS 的 prefill 档走 H 切，gateup_lm / down_lm 自己按 XCD 发项（3.2 E、3.4 D） | 同一排序块的各通道格与同 expert 的相邻块共用一个 XCD 的 L2：DS M32768 0.96×；Pro 按 4 个 XCD 分时，同一块被拆到两个 XCD：DP8 `M_r` 512–4096 慢 0.7–3.8%、TP8 M4096 慢 1.3%；DS 形状按 8 个：TP4 M16384 0.966–0.972×、DP4 `M_r` 8192 0.976–0.977×（Down_tp −4.5%、Gate/Up −5.8%，MI300X 同窗 A/B） |
 | ④ 激活分两段取 | `I > 512` | LDS 20 KiB（不分 36），每 CU 2 个 WG（3.4 C） |
 | stream 档 shared：折叠 → 并进 routed | 按批的总行数（DP 为 `W·M_r`，与 AR 同界）：DS 全部、Pro `M ≤ 256` 与 ≥ 833 并进；MTP 不并进 | 实测与理由见 3.6 C 折叠里的「分档」：Pro TP M512 并进慢约 2%（DP `M_r` 64 同界折叠）；Pro TP M32 0.988×、DS TP M512 0.998×（同窗） |
-| DP decode 入口：`quant_ag` → 并进 Gate/Up | `dp_decode_ag` 按批的总行数：Pro DP8 整个 decode 档，DS DP4 `M_r` ≤ 2；MTP 不并进 | 同窗 ×3（整层）：Pro `M_r` 1 / 2 0.922 / 0.956×；DS 0.916–0.922 / 0.958–0.968×，`M_r` 4 1.007–1.011×（等旗的 WG 占槽，3.2 A 折叠） |
-| DP stream 入口：行汇集并进 Gate/Up | `dp_stream_ag` 按批的总行数：DS DP4 `M` > 1600（`M_r` 401–864，即块 64 段），入口先发每行首 1 KiB；Pro、MTP 不并进 | 同窗 ×3（整层，5 个窗口的中位）：DS `M_r` 512 / 704 0.963–0.965 / 0.961–0.977×（704 随窗口漂移）；DS 块 32 的 `M_r` 256 0.974–0.977×、Pro `M_r` 256 / 352 0.973–0.977 / 0.976–0.978×，不到 3%，不开（3.2 B 折叠） |
-| DP stream：routed 块按 XCD 分块 | `dp_stream_xcd_chunk` 按批的总行数：DS DP4 `M` > 256（`M_r` 65–864；测点 64 不分、128 分）4 块一组，Gate/Up、不带求和的 Down 与块 64 段的流式 `Down_tp`（每个列块的 compute WG）都分；AR、Pro、MTP 不分 | 偏斜路由下同一 expert 的多块原来按发射号落在相邻 XCD、各读一遍 W：Zipf 0.7 时块数 +16%，层内 PMC 读字节 Gate/Up +14.7%、Down +14.0%（`M_r` 256）。同窗（整层，两份配对）：Zipf 0.7 `M_r` 256 / 512 bench 0.979 / 0.981×、背靠背 0.975 / 0.973×、能量 0.974 / 0.968×，Zipf 1.0 同幅；均匀 `M_r` 128–512 bench 0.996–1.001×、背靠背 0.987–0.993×；`M_r` 64 均匀背靠背 1.007×，不分；8 块一组 Zipf 0.7 `M_r` 128 慢 2%。流式 `Down_tp` 再分组（同窗 ÷ 只分 Gate/Up）：Zipf 0.7 `M_r` 448 / 512 / 640 背靠背 1.000 / 1.000 / 0.985×、能量 0.991×，Zipf 1.0 背靠背 0.998 / 0.984 / 0.983×，均匀 bench 0.994–0.999×、背靠背 0.995–1.004× |
-| DP stream：`mid` 在 Gate/Up 收尾量化 | `dp_stream_qout`：DS DP4 整个 stream 档（`M_r` 5–864）；Pro、MTP 不用 | 同窗对单独发 `row_quant_fp8`（3 轮）：`M_r` 8–512 bench 0.998–1.004×，能量 128 / 256 / 512 0.986 / 0.972 / 0.980×；Gate/Up 多 3–7 µs，省掉的行量化 5–12 µs（3.2 B 折叠） |
-| DP stream：H 切 | `dp_stream_hsplit` 按 `W·M_r`：DS DP4 `M_r` 256–864（要 `dp_stream_qout`、shared 并进，且层建了 H 切；上界见「stream → prefill」一行） | 同窗对 TP 路径：`M_r` 400 / 512 / 704 bench 0.962 / 0.969 / 0.977×、背靠背 0.966 / 0.968 / 0.952×；256 配并进入口的确定性排序 bench 0.957×、背靠背 0.978×（排序单独 launch 时背靠背 1.003×）；128 开 H 切 bench 1.02–1.04×、背靠背 1.02–1.03×（L39；L41 在另一窗口测得 1.001 / 1.021），192 背靠背 0.994×（L41），不开（3.5 E2 折叠） |
-| DP stream 入口：排序并进、64 个 WG | `dp_entry_sort`：DS DP4 `M_r` 16–864（256–864 并进的是 H 切的确定性排序；`w2h_only` 的 DP 层按 `dp_w2h_entry_sort`，5–1120 全并进，实测见表上「`w2h_only` 的 DP4 层」一条）；`dp_entry_wgs`：DS DP4 stream 档（`M` ≤ 3456）64 个 WG，其余 16 个（x 走 SDMA 的批次入口用 `HSPLIT_XAG_WGS` 64 个） | 排序并进同窗 4 轮：`M_r` 16–512 bench 0.977–0.994×、背靠背 0.976–0.990×；`M_r` 8 bench 0.983–0.985×，背靠背两次 1.036 / 1.066×：GPU 时间约 210 µs、与主机下发约 230 µs 相当，持续窗时而落进主机受限的慢模式（双峰），同一模式内快约 1.3%，没过事先定的背靠背 ≤ 1.005，不开（9–15 没测）；`w2h_only` 层 5–15 也并进：它的 stream 档多 3 个 kernel，背靠背一直受主机下发限（推断），省一次 launch 稳定兑现（上面「`w2h_only` 的 DP4 层」一条）。64 个 WG 对 16 个：整层 `M_r` 128–704 bench 0.991–0.997×（3.1 A 折叠） |
-| `w2h_only` DP：stream H 切 → prefill H 切 | `dp_w2h_stream_max_rows`：`R ≤ 70`（`M_r` 1120）走 stream 档 H 切，其上 prefill 档 H 切（只在 `w2h_only` 的 DP 层；入口过了 `R` 54 按 54 的设置） | 同窗 ÷ 默认构造（`Down_tp`，2 进程 × 2 份，bench / 背靠背），stream H 切 对 prefill H 切：均匀 865 0.974 / 0.955 对 1.198 / 1.208、992 1.028 / 1.045 对 1.111 / 1.130、1024 1.038 / 1.066 对 1.073 / 1.102、1056 1.044 / 1.093 对 1.046 / 1.082、1088 1.055 / 1.093 对 1.026 / 1.071、1152 1.068 / 1.118 对 0.995 / 1.035、1248 1.082 / 1.142 对 0.968 / 1.011；Zipf 0.7（排列 161）865 1.013 / 1.018 对 1.229 / 1.227、1024 1.041 / 1.067 对 1.155 / 1.184、1088 1.048 / 1.077 对 1.123 / 1.165、1152 1.058 / 1.095 对 1.109 / 1.151、1248 1.071 / 1.102 对 1.070 / 1.116。交叉点均匀约 1056、Zipf 0.7 约 1250，取两种路由最坏多花的相近处 `R` 70（1120：均匀多花至多约 5 点、Zipf 0.7 约 6–7 点）；sglang 的补齐点 1024 / 1280 落在两侧，界取 1024–1279 之间任一处都一样。入口按 `R` 54 的设置（64 个 WG、排序并进）比按批大小（16 个 WG、单独排序）快：865 bench 0.974 对 0.998×、992 1.032 对 1.060× |
-| prefill shared Down：GEMM → `Down_tp` 的 C_s | AR `M ≥ 8192`（`shared_in_downtp_min_m`，Pro 与 DS） | Pro M8192 0.988×、M16384 0.967×；DS M4096 1.029×、M8192 0.965×（同窗，3.6 A 折叠） |
+| DP decode 入口：`quant_ag` → 并进 Gate/Up | `dp_decode_ag` 按批的总行数：Pro DP8 整个 decode 档；MTP 不并进；DS 的入口总是并进读 w2h 的整层单 kernel（3.2 A），不看这个字段 | 同窗 ×3（整层）：Pro `M_r` 1 / 2 0.922 / 0.956×；DS 形状的两 kernel 版 0.916–0.922 / 0.958–0.968×，`M_r` 4 1.007–1.011×（等旗的 WG 占槽，3.2 A 折叠）；读 w2h 的整层单 kernel 并进入口对先发 `quant_ag`（÷ TP 排法，`M_r` 1–4）：bench 0.979 / 1.019 / 1.041 / 1.065× 对 1.033 / 1.046 / 1.048 / 1.059×（3.2 A） |
+| DP stream 入口：行汇集并进 Gate/Up | `dp_stream_ag` 按批的总行数：DS DP `M` > 1600（`M_r` 401–1120，即块 64 段），入口先发每行首 1 KiB；Pro、MTP 不并进 | 同窗 ×3（整层，5 个窗口的中位；TP 排法的 stream 档上测）：DS `M_r` 512 / 704 0.963–0.965 / 0.961–0.977×（704 随窗口漂移）；DS 块 32 的 `M_r` 256 0.974–0.977×、Pro `M_r` 256 / 352 0.973–0.977 / 0.976–0.978×，不到 3%，不开（3.2 B 折叠） |
+| DP stream：routed 块按 XCD 分块 | `dp_stream_xcd_chunk` 按批的总行数 `M` > 256：DS 的 stream 档 H 切（DP `M_r` 65–1120，测点 64 不分、128 分；AR M 257–2816）4 块一组，Gate/Up 与 Down H 都分；Pro、MTP 不分 | 不分组时偏斜路由下同一 expert 的多块按发射号落在相邻 XCD、各读一遍 W：Zipf 0.7 时块数 +16%，层内 PMC 读字节 Gate/Up +14.7%、Down +14.0%（`M_r` 256）。同窗（整层，两份配对）：Zipf 0.7 `M_r` 256 / 512 bench 0.979 / 0.981×、背靠背 0.975 / 0.973×、能量 0.974 / 0.968×，Zipf 1.0 同幅；均匀 `M_r` 128–512 bench 0.996–1.001×、背靠背 0.987–0.993×；`M_r` 64 均匀背靠背 1.007×，不分；8 块一组 Zipf 0.7 `M_r` 128 慢 2%。流式 `Down_tp` 再分组（同窗 ÷ 只分 Gate/Up）：Zipf 0.7 `M_r` 448 / 512 / 640 背靠背 1.000 / 1.000 / 0.985×、能量 0.991×，Zipf 1.0 背靠背 0.998 / 0.984 / 0.983×，均匀 bench 0.994–0.999×、背靠背 0.995–1.004× |
+| stream：`mid` 在 Gate/Up 收尾量化 | DS 的整个 stream 档：DP `M_r` 5–1120 按 1×128 组（`dp_stream_qout`），AR 按行（3.5 E3）；Pro、MTP 不用 | 同窗对单独发 `row_quant_fp8`（TP 排法的按行版，3 轮）：`M_r` 8–512 bench 0.998–1.004×，能量 128 / 256 / 512 0.986 / 0.972 / 0.980×；Gate/Up 多 3–7 µs，省掉的行量化 5–12 µs（3.2 B 折叠） |
+| DP stream：H 切 ÷ TP 排法 | DS DP 的整个 stream 档走 H 切（`M_r` 5–1120）：层只存 w2h；`dp_stream_hsplit`（TP 排法的层从 256 起）现行各层走不到 | 同窗对 TP 排法的 stream 档：`M_r` 400 / 512 / 704 bench 0.962 / 0.969 / 0.977×、背靠背 0.966 / 0.968 / 0.952×；256（配并进入口的确定性排序）bench 0.957×、背靠背 0.978×（排序单独 launch 时背靠背 1.003×）；小批是 H 切的代价：128 bench 1.001–1.04×、背靠背 1.02–1.03×，192 背靠背 0.994×（3.5 E2 折叠） |
+| DP stream 入口：排序并进、64 个 WG | `dp_w2h_entry_sort`：DS DP 整个 stream 档（`M_r` 5–1120）并进确定性排序；`dp_entry_wgs`：DS DP stream 档 64 个 WG（864 之后按 864 的设置取），其余 16 个（x 走 SDMA 的批次入口用 `HSPLIT_XAG_WGS` 64 个）；`dp_entry_sort`（TP 排法的层 16–864）现行各层走不到 | 同窗对单独 launch 的确定性排序：`M_r` 5 / 8 / 12 / 15 bench 均匀 0.968 / 0.976 / 0.981 / 0.978×、Zipf 0.7 0.960 / 0.968 / 0.972 / 0.976×，背靠背 5 / 8 为 0.95–0.96×、12 / 15 在噪声内（小批的 stream 档 H 切比 TP 排法多 3 个 kernel，背靠背受主机下发限，推断）；256–704 bench 0.957–0.997×（3.1 A 折叠）。TP 排法的非确定性排序并进：`M_r` 16–512 bench 0.977–0.994×、背靠背 0.976–0.990×；8 的 GPU 时间约 210 µs、与主机下发约 230 µs 相当，背靠背双峰。64 个 WG 对 16 个：整层 `M_r` 128–704 bench 0.991–0.997×（3.1 A 折叠） |
+| DS DP：stream H 切 → prefill H 切 | `dp_w2h_stream_max_rows`：`R ≤ 70`（`M_r` 1120）走 stream 档 H 切，其上 prefill 档 H 切；入口过了 `R` 54（`M_r` 864）按 864 的设置 | 同窗 ÷ TP 排法的 `Down_tp`（x 走 SDMA；2 进程 × 2 份，bench / 背靠背），stream H 切 对 prefill H 切：均匀 865 0.974 / 0.955 对 1.198 / 1.208、992 1.028 / 1.045 对 1.111 / 1.130、1024 1.038 / 1.066 对 1.073 / 1.102、1056 1.044 / 1.093 对 1.046 / 1.082、1088 1.055 / 1.093 对 1.026 / 1.071、1152 1.068 / 1.118 对 0.995 / 1.035、1248 1.082 / 1.142 对 0.968 / 1.011；Zipf 0.7（排列 161）865 1.013 / 1.018 对 1.229 / 1.227、1024 1.041 / 1.067 对 1.155 / 1.184、1088 1.048 / 1.077 对 1.123 / 1.165、1152 1.058 / 1.095 对 1.109 / 1.151、1248 1.071 / 1.102 对 1.070 / 1.116。交叉点均匀约 1056、Zipf 0.7 约 1250，取两种路由最坏多花的相近处 `R` 70（1120：均匀多花至多约 5 点、Zipf 0.7 约 6–7 点）；sglang 的补齐点 1024 / 1280 落在两侧，界取 1024–1279 之间任一处都一样。入口按 864 的设置（64 个 WG、排序并进）比按批大小（16 个 WG、单独排序）快：865 bench 0.974 对 0.998×、992 1.032 对 1.060× |
+| prefill shared Down：GEMM → `Down_tp` 的 C_s | Pro AR `M ≥ 8192`（`shared_in_downtp_min_m`；DS 的 AR 没有 prefill 档） | Pro M8192 0.988×、M16384 0.967×；DS 形状（TP 排法）M4096 1.029×、M8192 0.965×（同窗，3.6 A 折叠） |
 | DP 本地 shared：侧流量化 → 主流先量化 | `dp_shared_preq` 按 `W·M_r`：Pro `M_r` ≤ 2048；DS 不设：prefill 档的 x 全走 SDMA 全收集，本卡行都先量化（SDMA 发的是量化好的行） | Pro `M_r` 512–2048 0.981–0.986×、4096 1.016×；DS 1024 / 2048 1.001 / 0.991×、4096 1.020×、8192 0.979×（同窗，3.6 B 折叠） |
-| DP prefill 入口：x 走 SDMA 全收集 | `dp_xag_min_m`：DS DP4 全部 `Down_tp` 档（M16 起；原先 `M_r` ≥ 1024），x 行由 SDMA 按行号全收集，入口只推 scale 与路由（3.1 A） | 同窗对 `quant_ag_pq`（16 个 WG 的 CU 远端写）：`M_r` 768 / 864 / 896 / 960 / 992 bench 0.965 / 0.962 / 0.963 / 0.963 / 0.962×、背靠背 0.964 / 0.956 / 0.953 / 0.954 / 0.960×、动态能量约 0.98×；原先只测了 1024（bench 0.973×） |
-| DP prefill Down：`Down_tp` → H 切 | `dp_hsplit` 按 `W·M_r`：DS DP4 `M_r` ≥ 1409（M23 起：取均匀与 Zipf 0.7 两种路由的最坏损失相近处，不是交叉点；M16–M19 ≥ 1249，原先 ≥ 1536）；sglang 的 prefill ≥ 1024 行按 256 补齐：1280 走 `Down_tp`、1536 起 H 切；`max_local_tokens` > 33946 的层整层留 `Down_tp`（按它的排序行容量，Down C 按排序行写的 [行, `H`/4] BF16（route_sum 的输入）先超 32 位偏移；落地槽 [4, 行, 592] 一并检查（1×128 平均每行 596 B，也比前者小），建层时判定） | 同窗（整层 bench / 背靠背 / 能量；两口径不一致时按背靠背取舍）：M7 的 kernel 下 `M_r` 1024 1.148 / 1.098 / 1.083×（留 `Down_tp`）、1536 0.972 / 0.954 / 0.953×、1792 0.985 / 0.947 / 0.929×、2048 0.989 / 0.961 / 0.938×（`Down_tp` 档用持久化 16 B Gate/Up；M6 时 2048 是 1.017 / 1.010 / 1.009×）、4096 0.963 / 0.957 / 0.960×、8192 0.931 / 0.933 / 0.927×（这两点的 H 切是行 scale 版；3.5 E 折叠）。M16 往下延伸（同窗 ÷ A80，bench / 背靠背；对照是 `Down_tp` 改 4 wave Gate/Up 后）：H 切 1152 0.959 / 1.001 对 0.953 / 0.966×、1216 0.944 / 0.984 对 0.951 / 0.963×、1248 0.914–0.930 / 0.962–0.970 对 0.951–0.955 / 0.958–0.963×、1280 0.916–0.928 / 0.962–0.965 对 0.953–0.954 / 0.961–0.962×、1312 0.913 / 0.961 对 0.957 / 0.967×、1408 0.913 / 0.959 对 0.968 / 0.994×：1248 背靠背 `Down_tp` 好约 0.5 点，1280 持平、bench H 切好 2.5–3.7 点 → 界取 1249（只测了均匀路由）。M23 按两种路由重测（同进程同窗，`Down_tp` 4 wave Gate/Up ÷ H 切，bench / 背靠背，每点 2–10 对；Zipf 0.7：expert 热度 ∝ 名次^−0.7，名次随机排到 expert，取 3 个排列（种子 161 / 32 / 115），它们按 EP4 分卡时最忙卡的路由数 ÷ 均值为 1.20 / 1.18 / 1.32，即 200 个排列的 p50 附近与 p90）：均匀 1249 1.041 / 1.003、1280 1.050 / 1.006、1408 1.075 / 1.033、1409 1.072 / 1.017、1535 1.081 / 1.042、1792 1.134 / 1.106、2048 1.071 / 1.056×；Zipf 0.7（三个排列）1249 0.926–0.936 / 0.896–0.909、1280 0.935–0.945 / 0.901–0.905、1408 0.959–0.970 / 0.926–0.938、1409 0.961–0.970 / 0.915–0.929、1440 0.958–0.967 / 0.930–0.948、1535 0.974–0.984 / 0.949–0.961、1600 1.003–1.012 / 0.966–0.977、1696 1.011–1.024 / 0.987–0.997、2048 1.041–1.066 / 1.033–1.051×；Zipf 1.0（参考）1249 0.895 / 0.880、1408 0.914 / 0.886、1792 0.986 / 0.974、2048 1.006 / 0.997×。两种路由下两条路径互有输赢（Zipf 0.7 下 H 切到约 1690 才两口径都在 2% 内，均匀下 1249 起 bench 就是 H 切快），界取两边的最坏损失相近处（按首轮的数：均匀 1408 `Down_tp` 慢 7.0% / 4.6%，Zipf 0.7 的 1408 一侧 H 切慢 4.3% / 7.4%）→ 1409；界两侧加测后（每点 4–6 对）：均匀的 `Down_tp` 段（1249–1408）最坏在 1408，慢 bench 7.5%、背靠背 3.3%；Zipf 0.7 的 H 切段（≥ 1409）最坏在 1409–1440，慢 bench 4.4%（1440）、背靠背 9.3%（1409，排列 161） |
+| DP prefill 入口：x 走 SDMA 全收集 | DS DP 的 prefill 档（H 切）：x 行由 SDMA 按 token 最小 routed expert 号的顺序全收集，入口只推 scale 与路由（3.1 A）；`dp_xag_min_m`（TP 排法的 `Down_tp` 档按行号全收集、Gate/Up 前等齐）现行各层走不到 | 同窗对 `quant_ag_pq`（16 个 WG 的 CU 远端写；TP 排法的 `Down_tp` 档）：`M_r` 768 / 864 / 896 / 960 / 992 bench 0.965 / 0.962 / 0.963 / 0.963 / 0.962×、背靠背 0.964 / 0.956 / 0.953 / 0.954 / 0.960×、动态能量约 0.98×；1024 bench 0.973× |
+| DP prefill Down：H 切 ÷ `Down_tp` | DS DP 的 prefill 档全走 H 切（`M_r` ≥ 1121，下界见「DS DP：stream H 切 → prefill H 切」一行）；`max_local_tokens` > 33946 的 DS ag_rs 层构造报错（按排序行容量：Down C 按排序行写的 [行, `H`/4] BF16（route_sum 的输入）先超 32 位偏移，落地槽 [4, 行, 592] 一并检查）；`dp_hsplit`（TP 排法的层 1409 起）现行各层走不到 | 均匀与 Zipf 0.7 两种路由（同进程同窗，`Down_tp`（4 wave Gate/Up）÷ H 切，bench / 背靠背，每点 2–10 对；Zipf 0.7：expert 热度 ∝ 名次^−0.7，名次随机排到 expert，取 3 个排列（种子 161 / 32 / 115），它们按 EP4 分卡时最忙卡的路由数 ÷ 均值为 1.20 / 1.18 / 1.32，即 200 个排列的 p50 附近与 p90）：均匀 1249 1.041 / 1.003、1280 1.050 / 1.006、1408 1.075 / 1.033、1409 1.072 / 1.017、1535 1.081 / 1.042、1792 1.134 / 1.106、2048 1.071 / 1.056×；Zipf 0.7（三个排列）1249 0.926–0.936 / 0.896–0.909、1280 0.935–0.945 / 0.901–0.905、1408 0.959–0.970 / 0.926–0.938、1409 0.961–0.970 / 0.915–0.929、1440 0.958–0.967 / 0.930–0.948、1535 0.974–0.984 / 0.949–0.961、1600 1.003–1.012 / 0.966–0.977、1696 1.011–1.024 / 0.987–0.997、2048 1.041–1.066 / 1.033–1.051×；Zipf 1.0（参考）1249 0.895 / 0.880、1408 0.914 / 0.886、1792 0.986 / 0.974、2048 1.006 / 0.997×。均匀下 H 切从 1249 起 bench 就快；Zipf 0.7 下到约 1690 才两口径都在 2% 内：`M_r` 1121–1690 在偏斜路由下比 `Down_tp` 慢，是 DS 只存 w2h 的代价（至多约 15%，背靠背 1152，见上面「DS DP：stream H 切 → prefill H 切」一行）。较早的行 scale 版 H 切（`Down_tp` 用持久化 16 B Gate/Up；整层 bench / 背靠背 / 能量，H 切 ÷ `Down_tp`）：`M_r` 1024 1.148 / 1.098 / 1.083×、1536 0.972 / 0.954 / 0.953×、1792 0.985 / 0.947 / 0.929×、2048 0.989 / 0.961 / 0.938×、4096 0.963 / 0.957 / 0.960×、8192 0.931 / 0.933 / 0.927×（3.5 E 折叠） |
 
-**实测用的路由**：bench 与用例相同，每个 token 均匀随机取不重复的 routed expert（DS / MTP 末槽列是 FP8 shared）。路由偏斜时每个 expert 按自己的行数补整块，`R` 只是平均值；这些边界会不会移动大多没有评估，列为风险（[README 第 6 节](README.md#6-风险与待定)）。例外：大 M H 切的下沿（`dp_hsplit`）按均匀与 Zipf 0.7 两种路由定（上表「`Down_tp` → H 切」一行）；stream 档按 XCD 分块按 Zipf 0.7 测过（上表）。
+**实测用的路由**：bench 与用例相同，每个 token 均匀随机取不重复的 routed expert（DS / MTP 末槽列是 FP8 shared）。路由偏斜时每个 expert 按自己的行数补整块，`R` 只是平均值；这些边界会不会移动大多没有评估，列为风险（[README 第 6 节](README.md#6-风险与待定)）。例外：DS DP 的 stream → prefill 界按均匀与 Zipf 0.7 两种路由定，H 切对 `Down_tp` 的代价也按两种路由测（上表「DS DP：stream H 切 → prefill H 切」与「H 切 ÷ `Down_tp`」两行）；stream 档按 XCD 分块按 Zipf 0.7 测过（上表）。
 
 **换新形状要重测什么**（上表右栏的实测都只在这几种形状上做过）：
 - 先过形状约束：`H` 是 512 的倍数（DP 入口要 1024 的倍数），`I` 补零到 64 的倍数，混合 decode 的 wave 数与 LDS 放得下；再在 `MODELS` 加一行（含调参 `LayerTune`）并加用例。
@@ -253,11 +269,11 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 - 资源要在编译产物上重看：
   - prefill 4 wave Gate/Up 在 `H` 5120 已溢出到 scratch（8 B 布局的 MTP 每 lane 12 B；DS 的 16 B 布局依据未记录，3.2 C），`H` 更大时看溢出与占用；
   - 混合 decode Down 每个槽列一个 wave（DS 的 shared 拆成两个），wave 数随槽列数增长（下例 9 个），LDS 与占用要重看（3.4 A）。
-- DS DP4 的两种 H 切另有一组常量（规则 · 依据 · 换形状怎么做）：
-  - 档界 `M_r` 256 / 864 / 1409（`LayerTune.dp_stream_hsplit` 下界、`dp_stream_hsplit_max_rows` 的 `R` 54、`dp_hsplit` 下界，按 `W·M_r`）：256 是对 TP 路径的采用门槛（背靠背 ≤ 0.99：256 并进确定性排序后 0.978，192 只测过排序单独发的 0.994，129–255 没复测）；864（均匀路由）与 1409（均匀与 Zipf 0.7 两种路由的最坏损失相近处，不是交叉点）是在两侧逐点同窗对 `Down_tp`（x 走 SDMA、4 wave Gate/Up）定的（上表「stream → prefill」与「`Down_tp` → H 切」两行；两者之间 865–1408 走 `Down_tp`：均匀下 865–1248 两种 H 切都不比它快，1249–1408 大行 H 切在 Zipf 0.7 下背靠背慢 7–12%）；换形状照这几组臂按 2 的幂扫、再在界两侧逐点测，偏斜取 Zipf 0.7 下 EP4 最忙卡路由数 ÷ 均值在 p50 与 p90 附近的排列。864 只按均匀路由定：偏斜路由（M17 的代码，Zipf 0.7 / 1.0、perm-seed 161，同进程臂 2 份，bench / 背靠背）下 `Down_tp` 一侧仍成立（865 改走 stream 档 H 切慢 2.5 / 3.6%、5.1 / 8.8%，此臂的排序未并进入口），H 切一侧不成立：864 改走 `Down_tp` 快 0.9 / 1.2%、2.9 / 5.4%（偏斜只作参考，没按它改界）。
+- DS 的 H 切另有一组常量（规则 · 依据 · 换形状怎么做）：
+  - 档界：DP 的 stream → prefill 在 `R` 70（`M_r` 1120，`dp_w2h_stream_max_rows`，按 `W·M_r`），AR 的 stream 档按 TP 排法的上限 `R` 44 分段。1120 是两种路由下 stream H 切与 prefill H 切最坏损失相近处，两条臂都以 TP 排法的 `Down_tp`（x 走 SDMA、4 wave Gate/Up）为共同对照（上表「DS DP：stream H 切 → prefill H 切」一行）；换形状照这几组臂按 2 的幂扫、再在界两侧逐点测，偏斜取 Zipf 0.7 下 EP4 最忙卡路由数 ÷ 均值在 p50 与 p90 附近的排列。开不了 H 切的形状（前提见下面几条）不设 `LayerTune.w2h`，读 TP 排法的 w2（同 MTP / Pro）。
   - SDMA 段长：prefill 档 64 个排序块（层常量 `HSPLIT_CHB`）、stream 档 32 个（`STREAM_HSPLIT_CHB`）：段数决定全收集的串行步数（每段一次 FENCE，单程约 3.5 µs；stream 档段 8 块时 `M_r` 512 的 Down 等全收集到 530 µs，32 块 264 µs）；prefill 的 64 依据未记录；硬约束：段字节（段块数 × 64 行 × 行字节）≤ 一个 COPY 包的 4 MiB（代码断言）。
   - 列组 4 / 1（`HSPLIT_GROUPS`）：末组 1 个列块让尾巴最短，对 3 / 2、3 / 1 / 1 同窗 bench 0.991 / 0.983×（3.4 D 折叠）；换形状：本卡列数 `H`/`W` 要是 256 的倍数、组数 2–8 且末组 1 个列块（代码断言：整轮只给末组），再测前面几组怎么分。
-  - stream 档 Down H 的列宽：块 32 每 WG 4 个 wave × 2 个 N16 = 128 列、块 64 8 个 wave × 256 列（`STREAM_HSPLIT_DOWN`）：按寄存器档位定（150 → 3、244 → 2；每 wave 4 个 N16 是 218 → 2，`M_r` 128 背靠背 1.018×）；换形状：`H`/`W` 要是 16 × 每 wave N16 数 × wave 数的倍数（代码断言），再看编译产物。
+  - stream 档 Down H 的列宽：块 16 / 32 每 WG 4 个 wave × 2 个 N16 = 128 列（AR 块 32 到 M136 每 wave 4 个 N16，3.5 E3）、块 64 8 个 wave × 256 列（`STREAM_HSPLIT_DOWN` / `STREAM_HSPLIT_AR_DOWN`）：按寄存器档位定（DP 块 32 166 → 3、块 64 230 → 2；8 B 版时每 wave 4 个 N16 是 218 → 2，`M_r` 128 背靠背 1.018×）；换形状：`H`/`W` 要是 16 × 每 wave N16 数 × wave 数的倍数（代码断言），再看编译产物。
   - 入口 WG 上限 64（`dp_entry_wgs`）：对 16 个同窗 bench 0.991–0.997×、128 个与 64 个相同（3.1 A 折叠）；排序并进时推的 WG ≤ 64（代码断言）。
   - gateup_lm 的前提：`E` ≤ 512（查 expert 用 64 个 lane × 8 个）、`P` ∈ {2, 4}（现用 2）、w1 用 16 B 布局（`mid` 按 1×128 组量化），`I` 是 64 的倍数、`K` 是 512 的倍数；H 切的 Gate/Up 只有它（层断言），不满足的形状开不了 H 切，接 `E` > 512 的模型先要改它查 expert 的做法。
   - K 方向的步数由编译参数算出，换形状只要过断言：Gate/Up 的 `K` = `H` 5120 是 40 个 K 块（头 8、尾 6 个展开，中间 26 个循环）；Down 的 `K` = `W·I` 2304 是 18 个 K128 步，要求每卡 `I` = 128k + 64（4 个整 128 组 + 4 个 64 尾组两两并进最后 2 步）、`W` 为偶数（down_lm 的断言）；`I` 是 128 的倍数的形状未实现，改法要点：没有 64 尾组，w2h 与落地槽的 K 只按整 128 组排（不再把尾组两两并进最后几步），down_lm 的 K128 步数 = `W·I`/128、去掉尾组单元与这条断言；stream 档 Gate/Up 收尾的组对没有落单的尾组 WG，stream 档 Down H 与读 w2h 的 decode 整层单 kernel 每片不再有半块尾（前者断言每片 `I` = 128k + 64，后者断言 `I` = 512k + 64、`W` = 4）。
@@ -280,16 +296,17 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 
 | 路径 | 各卡逐位一致 | 两次调用逐位一致 | 输出 bf16 舍入次数 | 说明 |
 |---|---|---|---|---|
-| #1、#2 decode | 是 | 是 | 1 | 本卡路由 f32 累加；各卡交换未舍入的 f32 partial，按卡号序相加后舍入一次 |
-| #3–#5 `moesum_lamport`、`reduce_flag` | 是 | 是 | 3（路由行、本卡 partial、跨卡和） | 本卡按槽号序 f32 加，跨卡按卡号序 f32 加 |
-| #6 DS / MTP 流式 `Down_tp`（含层不建 H 切时 DS DP4 #5 的块 64） | 是 | 是 | 3 | 与「Down → `reduce_flag`」逐位相同 |
-| #5 DS DP4 stream H 切（`M_r` 256–864） | 是（每列只由一张卡算） | 是 | 2（路由行、token 和） | Down 按片、片内按 1×128 组在 f32 里加（acc = fma(组点积, 组 scale, acc)），乘通道因子与路由权重后舍入；7 条路由行（含 shared）按槽号序 f32 加后舍入；推来的列原样写进 `out` |
-| #7、#8 prefill | 是 | 是 | 3 | 路由行舍入平局远离 0；DP 的行 scale 移到求和时乘：bit 与「Down → `reduce_flag`」不同，#8 与 #7 也不同 |
-| #8 DS DP4 H 切（`M_r` ≥ 1409） | 是（每列只由一张卡算） | 是 | 3（路由行、token 和、加 shared） | 路由行已乘 1×128 组 scale、舍入（平局远离 0）；按槽号序 f32 加（乘路由权重）后舍入，home 再与 shared 做 f32 加、舍入（同 torch.add） |
+| #1、#2 decode（三种层；DS 是读 w2h 的整层单 kernel） | 是 | 是 | 1 | 本卡路由 f32 累加；各卡交换未舍入的 f32 partial（DS：各卡收本卡列的 4 片），按卡号序（片序）相加后舍入一次 |
+| #3–#5 `moesum_lamport`、`reduce_flag`（MTP / Pro） | 是 | 是 | 3（路由行、本卡 partial、跨卡和） | 本卡按槽号序 f32 加，跨卡按卡号序 f32 加 |
+| #6 流式 `Down_tp`（MTP / Pro） | 是 | 是 | 3 | 与「Down → `reduce_flag`」逐位相同 |
+| DS AR 的 stream 档 H 切（M 17 起，含分段） | 是（每列只由一张卡算） | 是 | 2（路由行、token 和） | Down H 按片在 f32 里加（acc = fma(片点积, 行 scale, acc)），乘通道因子与路由权重后舍入；出口把 7 条路由行（含 shared）按槽号序 f32 加后舍入；各卡的列原样拼进 `out` |
+| DS DP 的 stream 档 H 切（`M_r` 5–1120） | 是（每列只由一张卡算） | 是 | 2（路由行、token 和） | Down 按片、片内按 1×128 组在 f32 里加（acc = fma(组点积, 组 scale, acc)），乘通道因子与路由权重后舍入；7 条路由行（含 shared）按槽号序 f32 加后舍入；推来的列原样写进 `out` |
+| #7、#8 prefill（MTP / Pro） | 是 | 是 | 3 | 路由行舍入平局远离 0；DP 的行 scale 移到求和时乘：bit 与「Down → `reduce_flag`」不同，#8 与 #7 也不同 |
+| DS DP 的 prefill 档 H 切（`M_r` ≥ 1121） | 是（每列只由一张卡算） | 是 | 3（路由行、token 和、加 shared） | 路由行已乘 1×128 组 scale、舍入（平局远离 0）；按槽号序 f32 加（乘路由权重）后舍入，home 再与 shared 做 f32 加、舍入（同 torch.add） |
 
-- **中间量化点**：`x` 与 `mid` 按行量化成 FP8（2.3）；prefill 档 Gate/Up 先把 `mid` 舍入成 bf16 再量化（多一次舍入，精度守护用例核过误差 ≤ 按行量化 f32 的 1.05 倍）；decode、stream 档的 `mid` 是 f32。
-- **shared**：decode 档在 f32 里与 routed 一起加；折叠时 shared 的输出先存成一行 bf16，再当一条路由加；stream 档并进时与 routed 同路（`mid` 按行量化，Down 写一行 `routes`）。
-- 排序块内同一 expert 各行的先后不定（3.1 B；H 切档的确定性排序除外），不影响结果：每条路由单独算，求和按 `loc` 与槽号。
+- **中间量化点**：`x` 与 `mid` 按行量化成 FP8（2.3；DS DP 的两种 H 切的 `mid` 按每卡 `I` 切片的 1×128 组）；prefill 档 Gate/Up（含 H 切的大行 tile 版）先把 `mid` 舍入成 bf16 再量化（多一次舍入，精度守护用例核过误差 ≤ 按行量化 f32 的 1.05 倍）；decode、stream 档的 `mid` 是 f32。
+- **shared**：decode 档在 f32 里与 routed 一起加；折叠时 shared 的输出先存成一行 bf16，再当一条路由加；stream 档并进时与 routed 同路（`mid` 同样量化，Down 写一行 `routes`；DS 的 H 切里是第 7 条路由）；DS DP 的 prefill 档由 home 卡本地算 shared，最后与路由和相加。
+- 排序块内同一 expert 各行的先后不定（3.1 B；DS DP 的确定性排序除外）
 - bench 里对照的三种集合通信在 custom 与 RCCL 之间切换，门槛取两者实测等耗时的点（读数在 bench 注释）：8 卡在 Pro 的张量上是 all-reduce 52、all-gather 3、reduce-scatter 33 MiB。
 - 8 卡的测法：与 bench 同协议计时，两者逐次交替；all-reduce 与 reduce-scatter 的输入以「刚写好」为准（用真实算子在计时窗内写输入复核）。
 - 输入的缓存状态会挪交界：输入是冷的时，交界降到 all-reduce 约 48、reduce-scatter 约 28 MiB；all-gather 的 `x` 在 bench 里本来就冷，两种测法一致。
@@ -298,10 +315,10 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 
 **DP 与 AR 的其余差别**（入口见 [3.1 A](#a-dp-入口)，出口见 [3.5](#35-跨卡求和)，逐位规则见上表）：
 
-- 入口之后各卡都有全量 `M` 行的 `xq` / `xs` 与路由，①–④ 与 AR 一样在 `M` 行上算：前端只排序不量化（`a8w4_stream_sort`），Gate/Up 直接吃 `xq`。入口缓冲要在 32 位偏移内，每卡 `max_local_tokens` 因此有上限（超了建层报错，3.1 A）。
-- 出口：owner 固定是 token 的 home 卡，只写本卡 `out [M_r, H]`，无需广播、`landing` 或最后的拷贝；prefill 末步只等不拷（`a8w4_down_rs_wait`）。stream 档的 Down 一般不融合求和，最后一步是 `moesum_lamport` 或 `reduce_flag`；DS DP4 `M_r` 256–864 走 H 切：每卡算全部 token 的本卡列、把对端 token 的和推给 home 卡，末步 Y 算本卡列、收推来的列（3.5 E2）；层不建 H 切时 401–704（块 64）融进 Down（流式 `Down_tp`），末步同 prefill 只等不拷（理由与实测见上表 ⑤ DS / MTP 一行）。
+- 入口之后各卡都有全量 `M` 行的 `xq` / `xs` 与路由，①–④ 与 AR 一样在 `M` 行上算：前端只排序不量化（`a8w4_stream_sort`；DS 的 stream 档排序并进入口），Gate/Up 直接吃 `xq`。入口缓冲要在 32 位偏移内，每卡 `max_local_tokens` 因此有上限（超了建层报错，3.1 A）。
+- 出口：owner 固定是 token 的 home 卡，只写本卡 `out [M_r, H]`，无需广播、`landing` 或最后的拷贝；prefill 末步只等不拷（`a8w4_down_rs_wait`）。MTP / Pro 的 stream 档的 Down 不融合求和，最后一步是 `moesum_lamport` 或 `reduce_flag`；DS DP 的 stream 档与 prefill 档走 H 切：每卡算全部 token 的本卡列、把对端 token 的和推给 home 卡，末步 Y 算本卡列、收推来的列（3.5 E、E2）。
 - 标签规则：跨卡 kernel 叫 `a8w4_<前段>_<ar|rs|ag>[_lamport|_flag]`，前段是融在集合操作之前的计算，`Down_tp` 的第二个 kernel 再接 `_gather` / `_wait`。协议词只在同一前段有两种协议时写：lamport = 数据即旗（同 aiter custom_all_reduce 的 Lamport），flag = 数据与 epoch 旗分开写（2.4）。shot 数不进名字：AR 下除 decode 交换（one-shot）外都是 two-shot，rs 只做一跳（reduce-scatter 到 home 卡）。
-- 逐位关系：decode 与 stream 档的入口量化字节与 AR 前端相同，home 卡按卡号序 f32 相加、只舍入一次，与 AR 的 owner 相同（用例 `test_dp_entry_and_sum_order` 核了 DS DP `M_r` 1 / 5 / 32 / 128，分别落在 #2、#4、#5、#5（128：块 32、按 XCD 分组、入口 32 个 WG（上限 64）并进排序）；Pro DP8 与 DS DP4 `M_r` ≤ 2 的入口并进 Gate/Up，推的字节与 `quant_ag` 相同，用例只核了 `M_r` 1；DS DP4 `M_r` 256–864 走 H 切，求和次序与 AR 不同，同一用例按 FP32 参考核输出与各卡 partial 之和（401 / 704）；层不建 H 切时 401–704 的行段由 stream Gate/Up 推（3.2 B Ⓐ），推的是 `quant_ag` 写进本卡 inbox 的字节）。prefill 的 DP（#8）把行 scale 移到求和时乘（3.5 D），DS / MTP 的 AR（#7）没有移；#8 另由同一用例在 MTP DP（`M_r` 342，shared 折叠）上核「home 卡收到的各卡 partial 按卡号序相加、只舍入一次」；Pro DP8 与 DS DP 的 #8 shared 只由 home 卡算、不在各卡 partial 里（3.6 B），这两行改按 FP32 参考核输出与各卡 partial 之和。
+- 逐位关系：decode 与 stream 档的入口量化字节与 AR 前端相同，home 卡按卡号序 f32 相加、只舍入一次，与 AR 的 owner 相同。用例 `test_dp_entry_and_sum_order` 核了：DS DP `M_r` 1（decode，入口并进读 w2h 的整层单 kernel，与 AR 逐位）；Pro DP8 `M_r` 1 / 4 / 32 / 33 / 128（decode 与 stream 档，与 AR 逐位；入口并进 Gate/Up 推的字节与 `quant_ag` 相同，用例只核了 `M_r` 1）；DS DP 401（stream 档 H 切的块 64，Gate/Up 推行段，3.2 B Ⓐ）与 2049（prefill 档 H 切），求和次序与 AR 不同，按 FP32 参考核输出与各卡 partial 之和。prefill 的 DP（#8）把行 scale 移到求和时乘（3.5 D），MTP 的 AR（#7）没有移；#8 另由同一用例在 MTP DP（`M_r` 342，shared 折叠）上核「home 卡收到的各卡 partial 按卡号序相加、只舍入一次」；Pro DP8 与 DS DP 的 #8 shared 只由 home 卡算、不在各卡 partial 里（3.6 B），这两行改按 FP32 参考核输出与各卡 partial 之和。
 - AR 为什么不移行 scale：换成现在的计算体后试过，kernel 只快 0.5–1%，66 例合计不到 0.05%，还要改用例期望的 bit，没做（提交信息）。
 - 前提：每卡每次调用至少有 1 个 home token（`M_r ≥ 1`），跨调用复用的论证依赖它（2.4）。
 
@@ -311,7 +328,7 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 
 两种计时口径的结论可能相反：减能量的改动两种口径都兑现，只省周期的改动多半只在 bench 口径里显出来；两口径不一致时按背靠背取舍。
 
-- **bench 口径**（README 第 4 节的官方 bench）：每次调用前写 512 MiB 冲掉 L2 / MALL、空等 max(200 µs, 2 × 各卡各实现主机下发的最大值)、对齐各卡，30 次取中位与最慢卡。**背靠背**：连续调用，不冲缓存、不空等。官方 bench 另有 CUDA graph 例（DS TP4 M 1–136，默认构造与 `w2h_only` 层，sglang 的 decode 口径），属背靠背：一图 4 次调用、连续重放 120 次，取最慢卡的中位 ÷ 4，即 1.4「decode → stream」一行的 graph K 口径；每次重放有 8–10 µs 的 GPU 空隙（HIP 运行时，不是本层），摊到每次调用约 2.5 µs，小 M 占比大（sglang 一步一张图，按层摊开可忽略）。
+- **bench 口径**（README 第 4 节的官方 bench）：每次调用前写 512 MiB 冲掉 L2 / MALL、空等 max(200 µs, 2 × 各卡各实现主机下发的最大值)、对齐各卡，30 次取中位与最慢卡。**背靠背**：连续调用，不冲缓存、不空等。官方 bench 另有 CUDA graph 例（DS TP4 M 1–136，sglang 的 decode 口径），属背靠背：一图 4 次调用、连续重放 120 次，取最慢卡的中位 ÷ 4，即 1.4「decode → stream」一行的 graph K 口径；每次重放有 8–10 µs 的 GPU 空隙（HIP 运行时，不是本层），摊到每次调用约 2.5 µs，小 M 占比大（sglang 一步一张图，按层摊开可忽略）。
 - **功耗墙**：DS DP4 `M_r` 1024–8192 本实现与 hybrid-eval 的平均功率都在 749–757 W（墙 750 W），背靠背时间 ≈ 每次调用的能量 ÷ 功率。**动态能量** = 实测能量 − 248 W × 时长（248 W = 单 wave 自旋的空转功率），背靠背时间 ≈ 动态能量 ÷ 约 500 W（3.2 B 的 500 W 即此）。
 - **机器**：旧机器 = 12-12 迁移前的 8× MI300X（amdgpu 6.12.12）；新机器 = 12-12 起的 8× MI300X（amdgpu 6.16.13，能量读数为 gpu_metrics v1.9）。没标机器的测量按编号分：尝试 A1–A65、lane L1–L33 与 P1–P20 在旧机器上，A66 起（A66–A68 没有测量）、L34 起、P21 起在新机器上；不带编号的，DS DP4 stream 档的入口 64 个 WG 与排序并进、Gate/Up 收尾量化、stream 档 H 切与 H 切档 shared Down 等切行 tile（分别在 3.1 A、3.2 B Ⓠ、3.5 E2、3.6 B Ⓗ）在新机器上，其余未逐条核实。3.2 E、3.5 F 的 bench 实测在旧机器上，README 第 4 节的任务目标判定在新机器上；bench 结论与机器有关时正文单独标（如本节的门槛与后果）。
 - **机理**：空等超过一个门槛后，功耗固件（PMFW）在下一次调用开头压时钟：调用内平均功率先冲过 750 W 再被压，`M_r` 1024 的 Gate/Up 段 bench 605–656 MHz、背靠背 790–839 MHz；空等短于门槛时，调用吃到空等后的高时钟。
@@ -324,21 +341,20 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
 
 加载时把 MXFP4 权重转成私有布局：fp4 码按 MFMA 取数顺序排成权重块（64 个 lane 各读 8 B 正好读完一块）；每 32 个 K 的指数存成相对本行最大指数的差 `d`（上限 11）；每行一个通道因子，留到收尾统一乘。解码查小表：`d` = 0–11 各一张、每张 8 项「幅值 → FP8 字节」（下文「一套小表」指这 12 张），kernel 按每组的 `d` 取那一张，在寄存器里把 fp4 解成 FP8，直接当 MFMA 操作数；比本行最大组小 2^11 倍以上的组被存成 0，是全布局唯一的误差来源；代价是解码要额外的 VALU。
 
-Pro 的 Down 权重另用 **16 B 布局**（要求 `K` 是 128 的倍数，Pro 的 `I` 384 满足）：一个 lane 一次读 16 B，正好是一行在一个 128-K 块里的一个 32-K 组（一个指数组、一张小表），4 个字依次喂这个块的 4 条 MFMA，不再成对读（2.2）；指数差按 128-K 块存，每个 lane 每 4 个 128-K 块读一个字（Pro 的 Down 整个 `K` 只读一个，Gate/Up 读 14 个）；解码的算术与小表同上。Pro 与 DS 的 Gate/Up 权重（`K` = `H` 7168 / 5120）也用它：gate 块与同通道的 up 块作同一个 wave 的两条累加链。其余形状仍是 8 B 布局。
+Pro 的 Down 权重另用 **16 B 布局**（要求 `K` 是 128 的倍数，Pro 的 `I` 384 满足）：一个 lane 一次读 16 B，正好是一行在一个 128-K 块里的一个 32-K 组（一个指数组、一张小表），4 个字依次喂这个块的 4 条 MFMA，不再成对读（2.2）；指数差按 128-K 块存，每个 lane 每 4 个 128-K 块读一个字（Pro 的 Down 整个 `K` 只读一个，Gate/Up 读 14 个）；解码的算术与小表同上。Pro 与 DS 的 Gate/Up 权重（`K` = `H` 7168 / 5120）也用它：gate 块与同通道的 up 块作同一个 wave 的两条累加链。DS 的 w2h 也是 16 B 布局（`K` = `W·I` 2304，按 1×128 组重排，下表）。其余形状仍是 8 B 布局。
 
-DS DP4 的 Down 权重有两份（w2h 只给 H 切用，下文按表里的叫法）；TP 路径的 w2 与 w2h 的 fp4 码一样大（566 MB），差在指数差与通道因子的格式，显存按布局算（2.4 的显存数同此）。M17 之前 stream 档 H 切另读一份按片转换的 8 B w2（w2s，M15 起只存 3 张对端卡的片，每层每卡 469 MB）；M17 起 stream 档的 Down H 也读 w2h，w2s 不再建（3.5 E2）：
+Down 的权重每个模型只存一种排法（下文按表里的叫法）：MTP / Pro 存 TP 排法的 w2，DS 只存 H 切的 w2h，各档都读它。两者的 fp4 码一样大（DS 形状 566 MB），差在指数差与通道因子的格式，显存按布局算（2.4 的显存数同此）：
 
 | 叫法 | 形状与 K 序 | 布局与一个 lane 读什么 | 显存（每层每卡） | 哪些层建 | 何时交换 / 转换 |
 |---|---|---|---|---|---|
-| TP 路径的 w2 | 每个 expert 全部 `H` 5120 行 × 本卡 `I` 576；K 是本卡切片的自然序 | 8 B 布局；decode 混合、stream 的 Down 行成对读（2.2）：lane 16g + i 读第 ⌊i/8⌋ 个 16 行块的第 2(i%8)、2(i%8)+1 行、K 组 g；prefill Down 不成对（第 i 行、K 组 g） | 约 621 MB（指数差 47、通道因子 8） | 全部层（DS 不用 16 B 的 w2：576 不是 128 的倍数） | 构造与 `set_weights` 时由本卡切片直接转换，不交换 |
-| **w2h**（H 切 w2：prefill H 切的 down_lm 与 stream 档 H 切的 Down H 都读它） | 本卡 `H`/4 = 1280 行 × 全部 `W·I` = 2304 个 K；K 按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步） | 16 B 布局（上一段）：down_lm 的 lane 16g + i 读第 i 行在本 K128 步里的第 g 个 32-K 组（16 B），解码后写进 LDS（3.4 D）；Down H 直读寄存器，每片 4 个整组同此，片的 64-K 尾（与另一片同在一个 K128 步）lane 16g + i 只读 lane 16(2h + ⌊g/2⌋) + i 那 16 B 里的 8 B（h = 片号 % 2，3.5 E2） | 608 MB（指数差 39、通道因子 2） | `max_local_tokens` ≥ 256（到得了 stream 档 H 切）且 ≤ 33946 | `set_weights`（集体）：按 expert 分块，各卡 all-to-all 交换本卡列的行，重排 K 后转换（下文「建层时怎么转」） |
-| `w2h_only` 层（DS AR 与 DP4，README 2）的 w2h | 同 w2h（1×128 组序） | 同 w2h；decode 的 Down 每个 WG 只读一片（卡 z 的 4 个整 128-K 块 + 尾块里本片那半块，3.4 A Ⓦ），AR 层 stream 档的 Down H 读整个 K（3.5 E3）；DP4 层的两种 H 切同上一行 | 608 MB；另有 shared w2 的本卡 1280 行 × 各卡切片 3.3 MB（FP8 [4, 1280, 640] + 行 scale）与它的 stream Down shared 布局 2.9 MB（3.5 E3）、shared w1 的 stream 布局 5.9 MB（stream H 切读），不建 TP 路径的 w2（与它的 shared Down 尾、stream 档 shared w2 的预排）：每层每卡 AR 1747 对默认的 1762 MB，DP4（`max_local_tokens` 8192）1782 对 2378 MB（实测，下面与 3.5 E3） | 构造时打开 `w2h_only` 的 DS AR 层（不论 `max_local_tokens`）与 DP4 层（`max_local_tokens` ≤ 33946） | `set_weights`（集体）：同 w2h 的 all-to-all 与转换，另 all-to-all 一次各卡 shared w2 的行（`shuffle_weight` 布局按 16 行块存，行切片是连续字节） |
+| TP 排法的 w2 | 每个 expert 全部 `H` 行 × 本卡 `I`（MTP 5120 × 576）；K 是本卡切片的自然序 | 8 B 布局（Pro 用 16 B 布局，上文）；decode 混合、stream 的 Down 行成对读（2.2）：lane 16g + i 读第 ⌊i/8⌋ 个 16 行块的第 2(i%8)、2(i%8)+1 行、K 组 g；prefill Down 不成对（第 i 行、K 组 g） | DS 形状（`E` 384）约 621 MB（指数差 47、通道因子 8；DS 不建，作对照） | MTP、Pro | 构造与 `set_weights` 时由本卡切片直接转换，不交换 |
+| **w2h**（H 切 w2，DS 的层只存它） | 本卡 `H`/4 = 1280 行 × 全部 `W·I` = 2304 个 K；K 按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步） | 16 B 布局（上文）：prefill H 切的 down_lm 的 lane 16g + i 读第 i 行在本 K128 步里的第 g 个 32-K 组（16 B），解码后写进 LDS（3.4 D）；stream 档的 Down H 直读寄存器，每片 4 个整组同此，片的 64-K 尾（与另一片同在一个 K128 步）lane 16g + i 只读 lane 16(2h + ⌊g/2⌋) + i 那 16 B 里的 8 B（h = 片号 % 2，3.5 E2、E3）；decode 的整层单 kernel 的 Down 每个 WG 只读一片（卡 z 的 4 个整 128-K 块 + 尾块里本片那半块，3.4 A Ⓦ） | 608 MB（指数差 39、通道因子 2）；另有 shared w2 的本卡 1280 行 × 各卡切片 3.3 MB（FP8 [4, 1280, 640] + 行 scale）与它的 stream Down shared 布局 2.9 MB、shared w1 的 stream 布局 5.9 MB；整层每层每卡 ar 256 1746.6 MB、ag_rs 8192 1782 MB（TP 排法同形状 1762.3 / 2374.9–2378 MB；实测，下面与 3.5 E3） | DS 的 ar 与 ag_rs 层（`LayerTune.w2h`；构造参数 `w2h_only` 不起作用）；ag_rs 层的 `max_local_tokens` 要 ≤ 33946（32 位偏移，3.5 E），否则构造报错 | `set_weights`（集体）：按 expert 分块，各卡 all-to-all 交换本卡列的行，重排 K 后转换（下文「建层时怎么转」）；另 all-to-all 一次各卡 shared w2 的行（`shuffle_weight` 布局按 16 行块存，行切片是连续字节） |
 
-stream 档 H 切的 shared 块另读 shared w2 的本卡 1280 行（每片一份、各带行 scale，`_sw2s`，3 MB），取自 all-gather 拼好的完整 shared。
+stream 档 H 切的 shared 块读 shared w2 的本卡 1280 行（每片一份、各带行 scale，3 MB）：ag_rs 层取自 all-gather 拼好的完整 shared，ar 层取自上面 all-to-all 来的那份。
 
-**建层时怎么转**：routed 权重按 expert 分块转换，每块约 16 MiB 的 fp4 码（DS 的 w1 每块 5 个 expert，w2 与 w2h 各 11 个）：先把这几个 expert 反 shuffle，再转成上面的布局，写进事先按全部 expert 分配好的数组。块内的临时量（约块大小的 8 倍，约 120 MB）放在一个私有的分配器池里，一次转换（设权重一次、w2h 一次）用完就把整池还给设备，缓存分配器里不留会被之后的长期张量切开的空闲块。w2h 也逐块交换：每块各卡先 all-to-all 本卡列的行，再按 K 组重排、转换，各卡的分块相同。16 行的权重块不跨 expert，所以分块的结果与一次转全部逐位相同。shared Down 的尾只接在批到得了 `shared_in_downtp_min_m`（DS 8192 行）的 AR 层的 w2 scale 后面：sglang 的 ar 实例最多 1024 行，不接，它的 w2 scale 就与 ag_rs 层的相同。
+**建层时怎么转**：routed 权重按 expert 分块转换，每块约 16 MiB 的 fp4 码（DS 的 w1 每块 5 个 expert，w2h 11 个）：先把这几个 expert 反 shuffle，再转成上面的布局，写进事先按全部 expert 分配好的数组。块内的临时量（约块大小的 8 倍，约 120 MB）放在一个私有的分配器池里，一次转换（设权重一次、w2h 一次）用完就把整池还给设备，缓存分配器里不留会被之后的长期张量切开的空闲块。w2h 也逐块交换：每块各卡先 all-to-all 本卡列的行，再按 K 组重排、转换，各卡的分块相同。16 行的权重块不跨 expert，所以分块的结果与一次转全部逐位相同。shared Down 的尾只接在 TP 排法、批到得了 `shared_in_downtp_min_m`（Pro 8192 行）的 AR 层的 w2 scale 后面。
 
-**两个实例只存一份**：同层、同组、同卡、同 `w2h_only` 的第二个实例（sglang：ar 实例借 ag_rs 实例）用 `weights_from` 直接读对方已转好的数组：routed w1 / w2 与它们的指数差、通道因子，shared 各份，H 切的 w2h 与 shared 行。只借本层的批会读的那些，出借方没有就在建层时报错（例如 ag_rs 层借 ar 层：没有完整 shared 与 w2h）；不转换、不复制、没有集合通信，工作区各建各的。之后哪个实例再设权重，就换成它自己转的那份。
+**两个实例只存一份**：同层、同组、同卡的第二个实例（sglang：ar 实例借 ag_rs 实例）用 `weights_from` 直接读对方已转好的数组：routed w1 与它的指数差、通道因子，TP 排法的 w2（MTP / Pro）或 w2h（DS），shared 各份与 H 切的 shared 行。只借本层的批会读的那些，出借方没有就在建层时报错（例如 ag_rs 层借 ar 层：没有完整 shared）；不转换、不复制、没有集合通信，工作区各建各的。之后哪个实例再设权重，就换成它自己转的那份。
 
 <details><summary>三份数组 · 解码的算术 · 小表从哪来 · 试过不行的</summary>
 
@@ -376,20 +392,20 @@ stream 档 H 切的 shared 块另读 shared w2 的本卡 1280 行（每片一份
 
 | 每层每卡 MB | allocated | reserved | 构造峰值 | 每实例构造耗时 |
 |---|---|---|---|---|
-| ag_rs 8192（TP w2 + w2h + 完整 shared）分块前 → 分块后 | 2376 → 2378 | 3240 → 2378 | 4688 → 2496 | 0.05 → 0.3–0.5 s |
-| ar 256 自建：分块前 → 分块后（不接 shared Down 尾，少 3 MB） | 1762 → 1761 | 1800–1868 → 1734 | 4123 → 1880 | 0.03 → 0.1–0.3 s |
-| ar 256 借 ag_rs（`weights_from`） | 0 | 0 | 0 | 0 |
-| `w2h_only` ar 256：分块前 → 分块后（M21 起另有 shared w1 的 stream 布局与 3.5 E3 的 shared w2 布局：1747 / 1865） | 1738 → 1739 | 2520 → 1746 | 4051 → 1858 | 0.04 → 0.3–0.4 s |
-| `w2h_only` ag_rs 8192（w2h + 完整 shared + stream H 切的 shared w1） | 1782 | 1826 | 1900 | 0.4–0.5 s |
-| `w2h_only` ar 256 借 `w2h_only` ag_rs | 0 | 0 | 0 | 0 |
+| DS ag_rs 8192（w2h + 完整 shared + stream H 切的 shared w1） | 1782 | 1826 | 1900 | 0.4–0.5 s |
+| DS ar 256 自建：分块前 → 分块后（现行另有 shared w1 的 stream 布局与 3.5 E3 的 shared w2 布局：allocated / 构造峰值 1747 / 1865） | 1738 → 1739 | 2520 → 1746 | 4051 → 1858 | 0.04 → 0.3–0.4 s |
+| DS ar 256 借 ag_rs（`weights_from`） | 0 | 0 | 0 | 0 |
+| 对照：TP 排法的 ag_rs 8192（TP w2 + w2h + 完整 shared）分块前 → 分块后 | 2376 → 2378 | 3240 → 2378 | 4688 → 2496 | 0.05 → 0.3–0.5 s |
+| 对照：TP 排法的 ar 256 自建（不接 shared Down 尾，少 3 MB） | 1762 → 1761 | 1800–1868 → 1734 | 4123 → 1880 | 0.03 → 0.1–0.3 s |
+| 对照：TP 排法的 ar 256 借 ag_rs | 0 | 0 | 0 | 0 |
 
-- 3 层两实例连着建、中间不清缓存，最后 `empty_cache`：reserved − allocated 分块前 1178 MB，分块后 14 MB；ar 借权重时两实例每层每卡共 2378 MB（自建 2378 + 1761 = 4139 MB）；两个都 `w2h_only` 时共 1782 MB（ar 自建 1781 + 1747 = 3528 MB），3 层的 reserved − allocated 55 MB。
+- 3 层两实例连着建、中间不清缓存，最后 `empty_cache`：reserved − allocated 分块前 1178 MB，分块后 14 MB；DS 两实例（ar 借 ag_rs）每层每卡共 1782 MB（ar 自建时 1781 + 1747 = 3528 MB），3 层的 reserved − allocated 55 MB；TP 排法的两实例借权重时共 2378 MB（自建 2378 + 1761 = 4139 MB）。
 - 分块前的碎片来源：w2h 转换时 all-to-all 的发送、接收、拼接、按 K 组重排各一份 540 MB 的临时量，转换结果再拼接一次；随后分配的长期张量落进这些临时段，整段放不掉（每层约 0.6–0.8 GB）。设权重时的反 shuffle 与按 32 个 expert 一块转换、最后拼接，峰值多出约 2.3 GB。
 - 块大小（不改输出）：4 / 16 / 64 MiB 的构造峰值比建完多 23 / 118 / 484 MB，耗时相近（单卡设权重 40 ms，分块前 30 ms；4 卡上 0.1–0.5 s 受同机其他作业的 CPU 占用影响）。不用私有池时 16 MiB 碎片也小（3 层 6 MB），64 MiB 时 126 MB：私有池让碎片与块大小无关、建完不占缓存；每个分块循环各开一个池时偶尔慢约 0.1 s，改成一次转换共用一个池后消失。
-- 逐位：分块前后同一权重的全部转换结果（w1、TP w2、w2h、shared 各份、完整 shared、stream 档的 shared 行）sha1 相同（只有 ar 256 的 w2 scale 少了不可达的尾，前 384 行相同）；借来的 ar 实例与自建的在 M 1–1024、出借的 ag_rs 实例与另建的在 `M_r` 1–2048 交替调用逐位相同，`w2h_only` 借 `w2h_only` 在 M 1–16 同。
-- `w2h_only` 两实例（ar 256 借 ag_rs 8192）：比默认构造 + 借权重每层每卡省 596 MB（TP 排法的 w2 与只给 TP 档用的 shared 数组）；ag_rs 实例 `empty_cache` 后 reserved 比 allocated 多 44 MB。借来的 ar 实例与自建的 `w2h_only` ar 256 在 M 1–16、与默认构造的 ar 256 也在 M 1–16 交替调用逐位相同；出借的 ag_rs 实例与另建的在 `M_r` 1–2048（含各档界）逐位相同，与默认构造在 decode 与同走 H 切的批逐位相同；两次调用逐位、错误位 0；两个 `w2h_only` 实例的全部转换结果 sha1 相同，ar 实例自建的那几份也与 ag_rs 实例的相同。
+- 逐位：分块前后同一权重的全部转换结果（w1、TP w2、w2h、shared 各份、完整 shared、stream 档的 shared 行）sha1 相同（只有 ar 256 的 w2 scale 少了不可达的尾，前 384 行相同）；借来的 ar 实例与自建的在 M 1–1024、出借的 ag_rs 实例与另建的在 `M_r` 1–2048 交替调用逐位相同（TP 排法）；DS 的 ar 借 ag_rs 在 M 1–16 同。
+- DS 两实例（ar 256 借 ag_rs 8192）：比 TP 排法的两实例（借权重）每层每卡省 596 MB（TP 排法的 w2 与只给 TP 档用的 shared 数组）；ag_rs 实例 `empty_cache` 后 reserved 比 allocated 多 44 MB。借来的 ar 实例与自建的 ar 256 在 M 1–16、与 TP 排法的 ar 256 也在 M 1–16（decode 档）交替调用逐位相同；出借的 ag_rs 实例与另建的在 `M_r` 1–2048（含各档界）逐位相同，与 TP 排法在 decode 与同走 H 切的批逐位相同；两次调用逐位、错误位 0；两个实例的全部转换结果 sha1 相同，ar 实例自建的那几份也与 ag_rs 实例的相同。
 
-**16 B 布局（Pro 的 Down、Pro 与 DS 的 Gate/Up、DS DP4 两种 H 切的 Down（prefill 的 down_lm、stream 档的 Down H，3.5 E2）读的 w2h，`LayerTune.w2_w16` / `w1_w16`；down_lm 与 Down H 只用这一种）**：每个 expert 同样三份数组，权重块 = 16 行 × 128-K，1 KiB。
+**16 B 布局（Pro 的 Down、Pro 与 DS 的 Gate/Up、DS 的 w2h（decode 的整层单 kernel、stream 档的 Down H、prefill 的 down_lm 都读它），`LayerTune.w2_w16` / `w1_w16`；down_lm 与 Down H 只用这一种）**：每个 expert 同样三份数组，权重块 = 16 行 × 128-K，1 KiB。
 
 - **fp4 码**：`[N/16][K/128][4 组 g][16 行 i][16 B]`：lane `16g + i` 的一条 16 B = 第 `i` 行在这个 128-K 块里的第 `g` 个 32-K 组（K `32g..32g+31`），第 `c'` 个字（`c'` = 0–3）是 K `32g+8c'..+7`，字内半字节序同 8 B 布局（字节 `j` 的低、高半字节是这个字 8 个 K 里的第 `j`、`j+4` 个）。它就是层输入（(16, 16) shuffle）的字节位置，只差字内半字节序。
 - **指数差**：`[N/16][⌈K/512⌉][4 组 g][16 行 i][4 B]`：第 `kd` 个字的字节 `b` = 第 `i` 行第 `4kd+b` 个 128-K 块第 `g` 组的 `8·d`；Pro 的 `K` 384 只有 1 个字（第 4 字节补 0），每个 lane 只读自己那一组，不冗余、不跨 lane 交换（8 B 布局里一个字被 4 个 lane 读、stream Down 还要跨 16 个 lane 交换）。
@@ -517,25 +533,22 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 | 缓冲 | 谁用 | 字节 | 例 |
 |---|---|---|---|
 | decode 交换的 f32 `inbox`（两套） | 3.5 A | `2·W·32·H·4`（最多 32 行） | DS 5.2 MB、Pro 14.7 MB |
-| 整层单 kernel 的 `mid` 落地区（两套；不缓存，但只有本卡读写；建了 `decode_fused` 的 AR 层才建，建层时） | 3.2 A 整层单 kernel | `2·32·槽列·I·4` | DS 1.0 MB |
-| `moesum_lamport` 的 `inbox` + `landing`（两套） | 3.5 B | `2·(W+1)·mid_m·H·2`（`mid_m` = `moesum_lamport` 的行上限，DS / Pro AR 1024） | DS 105 MB、Pro 264 MB |
+| 整层单 kernel 的 `mid` 落地区（两套；不缓存，但只有本卡读写；只给开了 `decode_fused` 的 AR 层建，现行各层没有） | 3.2 A 整层单 kernel | `2·32·槽列·I·4` | DS 形状 1.0 MB |
+| 读 w2h 的整层单 kernel 的 `mid` 落地区与出口槽（ar 与 dp 各一套，各两个奇偶；不缓存；建层时建） | 3.2 A 读 w2h 的整层单 kernel | 落地区 `2·W·32·槽列·I·4`（dp 的另带路由字）+ 出口槽 `2·W·32·H·4` | DS 每套 9.4 MB（同一工作区里两种层都有时两套） |
+| `moesum_lamport` 的 `inbox` + `landing`（两套） | 3.5 B | `2·(W+1)·mid_m·H·2`（`mid_m` = `moesum_lamport` 的行上限，按同 `H`、同卡数的层里最大的取：4 卡 `H` 5120 为 MTP 的 1024） | DS 105 MB、Pro 264 MB |
 | `reduce_flag` / `Down_tp` 共用的 `inbox`、`landing`（各一套，epoch 旗；只有 AR 的 `Down_tp` 写 `landing`） | 3.5 C、D | 各约 `m_max·H·2` | DS `m_max` 32768：各 335 MB |
 | DP 入口的 `inbox` | 3.1 A | `m_max·(H + 128)`（≥ 2^31 时不建，3.1 A） | — |
 | H 切 `mid` 的落地槽与段计数（第一次走 H 切的批次才建） | 3.5 E | `W` 个槽 × 排序块上界 × 64 行 × 约 596 B | DS `max_local_tokens` 2048 / 8192：175 / 526 MB |
-| stream 档 H 切的落地槽（第一次走这一档的批次才建） | 3.5 E2 | `W` 个槽 × `W`·min(`max_local_tokens`, 864)·7 行 × 624 B（864 = `R` 54 的批；不建 H 切的层没有这一项） | DS `max_local_tokens` 256 / 512 / ≥ 864：18 / 36 / 60 MB；`w2h_only` 的 DP 层按 1120（`R` 70）：≥ 1120 为 78 MB（与默认层共用工作区时按大者重建，旧槽与它的指针表 `htab` 留到 `close`：之前捕获的 graph 仍按它们的地址重放） |
+| stream 档 H 切的落地槽（DS 的 ag_rs 层；第一次走这一档的批次才建） | 3.5 E2 | `W` 个槽 × `W`·min(`max_local_tokens`, 1120)·7 行 × 624 B（1120 = `R` 70 的批） | DS `max_local_tokens` 256 / 512 / ≥ 1120：18 / 36 / 78 MB |
+| ar 层 stream 档 H 切的落地区与出口收件箱（DS 的 ar 层；两套；不缓存；建层时建） | 3.5 E3 | 落地区 `2·W·T·7·592` + 收件箱 `2·W·T·5·512`（`T` = min(`W`·`max_local_tokens`, 2816)） | DS `max_local_tokens` ≥ 704：89 + 55 MiB；256：32.4 + 20 MiB |
 | H 切推送的落地块（两种 H 切共用，第一次用到时建） | 3.5 E、E2 | `max_local_tokens`·`H`·2 | DS `max_local_tokens` 8192：84 MB |
 | H 切 x 的定序区：按序排好的本卡 x 行、各卡的行表与需求表（第一次走 H 切的批次才建） | 3.5 E | 约 `max_local_tokens`·`H` | DS `max_local_tokens` 8192：42 MB |
 | 旗、epoch、完成计数、奇偶位 | 各 kernel | 按 tile / 单元数，KB–MB 级 | — |
 
-- H 切的 w2 不在共享缓冲里，是层的权重（设权重时各卡交换），只给 `W`·`max_local_tokens` 到得了 H 切（`LayerTune.dp_hsplit` /
-  `dp_stream_hsplit` 开着的界）的层建：两种 H 切（3.5 E、E2）共读 16 B 的一份（w2h，DS 每层每卡 608 MB），要 `max_local_tokens`
-  ≥ 256，stream 档 H 切另有 shared 行 3 MB（对照表见 2.1）；超过 33946 都不建
-  （32 位偏移，3.5 E）。M17 之前 256–1408 的层（M16 时 256–1248）建 8 B 的 w2s（469 MB），≥ 1409 的层 w2h 与 w2s 两份（1.08 GB）；
-  实测每层每卡（torch 分配器差分，对 M17 之前的代码）：`max_local_tokens` 256 / 1408 的层 w2 各份合计 1.232 GB（TP 路径 621.3 + w2h 607.5
-  + shared 行 3.0 MB；之前 1.090 GB：TP 路径与 w2s 的 3 片同缓冲 1087.2 + shared 行），多 141.6 MB（分配器差分 +141.2 MB）；1409 / 8192
-  的层同为 1.232 GB（之前再加 w2h，1.698 GB），省 466.0 MB（分配器差分 −467.0 MB）。建层后才第一次用到的这些缓冲（连同 SDMA x 的队列与旗区）
-  是各卡一起的集体分配，不能放进 CUDA graph 捕获：第一次用到它们的批次（第一次 H 切或 SDMA x 批次）在捕获里时，层在任何集合操作之前
-  抛 RuntimeError，先在捕获外跑一次这个批量（或 `prepare`）。
+- decode 交换、`moesum_lamport`、`reduce_flag` / `Down_tp` 这三块是 MTP / Pro 的路径读的，但工作区建时总建：DS 的层的工作区也有（`mid_m` 取同 `H`、同卡数的层里最大的，即 MTP 的 1024），DS 的路径不读。
+- H 切的 w2（w2h）不在共享缓冲里，是层的权重：DS 的层建层时就建（设权重时各卡交换），每层每卡 608 MB，另有 shared 行 3 MB（对照表见 2.1）；ag_rs 层 `max_local_tokens` 超过 33946 时构造报错（32 位偏移，3.5 E）。
+  建层后才第一次用到的缓冲（H 切的落地槽、推送落地块与 x 定序区，连同 SDMA x 的队列与旗区）是各卡一起的集体分配，不能放进 CUDA graph 捕获：
+  第一次用到它们的批次（第一次 H 切或 SDMA x 批次）在捕获里时，层在任何集合操作之前抛 RuntimeError，先在捕获外跑一次这个批量（或 `prepare`）。
 
 - 本卡的中间量不在共享缓冲里：`routes` 按排序行开（含填充行），`M·TOPK·H·2` 字节量级（3.4 B）。
 - **owner**：
@@ -547,7 +560,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 | | 数据即旗 | epoch 旗 |
 |---|---|---|
-| 谁用 | decode 交换（3.5 A）、`moesum_lamport`（3.5 B） | DP 入口（3.1 A；Pro、DS 的 decode 档并进 Gate/Up，3.2 A；DS DP4 stream 档块 64 段的行并进 Gate/Up，3.2 B；DS DP4 stream 档的路由旗，排序并进入口，3.1 A Ⓓ）、`reduce_flag`（3.5 C）、`Down_tp`（3.5 D） |
+| 谁用 | decode 交换（3.5 A）、`moesum_lamport`（3.5 B） | DP 入口（3.1 A；Pro 的 decode 档并进 Gate/Up 与 DS 并进读 w2h 的整层单 kernel 的入口，3.2 A；DS DP 的 stream 档块 64 段的行并进 Gate/Up，3.2 B；DS DP 的 stream 档的路由旗，排序并进入口，3.1 A Ⓓ）、`reduce_flag`（3.5 C）、`Down_tp`（3.5 D） |
 | 发 | 直接把数据写穿到对方的接收缓冲 | 先写穿数据 → 等写落地 + barrier → 再写穿旗 = 本次 epoch |
 | 收 | 接收缓冲平时存哨兵；逐字轮询到不是哨兵就是到了 | wave 0 系统级轮询旗到本次 epoch → barrier → 再系统级读数据 |
 | 跨调用复用 | 收完写回哨兵；缓冲两套，每个交换单位一个奇偶位轮换 | epoch 存在设备上、每次调用 +1；旗只留最近的值，不用清 |
@@ -559,20 +572,27 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 | 同步字 | 在哪 | 谁写 | 谁读 / 等 | 每次调用怎么推进 | `reset()` 清不清 | graph 下 |
 |---|---|---|---|---|---|---|
 | decode 交换的收件箱 + 奇偶位 | 工作区：f32 收件箱两套（共享，平时哨兵）；奇偶位每个交换单位一字（本卡） | 发方把未舍入的 f32 partial 写穿进对方收件箱的第「奇偶位」套 | 收方逐字轮询到不是哨兵，收完写回哨兵 | Down 末步收完、写回哨兵后，lane 0 把本单位的奇偶位异或 1 | 收件箱重填哨兵，奇偶位清零 | 见表前 |
-| 整层单 kernel 的 `mid` 落地区 + 奇偶字 | 工作区：落地区两套 [奇偶, 32·槽列 行, I] f32（不缓存，平时哨兵）；奇偶字每个 Gate/Up 任务一字（按 token、槽、通道块）、每个 Down WG 一字（本卡） | 同一 kernel 的 Gate/Up 任务把 mid 值写穿进第「奇偶字」套（数据即旗），并把另一套的同一字写回哨兵 | 本卡同一 kernel 的 Down WG 逐行轮询到不是哨兵（有界，超时置 decode 错误位），读完不写回 | 每个任务 / WG 末尾线程 0 把自己的奇偶字异或 1；同一 token 的写方与读方每次调用都翻，所以一致 | 落地区重填哨兵，奇偶字清零 | 同上 |
-| 读 w2h 的整层单 kernel 的 `mid` 落地区、出口槽 + 奇偶字 | 工作区（`add_dhsplit`，建层时建）：落地区两套 [奇偶, 源卡, 32·槽列 行, I] f32、出口槽两套 [奇偶, 源卡, 32, H/4/16, 片, 16] f32（都在对称堆里，不缓存，平时哨兵）；奇偶字同上一行（本卡，另一组） | 各卡同一 kernel 的 Gate/Up 任务把 mid 值写穿进 4 张卡落地区的 [奇偶, 本卡, …]（先把本卡落地区另一套、4 个源卡的同一字写回哨兵）；Down WG 把本片 partial 写穿进 4 张卡的出口槽 | 本卡 Down WG 逐行轮询落地区 [奇偶, 片 z]，读完不写回；出口逐字轮询本卡出口槽里卡 z 送来的 4 片，收完写回哨兵（都有界，超时置 decode 错误位） | 同上一行；出口槽用 Down WG 的奇偶字；各卡同一 token 的调用次数相同，所以跨卡也一致 | 都重填哨兵，奇偶字清零 | 同上 |
-| 读 w2h 的整层单 kernel DP 版的入口旗 + 调用计数、路由字 | 工作区（`add_dhsplit_entry`，建层时建）：入口旗区每来源行（卡 p 的第 i 行）一字（共享，0 起）；调用计数每个 Gate/Up 任务（按来源行、槽、通道块）一字、每个推送者（按 x、行）一字（本卡）；路由字在落地区之后 [奇偶, 32, 2·槽列]（共享堆里，只有本卡读写，平时哨兵） | 推送者写穿 x 行后发旗 = 自己这一行的计数 + 1，存回；token 的首个任务把路由写穿进本卡路由字的第「奇偶字」套（数据即旗），另一套写回哨兵 | Gate/Up 任务的 wave 0 等自己来源行的旗 = 自己的计数 + 1（有上限，超时置入口错误位）；Down WG 轮询本卡路由字（有上限，decode 错误位） | 每个任务 / 推送者做完自己那一行就把自己的计数加 1；各卡同一来源行的调用次数相同，所以收发两方一致；路由字随奇偶字 | 旗与计数清零，路由字重填哨兵（随落地区） | 同上 |
-| `w2h_only` stream 档 H 切的落地区、出口收件箱 + 奇偶字 | 工作区（`add_har`，建层时建，一个对称堆，不缓存）：落地区两套 [奇偶, 源卡片, T·7 行, 592 B]（平时哨兵 0x80）、收件箱两套 [奇偶, 源卡, T·5 单元, 512 B]（平时全 1），T = min(W·`max_local_tokens`, 2816)；落地区的奇偶字与到达计数（本卡 2 字）、每单元一个奇偶字（本卡） | 各卡的 Gate/Up 把 FP8 `mid` 与行 scale 按路由行写穿进 4 张卡落地区的 [落地奇偶, 本卡片]（数据即旗）；出口把本卡列的路由和写穿进 3 张卡收件箱的 [单元奇偶, 本卡, 单元] | 本卡 Down H 按片系统级读落地区，查到哨兵整片重读（有界，超时置入口错误位）；出口逐字轮询收件箱里 3 张卡的片（有界，超时置求和错误位），收完写回全 1 | 出口把本 token 在本卡落地区 [本次奇偶] 的行写回哨兵（本卡 Down H 已读完）、翻单元奇偶；每个 WG 到达计数 + 1，最后到的翻落地奇偶、计数清零；对端下一次写这一套要隔一次调用（3.5 E3） | 落地区重填哨兵、收件箱重填全 1，奇偶字与计数清零 | 同上 |
+| 整层单 kernel 的 `mid` 落地区 + 奇偶字 | 工作区（只给开了 `decode_fused` 的 AR 层建，现行各层没有）：落地区两套 [奇偶, 32·槽列 行, I] f32（不缓存，平时哨兵）；奇偶字每个 Gate/Up 任务一字（按 token、槽、通道块）、每个 Down WG 一字（本卡） | 同一 kernel 的 Gate/Up 任务把 mid 值写穿进第「奇偶字」套（数据即旗），并把另一套的同一字写回哨兵 | 本卡同一 kernel 的 Down WG 逐行轮询到不是哨兵（有界，超时置 decode 错误位），读完不写回 | 每个任务 / WG 末尾线程 0 把自己的奇偶字异或 1；同一 token 的写方与读方每次调用都翻，所以一致 | 落地区重填哨兵，奇偶字清零 | 同上 |
+| 读 w2h 的整层单 kernel 的 `mid` 落地区、出口槽 + 奇偶字 | 工作区（建层时建；ar、dp 各一套，见表后）：落地区两套 [奇偶, 源卡, 32·槽列 行, I] f32、出口槽两套 [奇偶, 源卡, 32, H/4/16, 片, 16] f32（都在对称堆里，不缓存，平时哨兵）；奇偶字同上一行（本卡，另一组） | 各卡同一 kernel 的 Gate/Up 任务把 mid 值写穿进 4 张卡落地区的 [奇偶, 本卡, …]（先把本卡落地区另一套、4 个源卡的同一字写回哨兵）；Down WG 把本片 partial 写穿进 4 张卡的出口槽 | 本卡 Down WG 逐行轮询落地区 [奇偶, 片 z]，读完不写回；出口逐字轮询本卡出口槽里卡 z 送来的 4 片，收完写回哨兵（都有界，超时置 decode 错误位） | 同上一行；出口槽用 Down WG 的奇偶字；各卡同一 token 的调用次数相同，所以跨卡也一致 | 都重填哨兵，奇偶字清零 | 同上 |
+| 读 w2h 的整层单 kernel DP 版的入口旗 + 调用计数、路由字 | 工作区（`add_dhsplit_entry`，建层时建）：入口旗区每来源行（卡 p 的第 i 行）一字（共享，0 起）；调用计数每个 Gate/Up 任务（按来源行、槽、通道块）一字、每个推送者（按 x、行）一字（本卡）；路由字在 dp 那套落地区之后 [奇偶, 32, 2·槽列]（共享堆里，只有本卡读写，平时哨兵） | 推送者写穿 x 行后发旗 = 自己这一行的计数 + 1，存回；token 的首个任务把路由写穿进本卡路由字的第「奇偶字」套（数据即旗），另一套写回哨兵 | Gate/Up 任务的 wave 0 等自己来源行的旗 = 自己的计数 + 1（有上限，超时置入口错误位）；Down WG 轮询本卡路由字（有上限，decode 错误位） | 每个任务 / 推送者做完自己那一行就把自己的计数加 1；各卡同一来源行的调用次数相同，所以收发两方一致；路由字随奇偶字 | 旗与计数清零，路由字重填哨兵（随落地区） | 同上 |
+| DS ar 层 stream 档 H 切的落地区、出口收件箱 + 奇偶字 | 工作区（`add_har`，建层时建，一个对称堆，不缓存）：落地区两套 [奇偶, 源卡片, T·7 行, 592 B]（平时哨兵 0x80）、收件箱两套 [奇偶, 源卡, T·5 单元, 512 B]（平时全 1），T = min(W·`max_local_tokens`, 2816)；落地区的奇偶字与到达计数（本卡 2 字）、每单元一个奇偶字（本卡） | 各卡的 Gate/Up 把 FP8 `mid` 与行 scale 按路由行写穿进 4 张卡落地区的 [落地奇偶, 本卡片]（数据即旗）；出口把本卡列的路由和写穿进 3 张卡收件箱的 [单元奇偶, 本卡, 单元] | 本卡 Down H 按片系统级读落地区，查到哨兵整片重读（有界，超时置入口错误位）；出口逐字轮询收件箱里 3 张卡的片（有界，超时置求和错误位），收完写回全 1 | 出口把本 token 在本卡落地区 [本次奇偶] 的行写回哨兵（本卡 Down H 已读完）、翻单元奇偶；每个 WG 到达计数 + 1，最后到的翻落地奇偶、计数清零；对端下一次写这一套要隔一次调用（3.5 E3） | 落地区重填哨兵、收件箱重填全 1，奇偶字与计数清零 | 同上 |
 | decode 入口并进的调用计数 | 工作区：奇偶位数组末尾一字（本卡） | `dp` 的 decode Down 末尾（块 0 的 lane 0）加 1 | 入口并进的 Gate/Up 只读：本次 epoch = 存的 + 1（它的旗在入口旗区） | 每次调用 +1 | 清零（随奇偶位） | 同上 |
 | `moesum_lamport` 的收件箱、landing + 奇偶位 | 工作区：收件箱与 landing 各两套（共享，哨兵）；奇偶位每单元一字（本卡） | 发方写穿；AR 的 owner 把和写进各卡 landing | 收方逐半字轮询到不是哨兵，收完写回哨兵 | 每个单元末尾 lane 0 把奇偶位异或 1 | 重填哨兵，奇偶位清零 | 同上 |
 | `reduce_flag` 的旗 + epoch | 工作区：旗区（共享，每 tile `W` + 1 字）；epoch 每 tile 一字（本卡） | 非 owner 写完 partial 发旗 = 本次 epoch；owner 加完发 AG 旗（等不齐时带中毒位） | owner 的 wave 0 等各卡的旗；其余卡等 AG 旗 | 本次 = 存的 + 1；每个 tile 做完由线程 0 存回 | 都清零 | 同上 |
 | `Down_tp` 的旗 + epoch + 列块计数 | 工作区：旗区 2（共享）；epoch 每（列块，tile）一字、计数每个列块一字（本卡） | 计算 WG 做完一块给本列块计数 +1（设备级原子）；求和 WG 发旗 = 本次 epoch | 求和 WG 先等计数到齐（本列块与列块 0 的），再等对方的旗 | epoch 同上；计数由第二个 kernel（gather / wait）开头清零 | 都清零 | 同上 |
 | DP 入口的旗 + epoch | 工作区：入口旗区（共享：数据旗 [推的 WG][来源卡]、decode 入口并进的旗、stream Gate/Up 推行段的旗 [段][来源卡][推送 WG]、排序并进的 R 旗 [推的 WG][来源卡]）；epoch（本卡：每个推的 WG 一字 + 排序到达计数一字） | 推的 WG 写穿数据后发旗 = 本次 epoch；推送 WG 发段旗（值 = 入口存回的 epoch） | 各卡 wave 0 等齐；排序 WG 等 R 旗；stream Gate/Up 等段旗 | 推的 WG 收尾存回（本次 = 存的 + 1；排序并进时先等本代到达计数凑满）；到达计数每代 +128 | 旗、epoch、到达计数都清零 | 同上 |
 | stream Gate/Up 收尾量化的同步区（3.2 B Ⓠ） | 层私有：每个排序块 160 字（到达计数 + 行最大的两个半区） | 同块各通道组 WG 原子 max 行最大，wave 0 到达 | 同块通道组的 wave 0 等计数到本代起点 + 16（有上限） | 每代固定 +16（通道组 0 加 17 − G，其余加 1）；计数 & ~15 是本代起点；通道组 0 清另一个半区给下一代 | **不清**：计数自定界，超时后照常前进，不需要清 | 分配时清零、只增长不释放（graph 记的是地址） |
-| H 切的旗 + epoch | 工作区：旗区（共享：段旗 [来源卡][段]、done 旗、推送旗 [列组][来源卡]、x 旗 [来源卡]）；epoch 一字（本卡） | 都由对端 SDMA 的 FENCE 包写：段旗、done、推送旗 = 本次 epoch；x 旗 = (epoch, 已到行数) | Down 等段旗，Y 等推送旗，Gate/Up（按项）或 x 的等待 kernel 等 x 旗 | 全收集发包 kernel 取 e = 存的 + 1、写进包、发完存回；x 全收集发包用同一个 e、不存回，只有 `Down_tp` 档（x 走 SDMA 的全部批次，M16 起即全部 `Down_tp` 档；没有全收集发包）由它自己存回 | 清零 | 包里的旗值由 kernel 按设备上的 epoch 写 |
+| H 切的旗 + epoch | 工作区：旗区（共享：段旗 [来源卡][段]、done 旗、推送旗 [列组][来源卡]、x 旗 [来源卡]）；epoch 一字（本卡） | 都由对端 SDMA 的 FENCE 包写：段旗、done、推送旗 = 本次 epoch；x 旗 = (epoch, 已到行数) | Down 等段旗，Y 等推送旗，Gate/Up 按项等 x 旗（TP 排法的 `Down_tp` 档是 x 的等待 kernel，现行各层不发） | 全收集发包 kernel 取 e = 存的 + 1、写进包、发完存回；x 全收集发包用同一个 e、不存回，只有 TP 排法的 `Down_tp` 档（没有全收集发包，现行各层不发）由它自己存回 | 清零 | 包里的旗值由 kernel 按设备上的 epoch 写 |
 | H 切的段计数与块计数 | 工作区（本卡） | Gate/Up 写完自己那份（一项或一个通道组）就给所在段的计数加（块计数只由发包 kernel 清零，现行 Gate/Up 不计） | SDMA 的 POLL 包轮询段计数（不设重试上限） | 全收集发包 kernel 开头清零本次用到的计数 | 清零 | 见表前 |
 | SDMA 队列的写指针与完成栅栏 | 设备上的指针页（本卡） | 发包 kernel 写包、写写指针、敲门铃；引擎执行到批尾写完成栅栏 | 下一次发包前先等本队列空闲（栅栏 = 写指针，有上限，超时置入口错误位、不发包） | 每批推进一次 | **不动**（`close()` 才销毁） | 包由 kernel 写，不经主机 |
 | gateup_lm 的取票计数 | 层私有：8 个 XCD 队列各一字 + 取完票的 WG 数 | WG 原子取票（空了去偷别的队列） | — | 每次 launch 末由最后一个取完的 WG 清零 | 不清（不需要） | 分配时清零一次 |
+
+**读 w2h 的整层单 kernel：ar、dp 各一套状态**（`host.Workspace.add_dhsplit` 按 DEST 建，层持有自己那套）：
+- 两个变体都按奇偶字轮换落地区与出口槽，每次调用各自翻它经过的 token 的奇偶字。
+- 只有 dp 变体在落地区后面按奇偶写 token 的路由字（写本奇偶、把另一奇偶清回哨兵），它的 Down 先轮询这些字再读路由。
+- 两个变体若共用一套：两次 dp 调用之间夹奇数次 ar 调用时，第二次 dp 的奇偶落回上一次 dp 写过的那一套（上一次清的是另一套，ar 不碰路由字），Down 可能先读到上一次的旧路由——不超时、静默算错。
+- 所以每种 DEST 一套（heap、落地区、出口槽、两张地址表、Gate/Up 与 Down 的奇偶字）；同一工作区里 ar 与 ag_rs 两种 DS 层都有时多约 9.4 MB（同组、同 `max_local_tokens` 的两种层才共用工作区；sglang 的两实例 256 / 8192 各用各的）。
+- 其余跨卡状态没有这个问题：decode 交换与 `moesum_lamport` 的槽在同一次调用里由读方清回哨兵；`reduce_flag`、`Down_tp`、`quant_ag` 与入口并进的旗按单调计数（epoch / 调用计数）。
 
 **SDMA 队列：跨调用、graph 与超时**（H 切的 `xag_send`、`midag_send*`、`hsplit_push*`）：
 - 每对（本卡，对端）一条用户态 SDMA 队列，环 64 KiB；写指针与「上一批完成」的栅栏字放在设备上的指针页，发包 kernel 的 wave 读写指针、写包、写写指针、敲门铃（都是系统级写，每步之间等访存计数归零），不经主机，所以 graph 重放时照常推进。
@@ -617,11 +637,33 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
   - 落地槽的对端槽（对端的 SDMA 写，本卡 Down 读）：对端下一次调用开始之前，它上一次的 Y 已等到本卡的推送旗，而本卡的推送排在本卡读落地槽的 Down 之后（同一条流）。
   - 推送落地块（对端的推送写，本卡 Y 读）：对端下一次的推送排在它下一次的 Down 之后，那次 Down 要等本卡下一次全收集的段旗；本卡发出下一次的全收集时，本卡上一次的 Y 已结束（同一条流）。
   - stage（X 写，本卡的推送从它拷走）：代码注释——调用返回时本卡的推送可能还在读它（对端等它、本卡不等）；下一次调用要在每张对端的下一次 Gate/Up 之后才写它（X 排在 Down 之后，Down 等对端下一次的段旗）。下一次的发包 kernel 先等本队列空闲，也已把上一次的推送等完。
-  - x 定序区：本卡按序排好的 x 行（x 全收集的源）在下一次调用里先于发包 kernel 被重写；那时本卡上一次的 x 包已执行完：同一条队列里 x 包排在全收集包之前，对端上一次的 Down 等到了本卡的段旗（FENCE 在 x 包之后），本卡上一次的 Y 又等到了对端的推送。各卡的行表与需求表（本卡的定序 kernel 写进各卡，各卡 Gate/Up 读）同理：对端上一次的 Gate/Up 在它的推送之前结束。`Down_tp` 档（M16 起全部批次）以入口 `inbox` 的本卡槽为源：对端上一次的 `Down_tp` 在它等齐 x 之后，本卡上一次的出口又等到了它的 partial。
+  - x 定序区：本卡按序排好的 x 行（x 全收集的源）在下一次调用里先于发包 kernel 被重写；那时本卡上一次的 x 包已执行完：同一条队列里 x 包排在全收集包之前，对端上一次的 Down 等到了本卡的段旗（FENCE 在 x 包之后），本卡上一次的 Y 又等到了对端的推送。各卡的行表与需求表（本卡的定序 kernel 写进各卡，各卡 Gate/Up 读）同理：对端上一次的 Gate/Up 在它的推送之前结束。TP 排法的 `Down_tp` 档（现行各层不发）以入口 `inbox` 的本卡槽为源：对端上一次的 `Down_tp` 在它等齐 x 之后，本卡上一次的出口又等到了它的 partial。
+
+**一次调用里的跨卡同步：时间线**（DS DP 的 stream 档 H 切，`M_r` 401–1120，环节最全的一种；「→ 对端」= 写进对端卡，「等」= 有界等待，超时置入口错误位）：
+
+```text
+入口 + 确定性排序（一次 launch，3.1 A Ⓓ）
+  推的 WG    路由写穿各卡（含本卡）→ R 旗 → 各卡
+             本卡行量化，首 1 KiB 写穿对端 → F 旗 → 对端；等各卡同号 WG 的 F 旗
+             等本卡排序 WG 到齐（到达计数满一代 128）→ 存回 epoch
+  排序 WG    等各卡全部推的 WG 的 R 旗 → 到达一次 → 确定性排序、写紧凑起点
+全收集发包（1 个 WG）  等本卡各队列空闲 → e = epoch + 1、清段计数 → 每条队列每段 [POLL 段计数 → COPY → FENCE 段旗 = e → 对端]
+Gate/Up（_ag）
+  推送 WG    本卡行的其余各段写穿对端 → 段旗 S → 对端
+  计算 WG    每段首次读激活前等 S 旗 → 主循环 → 同块组对经 qsync 合行最大（等计数满一代 16）
+             → 量化写进本卡落地槽 → 段计数 + 1（本卡 SDMA 的 POLL 看到后拷给对端、发段旗）
+Down H       wave 0 等 3 张对端卡「下一块所在段」的段旗 → 本卡列 → routes
+X            对端卡 token 的路由和 → stage
+推送（1 个 WG）  每条队列追加 [COPY stage 的块 → 对端推送落地块，FENCE 推送旗 = e → 对端]
+Y            本卡 token 的本卡列；wave 0 等 3 张对端卡的推送旗 → 推来的列写进 out
+```
+
+下一次调用不抢先覆盖这些缓冲的论证在上面「跨调用不覆盖」；块 32 / 16 的批没有 Gate/Up 的推送 WG（入口发整行），prefill 档 H 切把排序换成单独两次 launch、x 改由 SDMA 全收集（3.5 E）。
 
 **为什么不会死锁**（各跨卡 kernel 共用的三条；对方根本不来时由有界等待兜底）：
 - ① 先发后等：每个等待者在等之前已把自己要发的数据发出（decode 交换、`moesum_lamport`、DP 入口的推、`reduce_flag` 的非 owner）；stream 入口并进 Gate/Up 的推送 WG 只推不等，编号排在计算 WG 之前（②③）。
 - ② 只等「同号」或「编号更小」的 WG：各卡同号 WG 按同序处理相同的单位，`Down_tp` 里被等方在 grid 里排在前面。
+  例外是排序并进入口（3.1 A Ⓓ）：推的 WG 编号最小、最先派发，存回 epoch 之前要等同一次 launch 里编号更大的排序 WG（与 shared 行 WG）都到达。这时它要发的路由与行都已发出（①），排序 WG 只等各卡推的 WG 的路由旗、不等推的 WG 结束，所以等待链不成环；一次 launch 至多 64 个推的 WG 加 127 个排序与 shared 行 WG（代码断言），少于 MI300X 的 CU 数（304），推的 WG 自旋占着 CU 时排序 WG 仍上得了 CU（③）。
 - ③ 按 XCD 编号派发：WG `i` 落在 XCD `i mod n`（`n` = XCD 数，MI308X 4、MI300X 8），每个 XCD 内按编号从小到大派发上 CU，编号最小的未完成 WG 总在 CU 上跑，等待链必然走到头。这是硬件的派发行为：decode 交换、`moesum_lamport`、`reduce_flag`、`Down_tp`、DP 入口与整层单 kernel（本卡 Down 等编号在前的 Gate/Up）不会死锁的论证都依赖它；没有单独测它的用例；与别的进程共用 GPU 或设了 CU 掩码时是否仍成立没有验证；万一不成立由有界等待兜底。
 
 </details>
@@ -634,15 +676,19 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 #### A. DP 入口
 
-- **用在哪**：DP（#2、#4、#5、#8）在 ① 之前的入口，标签 `a8w4_quant_ag`；Pro DP8 与 DS DP 过了 decode 档（#4、#5、#8）用直写变体（下表只列 Pro 的占用与流程，DS 的同一变体按 `W` 4 编译）；它们的 #8 在本卡行先量化的档（Pro 按 `LayerTune.dp_shared_preq`；DS 全部：x 走 SDMA）换先量化变体 `a8w4_quant_ag_pq`（下文 Ⓑ：本卡行已由主流量化好，只推送，3.6 B）；DS DP4 的 #5 块 64 段（`M_r` 401–864，`LayerTune.dp_stream_ag`）换只发首块的变体（下文 Ⓒ：其余各卡只收每行首 1 KiB 与 scale、路由，剩下的段由 Gate/Up 推，3.2 B Ⓐ）；DS DP4 stream 档的 `M_r` 16–864（`LayerTune.dp_entry_sort`）把 ① 的排序并进同一次 launch（下文 Ⓓ：先推路由，排序 WG 等齐各卡路由就排、与 x 的量化和推送重叠；标签 `a8w4_quant_ag_sort`；`M_r` 256–864 走 H 切（[3.5 E2](#e2-stream-档的-h-切)），并进的是它的确定性排序（带紧凑起点），标签加 `_det`：块 32 为 `a8w4_quant_ag_sort_det`、401–864 加 Ⓒ 为 `a8w4_quant_ag_head_sort_det`；不带 `_det` 的 `a8w4_quant_ag_head_sort` 只在不建 H 切的层（`max_local_tokens` > 33946）的 401–704 用）；DS DP4 的 H 切档（#8 `M_r` ≥ 1409）本卡行先量化，x 行由 SDMA 按 token 最小 routed expert 号的顺序全收集（`Down_tp` 档全部按 `LayerTune.dp_xag_min_m` 也由 SDMA 全收集，按行号顺序发（没有 `xag_order`），Gate/Up 前 `xag_wait` 等齐全部行）（[3.5 E](#e-h-切的全收集与推送) 的 `xag_order`、`xag_send`），本 kernel 只推 scale 与路由（`a8w4_quant_ag_pq_head`：Ⓑ 加首块数 0，64 个 WG），它的旗也发布 `xag_order` 写进各卡的行表与需求表。Pro DP8 的 decode 档与 DS DP4 `M_r` ≤ 2（#2）不单独发它，推与等并进 decode Gate/Up（[3.2 A](#a-decode) 的 AG 变体，推的字节相同），DS DP4 `M_r` 3–4 与 MTP 的 DP decode 还用它。
+- **用在哪**：DP（#2、#4、#5、#8）在 ① 之前的入口，标签 `a8w4_quant_ag`：MTP 的 DP 各档照下图（推 → 等 → 拷）；Pro DP8 的 decode 档不单独发它（推与等并进 decode Gate/Up，[3.2 A](#a-decode) 的 AG 变体，推的字节相同），8 卡的拷贝版因此现行各层不发。
+  - Pro DP8 过了 decode 档（#4、#5、#8）用直写变体（Ⓐ，下表只列 Pro 的占用与流程）；它的 #8 在本卡行先量化的档（`LayerTune.dp_shared_preq`）换先量化变体 `a8w4_quant_ag_pq`（Ⓑ：本卡行已由主流量化好，只推送，3.6 B）。
+  - DS DP 的 stream 档（`M_r` 5–1120）用直写变体并把 ① 的确定性排序并进同一次 launch（Ⓐ + Ⓓ：先推路由，排序 WG 等齐各卡路由就排、与 x 的量化和推送重叠，另写各块的紧凑起点；标签 `a8w4_quant_ag_sort_det`）；块 64 段（`M_r` 401–1120，`LayerTune.dp_stream_ag`）再加只发首块（Ⓒ：其余各卡只收每行首 1 KiB 与 scale、路由，剩下的段由 Gate/Up 推，3.2 B Ⓐ），标签 `a8w4_quant_ag_head_sort_det`。
+  - DS DP 的 prefill 档（H 切，`M_r` ≥ 1121）本卡行先量化，`x` 行由 SDMA 按 token 最小 routed expert 号的顺序全收集（[3.5 E](#e-h-切的全收集与推送) 的 `xag_order`、`xag_send`），本 kernel 只推 scale 与路由（`a8w4_quant_ag_pq_head`：Ⓐ + Ⓑ 加首块数 0，64 个 WG），它的旗也发布 `xag_order` 写进各卡的行表与需求表。
+  - DS DP 的 decode 档不发它：入口并进读 w2h 的整层单 kernel（3.2 A）。不带确定性排序的 `a8w4_quant_ag_sort` 与 `a8w4_quant_ag_head_sort`（TP 排法的 DS 形状）现行各层不发。
 - **输入 → 输出**：本卡 `x` bf16 `[M_r, H]` 与路由 `[M_r, 槽列]` → 每卡都有全部 `M` 行的 `xq` FP8 `[M, H]`、`xs` f32 `[M]` 与路由，字节与 AR 的前端量化相同；直写变体的这些输出就在本卡 `inbox` 里。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>4 卡（DS / MTP）</td><td>#2、#4、#5、#8 的入口</td><td>4（寄存器）</td><td>104 → 4</td><td>0</td><td>4 行 × <code>H</code> 列（一组），各 WG 轮流取组</td><td>4</td><td>1 → 4</td><td>4×1</td><td>这一组的一行</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP DP（#2、#4、#5、#8） · 主路径</summary><pre>序言
+<tr><td>4 卡（MTP）</td><td>MTP DP 的 #2、#4、#5、#8 的入口</td><td>4（寄存器）</td><td>104 → 4</td><td>0</td><td>4 行 × <code>H</code> 列（一组），各 WG 轮流取组</td><td>4</td><td>1 → 4</td><td>4×1</td><td>这一组的一行</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · MTP DP（#2、#4、#5、#8） · 主路径</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
 推：本 WG 的每一组（4 行，wave i 管第 i 行；越界行的读写都作废）
   发读 x 行 | 发读这一行的路由 id、路由权重
@@ -656,8 +702,8 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
   发读本卡 inbox 里各卡推来的这一组行（FP8 行 + 行尾，系统级读）→ 等 → 写本卡 xq、xs、路由 id、路由权重
 收尾
   线程 0 存回 epoch</pre></details></td></tr>
-<tr><td>8 卡（Pro）</td><td>Pro DP8 的 #2（decode 档）</td><td>2（寄存器）</td><td>256 → 2</td><td>0</td><td>同上</td><td>4</td><td>1 → 2</td><td>4×1</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Pro DP8（#2） · 主路径</summary><pre>序言
+<tr><td>8 卡（Pro）</td><td>现行各层不发（Pro DP8 的 decode 档入口并进 Gate/Up）</td><td>2（寄存器）</td><td>256 → 2</td><td>0</td><td>同上</td><td>4</td><td>1 → 2</td><td>4×1</td><td>同上</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · 现行各层不发（8 卡的拷贝版） · 主路径</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
 推：本 WG 的每一组（4 行，wave i 管第 i 行；越界行的读写都作废）
   发读 x 行 | 发读这一行的路由 id、路由权重
@@ -696,8 +742,8 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
   → wave 0 轮询本卡上其余各卡 s 的 F[w][s] 到 epoch（有界等待，超时置入口错误位）→ b
 收尾
   线程 0 存回 epoch</pre></details></td></tr>
-<tr><td>4 卡直写 + 排序并进（DS，<code>a8w4_quant_ag_sort</code>）</td><td>DS DP4 的 #4、#5，<code>dp_entry_sort</code> 开、非 H 切的档（<code>M_r</code> 16–255）</td><td>4（寄存器）</td><td>104 → 4</td><td>6.8 KiB</td><td>推的 WG 同上；排序 WG、shared 行 WG 同 3.1 B</td><td>4</td><td>1 → 4</td><td>4×1</td><td>推的 WG 同上；排序 WG 同 3.1 B</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#4、#5，M_r 16–255） · 主路径 + Ⓐ 直写 + Ⓓ 排序并进</summary><pre>序言
+<tr><td>4 卡直写 + 排序并进（<code>a8w4_quant_ag_sort</code>）</td><td>现行各层不发（TP 排法的 DS 形状：非 H 切的 stream 档 <code>M_r</code> 16–255）</td><td>4（寄存器）</td><td>104 → 4</td><td>6.8 KiB</td><td>推的 WG 同上；排序 WG、shared 行 WG 同 3.1 B</td><td>4</td><td>1 → 4</td><td>4×1</td><td>推的 WG 同上；排序 WG 同 3.1 B</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · 现行各层不发（TP 排法的 DS 形状，M_r 16–255） · 主路径 + Ⓐ 直写 + Ⓓ 排序并进</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
   读排序到达计数（本次一代的起点） ◀Ⓓ
 推路由：本 WG 的每一组（4 行，wave i 管第 i 行） ◀Ⓓ
@@ -717,9 +763,9 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 排序 WG（排在推的 WG 之后：n_sort 个排序 WG，再是 shared 行 WG，共 n 个） ◀Ⓓ
   wave 0 读各推 WG 的 epoch（本次值 = 存的 + 1）→ 轮询本卡的 R[w][s] 到本次值（lane w 一次读全部来源卡 s；有界等待，超时置入口错误位）→ b ◀Ⓓ
   → 线程 0 到达一次（第 0 个加 129 − n、其余加 1：一代共 128） ◀Ⓓ
-  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；H 切档为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
-<tr><td>4 卡直写 + 排序并进 + 确定性排序（DS，<code>a8w4_quant_ag_sort_det</code>）</td><td>DS DP4 stream 档 H 切的块 32 段（<code>M_r</code> 256–400）</td><td>4（寄存器，也受 LDS）</td><td>107 → 4</td><td>15.8 KiB</td><td>推的 WG 同上；排序 WG、shared 行 WG 同 3.1 B 的确定性排序</td><td>4</td><td>1 → 4</td><td>4×1</td><td>推的 WG 同上；排序 WG 同 3.1 B</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#5 H 切，M_r 256–400） · 主路径 + Ⓐ 直写 + Ⓓ 排序并进</summary><pre>序言
+  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；DS 为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
+<tr><td>4 卡直写 + 排序并进 + 确定性排序（DS，<code>a8w4_quant_ag_sort_det</code>）</td><td>DS DP 的 stream 档 H 切，<code>M_r</code> 5–400（块 16 / 32）</td><td>4（寄存器，也受 LDS）</td><td>107 → 4</td><td>15.8 KiB</td><td>推的 WG 同上；排序 WG、shared 行 WG 同 3.1 B 的确定性排序</td><td>4</td><td>1 → 4</td><td>4×1</td><td>推的 WG 同上；排序 WG 同 3.1 B</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（stream 档 H 切，M_r 5–400） · 主路径 + Ⓐ 直写 + Ⓓ 排序并进</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
   读排序到达计数（本次一代的起点） ◀Ⓓ
 推路由：本 WG 的每一组（4 行，wave i 管第 i 行） ◀Ⓓ
@@ -739,9 +785,9 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 排序 WG（排在推的 WG 之后：n_sort 个排序 WG，再是 shared 行 WG，共 n 个） ◀Ⓓ
   wave 0 读各推 WG 的 epoch（本次值 = 存的 + 1）→ 轮询本卡的 R[w][s] 到本次值（lane w 一次读全部来源卡 s；有界等待，超时置入口错误位）→ b ◀Ⓓ
   → 线程 0 到达一次（第 0 个加 129 − n、其余加 1：一代共 128） ◀Ⓓ
-  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；H 切档为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
-<tr><td>4 卡直写 + 只发首块 + 排序并进 + 确定性排序（DS，<code>a8w4_quant_ag_head_sort_det</code>）</td><td>DS DP4 stream 档 H 切的块 64 段（<code>M_r</code> 401–864）</td><td>4（寄存器，也受 LDS）</td><td>107 → 4</td><td>15.8 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>4×1</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#5 H 切，M_r 401–864） · 主路径 + Ⓐ 直写 + Ⓒ 只发首块 + Ⓓ 排序并进</summary><pre>序言
+  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；DS 为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
+<tr><td>4 卡直写 + 只发首块 + 排序并进 + 确定性排序（DS，<code>a8w4_quant_ag_head_sort_det</code>）</td><td>DS DP 的 stream 档 H 切的块 64 段，<code>M_r</code> 401–1120</td><td>4（寄存器，也受 LDS）</td><td>107 → 4</td><td>15.8 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>4×1</td><td>同上</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（stream 档 H 切，M_r 401–1120） · 主路径 + Ⓐ 直写 + Ⓒ 只发首块 + Ⓓ 排序并进</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
   读排序到达计数（本次一代的起点） ◀Ⓓ
 推路由：本 WG 的每一组（4 行，wave i 管第 i 行） ◀Ⓓ
@@ -761,9 +807,9 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 排序 WG（排在推的 WG 之后：n_sort 个排序 WG，再是 shared 行 WG，共 n 个） ◀Ⓓ
   wave 0 读各推 WG 的 epoch（本次值 = 存的 + 1）→ 轮询本卡的 R[w][s] 到本次值（lane w 一次读全部来源卡 s；有界等待，超时置入口错误位）→ b ◀Ⓓ
   → 线程 0 到达一次（第 0 个加 129 − n、其余加 1：一代共 128） ◀Ⓓ
-  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；H 切档为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
-<tr><td>4 卡直写 + 只发首块 + 排序并进（DS，<code>a8w4_quant_ag_head_sort</code>）</td><td>DS DP4 的 #5 块 64 段（<code>M_r</code> 401–704），只在不建 H 切的层（<code>max_local_tokens</code> &gt; 33946）</td><td>4（寄存器）</td><td>104 → 4</td><td>6.8 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>4×1</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#5，M_r 401–704，不建 H 切的层） · 主路径 + Ⓐ 直写 + Ⓒ 只发首块 + Ⓓ 排序并进</summary><pre>序言
+  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；DS 为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
+<tr><td>4 卡直写 + 只发首块 + 排序并进（<code>a8w4_quant_ag_head_sort</code>）</td><td>现行各层不发（TP 排法的 DS 形状：块 64 段 <code>M_r</code> 401–704）</td><td>4（寄存器）</td><td>104 → 4</td><td>6.8 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>4×1</td><td>同上</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · 现行各层不发（TP 排法的 DS 形状，M_r 401–704） · 主路径 + Ⓐ 直写 + Ⓒ 只发首块 + Ⓓ 排序并进</summary><pre>序言
   读本 WG 的 epoch（本次值 = 存的 + 1）与各卡 inbox、旗的地址 → 等
   读排序到达计数（本次一代的起点） ◀Ⓓ
 推路由：本 WG 的每一组（4 行，wave i 管第 i 行） ◀Ⓓ
@@ -783,11 +829,11 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 排序 WG（排在推的 WG 之后：n_sort 个排序 WG，再是 shared 行 WG，共 n 个） ◀Ⓓ
   wave 0 读各推 WG 的 epoch（本次值 = 存的 + 1）→ 轮询本卡的 R[w][s] 到本次值（lane w 一次读全部来源卡 s；有界等待，超时置入口错误位）→ b ◀Ⓓ
   → 线程 0 到达一次（第 0 个加 129 − n、其余加 1：一代共 128） ◀Ⓓ
-  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；H 切档为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
+  → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；DS 为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行 ◀Ⓓ</pre></details></td></tr>
 </tbody>
 </table>
 
-  - grid = min(256, ⌈`M_r`/4⌉)：最多 256 个 WG，组多时各 WG 轮流取；直写变体 min(n, ⌈`M_r`/4⌉)，n 取 `LayerTune.dp_entry_wgs`：16，DS DP4 的 stream 档（`M_r` ≤ 864）64；DS DP4 的 prefill 档 x 行走 SDMA，本 kernel 只推 scale 与路由（Ⓑ 加首块数 0），64 个 WG；同一份代码按 `W`（2 / 4 / 8）编译。只发首块的变体（Ⓒ）grid 同直写。排序并进（Ⓓ）= 推的 WG（同直写）+ 3.1 B 的排序 WG 与 shared 行 WG，推的 WG 编号最小、最先上 CU（DS `M_r` 16 / 128 / 256：4 + 2 + 1 / 32 + 14 + 2 / 64 + 28 + 4 个 WG）。
+  - grid = min(256, ⌈`M_r`/4⌉)：最多 256 个 WG，组多时各 WG 轮流取；直写变体 min(n, ⌈`M_r`/4⌉)，n 取 `LayerTune.dp_entry_wgs`：16，DS DP 的 stream 档 64（`M_r` 864 之后按 864 的设置取）；DS DP 的 prefill 档 x 行走 SDMA，本 kernel 只推 scale 与路由（Ⓑ 加首块数 0），64 个 WG；同一份代码按 `W`（2 / 4 / 8）编译。只发首块的变体（Ⓒ）grid 同直写。排序并进（Ⓓ）= 推的 WG（同直写）+ 3.1 B 的排序 WG 与 shared 行 WG，推的 WG 编号最小、最先上 CU（DS `M_r` 16 / 128 / 256：4 + 2 + 1 / 32 + 14 + 2 / 64 + 28 + 4 个 WG）。
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
@@ -796,7 +842,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
   | Pro `M_r` 4096 直写（MI300X，304 个 CU） | 16 | 16 | 1 | 一轮，只占 16 个 CU |
 
 - **数据放置**：不用 LDS；`inbox` 每行 = FP8 行 + scale + 路由 id + 路由权重；直写变体的 `inbox` 是消费者的布局：`xq` `[M, H]`、`xs` `[M]`、路由 id 与路由权重 `[M, 槽列]` 四段相接，第 `r` 卡的行写进各卡每段的 `[r·M_r, (r+1)·M_r)`；每个 WG 对每张来源卡一面 epoch 旗。
-- **流水线**（epoch 旗；一个 WG 先推完自己的各组，再统一等、拷；`F[w][s]` = 第 `w` 个 WG（WG 号，不是卡号）收来源卡 `s` 的那面旗）。下图是推 → 等 → 拷的主路径（MTP DP 与 DS DP4 `M_r` 3–4）；DS DP4 过了 decode 档的默认 = 主路径 + Ⓐ 直写（同 Pro 那行，按 `W` 4 编译；`M_r` 5–15 只有它）+ Ⓓ 排序并进（16–864；256–864 并进的是 3.1 B 的确定性排序）+ Ⓒ 只发首块（401–864），各自的完整流程在上表 DS 各行下面；prefill 档（≥ 865）是 Ⓑ 先量化加首块数 0（x 行走 SDMA，3.5 E）：
+- **流水线**（epoch 旗；一个 WG 先推完自己的各组，再统一等、拷；`F[w][s]` = 第 `w` 个 WG（WG 号，不是卡号）收来源卡 `s` 的那面旗）。下图是推 → 等 → 拷的主路径（MTP DP）；DS DP 的 stream 档 = 主路径 + Ⓐ 直写（同 Pro 那行，按 `W` 4 编译）+ Ⓓ 排序并进（并进的是 3.1 B 的确定性排序）+ Ⓒ 只发首块（`M_r` 401–1120），完整流程在上表 DS 各行下面；DS DP 的 prefill 档（≥ 1121）是 Ⓐ + Ⓑ 先量化加首块数 0（x 行走 SDMA，3.5 E）：
 
 ```text
 序言
@@ -821,7 +867,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 「等写落地」= 等本 wave 发出的全局读写全部完成（跨卡 / 跨 WG 发布前用；访存计数读写共用、按发出顺序完成，所以连带等掉已发出的预取读）；写穿 / 系统级读 = 绕过 cache 直达内存；「有界等待」= 轮询间短暂休眠，超时放弃并置错误位，错误位已置时只查一次（2.4）。
 越过最后一个迭代的预取 / 解码 / 写入跳过；乒乓 kernel 另配阶段时间线，多角色 kernel 每个角色一张图；缓冲生命周期表（为什么一个 b 够）放在用到它的那节折叠里。
 
-<details><summary>Ⓐ 直写 · Pro DP8 的 #4、#5、#8：推直接写进各卡 inbox 里消费者布局的四段（本卡的输出就是本卡 inbox），删掉「拷」这一段</summary>
+<details><summary>Ⓐ 直写 · Pro DP8 的 #4、#5、#8 与 DS DP 过了 decode 档的入口：推直接写进各卡 inbox 里消费者布局的四段（本卡的输出就是本卡 inbox），删掉「拷」这一段</summary>
 
 ```diff
 -   → 逐段：量化 → 写本卡 xq | 写穿其余各卡的 inbox（从本卡 +1 号卡起）
@@ -849,7 +895,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 </details>
 
-<details><summary>Ⓒ 只发首块 · DS DP4 的 #5 块 64 段（`M_r` 401–864，`LayerTune.dp_stream_ag`，标签 `a8w4_quant_ag_head`）：本卡行照常量化、整行写进本卡 inbox，其余各卡只收每行首 1 KiB（第 0 段）与 scale、路由；第 1 段起由 Gate/Up 前置的推送 WG 边算边推（3.2 B Ⓐ）</summary>
+<details><summary>Ⓒ 只发首块 · DS DP 的 stream 档块 64 段（`M_r` 401–1120，`LayerTune.dp_stream_ag`，标签加 `_head`）：本卡行照常量化、整行写进本卡 inbox，其余各卡只收每行首 1 KiB（第 0 段）与 scale、路由；第 1 段起由 Gate/Up 前置的推送 WG 边算边推（3.2 B Ⓐ）</summary>
 
 ```diff
 -   → 逐段：量化 → 写本卡 inbox 的 xq 段 | 写穿其余各卡 inbox 的 xq 段（同一行号；从本卡 +1 号卡起）
@@ -858,7 +904,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 </details>
 
-<details><summary>Ⓓ 排序并进 · DS DP4 stream 档的 `M_r` 16–864（`LayerTune.dp_entry_sort`，标签加 `_sort`；H 切档 256–864 并进的是确定性排序，再加 `_det`；`w2h_only` 的 DP 层 5–1120，`dp_w2h_entry_sort`）：路由先推、发 R 旗；同一次 launch 里排在后面的排序 WG 等齐各卡的 R 旗就排序（3.1 B），与 x 的量化和推送重叠；推的 WG 等排序 WG 都到达后才存回 epoch</summary>
+<details><summary>Ⓓ 排序并进 · DS DP 的 stream 档（`M_r` 5–1120，`LayerTune.dp_w2h_entry_sort`；并进的是 H 切的确定性排序，标签加 `_sort_det`）：路由先推、发 R 旗；同一次 launch 里排在后面的排序 WG 等齐各卡的 R 旗就排序（3.1 B），与 x 的量化和推送重叠；推的 WG 等排序 WG 都到达后才存回 epoch</summary>
 
 ```diff
   序言
@@ -880,28 +926,28 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 + 排序 WG（排在推的 WG 之后：n_sort 个排序 WG，再是 shared 行 WG，共 n 个）
 +   wave 0 读各推 WG 的 epoch（本次值 = 存的 + 1）→ 轮询本卡的 R[w][s] 到本次值（lane w 一次读全部来源卡 s；有界等待，超时置入口错误位）→ b
 +   → 线程 0 到达一次（第 0 个加 129 − n、其余加 1：一代共 128）
-+   → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；H 切档为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行
++   → [排序 WG] 照 3.1 B 的排序 WG 排序（路由用系统级读；DS 为确定性排序、另写各块的紧凑起点）| [shared 行 WG] 照 3.1 B 写 shared 块的排序行
 ```
 
 </details>
 
-- **关键设计**：各卡只量化自己的行、传 FP8，替代「all-gather bf16 + 各卡再量化全部 `M` 行」：字节减半、不重复量化，DP 约快 6%。Pro DP8 过了 decode 档直写：各卡直接写成消费者的布局，省掉拷这一段；只发 16 个 WG（带宽受 XGMI 限，与 256 个时相同），其余 CU 让给侧流上的本地 shared（3.6 B）。DS DP4 的 x 在 `Down_tp` 档全部走 SDMA：同窗对 CU 远端写 `M_r` 768–992 bench 0.960–0.965、背靠背 0.950–0.964、动态能量约 0.98，1024 bench 0.973、背靠背 0.979、能量 0.991（SDMA 不占 CU，每 GB 约省 0.1 J）。排序并进入口（Ⓓ）从 `M_r` 16 起：8 bench 快 1.5–1.7%，背靠背两次 1.036 / 1.066：GPU 时间约 210 µs、与主机下发约 230 µs 相当，持续窗时而落进主机受限的慢模式，同一模式内快约 1.3%，没过背靠背 ≤ 1.005 的事先门槛，不开；9–15 没测（`w2h_only` 层 5–15 也并进，1.4）。
+- **关键设计**：各卡只量化自己的行、传 FP8，替代「all-gather bf16 + 各卡再量化全部 `M` 行」：字节减半、不重复量化，DP 约快 6%。Pro DP8 过了 decode 档直写：各卡直接写成消费者的布局，省掉拷这一段；只发 16 个 WG（带宽受 XGMI 限，与 256 个时相同），其余 CU 让给侧流上的本地 shared（3.6 B）。DS DP 的 prefill 档 x 走 SDMA（H 切的一部分）：在 TP 排法的 `Down_tp` 档同窗对 CU 远端写 `M_r` 768–992 bench 0.960–0.965、背靠背 0.950–0.964、动态能量约 0.98，1024 bench 0.973、背靠背 0.979、能量 0.991（SDMA 不占 CU，每 GB 约省 0.1 J）。DS DP 的整个 stream 档把确定性排序并进入口（Ⓓ）：同窗对单独 launch，`M_r` 5–15 bench 0.960–0.981（均匀与 Zipf 0.7）、5 / 8 背靠背 0.95–0.96，256–704 bench 0.957–0.997（1.4）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
 - 任务细节：wave `i` 管一组的第 `i` 行；一行沿 `H` 每 1024 个值一段、每 lane 16 个；第 `r` 卡的行落在各卡的 `[r·M_r, (r+1)·M_r)`。
 - 先写对方 `inbox` 再由对方拷：输出是普通张量、别的卡寻址不到（2.4）。
 - 量化用正确舍入的倒数 + 1 次修正（穷举核过），不用「判不准就整个 wave 退回除法」的判定（2.3）：遇到舍入平局时一行慢几 µs。
-- 不会死锁：推从不等，WG `w` 只等各卡的 WG `w`（各卡 WG 数相同）。
+- 不会死锁：推先于等（推完自己的组才等），WG `w` 只等各卡的 WG `w`（各卡 WG 数相同）；排序并进（Ⓓ）时推的 WG 最后还要等本卡的排序 WG 到达，排序 WG 只等各卡推的 WG 的路由旗，推的 WG 编号在前、先上 CU（2.4「为什么不会死锁」规则②的例外）。
 - 推送按卡号从本卡 +1、+2 … 依次推（模 `W`）：各卡同时从不同的链路开始。
 - 入口缓冲 `W·max_local_tokens·(H + 128)` 字节要在 32 位偏移内：每卡 token 至多 102300（`H` 5120 的 4 卡）、36792（Pro），超了建层报错（构造函数的 docstring）。
-- 入口之后前端只排序（`a8w4_stream_sort`，3.1 B）；decode 档的混合 Gate/Up 直接读 `xq`、全部先发（3.2 A）。
+- 入口之后前端只排序（`a8w4_stream_sort`，3.1 B；DS 的 stream 档排序并进入口，prefill 档发 3.1 B 的确定性排序）；MTP 的 decode 档混合 Gate/Up 直接读 `xq`、全部先发（3.2 A）。
 - epoch 按 WG 存在设备上；旗只留最近一次的低 30 位。
 - 直写（Pro DP8 的 #4、#5、#8）：消费者（排序、Gate/Up、折叠的 shared）直接读 `inbox`（hipIpc 映射、不进 L2 的内存），单卡实测与读普通显存的最快一次同耗时（MALL 兜住）；跨调用复用的论证变了，decode 档不满足、仍拷（2.4）。
 - 直写的 WG 数：入口带宽受 XGMI 限，16 个 WG 不比 256 个慢。逐 kernel 模式（折叠 + 直写，入口单跑）：`M_r` 512 / 1024 / 4096 为 100.9 / 196.5 / 804.0 µs、每链路 36.7 / 37.7 / 36.8 GB/s（占可达 88% / 91% / 89%）；拷贝变体（256 个 WG）同次 104.6 / 203.9 / 902.2 µs、35.4 / 36.3 / 32.8 GB/s（85% / 87% / 79%）。256 个 WG 直写时入口的远端写占满各 CU，侧流 kernel 落在同一批 CU 上爬（`M_r` 4096：侧流清 `loc` 末列 348 µs、`x` 行量化 755 µs），本地 shared 只换来 3%；16 个 WG 时侧流在入口结束前算完（3.6 B）。
 - 拷贝变体的 8 卡版 256 个寄存器（每 SIMD 2 个 wave），直写没有拷的循环，136 个（3 个）。
 - DS DP4 的 stream 档直写用 64 个 WG：这一档没有侧流 shared，首块变体与块 32 段的整行入口也不全受 XGMI 限（不发行也要 32 µs，下一条），限它的是本卡行的量化。同窗对 16 个 WG（3 份）：入口 `M_r` 401 / 512 / 704 为 26.8 → 19.8 / 30.2 → 22.6 / 38.9 → 28.2 µs，整层 `M_r` 128 / 256 / 401 / 512 / 704 bench 0.997 / 0.994 / 0.992 / 0.991 / 0.992、背靠背 0.998 / 0.996 / 0.988 / 0.993 / 0.995、能量 0.996 / 0.993 / 0.982 / 0.995 / 0.995；128 个 WG 与 64 个相同；`M_r` ≤ 64 时 ⌈`M_r`/4⌉ ≤ 16，不变。
-- 排序并进（Ⓓ）：stream 档的排序（3.1 B）单独一次 launch 时串在入口之后，`M_r` 8 / 32 / 128 / 512 为 6.8 / 7.1 / 7.0 / 10.4 µs（占整次调用 3.1 / 1.6 / 1.3 / 1.2%）；并进入口后排序 WG 只等路由（每行 56 B，先推），与 x 的量化和推送重叠。同窗 4 轮对单独 launch 的排序（两边都是 64 个入口 WG；另在关掉 NUMA 绑定后复测一次）：`M_r` 16–512 bench 0.977–0.994、背靠背 0.976–0.990、能量 0.976–0.995，512 为 0.977–0.988 / 0.976–0.979 / 0.976–0.979；层输出逐位不变。`M_r` 8 不开：它的 GPU 时间约 210 µs 与主机下发约 230 µs 相当，背靠背持续窗时快时慢（每窗 0.225 或 0.25–0.33 ms），两次测量 1.036 / 1.066，同一模式内 Ⓓ 快约 1.3%，判不出 0.5%；`M_r` 9–15 没测，不开。H 切档（`M_r` 256–864，3.5 E2）并进的是它自己的确定性排序（带紧凑起点，标签加 `_det`）：排序结果与单独 launch 的逐位相同，层输出逐位不变（256 改走 H 切，与单独排序的 H 切逐位相同）。同窗 4 轮对排序单独 launch（256 对当时的 TP 路径，它的排序已并进入口）：`M_r` 256 / 257 / 320 / 400 / 401 / 512 / 704 bench 0.957 / 0.988 / 0.986 / 0.986 / 0.985 / 0.988 / 0.997，背靠背 0.978 / 0.982 / 0.972 / 0.973 / 0.988 / 0.987 / 0.992，能量 0.987 / 0.988 / 0.991 / 0.992 / 0.997 / 0.996 / 0.992；255、705 不变。256 用单独排序的 H 切只到 bench 0.973、背靠背 1.003。协议的要点在 2.4：排序 WG 读各推 WG 的 epoch，推的 WG 等排序 WG 到达满一代才存回。一代 = 128（`AG_SORT_GEN`）：到达计数每次调用正好加 128（第 0 个排序 WG 加 129 − n、其余各加 1），所以排序 WG 与 shared 行 WG 合计 n < 128（层里断言），推的 WG 在发 R 旗之前读到的计数就是本代起点；推的 WG 至多 64 个（`AG_SORT_NWG`）。为什么取 128 依据未记录。编译：ENTRY 版 104 个 VGPR，15 个 SGPR 溢出到 VGPR 的 lane（无 scratch，只在序言与各段入口）；带确定性排序的 107 个 VGPR、LDS 15.8 KiB，SGPR 溢出到 VGPR lane 的读写 162 条（单独 launch 的确定性排序本来就有 184 条，在排序的逐 lane 排名循环里）；`dp_entry_sort` 关时入口与排序的 ISA 与不带 Ⓓ 时逐字相同。
+- 排序并进（Ⓓ）：stream 档的排序（3.1 B）单独一次 launch 时串在入口之后，`M_r` 8 / 32 / 128 / 512 为 6.8 / 7.1 / 7.0 / 10.4 µs（占整次调用 3.1 / 1.6 / 1.3 / 1.2%）；并进入口后排序 WG 只等路由（每行 56 B，先推），与 x 的量化和推送重叠。DS DP 并进的是 H 切的确定性排序（带紧凑起点，标签加 `_det`）：排序结果与单独 launch 的逐位相同，层输出逐位不变。同窗对排序单独 launch：`M_r` 5 / 8 / 12 / 15 bench 均匀 0.968 / 0.976 / 0.981 / 0.978、Zipf 0.7 0.960 / 0.968 / 0.972 / 0.976，背靠背 5 / 8 为 0.95–0.96、12 / 15 在噪声内（这一段的 GPU 时间与主机下发相当，省一次 launch 稳定兑现）；`M_r` 257 / 320 / 400 / 401 / 512 / 704（4 轮）bench 0.988 / 0.986 / 0.986 / 0.985 / 0.988 / 0.997，背靠背 0.982 / 0.972 / 0.973 / 0.988 / 0.987 / 0.992，能量 0.988 / 0.991 / 0.992 / 0.997 / 0.996 / 0.992；256 对 TP 排法的 stream 档 bench 0.957、背靠背 0.978（单独排序时 0.973 / 1.003）。TP 排法的非确定性排序并进（现行各层不发）同窗 4 轮：`M_r` 16–512 bench 0.977–0.994、背靠背 0.976–0.990、能量 0.976–0.995；`M_r` 8 的背靠背时快时慢（GPU 时间约 210 µs 与主机下发约 230 µs 相当，两次 1.036 / 1.066），判不出 0.5%。协议的要点在 2.4：排序 WG 读各推 WG 的 epoch，推的 WG 等排序 WG 到达满一代才存回。一代 = 128（`AG_SORT_GEN`）：到达计数每次调用正好加 128（第 0 个排序 WG 加 129 − n、其余各加 1），所以排序 WG 与 shared 行 WG 合计 n < 128（层里断言），推的 WG 在发 R 旗之前读到的计数就是本代起点；推的 WG 至多 64 个（`AG_SORT_NWG`）。为什么取 128 依据未记录。编译：不带确定性排序的 ENTRY 版 104 个 VGPR，15 个 SGPR 溢出到 VGPR 的 lane（无 scratch，只在序言与各段入口）；带确定性排序的 107 个 VGPR、LDS 15.8 KiB，SGPR 溢出到 VGPR lane 的读写 162 条（单独 launch 的确定性排序本来就有 184 条，在排序的逐 lane 排名循环里）。
 - 只发首块（Ⓒ）：入口只比完全不发行多 0.4–1.5 µs（逐 kernel 同次，DS `M_r` 512 / 704：整行 72 / 96 µs、首块 33 / 43 µs、不发行 32 / 42 µs）：首段在等各卡路由的那段时间里传完；首 2、3 段整层反而慢（3.2 B 折叠）。
 - 评估过没做：Gate/Up 先算只含本卡 token 的排序块、把入口藏到计算下面（DP 约 +0.3%，要多读一遍权重）；把入口并进 decode 的第一个 kernel（估计 ≤ 1%）。
 
@@ -909,15 +955,18 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 #### B. 排序与量化
 
-- **用在哪**：stream 与 prefill 档（#3–#8）的 ①，标签 `a8w4_stream_prep`；DP 的 `x` 已在入口量化，同一个 kernel 只发排序 WG，标签 `a8w4_stream_sort`（DS DP4 stream 档的 `M_r` 16–864 不单独发，256–864 的确定性排序也一样（`w2h_only` 的 DP 层 5–1120）：排序 WG 与 shared 行 WG 排在入口的推送 WG 之后、同一次 launch，先等齐各卡的路由，3.1 A Ⓓ）；Pro DP8 与 DS DP 的 #8 shared 本地化（3.6 B），排序不写 `loc` 的末槽列（由侧流写）；shared 并进 routed 时（3.6 C），多几个 WG 把 shared 列写成排在最前的 ⌈M/BM⌉ 个 expert `E` 的块（routed 的排序行整体后移）。DS DP4 的 H 切档（#8，`M_r` ≥ 1409）用确定性排序（每个 expert 内按 (token, 槽) 排，各卡排序行号相同），拆两次 launch：`a8w4_stream_sort_det_count` 先由各排序 WG 数自己那几段路由的每 expert 计数，`a8w4_stream_sort_det` 再取这些计数求总数与前缀后落位。DS DP4 stream 档的 H 切（`M_r` 256–864，[3.5 E2](#e2-stream-档的-h-切)）也用确定性排序（一次排序，带 shared 块，并进入口，3.1 A Ⓓ），并多写每块的紧凑起点 `cs`（块的有效行在全部有效行里的起点：落地槽只放有效行）。
-- **输入 → 输出**：路由 `[M, 槽列]`、`x` bf16 `[M, H]` → 排序表、`loc` `[M, 槽列]`、`xq` FP8 `[M, H]`、`xs` f32 `[M]`。
+- **用在哪**：stream 与 prefill 档（#3–#8）的 ①，标签 `a8w4_stream_prep`：MTP / Pro 的 AR 各档，DS AR 的 stream 档 H 切（M 17 起，捕获里 10 起，含分段的每一段）。
+  - DP 的 `x` 已在入口量化，同一个 kernel 只发排序 WG，标签 `a8w4_stream_sort`（MTP / Pro）；Pro DP8 的 #8 shared 本地化（3.6 B），排序不写 `loc` 的末槽列（由侧流写）。
+  - shared 并进 routed 时（3.6 C），多几个 WG 把 shared 列写成排在最前的 ⌈M/BM⌉ 个 expert `E` 的块（routed 的排序行整体后移）。
+  - DS DP 用确定性排序（每个 expert 内按 (token, 槽) 排，各卡排序行号相同，1.2）：stream 档（`M_r` 5–1120，[3.5 E2](#e2-stream-档的-h-切)）一次排序、带 shared 块、并进入口（排序 WG 与 shared 行 WG 排在入口的推送 WG 之后、同一次 launch，先等齐各卡的路由，3.1 A Ⓓ），并多写每块的紧凑起点 `cs`（块的有效行在全部有效行里的起点：落地槽只放有效行）；prefill 档（H 切，`M_r` ≥ 1121）shared 本地化、拆两次 launch：`a8w4_stream_sort_det_count` 先由各排序 WG 数自己那几段路由的每 expert 计数，`a8w4_stream_sort_det` 再取这些计数求总数与前缀后落位。
+- **输入 → 输出**：路由 `[M, 槽列]`、`x` bf16 `[M, H]` → 排序表、`loc` `[M, 槽列]`、`xq` FP8 `[M, H]`、`xs` f32 `[M]`；路由按 16 B 一块读，路由张量末尾之后要还有 12 B 可读（折叠）。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>DS / MTP</td><td>#3、#6、#7；DP 的 #4、#5、#8 只发排序 WG</td><td>4（寄存器）</td><td>118 → 4</td><td>3.8–6.8 KiB</td><td>排序 WG：一段或连续几段路由（每段 256 条）；量化 WG：4 行 × <code>H</code> 列</td><td>4</td><td>1 → 4</td><td>排序 WG 不按输出切；量化 WG 4×1</td><td>排序 WG：每线程一条路由；量化 WG：一行 <code>x</code></td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP AR（#3、#6、#7） · 主路径</summary><pre>排序 WG
+<tr><td>DS / MTP（4 卡，<code>H</code> 5120）</td><td>MTP 的 #3、#6、#7，DP 的 #4、#5、#8 只发排序 WG；DS AR 的 stream 档 H 切（shared 并进）</td><td>4（寄存器）</td><td>118 → 4</td><td>3.8–6.8 KiB</td><td>排序 WG：一段或连续几段路由（每段 256 条）；量化 WG：4 行 × <code>H</code> 列</td><td>4</td><td>1 → 4</td><td>排序 WG 不按输出切；量化 WG 4×1</td><td>排序 WG：每线程一条路由；量化 WG：一行 <code>x</code></td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · MTP AR（#3、#6、#7）、DS AR（stream 档 H 切） · 主路径</summary><pre>排序 WG
 序言
   发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
   → b → 发读第 0 轮 4096 条路由 id
@@ -935,7 +984,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 量化 WG（其余 WG，每个 wave 一行）
   发读整行 x → 等 → 行最大值 → scale
   → 量化（倒数 + 1 次修正；[极端行] 这一行逐值除法）→ 写 xq
-  → lane 0 写 xs</pre></details><details><summary>完整流程 · DS / MTP DP（#4、#5；MTP 的 #8） · 主路径 + Ⓐ 只排序</summary><pre>排序 WG
+  → lane 0 写 xs</pre></details><details><summary>完整流程 · MTP DP（#4、#5、#8） · 主路径 + Ⓐ 只排序</summary><pre>排序 WG
 序言
   发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
   → b → 发读第 0 轮 4096 条路由 id
@@ -948,20 +997,6 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 落位：本 WG 的每一段
   发读下一段的 id、权重
   | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1）
-收尾
-  第 e % n 个排序 WG 写 expert e 的块号与填充行（token = M、权重 0）；WG 0 写总行数与 M</pre></details><details><summary>完整流程 · DS DP（#8 的 M_r 865–1408，shared 本地化） · 主路径 + Ⓐ 只排序 + Ⓑ 末槽列留给侧流</summary><pre>排序 WG
-序言
-  发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
-  → b → 发读第 0 轮 4096 条路由 id
-计数：每轮 4096 条，扫全部路由
-  发读下一轮的 id
-  | 等本轮 → 逐条 LDS 原子加 cnt[e]；[本轮有排在本 WG 之前的路由] 同时加 bef[e]
-前缀和（各轮都数完）
-  b → 每线程取自己几个 expert 的 cnt、补齐到 BM → wave 内前缀和 → 各 wave 的合计写 LDS
-  → b → 读 4 个合计 → 各 expert 的首行；cur[e] = 首行 + bef[e] 写 LDS → b
-落位：本 WG 的每一段
-  发读下一段的 id、权重
-  | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1；末槽列不写） ◀Ⓑ
 收尾
   第 e % n 个排序 WG 写 expert e 的块号与填充行（token = M、权重 0）；WG 0 写总行数与 M</pre></details></td></tr>
 <tr><td>Pro</td><td>#3、#6、#7；DP8 的 #4、#5 只发排序 WG</td><td>3（寄存器）</td><td>158 → 3</td><td>6.8 KiB</td><td>同上</td><td>4</td><td>1 → 3</td><td>同上</td><td>同上</td></tr>
@@ -1014,8 +1049,8 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
   | 等本段 → cur[e] 原子加得 pos → 写排序行 pos（token、槽号与路由权重），写 loc（屏蔽为 −1；末槽列不写） ◀Ⓑ
 收尾
   第 e % n 个排序 WG 写 expert e 的块号与填充行（token = M、权重 0）；WG 0 写总行数与 M</pre></details></td></tr>
-<tr><td>DS DP4 H 切的确定性排序（<code>a8w4_stream_sort_det_count</code> → <code>a8w4_stream_sort_det</code>）</td><td>#8 的 DS DP4 <code>M_r</code> ≥ 1409（只发排序 WG，两次 launch）</td><td>计数 4（LDS）/ 排序 3（寄存器）</td><td>13 → 8 / 133 → 3</td><td>15.8 KiB</td><td>同上</td><td>4</td><td>1 → 4 / 1 → 3</td><td>同上</td><td>同上，<code>loc</code> 末槽列不写</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#8 H 切） · 主路径 + Ⓐ 只排序 + Ⓑ 末槽列留给侧流 + Ⓒ 确定性落位 + Ⓓ 计数单独一次 launch</summary><pre>排序 WG
+<tr><td>DS DP 的确定性排序（<code>a8w4_stream_sort_det_count</code> → <code>a8w4_stream_sort_det</code>）</td><td>DS DP 的 prefill 档 H 切，<code>M_r</code> ≥ 1121（只发排序 WG，两次 launch）</td><td>计数 4（LDS）/ 排序 3（寄存器）</td><td>13 → 8 / 133 → 3</td><td>15.8 KiB</td><td>同上</td><td>4</td><td>1 → 4 / 1 → 3</td><td>同上</td><td>同上，<code>loc</code> 末槽列不写</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（prefill 档 H 切） · 主路径 + Ⓐ 只排序 + Ⓑ 末槽列留给侧流 + Ⓒ 确定性落位 + Ⓓ 计数单独一次 launch</summary><pre>排序 WG
 序言
   发读本 WG 第一段的路由 id、路由权重（落位时用）| cnt、bef 两张表清零（LDS）
   → b ◀Ⓓ
@@ -1086,7 +1121,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 </details>
 
-<details><summary>Ⓒ 确定性落位 · DS DP4 的两种 H 切（#8 的 <code>M_r</code> ≥ 1409；#5 的 256–864 在入口的同一次 launch 里，3.1 A Ⓓ）：不用原子抢游标，pos = 本 expert 的首行 + 编号更小的排序 WG、本 WG 前面各段、本段前面各 wave、本 wave 里 lane 号更小的同 expert 路由数，只由路由决定、与 WG 的先后无关，所以各卡的排序行号相同、每个 expert 内按 (token, 槽) 排</summary>
+<details><summary>Ⓒ 确定性落位 · DS DP 的两种 H 切（prefill 档 <code>M_r</code> ≥ 1121；stream 档 5–1120 在入口的同一次 launch 里，3.1 A Ⓓ）：不用原子抢游标，pos = 本 expert 的首行 + 编号更小的排序 WG、本 WG 前面各段、本段前面各 wave、本 wave 里 lane 号更小的同 expert 路由数，只由路由决定、与 WG 的先后无关，所以各卡的排序行号相同、每个 expert 内按 (token, 槽) 排</summary>
 
 ```diff
     | 等本段 → cur[e] 原子加得 pos → …
@@ -1097,7 +1132,7 @@ q   = q + (v − q · scale) · inv     修正 1 次：输入是 bf16 时已与�
 
 </details>
 
-<details><summary>Ⓓ 计数单独一次 launch · DS DP4 的 #8 H 切：先发 a8w4_stream_sort_det_count（各排序 WG 只数自己那几段路由，写出每 expert 计数），排序 kernel 读这些计数求总数与「编号更小的 WG 之和」，不再各自扫全部路由（层内 4096 / 8192 的排序 55 / 219 → 27 / 153 µs，3.5 E 折叠）</summary>
+<details><summary>Ⓓ 计数单独一次 launch · DS DP 的 prefill 档 H 切：先发 a8w4_stream_sort_det_count（各排序 WG 只数自己那几段路由，写出每 expert 计数），排序 kernel 读这些计数求总数与「编号更小的 WG 之和」，不再各自扫全部路由（层内 4096 / 8192 的排序 55 / 219 → 27 / 153 µs，3.5 E 折叠）</summary>
 
 ```diff
 -   → b → 发读第 0 轮 4096 条路由 id
@@ -1134,12 +1169,16 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 - 单卡测量：只排序约 5–8 µs + 每条路由 0.25 ns，整体约等于 max(排序, 量化) 再加部分交叠；大 M 时前端仍比只量化 `x` 慢 15–20%（排序 WG 运行时的干扰，不是占用；前端只占整次调用的 ≤ 2%）。
 
 **给后续 kernel 的约定**：排序行记路由的 token 号、槽号与路由权重，排序块记 expert id，另记总行数；填充行的 token 号是越界的 `M`、权重为 0；`loc` 记每条路由的排序行号（屏蔽为 −1）；`mid` / `mq` 始终按 `(token, 槽)` 存，与排序无关。细节：
-- 填充行：全是填充行的部分整个跳过（stream 与 prefill 的 Gate/Up 按 16 行子块，prefill Down 按半个排序块；DS DP4 的 `Down_tp` 档另按 1/4 块（`LayerTune.dp_down_q16`、`compile_a8w4_gemm2(Q16)`：有效行 ≤ 16 的块只算 16 行，C 写回改 8 B 一片；L19 同窗 `M_r` 1024 / 2048 背靠背 0.995 / 0.994、能量 0.996 / 0.996，512 持平））；其余填充行照算，但越界的读返回 0、越界的写被丢弃，不产生任何结果。
+- 填充行：全是填充行的部分整个跳过（stream 与 prefill 的 Gate/Up 按 16 行子块，prefill Down 按半个排序块；`LayerTune.dp_down_q16` 开的 DP `Down_tp` 档另按 1/4 块（有效行 ≤ 16 的块只算 16 行，C 写回改 8 B 一片；DS 形状同窗 `M_r` 1024 / 2048 背靠背 0.995 / 0.994、能量 0.996 / 0.996，512 持平；只有 DS 行开着，现行各层走不到））；其余填充行照算，但越界的读返回 0、越界的写被丢弃，不产生任何结果。
 - `mid` / `mq`：Gate/Up 按排序行记的 `(token, 槽)` 写回，行量化逐行做，Down 再按排序行取回。
 - Down 的结果按排序行写进 `routes`（之后按 token 求和时靠 `loc` 找行）。
 - `loc` 由前端在排序时写；prefill Down 再写一遍同样的值，现在是多余的（3.4 C）。折叠 shared 的输出放在 `routes` 末尾的 `M` 行，`loc` 的末槽列指向它（3.6）；折叠时末槽列不参与排序。Pro DP8 的 #8 本地化时 `routes` 末尾只有本卡的 `M_r` 行，`loc` 末槽列由侧流写（本卡 token 指向它、其余 −1），排序不碰这一列，两条流写同一行的不同字。
 
-**要点**：同一 expert 内的行序不确定（原子加抢游标；H 切档的确定性排序除外），不影响结果（1.4）。
+**要点**：同一 expert 内的行序不确定（原子加抢游标；DS DP 的确定性排序除外），不影响结果（1.4）。
+
+**路由按 16 B 一块读**：排序 WG 与 shared 行 WG 按 16 B 一块读路由 id 与权重（每次 4 条），读到张量末尾时最多多读 12 B（缓冲描述符的长度取到 16 B 的整数倍，越过张量末尾的那几个字照读）。所以路由张量末尾之后要还有 12 B 可读的内存，恰止于一段显存映射的末端时访存出错。
+- AR 的路由由调用方传入，类型与连续性对时层不复制，这个约束落在调用方。
+- DS AR 层分段时（3.5 E3）最后一段是整批路由的尾部视图，末尾就是调用方张量的末尾：层先把最后一段的路由复制一份，读的是复制出来的张量。
 
 </details>
 
@@ -1147,15 +1186,15 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 #### A. decode
 
-- **用在哪**：decode 档（#1、#2）的 ②，标签 `a8w4_gateup_decode`；Pro DP8 的 decode 档、DS DP4 `M_r` ≤ 2 把 DP 入口并进来（AG 变体，`LayerTune.dp_decode_ag`），标签 `a8w4_gateup_decode_ag`；DS TP4 M 2–6 是[整层单 kernel](#整层单-kernel) `a8w4_decode_fused_ar` 的 Gate/Up 任务（`LayerTune.decode_fused`）；DS TP4 `w2h_only` 层的 M 1–16（CUDA graph 捕获里 1–9）是[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) `a8w4_decode_fused_h_ar` 的 Gate/Up 任务（`LayerTune.decode_w2h`，Ⓦ），DS DP4 `w2h_only` 层的 `M_r` 1–4 是它的 DP 版 `a8w4_decode_fused_h_ag_rs` 的（另带 Ⓐ 的入口并进，旗与计数按来源行，那一节的「DP 版」）。
+- **用在哪**：MTP / Pro 的 decode 档（#1、#2）的 ②，标签 `a8w4_gateup_decode`；Pro DP8 的 decode 档把 DP 入口并进来（AG 变体，`LayerTune.dp_decode_ag`），标签 `a8w4_gateup_decode_ag`。DS 的 decode 档是[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) 的 Gate/Up 任务（`LayerTune.decode_w2h`，Ⓕ + Ⓦ）：AR 层 M 1–16（CUDA graph 捕获里 1–9）为 `a8w4_decode_fused_h_ar`，DP 层 `M_r` 1–4 为它的 DP 版 `a8w4_decode_fused_h_ag_rs`（另带 Ⓐ 的入口并进，旗与计数按来源行，那一节的「DP 版」）。TP 排法的[整层单 kernel](#整层单-kernel) `a8w4_decode_fused_ar`（Ⓕ）现行各层不发。
 - **输入 → 输出**：`x` bf16（DP：已量化的 `xq`、`xs`；AG：本卡的 `x` bf16 行与路由，读各卡推进本卡 `inbox` 的 FP8 行）与路由 → f32 `mid` `[M, 槽列, I]`，屏蔽的路由那一行为 0（AG 另把全部 `M` 行的路由抄给 Down）。
 - **任务划分**：
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
   | 混合版 / 混合版 DP | #1、#2：MTP（DP 版 `x` 已量化） | 4 / 3（寄存器） | 102 → 4 / 142 → 3（DP 版的数是 DS 8 B 布局时的） | 5.6 KiB | 1 条路由 × 16 个通道；shared 每 16 个通道拆给 2 个 WG | 4 | 1 → 4 / 3 | 1×1（不按输出切，收尾经 LDS 把 K 两半相加、配对 gate 与 up） | routed：wave 0 / 1 为 16 个通道的 gate / up 在 K 前半的部分和，wave 2 / 3 为 K 后半；shared：8 个通道在 K 四分之一上的部分和 |
-  | 混合版（16 B 布局）AR / DP | #1、#2：Pro TP8 M ≤ 22 / DP8 `M_r` ≤ 2；DS TP4 M ≤ 16（CUDA graph 捕获里 ≤ 9，1.4）/ DP4 `M_r` 3–4 | 5 / 3（寄存器） | 96 → 5 / 158 → 3（Pro；DS 依据未记录） | 7.6 KiB（Pro） | 同上 | 4 | 1 → 5 / 3 | 1×1（不按输出切，收尾经 LDS 把 4 个四分之一相加） | routed：16 个通道在 K 四分之一上的 gate 与 up（两条累加链）；shared 同上 |
-  | 混合版 + 入口（AG） | #2：Pro DP8 / DS DP4 `M_r` ≤ 2（都是 16 B） | 3（寄存器） | 158 / 144（DS 8 B 布局时）→ 3 | 7.6 / 5.6 KiB | 同上 | 4 | 1 → 3 | 同上 | 同 DP 版；x 维 < `W`、y 0 的 WG 先把本卡各行推给一张卡（wave `i` 管第 `i` 行） |
+  | 混合版（16 B 布局）AR / DP | #1：Pro TP8 M ≤ 22（DP 版现行各层不发：Pro DP8 的 decode 档入口并进，下一行） | 5 / 3（寄存器） | 96 → 5 / 158 → 3（Pro） | 7.6 KiB（Pro） | 同上 | 4 | 1 → 5 / 3 | 1×1（不按输出切，收尾经 LDS 把 4 个四分之一相加） | routed：16 个通道在 K 四分之一上的 gate 与 up（两条累加链）；shared 同上 |
+  | 混合版 + 入口（AG） | #2：Pro DP8 `M_r` ≤ 2（16 B） | 3（寄存器） | 158 / 144（DS 形状的 8 B 布局时）→ 3 | 7.6 / 5.6 KiB | 同上 | 4 | 1 → 3 | 同上 | 同 DP 版；x 维 < `W`、y 0 的 WG 先把本卡各行推给一张卡（wave `i` 管第 `i` 行） |
 
   - grid = (`I`/16, `M`·(槽列数 + 1))：x 维 = 16 通道块，y 维 = 每个 token 的各槽列，再加 1 行（shared 拆成两半）。
 
@@ -1208,7 +1247,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>混合版 / 混合版 DP / 16 B 布局</td><td>#1、#2（入口并进之外）</td></tr>
+<tr><td>混合版 / 混合版 DP / 16 B 布局</td><td>#1、#2：MTP / Pro（入口并进之外）</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · 混合版 / 混合版 DP / 16 B 布局 · 主路径</summary><pre>序言
   WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
   发读 x 行（bf16；DP：已量化的 xq 行与 xs）
@@ -1236,8 +1275,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   [16 B 布局的 routed] 各 wave 把 gate、up 两条链的第 0 行写进 LDS → b
      → 线程 &lt; 16：4 个四分之一各自相加，同样收尾
   [shared] 线程 &lt; 8：4 个 wave 的四分之一相加，同样收尾</pre></details></td></tr>
-<tr><td>整层单 kernel 的 Gate/Up 任务</td><td>#1：DS TP4 M 2–6（<code>decode_fused</code>：2–3 每 WG 一个任务，4–6 两个）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS TP4（#1，M 2–6） · 主路径 + Ⓕ 整层单 kernel</summary><pre>序言
+<tr><td>整层单 kernel 的 Gate/Up 任务</td><td>现行各层不发（TP 排法的 DS 形状：<code>decode_fused</code> 的 M 2–6，2–3 每 WG 一个任务、4–6 两个）；读 w2h 的版本叠在它上面</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · 现行各层不发（TP 排法的 DS 形状，M 2–6） · 主路径 + Ⓕ 整层单 kernel</summary><pre>序言
   WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
   读本任务的奇偶字（任务 = token × 槽 × 16 通道块，一字一个） ◀Ⓕ
   发读 x 行（bf16；DP：已量化的 xq 行与 xs）
@@ -1266,8 +1305,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
      → 线程 &lt; 16：4 个四分之一各自相加，同样收尾
   [shared] 线程 &lt; 8：4 个 wave 的四分之一相加，同样收尾
   线程 0 把本任务的奇偶字异或 1 ◀Ⓕ</pre></details></td></tr>
-<tr><td>读 w2h 的整层单 kernel 的 Gate/Up 任务</td><td>#1：DS TP4 <code>w2h_only</code> 层 M 1–16，捕获里 1–9（<code>decode_w2h</code>：1–2 与 9–16 每 WG 一个任务，3–8 两个）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS TP4 w2h_only（#1，M 1–16） · 主路径 + Ⓕ 整层单 kernel + Ⓦ 读 w2h</summary><pre>序言
+<tr><td>读 w2h 的整层单 kernel 的 Gate/Up 任务</td><td>DS 的 decode 档：AR M 1–16（捕获里 1–9）；DP <code>M_r</code> 1–4 另带 Ⓐ 的入口并进（读 w2h 的整层单 kernel 的「DP 版」）。<code>decode_w2h</code>：M 1–2 与 9–16 每 WG 一个任务，3–8 两个</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS AR（#1，M 1–16） · 主路径 + Ⓕ 整层单 kernel + Ⓦ 读 w2h</summary><pre>序言
   WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
   读本任务的奇偶字（任务 = token × 槽 × 16 通道块，一字一个）与各卡落地区的地址表 ◀ⒻⓌ
   发读 x 行（bf16；DP：已量化的 xq 行与 xs）
@@ -1296,8 +1335,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
      → 线程 &lt; 16：4 个四分之一各自相加，同样收尾
   [shared] 线程 &lt; 8：4 个 wave 的四分之一相加，同样收尾
   线程 0 把本任务的奇偶字异或 1 ◀Ⓕ</pre></details></td></tr>
-<tr><td>混合版 + 入口（AG）</td><td>#2：Pro DP8 <code>M_r</code> ≤ 2、DS DP4 <code>M_r</code> ≤ 2</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Pro DP8 / DS DP4（#2，M_r ≤ 2） · 主路径 + Ⓐ 入口并进</summary><pre>序言
+<tr><td>混合版 + 入口（AG）</td><td>#2：Pro DP8 <code>M_r</code> ≤ 2</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · Pro DP8（#2，M_r ≤ 2） · 主路径 + Ⓐ 入口并进</summary><pre>序言
   WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
   读调用计数（奇偶位数组末字，本次 = 存的 + 1） ◀Ⓐ
   [x 维 &lt; W、y 0 的 WG] 推给 (本卡 + x) 号卡（x 0 是本卡）：逐行（wave i 管第 i 行）读 x 行与路由 → 行最大值 → scale ◀Ⓐ
@@ -1331,7 +1370,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 </tbody>
 </table>
 
-<details><summary>Ⓐ 入口并进 · Pro DP8 与 DS DP4 的 #2（`M_r` ≤ 2，`LayerTune.dp_decode_ag`）：序言里 x 维小于 `W` 的 WG 先把本卡各行量化、推进各卡 inbox 并置旗，各 WG 等 token 所属卡的旗再读 FP8 行与路由；不单独发 quant_ag</summary>
+<details><summary>Ⓐ 入口并进 · Pro DP8 的 #2（`M_r` ≤ 2，`LayerTune.dp_decode_ag`；DS DP 的读 w2h 的整层单 kernel 同样并进，旗按来源行）：序言里 x 维小于 `W` 的 WG 先把本卡各行量化、推进各卡 inbox 并置旗，各 WG 等 token 所属卡的旗再读 FP8 行与路由；不单独发 quant_ag</summary>
 
 ```diff
     WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
@@ -1347,7 +1386,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 </details>
 
-<details><summary>Ⓕ 整层单 kernel · DS TP4 的 #1（M 2–6，`LayerTune.decode_fused`）：序言多读本任务的奇偶字；收尾的 f32 mid 改为系统级写进本卡落地区（数据即旗），另一奇偶的同一字写回哨兵，最后线程 0 翻转奇偶字</summary>
+<details><summary>Ⓕ 整层单 kernel · 读 w2h 的整层单 kernel 的底子（TP 排法的版本现行各层不发）：序言多读本任务的奇偶字；收尾的 f32 mid 改为系统级写进本卡落地区（数据即旗），另一奇偶的同一字写回哨兵，最后线程 0 翻转奇偶字</summary>
 
 ```diff
     WG 的前 12 个线程各写一张小表进 LDS（d = 0–11 一套，全 WG 共用）
@@ -1360,7 +1399,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 </details>
 
-<details><summary>Ⓦ 读 w2h · DS TP4 `w2h_only` 层的 #1（M 1–16，`LayerTune.decode_w2h`）：在 Ⓕ 上，序言另读各卡落地区的地址表；收尾先把本卡落地区里另一奇偶、4 个源卡的同一字写回哨兵，再把 mid 值系统级写进 4 张卡落地区的 [奇偶, 本卡, 行, 通道]</summary>
+<details><summary>Ⓦ 读 w2h · DS 的 decode 档（AR M 1–16，`LayerTune.decode_w2h`；DP 版另带入口并进）：在 Ⓕ 上，序言另读各卡落地区的地址表；收尾先把本卡落地区里另一奇偶、4 个源卡的同一字写回哨兵，再把 mid 值系统级写进 4 张卡落地区的 [奇偶, 本卡, 行, 通道]</summary>
 
 ```diff
 ~ 「读本任务的奇偶字（任务 = token × 槽 × 16 通道块，一字一个）」→「读本任务的奇偶字（任务 = token × 槽 × 16 通道块，一字一个）与各卡落地区的地址表」
@@ -1370,7 +1409,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 </details>
 
 - **关键设计**：少先发、边用边补，在途读少、寄存器少，每 SIMD 能多驻 wave 掩盖读延迟：DS M1 0.93×（对全部先发，kernel 耗时，probe6）。
-- **AG（DP decode 入口并进来）**：省掉 `quant_ag` 这个 kernel 与它和 Gate/Up 之间的边界、拷贝；推先于等（推的 WG 编号最小、最先派发，自己不等别的卡），不会死锁。同窗 ×3（对 quant_ag + Gate/Up，整层）：Pro DP8 `M_r` 1 / 2 为 0.922 / 0.956×，DS DP4 `M_r` 1 / 2 / 4 为 0.922 / 0.961 / 1.009×（`M_r` 4 不并）。
+- **AG（DP decode 入口并进来）**：省掉 `quant_ag` 这个 kernel 与它和 Gate/Up 之间的边界、拷贝；推先于等（推的 WG 编号最小、最先派发，自己不等别的卡），不会死锁。同窗 ×3（对 quant_ag + Gate/Up，整层）：Pro DP8 `M_r` 1 / 2 为 0.922 / 0.956×；DS 形状的两 kernel 版 `M_r` 1 / 2 / 4 为 0.922 / 0.961 / 1.009×。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
@@ -1398,7 +1437,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   - 实测（对 `38c6f3a027` 的 8 B 布局同窗轮换 4 轮，kernel 耗时中位）：TP8 M1 / 2 / 4 / 8 / 16 为 9.56 → 9.06、13.00 → 12.75、27.12 → 25.12、42.50 → 41.00、76.25 → 76.44 µs（0.95 / 0.98 / 0.93 / 0.96 / 1.00×；2.55 / 3.19 / 2.96 / 3.39 / 3.31 TB/s，占峰值 48–64% / 占可达 56–75%）；DP8 `M_r` 1 / 2 为 43.50 → 42.12、78.12 → 75.00 µs（0.97 / 0.96×；3.31 / 3.43 TB/s，占峰值 62 / 65%、占可达 73 / 75%）。M16 不变：两种布局都卡在约 3.3 TB/s。
   - 线程跟踪（单卡、一个 CU；AR M8 是量化前先发 6 条的版本，DP 是汇集后的 M16）：CU 跨度 AR 101456 → 99876、DP 196548 → 190152 个时钟（16 B 的 AR 每 SIMD 5 个 WG 同时跑，8 B 分两批）；每 wave 的 LDS 指令 101 → 73 / 87 → 59；两种布局发不出 VMEM 都占 62–77%：仍受读权重限。
 - **AG（Ⓐ，同窗 ×3，对 quant_ag + Gate/Up 的整层）**：
-  - 为什么还要等：远端 token 的 expert id 跟行一起到，权重读只能在旗之后发；等旗的 WG 占着首轮的 CU 槽位（Pro `M_r` 1 1536 个 WG 约 1.7 轮、DS `M_r` 1 1152 个约 1.3 轮），所以只省掉 kernel 边界与拷贝，到不了上界（「DP ÷ 同 M 的 TP」）。DS `M_r` 4（4608 个 WG）占槽的代价盖过省下的，慢 0.9%，留在 `quant_ag`。
+  - 为什么还要等：远端 token 的 expert id 跟行一起到，权重读只能在旗之后发；等旗的 WG 占着首轮的 CU 槽位（Pro `M_r` 1 1536 个 WG 约 1.7 轮、DS `M_r` 1 1152 个约 1.3 轮），所以只省掉 kernel 边界与拷贝，到不了上界（「DP ÷ 同 M 的 TP」）。DS 形状的两 kernel 版在 `M_r` 4（4608 个 WG）占槽的代价盖过省下的，慢 0.9%（DS 的层走读 w2h 的整层单 kernel，入口总是并进）。
   - 试过不行的：路由先推、单独一个旗（WG 拿到路由就发权重读，暂存 `x` 前再等行旗）：Pro `M_r` 1 / 2 0.951 / 0.984×、DS 0.973 / 1.000 / 1.050×，都不如一个旗——推的 WG 要先等路由的写落地才推行，行晚到一趟往返；行另由一组 WG 并行推（x 维 `W`–`2W`）：Pro 0.944 / 0.980×，仍不如一个旗。
   - 每个 WG 从不缓存的 `inbox` 系统级读自己 token 的整行（Pro `M_r` 1：1536 × 7 KiB），没有单独测代价。
 
@@ -1406,7 +1445,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 ##### 整层单 kernel
 
-- **用在哪**：DS TP4 的 #1，M 2–6（`LayerTune.decode_fused`：M 2–3 每 WG 一个 Gate/Up 任务，4–6 两个；M 1、≥ 7 与 DP 仍是两个 kernel），标签 `a8w4_decode_fused_ar`；②④⑤ 在一次 launch 里，输出与两个 kernel 逐位相同。
+- **用在哪**：现行各层不发（为 TP 排法的 DS 形状写的：`LayerTune.decode_fused` 的 M 2–6，2–3 每 WG 一个 Gate/Up 任务、4–6 两个；DS 的层只存 w2h），标签 `a8w4_decode_fused_ar`；[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) 的结构、`mid` 交接与不会死锁的论证都照它。②④⑤ 在一次 launch 里，输出与两个 kernel 逐位相同。
 - **结构**：一维 grid、512 线程的 WG。编号 [0, NG) 的 WG 跑 Gate/Up 任务（[3.2 A](#a-decode) 的混合版 16 B 布局，变体表「整层单 kernel 的 Gate/Up 任务」；一个任务 = 一条路由 × 16 通道，按 token、槽、通道块的顺序编号）：每 WG 一个时 wave 4–7 一开始就结束，两个时 wave 0–3 / 4–7 各跑一个（WG 级 barrier 两半同数同序）；NG = M·8·36 /（1 或 2）。编号 [NG, NG + 160·M) 的 WG 跑 Down（[3.4 A](#a-decode-混合) 的混合版，变体表「整层单 kernel 的 Down」；一个 token × 32 列，按 token、列的顺序）。两种 WG 不同时用 LDS，共用一块（Down 6.1 KiB，Gate/Up 一个 / 两个任务 5.6 / 11.2 KiB）。
 - **mid 怎么交接**：Gate/Up 任务把 f32 值系统级写进本卡的落地区 [奇偶, 行, 通道]（工作区里的不缓存缓冲，只有本卡读写，平时哨兵；3.2 A Ⓕ），同时把另一奇偶的同一字写回哨兵；Down 的每个 wave 先发全部权重读，再轮询自己那一行到没有哨兵（3.4 A Ⓕ），读完不写回。奇偶：每个 Gate/Up 任务、每个 Down WG 各一字，自己做完时翻转；同一 token 的写方与读方每次调用都翻，所以总是一致，上一次调用读过的那一套这次正好被复位（kernel 按顺序跑完才轮到下一次）。
 - **不会死锁**：Gate/Up 任务不等任何东西（AR 没有入口），编号又都在 Down 之前；派发按编号顺序（每个 XCD 内），每个 XCD 都先派发完自己的 Gate/Up 才派发 Down，Down 占着的位置挡不住任何 Gate/Up，所以全部 Gate/Up 都会跑完，Down 等的 mid（来自各个 XCD）总会到；之后的 decode 交换与两 kernel 版相同（各卡同编号的 WG 互等）。
@@ -1437,20 +1476,20 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 ##### 读 w2h 的整层单 kernel
 
-- **用在哪**：`w2h_only` 的 DS TP4 AR 层（`MegaMoeTPGfx942(w2h_only=True)`，README 2）的 #1，M 1–16（整个 decode 档，CUDA graph 捕获里 1–9，之后走 [3.5 E3](#e3-ar-层-stream-档的-h-切w2h_only)；`LayerTune.decode_w2h`：M 1–2 与 9–16 每 WG 一个 Gate/Up 任务，3–8 两个），标签 `a8w4_decode_fused_h_ar`；DP 版（`w2h_only` 的 DS DP4 层的 #2，`M_r` 1–4，同一张表按 M = 4·`M_r` 取任务数）标签 `a8w4_decode_fused_h_ag_rs`，见本节末「DP 版」。这种层不建 TP 路径的 w2，Down 读 H 切的 w2h（2.1 的对照表）；②④⑤ 在一次 launch 里，输出与默认构造（TP 路径：M 2–6 的[整层单 kernel](#整层单-kernel)，其余两个 kernel）逐位相同。
-- **结构**：同[整层单 kernel](#整层单-kernel) 的一维 grid、512 线程的 WG。编号 [0, NG) 跑 Gate/Up 任务（3.2 A Ⓕ + Ⓦ），之后 160·M 个 Down WG：编号 NG + (t·40 + j)·4 + z 管 token t、本卡 `H`/4 行里第 32j..32j+31 列、K 的第 z 片（卡 z 的 `I` 切片，576；3.4 A Ⓦ），片号最快，同一 (j, t) 的 4 片编号相邻。Down WG 的个数、每个 WG 的权重字节与 MFMA 条数（7 个槽列 × 18 条）都与 TP 路径相同：40 个列块 × 4 片，对 160 个列块 × 本卡切片。
+- **用在哪**：DS 的 decode 档。AR 层的 #1，M 1–16（CUDA graph 捕获里 1–9，之后走 [3.5 E3](#e3-ar-层-stream-档的-h-切)；`LayerTune.decode_w2h`：M 1–2 与 9–16 每 WG 一个 Gate/Up 任务，3–8 两个），标签 `a8w4_decode_fused_h_ar`；DP 层的 #2（`M_r` 1–4，同一张表按 M = 4·`M_r` 取任务数）是它的 DP 版，标签 `a8w4_decode_fused_h_ag_rs`，见本节末「DP 版」。DS 的层只存 H 切的 w2h（2.1 的对照表），Down 读它；②④⑤ 在一次 launch 里，输出与 TP 排法（同 DS 形状：M 2–6 的[整层单 kernel](#整层单-kernel)，其余两个 kernel）逐位相同。
+- **结构**：同[整层单 kernel](#整层单-kernel) 的一维 grid、512 线程的 WG。编号 [0, NG) 跑 Gate/Up 任务（3.2 A Ⓕ + Ⓦ），之后 160·M 个 Down WG：编号 NG + (t·40 + j)·4 + z 管 token t、本卡 `H`/4 行里第 32j..32j+31 列、K 的第 z 片（卡 z 的 `I` 切片，576；3.4 A Ⓦ），片号最快，同一 (j, t) 的 4 片编号相邻。Down WG 的个数、每个 WG 的权重字节与 MFMA 条数（7 个槽列 × 18 条）都与 TP 排法相同：40 个列块 × 4 片，对 160 个列块 × 本卡切片。
 - **mid 怎么交接**：落地区 [奇偶, 源卡, 32·7 行, `I`] f32 在对称堆里，各卡可写。Gate/Up 任务的 16 个通道值先把本卡落地区里另一奇偶、4 个源卡的同一字写回哨兵，再系统级写进 4 张卡落地区的 [奇偶, 本卡, 行, 通道]（数据即旗）；Down WG (z, j, t) 的每个 wave 先发 w2h 第 z 片的全部权重读，再轮询本卡落地区 [奇偶, z] 里自己那一行（同 Ⓕ）；M = 1 时（`LayerTune.decode_w2h_pre`，编译参数 `PRE`）routed wave 在轮询之前先把这片权重解码成 MFMA 操作数、留在寄存器（3.4 A Ⓦ），行到之后只剩量化与 MFMA。复位为什么不抢先：本卡落地区 [另一奇偶, q, 行] 是卡 q 上一次（到这个 token 的调用）写的，本卡的 Down 上一次已经读完（本卡的 kernel 按顺序跑完）；卡 q 下一次再写它之前要先跑完自己的上一次，而那一次的出口要等本卡第 rank 片的 partial，这一片读的是本卡这个任务这次写的值，复位写在值之前发出。
 - **出口**：Down WG 的 wave 0、1 各管一个 16 列块。本片的 partial（7 个槽列已加好，f32）写穿进 4 张卡出口槽的 [奇偶, 本卡, t, j, z, 列]（lane 16g + c 写卡 g；z = g = rank 的一份不写、直接用），再逐字轮询本卡出口槽里卡 z 这些列的 4 片 [奇偶, z, t, j, g, 列]（数据即旗，有界；本卡错误位已置时不等），按片序 f32 相加，lane 组 0 写 bf16 `out`[t, z·`H`/4 + 列]，收完写回哨兵。片 g 就是 TP 路径里卡 g 的 partial，片序就是 decode 交换的卡号序；每卡每个 token 收发的也正好是 `H` 个 f32（同 decode 交换），各卡都得到整个输出。
-- **奇偶字与不会死锁**：每个 Gate/Up 任务、每个 Down WG 一字，自己做完时翻转（同 Ⓕ，另一组字）；出口槽用 Down WG 的字。各卡对同一 token 的调用次数相同，所以写方、读方、发方、收方跨卡也一致。Gate/Up 任务不等；Down WG 等编号在前的 Gate/Up（各卡的）与同 (j, t) 的 4 片（编号相邻）。派发按编号顺序（每个 XCD 内；编号 i 在 XCD i mod 8，4 片落在同一组 4 个 XCD 上）：最慢的 XCD 上下一个要派发的 WG，它等的同组 WG 在别的 XCD 上编号不比它大、已经派发，所以总能推进。片号若不在最快的一维，WG 不能全驻留时出口会互等成环（P26：M16 实测超时）。
+- **奇偶字与不会死锁**：每个 Gate/Up 任务、每个 Down WG 一字，自己做完时翻转（同 Ⓕ，另一组字）；出口槽用 Down WG 的字。各卡对同一 token 的调用次数相同，所以写方、读方、发方、收方跨卡也一致。Gate/Up 任务不等；Down WG 等编号在前的 Gate/Up（各卡的）与同 (j, t) 的 4 片（编号相邻）。派发按编号顺序（每个 XCD 内；编号 i 在 XCD i mod 8，4 片落在同一组 4 个 XCD 上）：最慢的 XCD 上下一个要派发的 WG，它等的同组 WG 在别的 XCD 上编号不比它大、已经派发，所以总能推进。片号若不在最快的一维，WG 不能全驻留时出口会互等成环（探针在 M16 实测超时）。
 - **数值**：mid 仍按每卡 576 片一行一个 scale 量化（同 TP 路径的 Down，不用 1×128 组），每片 partial 读 w2h 的 16 B 布局：4 个整 128-K 块各 4 条 MFMA（两块各一条累加链），尾组（本片最后 64 个 K；两片的尾合成一个 128-K 块）只读半块、每 lane 8 B、2 条 MFMA。w2h 的指数差按整行 2304 个 K 的最大码取，解码值与 TP 路径只差 2 的幂（小表的值都是正规数，差 ≤ 11 的组不清零），乘通道因子后相同；MFMA 的 K 分组与 8 B 布局不同（16 B 一条 MFMA 取间隔 32 的 4 段 8-K，8 B 取间隔 16），实测仍逐位相同：M 1–16 × 4 组 × 普通 / 带屏蔽与补齐行，共约 560 万个输出，0 个不同（下表）。前提：没有 32-K 组的码比 w2h 那一行（4 片）的最大码低 11 以上、却比本片的最大码低不到 11（那样 w2h 清零、TP 路径不清）——随机权重不会，真实权重没有核对过。
-- **工作区**（每卡，`host.Workspace.add_dhsplit`，建层时建，`reset()` 复位）：落地区 [2, 4, 224, 576] f32 4.1 MB（其后 DP 版的路由字 [2, 32, 14]）、出口槽 [2, 4, 32, 80, 4, 16] f32 5.2 MB（一个对称堆，共 9.4 MB），奇偶字 57 KB。
-- **DP 版**（`compile_decode_fused_h(DEST="dp", AG=4)`，`a8w4_decode_fused_h_ag_rs`）：各卡算全部 M = 4·`M_r` 个 token 的本卡 `I` 切片（Gate/Up）与本卡 H/4 列（Down），结构同上；三处不同。① 入口并进：同 3.2 A Ⓐ 的入口并进 Gate/Up——编号最小的 4 个 Gate/Up 任务（token 0、槽 0、通道块 0–3）先把本卡行（按 `quant_ag` 的字节量化）推进卡 (rank + x) 的入口收件箱、再发旗，从不先等；每个任务等自己 token 那一行的旗再从本卡收件箱读行。旗按来源行（卡 p 的第 i 行）一字，值是这一行的调用计数：每个 Gate/Up 任务（按来源行、槽、通道块）与每个推送者（按 x、行）各有自己的计数字，自己做完时加 1（核内不能改共用的计数：后派发的 WG 会读到已加过的值）；token 不轮转（入口并进的两 kernel 版先算本卡 token，单 kernel 里 Down 按 token 序，轮转会让 home 卡最后才算它的对端）。② 路由交给 Down：参数里只有本卡的行，token 的首个任务（槽 0、通道块 0）把收件箱行尾的路由（id + 1 与权重）写进本卡落地区后面的路由字（数据即旗，奇偶同 mid 行），Down WG 先轮询它、再发权重读。③ 出口只送 home 卡：lane 组 g = home 的 16 个 lane 把本片 partial 写穿进 home 卡出口槽 [奇偶, 本卡, t, j, z, 列]，只有 home 卡的 WG 收卡 z 那些列的 4 片、按片序加、写它那几行 `out`；非 home 卡的 Down WG 不等出口。每卡每个 token 发给 home 的是 `H` 个 f32（与 DP 的 decode 交换同字节）。输出与默认构造的 DP decode 档（`gateup_decode[_ag]` → `down_decode_mixed_rs`）逐位相同：mid、片 partial 同上，home 按片序（= 卡号序）f32 加。入口的旗与计数在 `add_dhsplit_entry`（建层时建；旗区 128 B 在对称堆里，计数 36 KB 在本卡，`reset()` 清零）；收件箱用 `quant_ag` 的。复位与读写为什么不抢先：Down 要读每张卡这个 token 的 mid，卡 q 完成第 n 次调用就意味着各卡第 n 次的 Gate/Up 都已写完（复位写在值之前），所以卡 q 第 n + 2 次写别卡落地区 [同一奇偶] 时对方已复位过；出口槽只有 home 收、收完写回哨兵，发方第 n + 2 次发之前要先等到 home 第 n + 1 次的 mid。不死锁：推送者编号最小、先推后等；其余 Gate/Up 任务只等各卡推送者（各卡编号最小的 WG）；Down 等编号在前的 Gate/Up 与本卡路由字，home 的出口等同 (j, t) 的 4 片（编号相邻）。代价（同窗 ÷ 默认构造，2 进程 × 2 份，均匀路由）：`M_r` 1 / 2 / 3 / 4 bench 0.993 / 1.033 / 1.042 / 1.070×（Zipf 0.7 0.999 / 1.038 / 1.046 / 1.077×），背靠背 0.77 / 0.78 / 0.93 / 0.99×（少一个 kernel 的主机下发）；试过不并进入口、先 `quant_ag` 再进本 kernel：同窗 bench 1.033 / 1.046 / 1.048 / 1.059× 对并进的 0.979 / 1.019 / 1.041 / 1.065×，取并进。
+- **工作区**（每卡，建层时建，`reset()` 复位；ar 与 dp 各一套，层持有自己那套，原因见 2.4）：每套落地区 [2, 4, 224, 576] f32 4.1 MB（dp 的其后另有路由字 [2, 32, 14]）、出口槽 [2, 4, 32, 80, 4, 16] f32 5.2 MB（一个对称堆，共 9.4 MB），奇偶字 57 KB；同一工作区里 ar 与 ag_rs 两种层都有时两套。
+- **DP 版**（`compile_decode_fused_h(DEST="dp", AG=4)`，`a8w4_decode_fused_h_ag_rs`）：各卡算全部 M = 4·`M_r` 个 token 的本卡 `I` 切片（Gate/Up）与本卡 H/4 列（Down），结构同上；三处不同。① 入口并进：同 3.2 A Ⓐ 的入口并进 Gate/Up——编号最小的 4 个 Gate/Up 任务（token 0、槽 0、通道块 0–3）先把本卡行（按 `quant_ag` 的字节量化）推进卡 (rank + x) 的入口收件箱、再发旗，从不先等；每个任务等自己 token 那一行的旗再从本卡收件箱读行。旗按来源行（卡 p 的第 i 行）一字，值是这一行的调用计数：每个 Gate/Up 任务（按来源行、槽、通道块）与每个推送者（按 x、行）各有自己的计数字，自己做完时加 1（核内不能改共用的计数：后派发的 WG 会读到已加过的值）；token 不轮转（入口并进的两 kernel 版先算本卡 token，单 kernel 里 Down 按 token 序，轮转会让 home 卡最后才算它的对端）。② 路由交给 Down：参数里只有本卡的行，token 的首个任务（槽 0、通道块 0）把收件箱行尾的路由（id + 1 与权重）写进本卡落地区后面的路由字（数据即旗，奇偶同 mid 行），Down WG 先轮询它、再发权重读。③ 出口只送 home 卡：lane 组 g = home 的 16 个 lane 把本片 partial 写穿进 home 卡出口槽 [奇偶, 本卡, t, j, z, 列]，只有 home 卡的 WG 收卡 z 那些列的 4 片、按片序加、写它那几行 `out`；非 home 卡的 Down WG 不等出口。每卡每个 token 发给 home 的是 `H` 个 f32（与 DP 的 decode 交换同字节）。输出与 TP 排法的 DP decode 档（同 DS 形状的 `gateup_decode[_ag]` → `down_decode_mixed_rs`）逐位相同：mid、片 partial 同上，home 按片序（= 卡号序）f32 加。入口的旗与计数在工作区（建层时建；旗区 128 B 在对称堆里，计数 36 KB 在本卡，`reset()` 清零）；收件箱用 `quant_ag` 的。复位与读写为什么不抢先：Down 要读每张卡这个 token 的 mid，卡 q 完成第 n 次调用就意味着各卡第 n 次的 Gate/Up 都已写完（复位写在值之前），所以卡 q 第 n + 2 次写别卡落地区 [同一奇偶] 时对方已复位过；出口槽只有 home 收、收完写回哨兵，发方第 n + 2 次发之前要先等到 home 第 n + 1 次的 mid。不死锁：推送者编号最小、先推后等；其余 Gate/Up 任务只等各卡推送者（各卡编号最小的 WG）；Down 等编号在前的 Gate/Up 与本卡路由字，home 的出口等同 (j, t) 的 4 片（编号相邻）。代价（同窗 ÷ TP 排法的 DP decode 档，2 进程 × 2 份，均匀路由）：`M_r` 1 / 2 / 3 / 4 bench 0.993 / 1.033 / 1.042 / 1.070×（Zipf 0.7 0.999 / 1.038 / 1.046 / 1.077×），背靠背 0.77 / 0.78 / 0.93 / 0.99×（少一个 kernel 的主机下发）；试过不并进入口、先 `quant_ag` 再进本 kernel：同窗 bench 1.033 / 1.046 / 1.048 / 1.059× 对并进的 0.979 / 1.019 / 1.041 / 1.065×，取并进。
 
 <details><summary>读 w2h 的整层单 kernel：实测（graph / eager）· 每 WG 几个任务 · 显存 · 没做的</summary>
 
-- 实测（MI300X，GPU 4–7，同窗对默认构造的同一份权重与输入，比值是独立进程的均值、括号为进程间范围；graph = CUDA graph 的三种口径：K 四次调用一图背靠背、B 每次重放前对齐、F 每次冲缓存；eager = 第 4 节 bench 的协议：冲缓存 + 空等 + 对齐）。默认构造在 M 2–6 是 TP 路径的整层单 kernel，其余两个 kernel：
+- 实测（MI300X，GPU 4–7，同窗对 TP 排法（同 DS 形状）的同一份权重与输入，比值是独立进程的均值、括号为进程间范围；graph = CUDA graph 的三种口径：K 四次调用一图背靠背、B 每次重放前对齐、F 每次冲缓存；eager = 第 4 节 bench 的协议：冲缓存 + 空等 + 对齐）。TP 排法在 M 2–6 是整层单 kernel，其余两个 kernel：
 
-  | bs | 默认 µs（graph K / B / F） | ÷ 默认：graph K / B / F（4 进程） | ÷ 默认：eager bench 协议（3 进程） |
+  | bs | TP 排法 µs（graph K / B / F） | ÷ TP 排法：graph K / B / F（4 进程） | ÷ TP 排法：eager bench 协议（3 进程） |
   |---|---|---|---|
   | 1（Down 等 mid 前先解码，graph 7 进程） | 19.7 / 35.0 / 35.7 | 1.015（1.006–1.026）/ 0.987（0.977–1.005）/ 1.013（0.993–1.024） | 1.038（1.032–1.041） |
   | 2 | 28.9 / 47.5 / 43.5 | 1.001（0.996–1.006）/ 1.020（1.005–1.040）/ 1.000（0.990–1.014） | 1.001（0.990–1.008） |
@@ -1462,20 +1501,23 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   | 16 | 159.2 / 157.6 / 162.3 | 1.044（1.041–1.048）/ 1.016（1.010–1.024）/ 1.017（1.012–1.026） | 1.035（1.033–1.038） |
 
   bs 2–8 持平（±1%）；bs 1 在 K 与 eager 慢 0.3–0.8 µs（1.5–4%），B 快 1%；bs 12–16 慢 1–4%。原因：比 TP 路径多一跳卡间同步——卡 r 的 Down 要等卡 z 的 Gate/Up（mid 推过来），出口再等各卡的片；各卡在 GPU 上对齐时（K 里上一次调用的出口、层间上下文里 attention 的 all-reduce）这一跳露出来，B 由主机分别下发、各卡起点错开约 10 µs，它藏在等晚到的卡里（所以 B 偏乐观）；bs 12–16 推的 f32 mid 多（每 token 每对端 16 KB），盖不住。
-- M1 的 Down 等 mid 前先解码（`LayerTune.decode_w2h_pre`，编译参数 `PRE`；3.4 A Ⓦ）：routed wave 发完这片 w2h 的读，就等权重、查 LDS 小表把 4 个整块与尾组解成 MFMA 操作数（空 asm 钉在寄存器里，不让编译器推到轮询之后），再轮询 mid 行；行一到只剩量化与 MFMA。寄存器 96 → 103，不溢出，仍每 CU 2 个 WG；输出逐位不变（同一进程对不先解码与默认层，M 1–9，eager 两次与一图重放两次、各卡）。同窗（÷ 默认构造；先解码 / 不先解码，后者即 M21 的做法）：层间上下文（一图 8 层：attention 替身（V4.1-Flash TP4 一卡的投影形状，每层一份权重）+ 它的 custom all-reduce + MoE；MoE 部分 = 减去无 MoE 臂的同轮差）单组权重 1.034 / 1.054、每层各一组权重（全冷，同 sglang 一步 decode）1.030 / 1.056（每层 +0.5 / +1.0 µs，每层一步 1.006 / 1.010），去掉 attention 的 all-reduce 1.017 / 1.029，graph K 1.015 / 1.030、B 0.987 / 1.002、F 1.013 / 1.027（7 进程；全冷 6 进程），eager bench 1.038 / 1.041（3 进程）。M 2–8 不开：那里 Down 轮询时 mid 多半已到，先解码只把等权重与解码串起来、不再与 MFMA 交错，上下文里 +0.4 / +0.5 / +0.9 µs（另一窗）。剩下的约 +0.5 µs 是多出的那一跳，结构性。
-- 每 WG 几个 Gate/Up 任务（3 进程，graph K / B / F，÷ 默认；一个 → 两个）：bs 1 1.015 / 0.982 / 1.002 → 1.035 / 0.996 / 1.032；2 0.995 / 0.998 / 1.007 → 0.995 / 1.000 / 1.006；3 0.992 / 1.002 / 0.988 → 0.984 / 1.008 / 0.985；4 1.028 / 1.028 / 1.031 → 0.997 / 0.994 / 0.991；5–8 两个快 0–1.5 点；10 1.014 / 1.017 / 0.999 → 1.005 / 1.022 / 1.008；12 1.012 / 1.003 / 0.998 → 1.006 / 1.011 / 1.003；14、16 一个在 B / F 快 1–2 点（K 持平）。所以 1–2 与 9–16 一个、3–8 两个（`decode_w2h`）。
-- 显存（每层每卡，同一进程依次建两个默认层、两个 `w2h_only` 层，取第二个的 `memory_allocated` 增量）：默认 1762.3 MB，`w2h_only` 1746.6 MB（w2h 608 MB 换掉 TP 路径的 w2 约 621 MB，另省 shared Down 尾；stream 档的 shared w1 预排 5.9 MB 与 3.5 E3 的 shared w2 布局 2.9 MB 仍在）；第一个 `w2h_only` 层另建 9.4 MB 的对称落地区与出口槽（decode）与 3.5 E3 的落地区与收件箱（`max_local_tokens` 256 时 52.4 MiB、≥ 704 时 144 MiB；每个工作区一次）。分块转换之前 `memory_reserved` 增量默认 1890 MB、`w2h_only` 2520 MB：w2h 的 all-to-all 与转换的大临时量在缓存分配器里多留约 0.6 GB 碎片（默认 ag_rs 层建 w2h 时同样）；按 expert 分块交换、转换后消掉（2.1「分块转换与借权重的实测」）。单看一层两者相当；sglang 的 ar 实例借 ag_rs 实例的权重（`weights_from`）、ag_rs 层也只建 w2h 时，两实例每层每卡共 1782 MB，比默认构造 + 借权重的 2378 MB 省 596 MB（2.1）。
-- 逐位核对（同一进程，`w2h_only` 层对默认层，M 1–16 各 4 组 × 2 轮交替调用，普通与带屏蔽、补齐行各一遍）：全部逐位相同、两次调用逐位、各卡逐位、无错误位，补齐行为 0。
+- M1 的 Down 等 mid 前先解码（`LayerTune.decode_w2h_pre`，编译参数 `PRE`；3.4 A Ⓦ）：routed wave 发完这片 w2h 的读，就等权重、查 LDS 小表把 4 个整块与尾组解成 MFMA 操作数（空 asm 钉在寄存器里，不让编译器推到轮询之后），再轮询 mid 行；行一到只剩量化与 MFMA。寄存器 96 → 103，不溢出，仍每 CU 2 个 WG；输出逐位不变（同一进程对不先解码与 TP 排法，M 1–9，eager 两次与一图重放两次、各卡）。同窗（÷ TP 排法；先解码 / 不先解码）：层间上下文（一图 8 层：attention 替身（V4.1-Flash TP4 一卡的投影形状，每层一份权重）+ 它的 custom all-reduce + MoE；MoE 部分 = 减去无 MoE 臂的同轮差）单组权重 1.034 / 1.054、每层各一组权重（全冷，同 sglang 一步 decode）1.030 / 1.056（每层 +0.5 / +1.0 µs，每层一步 1.006 / 1.010），去掉 attention 的 all-reduce 1.017 / 1.029，graph K 1.015 / 1.030、B 0.987 / 1.002、F 1.013 / 1.027（7 进程；全冷 6 进程），eager bench 1.038 / 1.041（3 进程）。M 2–8 不开：那里 Down 轮询时 mid 多半已到，先解码只把等权重与解码串起来、不再与 MFMA 交错，上下文里 +0.4 / +0.5 / +0.9 µs（另一窗）。剩下的约 +0.5 µs 是多出的那一跳，结构性。
+- 每 WG 几个 Gate/Up 任务（3 进程，graph K / B / F，÷ TP 排法；一个 → 两个）：bs 1 1.015 / 0.982 / 1.002 → 1.035 / 0.996 / 1.032；2 0.995 / 0.998 / 1.007 → 0.995 / 1.000 / 1.006；3 0.992 / 1.002 / 0.988 → 0.984 / 1.008 / 0.985；4 1.028 / 1.028 / 1.031 → 0.997 / 0.994 / 0.991；5–8 两个快 0–1.5 点；10 1.014 / 1.017 / 0.999 → 1.005 / 1.022 / 1.008；12 1.012 / 1.003 / 0.998 → 1.006 / 1.011 / 1.003；14、16 一个在 B / F 快 1–2 点（K 持平）。所以 1–2 与 9–16 一个、3–8 两个（`decode_w2h`）。
+- 显存（每层每卡，同一进程依次建两个 TP 排法的层、两个 DS 的层，取第二个的 `memory_allocated` 增量）：TP 排法 1762.3 MB，DS 1746.6 MB（w2h 608 MB 换掉 TP 排法的 w2 约 621 MB，另省 shared Down 尾；stream 档的 shared w1 预排 5.9 MB 与 3.5 E3 的 shared w2 布局 2.9 MB 仍在）；DS 的 ar 层另建 9.4 MB 的对称落地区与出口槽（decode，每种 DEST 一套）与 3.5 E3 的落地区与收件箱（`max_local_tokens` 256 时 52.4 MiB、≥ 704 时 144 MiB；每个工作区一次）。按 expert 分块交换、转换之前 `memory_reserved` 增量 TP 排法 1890 MB、DS 2520 MB（w2h 的 all-to-all 与转换的大临时量在缓存分配器里多留约 0.6 GB 碎片），分块后消掉（2.1「分块转换与借权重的实测」）。单看一层两者相当；sglang 的两实例（ar 借 ag_rs 的权重，`weights_from`）每层每卡共 1782 MB，比 TP 排法（借权重）的 2378 MB 省 596 MB（2.1）。
+- 逐位核对（同一进程，DS 的层对 TP 排法的层，M 1–16 各 4 组 × 2 轮交替调用，普通与带屏蔽、补齐行各一遍）：全部逐位相同、两次调用逐位、各卡逐位、无错误位，补齐行为 0。
 
-- 没做的：mid 推 bf16（省一半跨卡字节）或 1×128 组 FP8——Down 要按 576 片的 f32 行求 amax 才与默认构造逐位相同，Gate/Up 任务只有 16 个通道，算不出整行（1×128 组版慢 1–5%、只在判据内，P27）；出口改成「片在本卡加好、再拼列交换」（P26 的 hfc）多一次卡内同步，更慢；两 kernel 的 H 切（Gate/Up 推 mid → Down）慢 2–7%（P26）。
+- 没做的：mid 推 bf16（省一半跨卡字节）或 1×128 组 FP8——Down 要按 576 片的 f32 行求 amax 才与 TP 排法逐位相同，Gate/Up 任务只有 16 个通道，算不出整行（1×128 组的探针版慢 1–5%、只在判据内）；出口改成「片在本卡加好、再拼列交换」多一次卡内同步，更慢（探针）；两 kernel 的 H 切（Gate/Up 推 mid → Down）慢 2–7%（探针）。
 - 风险：同[整层单 kernel](#整层单-kernel)，另加出口对 4 片相邻派发的依赖；只有均匀路由测过。
 
 </details>
 
 #### B. stream
 
-- **用在哪**：stream 档（#3–#6）的 ②，标签 `a8w4_gateup_stream_bmB`；DS DP4 的 #5 块 64 段（`M_r` 401–864，`LayerTune.dp_stream_ag`）换入口并进的变体（标签 `a8w4_gateup_stream_bm64_sh_ag`，下文 Ⓐ）；DS DP4 的整个 stream 档（`LayerTune.dp_stream_qout`）在收尾自己量化 `mid`（标签加 `_q`，下文 Ⓠ），不发 ③；其中 `M_r` 256–864（`LayerTune.dp_stream_hsplit`）改按每卡 `I` 切片的 1×128 组量化（576 = 4 × 128 + 64，f32 组 scale），FP8 与 5 个组 scale 按紧凑行写穿进 H 切的落地槽（行距 624 B），每个 WG 写完给本块所在段计数加 1（标签再加 `_h`，[3.5 E2](#e2-stream-档的-h-切)）；`w2h_only` 的 DS AR 层过 decode 档的批（M ≥ 17，捕获里 ≥ 10）也走 Ⓠ，但按行 scale（同 `row_quant_fp8`）、按路由行写进 4 张卡的落地区（标签 `_q_h_ar`：WG 的 64 个通道经 LDS 拼成每行 64 B 一次写本卡与 3 张对端卡，行 scale 由 WG 0 写成 16 B，数据即旗，不计段，[3.5 E3](#e3-ar-层-stream-档的-h-切w2h_only)）。
-- **输入 → 输出**：`xq` FP8 `[M, H]`、`xs`、排序行 → f32 `mid` `[M, TOPK, I]`（Ⓠ：FP8 `mq` `[M·TOPK, I]` 与行 scale `ms`，与 `row_quant_fp8` 逐位相同；`_h`：落地槽 `[行, 624]` 的 FP8 与 5 个组 scale）；Ⓐ 的 `xq` 是本卡 inbox：本卡行整行、其余各卡的行开始时只有首 1 KiB（3.1 A Ⓒ），其余段由各卡本 kernel 的推送 WG 在运行中写进来。
+- **用在哪**：stream 档（#3–#6）的 ②，标签 `a8w4_gateup_stream_bmB`（MTP / Pro；shared 并进时加 `_sh`）。DS 的 stream 档全走 H 切，Gate/Up 在收尾自己量化 `mid`（下文 Ⓠ），不发 ③：
+  - DP（`M_r` 5–1120，[3.5 E2](#e2-stream-档的-h-切)）按每卡 `I` 切片的 1×128 组量化（576 = 4 × 128 + 64，f32 组 scale），FP8 与 5 个组 scale 按紧凑行写穿进 H 切的落地槽（行距 624 B），每个 WG 写完给本块所在段计数加 1，标签 `a8w4_gateup_stream_bmB_sh_q_h`；块 64 段（`M_r` 401–1120，`LayerTune.dp_stream_ag`）换入口并进的变体（下文 Ⓐ），标签 `a8w4_gateup_stream_bm64_sh_ag_q_h`。
+  - AR（M 17 起，捕获里 10 起，[3.5 E3](#e3-ar-层-stream-档的-h-切)）按行 scale 量化（与 `row_quant_fp8` 逐位相同），按路由行写进 4 张卡的落地区，标签 `a8w4_gateup_stream_bmB_sh_q_h_ar`：WG 的 64 个通道经 LDS 拼成每行 64 B 一次写本卡与 3 张对端卡，行 scale 由 WG 0 写成 16 B，数据即旗，不计段。
+  - 不写落地槽、按行量化的 `_q` 变体（`a8w4_gateup_stream_bm{16,32}_sh_q`、`bm64_sh_ag_q`，输出与 `row_quant_fp8` 逐位相同）现行各层不发。
+- **输入 → 输出**：`xq` FP8 `[M, H]`、`xs`、排序行 → f32 `mid` `[M, TOPK, I]`（Ⓠ 按行：FP8 与行 scale，与 `row_quant_fp8` 逐位相同，`_h_ar` 写进各卡落地区的 `[路由行, 592]`；`_h`：落地槽 `[紧凑行, 624]` 的 FP8 与 5 个组 scale）；Ⓐ 的 `xq` 是本卡 inbox：本卡行整行、其余各卡的行开始时只有首 1 KiB（3.1 A Ⓒ），其余段由各卡本 kernel 的推送 WG 在运行中写进来。
 - **任务划分**：
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
@@ -1483,8 +1525,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   | 块 16 | #3–#6 里每 expert 行数最少的一档：MTP | 7（寄存器） | 65–70 → 7 | 8.1 KiB | 16 行 × 64 个通道（gate、up 各 64 个），走完整个 K | 4 | 1 → 7 | 1×4 | 一个 16 通道的 gate 块与同通道的 up 块 |
   | 块 32 | 中间一档 | 5（寄存器） | 82 → 5 | 8.1 KiB | 32 行 × 64 个通道 | 同上 | 1 → 5 | 同上 | 同上 |
   | 块 64 | 行数最多的一档 | 4（寄存器，也受 LDS） | 126–128 → 4 | 16 KiB | 64 行 × 64 个通道 | 4 | 1 → 4 | 同上 | 同上 |
-  | 块 16 / 32 / 64（16 B 布局） | Pro：TP8 M 23–3584、DP8 `M_r` 3–352；DS：TP4 M 17–2816（CUDA graph 捕获里 10 起，1.4）、DP4 `M_r` 5–400 | Pro 7（也受 LDS）/ 5 / 4（也受 LDS）；DS 块 16 为 6 | Pro 72 → 7（溢出 4 个）/ 86 → 5 / 126 → 4；DS 块 16 76 → 6（`LayerTune.stream_gateup_waves`；按 7 编溢出 4 个、慢 6–10%）、块 64 128 → 4（溢出 1 个） | 8.1 / 8.1 / 16 KiB | 16 / 32 / 64 行 × 64 个通道 | 4 | 1 → 7 / 5 / 4（DS 块 16 为 1 → 6） | 同上 | 同上，gate、up 各一条累加链（不成对，2.2） |
-  | 块 64 + Ⓐ（16 B 布局） | DS DP4 `M_r` 401–864 | 4（寄存器，也受 LDS） | 128 → 4（溢出 7 个；8 B 布局时 18 个） | 16 KiB | 同块 64 | 4 | 1 → 4 | 同上 | 计算 WG 同块 64；推送 WG 的 wave i 管本 WG 行段里的第 i、i+4、… 行 |
+  | 块 16 / 32 / 64（16 B 布局） | Pro：TP8 M 23–3584、DP8 `M_r` 3–352；DS 的 stream 档 H 切：AR M 17–2816（CUDA graph 捕获里 10 起，分段的每一段同）、DP `M_r` 5–400 | Pro 7（也受 LDS）/ 5 / 4（也受 LDS）；DS 块 16 为 6 | Pro 72 → 7（溢出 4 个）/ 86 → 5 / 126 → 4；DS 块 16 76 → 6（`LayerTune.stream_gateup_waves`；按 7 编溢出 4 个、慢 6–10%）、块 64 128 → 4（溢出 1 个） | 8.1 / 8.1 / 16 KiB | 16 / 32 / 64 行 × 64 个通道 | 4 | 1 → 7 / 5 / 4（DS 块 16 为 1 → 6） | 同上 | 同上，gate、up 各一条累加链（不成对，2.2） |
+  | 块 64 + Ⓐ（16 B 布局） | DS DP `M_r` 401–1120 | 4（寄存器，也受 LDS） | 128 → 4（溢出 4 个；8 B 布局时 18 个） | 16 KiB | 同块 64 | 4 | 1 → 4 | 同上 | 计算 WG 同块 64；推送 WG 的 wave i 管本 WG 行段里的第 i、i+4、… 行 |
 
   - grid = (`I`/64, 排序块上界)：x 维 = 64 通道一组，y 维 = 排序块（按上界发、空块一进来就退出）。
 
@@ -1497,7 +1539,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
   - Ⓐ 的 grid = (`I`/64, 排序块上界 + ⌈8/(`I`/64)⌉)：y 维前几行（DS 1 行 9 个 WG）里前 8 个是推送 WG，各管本卡 `M_r` 行的 1/8，编号最小、最先上 CU；其后的 WG 照常计算。
   - `_sh` 变体（shared 并进，3.6 C）：块头读到 expert `E` 时换一份计算体，读预排好的 shared FP8 权重、不解码；shared 块按 XCD 取发射号；其余相同。
-  - DS DP4 `M_r` 65–864（`LayerTune.dp_stream_xcd_chunk`）：routed 块 4 块一组，一组的全部通道格发到同一个 XCD（`_xcd_routed`：发射号 x 优先、轮流发给 8 个 XCD，组号 ≡ XCD；grid 的 routed 块补到 8 × 4 块的整轮，补的块是空块），同一 expert 的相邻块与同一块的各通道组共用一个 L2；原来同一 expert 的相邻块落在相邻 XCD，偏斜路由下多块 expert 的 W 片按块各读一遍。
+  - DS 的 stream 档 H 切 `M` > 256（DP `M_r` 65–1120、AR M 257 起；`LayerTune.dp_stream_xcd_chunk`）：routed 块 4 块一组，一组的全部通道格发到同一个 XCD（`_xcd_routed`：发射号 x 优先、轮流发给 8 个 XCD，组号 ≡ XCD；grid 的 routed 块补到 8 × 4 块的整轮，补的块是空块），同一 expert 的相邻块与同一块的各通道组共用一个 L2；不分组时同一 expert 的相邻块落在相邻 XCD，偏斜路由下多块 expert 的 W 片按块各读一遍。
 - **数据放置**：权重直读寄存器，提前 5 个 64-K 步；激活放 LDS 环（两组，每组 g 个 64-K 步，见流水线）。
   - Pro、DS 读 16 B 布局（2.1）：仍每个 64-K 步发一条 16 B，偶数步发一个 128-K 块的 gate 行、奇数步发同块的 up 行；指数差字每 4 个 128-K 块一个（gate、up 各一）；激活环不变，读的一侧按 16 B 布局的 K 序取。
 - **流水线**（图例见 [3.1 A](#a-dp-入口)）：
@@ -1538,7 +1580,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>块 16 / 32 / 64 / 16 B 布局</td><td>#3–#6（入口并进之外）</td></tr>
+<tr><td>块 16 / 32 / 64 / 16 B 布局</td><td>#3–#6（入口并进之外；DS 的收尾走图里的 Ⓠ）</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · 块 16 / 32 / 64 / 16 B 布局 · 主路径</summary><pre>激活分组环：每组 g 步、环 = 两组（块 16 / 32 / 64 的 g = 4 / 2 / 2）
 序言
   每个 wave 把整套小表写进 LDS（块 64 不用表，现算）
@@ -1567,8 +1609,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
      → 读整行最大 → scale = amax / 240（0 → 1）、商同 row_quant_fp8 → 写 FP8（每 lane 4 字节）；通道组 0 写行 scale → [通道组 0] 清下一代的半区
   [Ⓠ 落地槽（_h，H 切）] 按 1×128 组：通道组 2k、2k+1 用组对 k 自己的到达计数与半区（2k 加 15、2k+1 加 1，2k 写组 scale、清下一代的半区），
      尾组的通道组 8 不原子、不等，直接用本 WG 的行最大；FP8 与组 scale（行内字节 I + 4k）按紧凑行写穿进落地槽 → 等写落地 → b → 本块所在段计数 + 1</pre></details></td></tr>
-<tr><td>块 64 + Ⓐ</td><td>DS DP4 的 #5 块 64 段（<code>M_r</code> 401–864，<code>dp_stream_ag</code>）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS DP4（#5，M_r 401–864） · 主路径 + Ⓐ 入口并进</summary><pre>激活分组环：每组 g 步、环 = 两组（块 16 / 32 / 64 的 g = 4 / 2 / 2）
+<tr><td>块 64 + Ⓐ</td><td>DS DP 的 stream 档 H 切的块 64 段（<code>M_r</code> 401–1120，<code>dp_stream_ag</code>）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（stream 档 H 切，M_r 401–1120） · 主路径 + Ⓐ 入口并进</summary><pre>激活分组环：每组 g 步、环 = 两组（块 16 / 32 / 64 的 g = 4 / 2 / 2）
 序言
   读本次 epoch（入口存回的）与各卡 inbox、旗的地址 ◀Ⓐ
   [推送 WG] 逐段 c = 1 … H/1024 − 1：本 WG 管的本卡行（每 wave 每轮 2 行）读本卡 inbox 的第 c 段 → 等 → 写穿其余各卡 inbox 的同一位置 ◀Ⓐ
@@ -1604,7 +1646,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 </tbody>
 </table>
 
-<details><summary>Ⓐ 入口并进 · DS DP4 的 #5 块 64 段（`M_r` 401–864，`LayerTune.dp_stream_ag`）：入口只发每行首 1 KiB（3.1 A Ⓒ），其余 4 段由本 kernel 前置的 8 个推送 WG 边算边推；计算 WG 每段第一次读激活前等这一段的旗</summary>
+<details><summary>Ⓐ 入口并进 · DS DP 的 stream 档块 64 段（`M_r` 401–1120，`LayerTune.dp_stream_ag`）：入口只发每行首 1 KiB（3.1 A Ⓒ），其余 4 段由本 kernel 前置的 8 个推送 WG 边算边推；计算 WG 每段第一次读激活前等这一段的旗</summary>
 
 ```diff
   序言
@@ -1621,7 +1663,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 
 </details>
 
-- **关键设计**：权重不经 LDS、每个 wave 直读且只读一遍，激活全 WG 读一次经 LDS 共享：这一档在 DS R24 时是 prefill 的 0.97×。DS DP4 块 64 段把入口的行汇集挑进这个 kernel（Ⓐ）：行边算边到，入口里整行传输的时间只剩首段，整层快 2.3–3.9%（同窗 ×3，5 个窗口）。
+- **关键设计**：权重不经 LDS、每个 wave 直读且只读一遍，激活全 WG 读一次经 LDS 共享：这一档在 DS R24 时是 prefill 的 0.97×。DS DP 的块 64 段把入口的行汇集挑进这个 kernel（Ⓐ）：行边算边到，入口里整行传输的时间只剩首段，整层快 2.3–3.9%（同窗 ×3，5 个窗口）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
@@ -1656,7 +1698,7 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   - 入口先发几段（`M_r` 704）：0 段（Gate/Up 从第 0 段起等，两次跨卡等待）比 1 段慢约 0.6%；2 / 3 段 0.970 / 0.983×（入口里的传输不再藏在等路由的时间里）。
   - 激活用系统级读（远端写进来的行不能在 L2 里留旧值），与普通读同窗无差别（0.977 / 0.979×）。时间探针（Ⓐ 版不推不等、入口传整行）1.000–1.003×：多出的 SGPR 与溢出不是差距来源。
   - 不开的档：DS 块 32（`M_r` ≤ 400）`M_r` 256 0.974–0.977×、128 0.986–0.991×；Pro DP8（7 段，8 个推送 WG 是旗布局的上限）`M_r` 256 / 352 0.973–0.977 / 0.976–0.978×，上界也只 0.960–0.967 / 0.959–0.966×；小批（`M_r` 16–64）慢 0.8–1.4%。都不到 3%，不开。
-- **收尾量化（Ⓠ，DS DP4 stream 档，`LayerTune.dp_stream_qout`）**：
+- **收尾量化（Ⓠ，DS 的 stream 档；DP 由 `LayerTune.dp_stream_qout` 开）**：
   - 为什么：③ 之前每 token 7 行 f32 `mid`（576 列）写出再读回（`M_r` 512 每次 33 MB 写 + 33 MB 读），再写读一遍 FP8；功耗墙下背靠背时间 ≈ 动态能量 ÷ 约 500 W（定义见 [1.5](#15-功耗墙与两种口径)；能量分解：128–512 每 token 比 hybrid-eval 多 25 µJ，其中 f32 往返约 4 µJ）。Ⓠ 只写 FP8 与行 scale，f32 不出寄存器，③ 不再发射。
   - 一行的 576 列分在同块 G = 9 个通道组 WG 里：各 WG 先把本组的行最大原子 max 进 `qsync`，等同块各 WG 都到再量化自己的列。没有选「最后到的 WG 读回整块再量化」：那要写 f32，省不掉写。
   - 行最大的语义同 `row_quant_fp8` 的 maxnum 链（NaN 输给任何数，全 NaN 才是 NaN）：每 lane 先对自己的 4 个值做 maxnum，再编码成无符号字（全 NaN 为 0，否则 |x| 的位模式 + 1），lane 间、wave 间与原子都按无符号 max 合并（与顺序无关，0 是单位元），读回时 0 还原成默认 NaN。直接比 |x| 位模式（NaN 压过 inf，`_abs_bits_max`）在含 NaN 的行上与 ③ 不同：`test_dp_entry_and_sum_order` 的 3e38 行（SwiGLU 限幅后 gate = −inf → NaN）就是这样抓到的。
@@ -1664,15 +1706,16 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
   - 同步字（`qsync`，每块 `QSYNC_WORDS` = 160 个字，跨调用沿用，层里第一次用时 `torch.zeros`、按倍数增长且旧的保留：捕获的 graph 记住的是地址）：到达计数独占一个 128 B 行，之后是两个 64 字的行最大半区。每代（块的一次使用）G 个 WG 各到达一次，通道组 0 加 17 − G、其余加 1，一代正好加 16：主循环前读到的计数 & ~15 就是本代起点，第 4 位是本代用的半区（32 位回绕也连续），通道组 0 在收尾最后清下一代的半区（不在等待链上）。所以不需要离开计数，也不需要最后一个 WG 清零。S = 1 时只有 wave 0 做原子，它等自己的原子写完就到达，不设 barrier。
   - 原子与读：设备级原子 max（不带缓存位：实测设备级原子全部越过 L2、在内存侧执行）与系统级计数（sc1）；系统级读计数与行最大。系统级 max 会被展开成 CAS 循环，所以不用。
   - 试过不行（同窗 off / on 臂逐 kernel）：每个 wave 各到达、各离开（每块 9·S + 36 次系统级原子），计数字按块连续存放（16 块挤一个 64 B 行），最后离开的 wave 清零——GateUp 多 74 / 121 / 112 / 146 µs（`M_r` 8 / 32 / 128 / 512，1.62 / 1.49 / 1.38 / 1.32×），同窗对 M7 bench 1.18–1.34×、背靠背 1.09–1.17×：同一行上的原子与轮询排队。改成现在的做法后 GateUp 只多 3.0 / 5.9 / 6.6 / 3.6 µs，约是 原子确认 → 轮询 → 读行最大 三次往返。
-  - 编译：块 16 / 32 VGPR 76 / 88（块 32 原 86，每 SIMD 仍 5 个 wave）、块 64 + Ⓐ 128（溢出 7 个，与原来相同）；Ⓠ 关时各变体与 `row_quant_fp8` 的 ISA 与 M7 逐字相同。
-  - **落地槽版按 1×128 组（`_h`，M17；P25 探测、L50 上线）**：stream 档 H 切的 Down H 读 w2h（3.5 E2），w2h 每行只有一个整 `K` 的通道因子，按片的行 scale 不能再与片自己的通道因子相乘，所以 `mid` 按每卡 `I` 切片的 1×128 组量化（同 3.4 D 的 down_lm G128）。同块的 9 个通道组 WG 里 2k、2k+1 共用组 k 的行最大：各用组对自己的到达计数与半区（每块 4 组对 × 160 字，层私有，与行版的同步字分开放），2k 加 15、2k+1 加 1，一代仍凑 16；尾组只有 64 通道，通道组 8 用本 WG 的行最大、不原子不等。组 scale 写在行内字节 `I` + 4k，行距 624 B（3.5 E2）。编译：块 32 VGPR 86、LDS 8320 B，块 64 + Ⓐ 128、溢出 4 个（与行版相同）；ISA 与 P25 探针的完整版逐字相同。逐 kernel（P25，4 进程中位，对行版）0.982–1.000：每组只 2 个 WG 同步、尾组 WG 不同步。
-  - 实测（同窗对单独发 `row_quant_fp8` 3 轮）：`M_r` 8–512 bench 0.998–1.004；背靠背（持续窗）128 / 256 / 512 0.992 / 0.983 / 0.989、能量 0.986 / 0.972 / 0.980，8–64 持平（8 的背靠背受主机下发限，少一次 launch 0.94–0.97）。GateUp 本身多 3–7 µs，省掉的 `row_quant_fp8` 5–12 µs。
+  - 编译（按行的 `_q` 版）：块 16 / 32 VGPR 76 / 88（每 SIMD 6 / 5 个 wave）、块 64 + Ⓐ 128（溢出 7 个）；Ⓠ 关时各变体与 `row_quant_fp8` 的 ISA 与不带 Ⓠ 的版本逐字相同。
+  - **落地槽版按 1×128 组（`_h`，DS DP）**：stream 档 H 切的 Down H 读 w2h（3.5 E2），w2h 每行只有一个整 `K` 的通道因子，按片的行 scale 不能再与片自己的通道因子相乘，所以 `mid` 按每卡 `I` 切片的 1×128 组量化（同 3.4 D 的 down_lm G128）。同块的 9 个通道组 WG 里 2k、2k+1 共用组 k 的行最大：各用组对自己的到达计数与半区（每块 4 组对 × 160 字，层私有，与行版的同步字分开放），2k 加 15、2k+1 加 1，一代仍凑 16；尾组只有 64 通道，通道组 8 用本 WG 的行最大、不原子不等。组 scale 写在行内字节 `I` + 4k，行距 624 B（3.5 E2）。编译：块 32 VGPR 86、LDS 8320 B，块 64 + Ⓐ 128、溢出 4 个。逐 kernel（4 进程中位，对按行的版本）0.982–1.000：每组只 2 个 WG 同步、尾组 WG 不同步。
+  - **ar 落地区版（`_h_ar`，DS AR）**：按行 scale（与 `row_quant_fp8` 逐位相同，9 个通道组 WG 经 `qsync` 合每行的最大值）；行 scale 由 WG 0 的 wave 0 每行一个 lane 写成 16 B（后 12 B 为 0），FP8 经 LDS 拼成每行 64 B，写穿进 4 张卡落地区的 [本次奇偶, 本卡片, 路由行]（数据即旗：不计段、不发旗；3.5 E3）。
+  - 实测（按行的 `_q` 版，同窗对单独发 `row_quant_fp8` 3 轮）：`M_r` 8–512 bench 0.998–1.004；背靠背（持续窗）128 / 256 / 512 0.992 / 0.983 / 0.989、能量 0.986 / 0.972 / 0.980，8–64 持平（8 的背靠背受主机下发限，少一次 launch 0.94–0.97）。GateUp 本身多 3–7 µs，省掉的 `row_quant_fp8` 5–12 µs。
 
 </details>
 
 #### C. prefill 4 wave 版
 
-- **用在哪**：prefill 档（#7、#8）的 ②，路由不到持久化门槛时用（否则换 D），标签 `a8w4_gateup_prefill_bm64_bn128_tk128`。
+- **用在哪**：MTP / Pro 的 prefill 档（#7、#8）的 ②，路由不到持久化门槛时用（否则换 D），标签 `a8w4_gateup_prefill_bm64_bn128_tk128`；DS 的 prefill 档（DP，H 切）用 E 的大行 tile 版，DS AR 没有 prefill 档。
 - **输入 → 输出**：`xq` FP8 `[M, H]`、`xs`、64 行一块的排序行 → bf16 `mid` `[M, TOPK, I]`。
 - **任务划分**：
 
@@ -1709,8 +1752,8 @@ LDS 里是每个 expert 三张表 `cnt` / `bef` / `cur` 与前缀和用的各 wa
 收尾
   发读通道因子（gate、up）与各输出行的 xs | 交换一半累加器（16 B 布局（Pro、DS）不交换：gate、up 同通道本来在同一 lane）
   → 等 → × 通道因子 × xs →（限幅）→ SiLU(gate)·up → 舍入 bf16 → 按输出行号写 mid</pre></details></td></tr>
-<tr><td>4 wave 版（16 B 布局）</td><td>Pro：TP8 M 3585–16383、DP8 <code>M_r</code> 353–2047；DS：TP4 M 2817–16383、DP4 <code>M_r</code> 865–1408（不建 H 切的层 705–1695）</td><td>同上</td><td>128（钉住；Pro 不溢出，DS 依据未记录）→ 4</td><td>16 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>1×4</td><td>同上，gate、up 各一条累加链</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Pro / DS（#7、#8） · 主路径</summary><pre>序言
+<tr><td>4 wave 版（16 B 布局）</td><td>Pro：TP8 M 3585–16383、DP8 <code>M_r</code> 353–2047（DS 形状的版本现行各层不发）</td><td>同上</td><td>128（钉住；Pro 不溢出，DS 依据未记录）→ 4</td><td>16 KiB</td><td>同上</td><td>4</td><td>1 → 4</td><td>1×4</td><td>同上，gate、up 各一条累加链</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · Pro（#7、#8） · 主路径</summary><pre>序言
   读总行数（本块越界就整块退出）| 读本块 expert id
   本块 64 个排序行号 → LDS → b
   各线程取输出行号（收尾用）与激活行号；按第 16 / 32 / 48 行是否填充定有效行数 16 / 32 / 48 / 64
@@ -1820,7 +1863,7 @@ barrier         | b           |             | b           |               | b   
   - 线程跟踪（单卡 M4096、一个 CU，8 B → 16 B）：不加栅栏时等 vmcnt 27 → 32%；加栅栏后 25 → 5%、发不出 VMEM 28 → 48%，两者基本是互相转换；被跟踪的 CU 每条 MFMA 100 → 112 个时钟，与 bench 的持平不符（单 CU、带跟踪开销，以 bench 为准）。
   - 实测（同窗 3 轮）：TP8 M4096 / 8192、DP8 `M_r` 512 / 1024 在 550–580 TFLOPS（峰值 21–22%、可达 48–51%）；对 8 B 归一后 0.98–0.99×、几何均值 0.98×（原始中位 0.99–1.03×：同 log 的 a8w4_ptpc 在这两例一起慢了 3–5%，是窗口漂移）。
 - 按 XCD 分块（`H ≥ 5120` 且路由 ≥ 16384）：grid 改一维，同一排序块的各通道格与同 expert 的相邻块排在同一个 XCD、共用 L2：DS M32768 0.96×。
-  - 每块的排序块数：默认 1；DS TP4（`LayerTune.gateup_xcd_chunk`）4 块一组，expert 的第 2 个排序块与第 1 个落在同一个 XCD，W 只读一遍。
+  - 每块的排序块数：默认 1；`LayerTune.gateup_xcd_chunk` 设 4 时 4 块一组，expert 的第 2 个排序块与第 1 个落在同一个 XCD，W 只读一遍（只有 DS 行设了，DS 的层走不到这个 kernel）。
   - 依据（L19）：DP4 `M_r` 1024 单卡读 2.02 → 1.81 GB、每次能量 −2.4%。层内同窗配对：
     - DP4 `M_r` 1024：bench 0.999、背靠背 0.992、能量 0.995；
     - TP4 M4096：1.001 / 0.998 / 0.999；
@@ -1833,15 +1876,15 @@ barrier         | b           |             | b           |               | b   
 
 #### D. prefill 持久化乒乓版
 
-- **用在哪**：prefill 档（#7、#8）的 ②，路由数 `M·TOPK` 很多时（DS 与 Pro ≥ 98304；DS DP4 的 `Down_tp` 档从 `M_r` 1696 起也用（只有不建 H 切的层走得到；1695 及以下用 4 wave 版，实测不慢于持久化版，1.4；`LayerTune.dp_gateup_persist`）；MTP 不用）替换 C，标签同 C。DS DP4 的 H 切档（#8，`M_r` ≥ 1409，[3.5 E](#e-h-切的全收集与推送)）用 [E](#e-prefill-大行-tile-版h-切) 的大行 tile 版。
+- **用在哪**：Pro 的 prefill 档（#7、#8）的 ②，路由数 `M·TOPK` ≥ 98304 时替换 C，标签同 C；MTP 不用；DS 的 prefill 档（DP，H 切，`M_r` ≥ 1121，[3.5 E](#e-h-切的全收集与推送)）用 [E](#e-prefill-大行-tile-版h-切) 的大行 tile 版。
 - **输入 → 输出**：同 C，输出与 C 逐位相同。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>持久化版（16 B 布局）</td><td>Pro：路由 ≥ 98304（TP8 M ≥ 16384、DP8 <code>M_r</code> ≥ 2048）；DS：AR M ≥ 16384、DP4 <code>M_r</code> ≥ 1696 的 <code>Down_tp</code>（只在不建 H 切的层，<code>dp_gateup_persist</code>）</td><td>1，常驻（寄存器）</td><td>195 → 2</td><td>32 KiB（每组一套双缓冲）</td><td>一「项」= 一个排序块的 64 行 × 128 个通道（64 gate + 64 up），K 每步 128；两组各做各的项</td><td>8</td><td>2 → 2</td><td>1×4（组内，同 C；每个 SIMD 上两组各一个 wave）</td><td>本组当前项的 64 行 × (16 gate + 16 up)，gate、up 各一条累加链</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · Pro / DS（#7、#8） · 主路径</summary><pre>每组（4 个 wave）：自己一套 LDS 双缓冲（按 K-tile 奇偶轮换）、A 两个寄存器槽、W 四个寄存器槽（按 K-tile % 4 轮换）、
+<tr><td>持久化版（16 B 布局）</td><td>Pro：路由 ≥ 98304（TP8 M ≥ 16384、DP8 <code>M_r</code> ≥ 2048）；DS 形状的版本现行各层不发</td><td>1，常驻（寄存器）</td><td>195 → 2</td><td>32 KiB（每组一套双缓冲）</td><td>一「项」= 一个排序块的 64 行 × 128 个通道（64 gate + 64 up），K 每步 128；两组各做各的项</td><td>8</td><td>2 → 2</td><td>1×4（组内，同 C；每个 SIMD 上两组各一个 wave）</td><td>本组当前项的 64 行 × (16 gate + 16 up)，gate、up 各一条累加链</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · Pro（#7、#8） · 主路径</summary><pre>每组（4 个 wave）：自己一套 LDS 双缓冲（按 K-tile 奇偶轮换）、A 两个寄存器槽、W 四个寄存器槽（按 K-tile % 4 轮换）、
 累加器两套（本项一套，上一项那套留着收尾）
 序言（每组）
   读总行数 → 本组的项数（按 XCD 静态分；为 0 的组直接结束）
@@ -2003,15 +2046,15 @@ K-tile     0    1    2    3    4    5    6    7    8    9    10   11   12   13  
 
 #### E. prefill 大行 tile 版（H 切）
 
-- **用在哪**：DS DP4 的 H 切档（#8，`M_r` ≥ 1409，[3.5 E](#e-h-切的全收集与推送)）的 ②，H 切只用它（要 16 B 布局的 w1、`E` ≤ 512，层断言）。标签 `a8w4_gateup_lm128_g128`（kernel 名同）。
+- **用在哪**：DS DP 的 prefill 档（#8，H 切，`M_r` ≥ 1121，[3.5 E](#e-h-切的全收集与推送)）的 ②，H 切只用它（要 16 B 布局的 w1、`E` ≤ 512，层断言）。标签 `a8w4_gateup_lm128_g128`（kernel 名同）。
 - **输入 → 输出**：本卡 `I` 切片的 1×128 组量化 `mid` 写进落地槽（64 行一块：64 × 576 B FP8，再接 [5 组][64 行] f32 scale，块内第 r 与 r+32 行相邻）：每（行，128 列）组 scale = amax / 240（amax 为 0 取 1）、FP8 = RN(x × min(1/scale, 2^126))；段计数：每项给它覆盖的每块所在段 +1（每块 `ceil(I/128)` = 5 次，全收集 POLL 5 × 段内块数）。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>BM128（<code>P</code> 2）</td><td>H 切档</td><td>1（寄存器：每 SIMD 2 个 wave，一个 WG 8 个 wave），常驻 304 个 WG</td><td>253 → 2</td><td>40.1 KiB（x 环 16 + 收尾表 4 + 量化 4 + tile 表 6 + 空着的 4（不用，留着使 LDS 布局与编译产物不变）+ 按项等 x 的需求表与已见计数 6）</td><td>一项 = 一个 tile（同 expert 相邻 ≤ 2 个排序块，128 行）× 一个 128 列组（128 gate + 128 up 通道），K 每步 128</td><td>8（两组各 4）</td><td>2 → 2</td><td>1×8（通道）</td><td>本项 128 行 × (16 gate + 16 up)；列组 4 只有 64 列，wave 4–7 不算</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#8，M_r ≥ 1409） · 主路径</summary><pre>常量：K = 5120 → 40 个 K 块；每 K 块 2 段（包 p = 0, 1）；头 8 个 K 块、尾 6 个 K 块展开，中间 26 个是一个循环（一轮 2 个 K 块）
+<tr><td>BM128（<code>P</code> 2）</td><td>DS DP 的 prefill 档（H 切）</td><td>1（寄存器：每 SIMD 2 个 wave，一个 WG 8 个 wave），常驻 304 个 WG</td><td>253 → 2</td><td>40.1 KiB（x 环 16 + 收尾表 4 + 量化 4 + tile 表 6 + 空着的 4（不用，留着使 LDS 布局与编译产物不变）+ 按项等 x 的需求表与已见计数 6）</td><td>一项 = 一个 tile（同 expert 相邻 ≤ 2 个排序块，128 行）× 一个 128 列组（128 gate + 128 up 通道），K 每步 128</td><td>8（两组各 4）</td><td>2 → 2</td><td>1×8（通道）</td><td>本项 128 行 × (16 gate + 16 up)；列组 4 只有 64 列，wave 4–7 不算</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（prefill 档 H 切，M_r ≥ 1121） · 主路径</summary><pre>常量：K = 5120 → 40 个 K 块；每 K 块 2 段（包 p = 0, 1）；头 8 个 K 块、尾 6 个 K 块展开，中间 26 个是一个循环（一轮 2 个 K 块）
 序言（每个 WG，512 线程）
   读排序行数 → 每线程 8 个排序块：与前后块比 expert → 各 expert 的首 / 末块进 LDS → b
   → 各 expert 的 tile 数 ceil(块数/2)：wave 内前缀和（跨 lane 置换）+ 各 wave 总数（LDS）→ 各 expert 之前的 tile 数 → b
@@ -2128,14 +2171,14 @@ K-tile     0    1    2    3    4    5    6    7    8    9    10   11   12   13  
 
 ### 3.3 行量化
 
-- **用在哪**：③：#3–#8 用 `a8w4_row_quant_fp8`。DS DP4 的 stream 档（#4、#5）不发它：stream Gate/Up 的 `_q` 版（3.2 B Ⓠ）在收尾量化，FP8 与行 scale 与这里逐位相同（商取同一个 `common._markstein`）。DS DP4 的 H 切档（#8，`M_r` ≥ 1409）不发它：Gate/Up（3.2 E 的大行 tile 版）收尾按 1×128 组量化（每卡 `I` 切片 128 × 4 + 64），不与这里逐位相同。
+- **用在哪**：③：MTP / Pro 的 #3–#8 用 `a8w4_row_quant_fp8` 量化 `mid`；DS DP 的 prefill 档用它先量化本卡 `x` 行（3.1 A）。DS 的 `mid` 不发它：stream 档 H 切由 Gate/Up 收尾量化（3.2 B Ⓠ），AR 版按行、FP8 与行 scale 与这里逐位相同（商取同一个 `common._markstein`），DP 版按每卡 `I` 切片的 1×128 组（128 × 4 + 64），不与这里逐位相同；prefill 档 H 切的大行 tile Gate/Up（3.2 E）收尾也按 1×128 组量化。
 - **输入 → 输出**：f32 `mid`（stream）或 bf16 `mid`（prefill）→ FP8 行 + 每行 f32 scale；规则同 2.3。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td><code>row_quant_fp8</code></td><td>#3–#8（stream 档 f32 <code>mid</code>、prefill 档 bf16 <code>mid</code>）</td><td>8（wave 上限）；DS prefill 的 bf16 <code>mid</code> 5（寄存器）</td><td>16–61 → 8；DS prefill 的 bf16 <code>mid</code> 88 → 5</td><td>0</td><td>256/L 行 × 整行（一行由相邻 L 个 lane 分摊）</td><td>4</td><td>1 → 8（DS prefill 1 → 5）</td><td>4×1</td><td>64/L 行</td></tr>
+<tr><td><code>row_quant_fp8</code></td><td>MTP / Pro 的 #3–#8（stream 档 f32 <code>mid</code>、prefill 档 bf16 <code>mid</code>）；DS DP 的 prefill 档的本卡 <code>x</code> 行</td><td>8（wave 上限）；<code>I</code> 576 的 bf16 <code>mid</code> 5（寄存器）</td><td>16–61 → 8；<code>I</code> 576 的 bf16 <code>mid</code> 88 → 5</td><td>0</td><td>256/L 行 × 整行（一行由相邻 L 个 lane 分摊）</td><td>4</td><td>1 → 8（<code>I</code> 576 的 bf16 <code>mid</code> 1 → 5）</td><td>4×1</td><td>64/L 行</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · row_quant_fp8 · 主路径</summary><pre>row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L 行）
   发读本行的 16 B 块（lane l 取第 l、l+L、… 块）→ 等 → |值| 最大
   → L 个 lane 间逐步取最大 → scale（全零行取 1）→ 每行第 0 个 lane 写 scale
@@ -2147,7 +2190,7 @@ K-tile     0    1    2    3    4    5    6    7    8    9    10   11   12   13  
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
-  | DS M4096 的 bf16 `mid`（24576 行，L 8；MI300X，304 个 CU） | 768 | 768 | 5 | 一轮 |
+  | DS 形状（TP 排法）M4096 的 bf16 `mid`（24576 行，L 8；MI300X，304 个 CU） | 768 | 768 | 5 | 一轮 |
 
 - **数据放置**：整行在寄存器里，不用 LDS、没有 barrier。
 - **流水线**（图例见 [3.1 A](#a-dp-入口)；只有「读 → 等 → 归约 → 写」）：
@@ -2174,15 +2217,15 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 #### A. decode 混合
 
-- **用在哪**：#1、#2 的 ④：DS、MTP 与 Pro 的整个 decode 档都用混合版（DS AR 的 decode 档在 CUDA graph 捕获里只到 M9（`w2h_only` 层同），1.4），标签 `a8w4_down_decode_mixed_{ar,rs}`；DS TP4 M 2–6 的混合版是[整层单 kernel](#整层单-kernel) `a8w4_decode_fused_ar` 里的 Down WG（Ⓕ）；DS TP4 `w2h_only` 层 M 1–16 是[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) `a8w4_decode_fused_h_ar` 里的 Down WG（Ⓕ + Ⓦ：读 w2h 的一片，出口按片收齐），DS DP4 `w2h_only` 层 `M_r` 1–4 是 DP 版 `a8w4_decode_fused_h_ag_rs` 里的（路由先从本卡路由字轮询，出口只送 home 卡）。
+- **用在哪**：#1、#2 的 ④：MTP 与 Pro 的整个 decode 档用混合版，标签 `a8w4_down_decode_mixed_{ar,rs}`。DS 的 decode 档是[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) 里的 Down WG（Ⓕ + Ⓦ：读 w2h 的一片，出口按片收齐）：AR M 1–16（CUDA graph 捕获里 1–9，1.4）为 `a8w4_decode_fused_h_ar`，DP `M_r` 1–4 为 DP 版 `a8w4_decode_fused_h_ag_rs`（路由先从本卡路由字轮询，出口只送 home 卡）。TP 排法的[整层单 kernel](#整层单-kernel) `a8w4_decode_fused_ar` 里的 Down WG（Ⓕ）与 DS 形状的混合版现行各层不发。
 - **输入 → 输出**：f32 `mid` `[M, 槽列, I]`、路由、Down 权重与 shared 的 FP8 权重 → 本卡 f32 partial，收尾经 [decode 交换](#a-decode-交换) 写 bf16 `out`。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>混合版</td><td>#1、#2：DS / MTP 整个 decode 档</td><td>2 / 4（寄存器）</td><td>86 → 5 / 104 → 4</td><td>6.1 / 3.1 KiB</td><td>1 个 token × 32 列（两个 16 列块，行成对），走完整个 K</td><td>8 / 4</td><td>2 → 4 / 1 → 4</td><td>1×1（不按输出切，收尾经 LDS 相加）</td><td>一个槽列的路由对这 32 列的贡献；DS 的 shared 拆给两个 wave、各管一个 16 列块</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#1、#2） · 主路径</summary><pre>序言（每个 wave）
+<tr><td>混合版</td><td>#1、#2：MTP 整个 decode 档（各格前一个数是 DS 形状的版本，现行各层不发）</td><td>2 / 4（寄存器）</td><td>86 → 5 / 104 → 4</td><td>6.1 / 3.1 KiB</td><td>1 个 token × 32 列（两个 16 列块，行成对），走完整个 K</td><td>8 / 4</td><td>2 → 4 / 1 → 4</td><td>1×1（不按输出切，收尾经 LDS 相加）</td><td>一个槽列的路由对这 32 列的贡献；DS 的 shared 拆给两个 wave、各管一个 16 列块</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#1、#2） · 主路径</summary><pre>序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
   读本槽列的 expert id、路由权重与首个 routed id | 发读本路由的 f32 mid 行
   → 等 id → 发读全部权重：每 4 块先发 1 个指数差字
@@ -2200,8 +2243,8 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 收尾
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区（16 B 布局：lane i 写两块各自的第 i 列）
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 16 列块）</pre></details></td></tr>
-<tr><td>整层单 kernel 的 Down</td><td>#1：DS TP4 M 2–6</td><td>2（寄存器）</td><td>96 → 5（整个 kernel 的数）</td><td>6.1 KiB（与 Gate/Up 任务共用一块）</td><td>同上</td><td>8</td><td>2 → 4</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS TP4（#1，M 2–6） · 主路径 + Ⓕ 整层单 kernel</summary><pre>序言（每个 wave）
+<tr><td>整层单 kernel 的 Down</td><td>现行各层不发（TP 排法的 DS 形状，<code>decode_fused</code> 的 M 2–6）</td><td>2（寄存器）</td><td>96 → 5（整个 kernel 的数）</td><td>6.1 KiB（与 Gate/Up 任务共用一块）</td><td>同上</td><td>8</td><td>2 → 4</td><td>同上</td><td>同上</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · 现行各层不发（TP 排法的 DS 形状，M 2–6） · 主路径 + Ⓕ 整层单 kernel</summary><pre>序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
   读本槽列的 expert id、路由权重与首个 routed id | 读本 WG 的奇偶字（一个 WG 一字） ◀Ⓕ
   → 等 id → 发读全部权重：每 4 块先发 1 个指数差字
@@ -2221,8 +2264,8 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
   × 通道因子 × scale × 路由权重（屏蔽的槽选成 0）→ lane &lt; 16 写进 LDS 的 partial 区（16 B 布局：lane i 写两块各自的第 i 列）
   → b（全程唯一一次）→ decode 交换（3.5 A：wave 0、1 各换一个 16 列块）
   线程 0 把本 WG 的奇偶字异或 1 ◀Ⓕ</pre></details></td></tr>
-<tr><td>读 w2h 的整层单 kernel 的 Down</td><td>#1：DS TP4 <code>w2h_only</code> 层 M 1–16（捕获里 1–9）</td><td>2（寄存器）</td><td>96 → 5（整个 kernel 的数；M = 1 先解码的版本 103 → 4）</td><td>6.1 KiB（与 Gate/Up 任务共用一块）</td><td>1 个 token × 本卡 <code>H</code>/4 行里的 32 列（两个 16 列块，不成对）× K 的一片（卡 z 的 <code>I</code>）</td><td>8</td><td>2 → 4</td><td>同上</td><td>同上</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS TP4 w2h_only（#1，M 1–16） · 主路径 + Ⓕ 整层单 kernel + Ⓦ 读 w2h</summary><pre>序言（每个 wave）
+<tr><td>读 w2h 的整层单 kernel 的 Down</td><td>DS 的 decode 档：AR M 1–16（捕获里 1–9）；DP <code>M_r</code> 1–4 的 DP 版路由先从本卡路由字轮询、出口只送 home 卡</td><td>2（寄存器）</td><td>96 → 5（整个 kernel 的数；M = 1 先解码的版本 103 → 4）</td><td>6.1 KiB（与 Gate/Up 任务共用一块）</td><td>1 个 token × 本卡 <code>H</code>/4 行里的 32 列（两个 16 列块，不成对）× K 的一片（卡 z 的 <code>I</code>）</td><td>8</td><td>2 → 4</td><td>同上</td><td>同上</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS AR（#1，M 1–16） · 主路径 + Ⓕ 整层单 kernel + Ⓦ 读 w2h</summary><pre>序言（每个 wave）
   lane 0–11 各写一张，把本 wave 自己的一套小表写进 LDS
   读本槽列的 expert id、路由权重与首个 routed id | 读本 WG 的奇偶字（一个 WG 一字；WG = token × 本卡 H/4 行里的 32 列 × K 的第 z 片） ◀ⒻⓌ
   → 等 id → 发读全部权重：每 4 块先发 1 个指数差字
@@ -2301,7 +2344,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 记号：`→` 必要先后；`|` 穿插；「等 X」= 用前等 X 到达；`b` = WG barrier（全程一次）；`W(i)` = 第 `i` 个 64-K 步（Pro 16 B：第 `kc` 个 128-K 块）的权重；`[条件]` = 只在条件成立时做。
 
-<details><summary>Ⓕ 整层单 kernel · DS TP4 的 #1（M 2–6）：序言不读 mid 行、改读本 WG 的奇偶字；权重读发完后系统级轮询落地区里本路由的 mid 行（数据即旗，有界）再量化；最后线程 0 翻转奇偶字</summary>
+<details><summary>Ⓕ 整层单 kernel · 读 w2h 的整层单 kernel 的底子（TP 排法的版本现行各层不发）：序言不读 mid 行、改读本 WG 的奇偶字；权重读发完后系统级轮询落地区里本路由的 mid 行（数据即旗，有界）再量化；最后线程 0 翻转奇偶字</summary>
 
 ```diff
 -   读本槽列的 expert id、路由权重与首个 routed id | 发读本路由的 f32 mid 行
@@ -2317,7 +2360,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 </details>
 
-<details><summary>Ⓦ 读 w2h · DS TP4 `w2h_only` 层的 #1（M 1–16）：在 Ⓕ 上，WG 管 K 的一片（卡 z 的 `I`），routed wave 读 w2h 的这一片（16 B 布局，尾组只读半块），轮询落地区里卡 z 推来的 mid 行，出口按片收齐；M = 1 时轮询前先把这一片解码好、留在寄存器</summary>
+<details><summary>Ⓦ 读 w2h · DS 的 decode 档（AR M 1–16；DP 版同）：在 Ⓕ 上，WG 管 K 的一片（卡 z 的 `I`），routed wave 读 w2h 的这一片（16 B 布局，尾组只读半块），轮询落地区里卡 z 推来的 mid 行，出口按片收齐；M = 1 时轮询前先把这一片解码好、留在寄存器</summary>
 
 ```diff
 ~ 「读本 WG 的奇偶字（一个 WG 一字）」→「读本 WG 的奇偶字（一个 WG 一字；WG = token × 本卡 H/4 行里的 32 列 × K 的第 z 片）」
@@ -2352,14 +2395,14 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 #### B. stream 档
 
-- **用在哪**：stream 档 #3–#5 的 ④（DS AR 在 CUDA graph 捕获里从 M10 起，1.4），标签 `a8w4_down_stream_bmB`；#6 的流式 `Down_tp` 用同一个计算体（[3.5 D](#d-求和藏进-down-的列块)）。DS DP4 `M_r` 256–864 换 H 切的 `a8w4_down_stream_h_bmB_sh_g128`（读 w2h，本卡 `H`/4 列、整个 `K`，按片从落地槽搬进 LDS、按 1×128 组合并组 scale，[3.5 E2](#e2-stream-档的-h-切)）。
+- **用在哪**：MTP / Pro 的 stream 档 #3–#5 的 ④，标签 `a8w4_down_stream_bmB`（shared 并进时加 `_sh`）；#6 的流式 `Down_tp` 用同一个计算体（[3.5 D](#d-求和藏进-down-的列块)）。DS 的 stream 档换 H 切的 Down H（读 w2h，本卡 `H`/4 列、整个 `K`）：DP `M_r` 5–1120 为 `a8w4_down_stream_h_bmB_sh_g128`（按片从落地槽搬进 LDS、按 1×128 组合并组 scale，[3.5 E2](#e2-stream-档的-h-切)），AR M 17 起（捕获里 10 起）为 `a8w4_down_stream_h_bmB_sh_ar`（按片合并行 scale，[3.5 E3](#e3-ar-层-stream-档的-h-切)）。
 - **输入 → 输出**：FP8 `mq` `[M·TOPK, I]`、`ms`、排序行、Down 权重 → 按排序行写 bf16 `routes`。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>块 16，单 wave</td><td>不带求和的 Down（#3–#5）：DS、MTP / Pro（16 B 布局）</td><td>16 / 20（寄存器）</td><td>116 → 4 / 92 → 5</td><td>1.1 KiB</td><td>16 行 × 256 列，每对 16 列块走完整个 K</td><td>1</td><td>1 → 4 / 5</td><td>1×1</td><td>16 个 16 列块，两两一对、一对一对地算</td></tr>
+<tr><td>块 16，单 wave</td><td>不带求和的 Down（#3–#5）：MTP / Pro（16 B 布局）</td><td>16 / 20（寄存器）</td><td>116 → 4 / 92 → 5</td><td>1.1 KiB</td><td>16 行 × 256 列，每对 16 列块走完整个 K</td><td>1</td><td>1 → 4 / 5</td><td>1×1</td><td>16 个 16 列块，两两一对、一对一对地算</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · 块 16，单 wave · 主路径</summary><pre>序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各子块排序行号）→ 等
   → 有效子块数 S（S = 0 跳过计算；Down_tp 里非计算角色也跳过，见 3.5 D）
@@ -2385,7 +2428,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
      [块 16 / 32] 每块按排序行写 8 B 到 routes（lane 16q + t：第 4q..4q+3 个通道）
      [块 64] lane 16q + t 与 16(q ^ 1) + t 对换一半 → 8 个连续通道，按排序行写 16 B（Down_tp 写穿）
   → 调度屏障（同上）</pre></details></td></tr>
-<tr><td>块 32</td><td>不带求和：DS、MTP / Pro（16 B 布局）</td><td>3 / 4（LDS）</td><td>118 → 4 / 88 → 5</td><td>20.6 / 14.6 KiB</td><td>32 行 × 512 列，同上</td><td>4</td><td>1 → 3 / 4</td><td>1×4</td><td>8 个 16 列块（4 对）</td></tr>
+<tr><td>块 32</td><td>不带求和：MTP / Pro（16 B 布局）</td><td>3 / 4（LDS）</td><td>118 → 4 / 88 → 5</td><td>20.6 / 14.6 KiB</td><td>32 行 × 512 列，同上</td><td>4</td><td>1 → 3 / 4</td><td>1×4</td><td>8 个 16 列块（4 对）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · 块 32 · 主路径</summary><pre>序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各子块排序行号）→ 等
   → 有效子块数 S（S = 0 跳过计算；Down_tp 里非计算角色也跳过，见 3.5 D）
@@ -2437,7 +2480,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
      [块 16 / 32] 每块按排序行写 8 B 到 routes（lane 16q + t：第 4q..4q+3 个通道）
      [块 64] lane 16q + t 与 16(q ^ 1) + t 对换一半 → 8 个连续通道，按排序行写 16 B（Down_tp 写穿）
   → 调度屏障（同上）</pre></details></td></tr>
-<tr><td>块 32 <code>Down_tp</code></td><td>#6：DS / MTP</td><td>3 / 3（LDS）</td><td>161 / 119 → 3 / 4</td><td>20.6 / 20.6 KiB</td><td>32 行 × 512 列，同上</td><td>4</td><td>1 → 3 / 3</td><td>1×4</td><td>8 个 16 列块（4 对）</td></tr>
+<tr><td>块 32 <code>Down_tp</code></td><td>#6：DS 形状（现行各层不发）/ MTP</td><td>3 / 3（LDS）</td><td>161 / 119 → 3 / 4</td><td>20.6 / 20.6 KiB</td><td>32 行 × 512 列，同上</td><td>4</td><td>1 → 3 / 3</td><td>1×4</td><td>8 个 16 列块（4 对）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · 块 32 Down_tp · 主路径</summary><pre>序言
   每个 wave 写整套小表进 LDS → 读块头（总行数、expert、各子块排序行号）→ 等
   → 有效子块数 S（S = 0 跳过计算；Down_tp 里非计算角色也跳过，见 3.5 D）
@@ -2504,7 +2547,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
   - 块 32 / 64 的激活全 WG 读一次进 LDS。`Down_tp` 一律 4 个 wave × 8 块。
   - 一对 = 相邻两个 16 列块：8 B 布局行成对（一条 16 B 读两块）；Pro 的 16 B 布局不成对，两块各读各的、各一条累加链（2.2）。
   - `_sh` 变体（shared 并进，3.6 C）：expert `E` 的块读预排好的 shared FP8 权重（每步两条 16 B、不解码，平铺前瞻）；不带求和的 Down 里 shared 块按 XCD 取发射号；其余相同。
-  - 不带求和的 Down 在 DS DP4 `M_r` 65–255 同 Gate/Up 一样按 XCD 4 块一组（`dp_stream_xcd_chunk`，[3.2 B](#b-stream)；256–864 的 H 切 Down 也分，3.5 E2）；层不建 H 切时 `M_r` 401–704 的流式 `Down_tp` 也分：每个列块的 compute WG（`idx` 落在 XCD `idx mod 8`：各段起点是 8 的倍数，要求 `NX`、`NY` 是 8 的倍数）过了 shared 块的头一轮后 4 块一组（`_xcd_routed_tp`），`task_pad` 补到头一轮加 8 × 4 块的整轮（`_routed_pad`，补的 WG 不算、照常计数）。
+  - `LayerTune.dp_stream_xcd_chunk` 开时，不带求和的 Down 同 Gate/Up 一样按 XCD 4 块一组（[3.2 B](#b-stream)；只有 DS 行开着，DS 的 stream 档 H 切的 Down H 照此分，3.5 E2、E3）；DP 的流式 `Down_tp`（现行各层不发）也分：每个列块的 compute WG（`idx` 落在 XCD `idx mod 8`：各段起点是 8 的倍数，要求 `NX`、`NY` 是 8 的倍数）过了 shared 块的头一轮后 4 块一组（`_xcd_routed_tp`），`task_pad` 补到头一轮加 8 × 4 块的整轮（`_routed_pad`，补的 WG 不算、照常计数）。
 - **数据放置**：权重按对直读寄存器，块 64 提前 2 对、更小 1 对，且不超过每 wave 的对数 − 1（MTP 8 wave 版每 wave 只有 2 对，所以也是 1 对）。激活按块大小放（理由与实测见折叠里的表）：
   - 块 16：一个 WG 一个 wave，自己读进寄存器、常驻；
   - 块 32：全 WG 读进 LDS，每步现读；
@@ -2605,18 +2648,18 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 #### C. prefill
 
-- **用在哪**：prefill 档（#7、#8）的 ④，标签 `a8w4_down_prefill_bm64_{ar,rs}`（Pro AR M ≥ 8192、DS AR M ≥ 8192 为 `_ar_sc`：每列块再算 shared Down，下文 Ⓢ）；即 [`Down_tp`](#d-求和藏进-down-的列块) 的计算角色，只有跨卡版。
+- **用在哪**：MTP / Pro 的 prefill 档（#7、#8）的 ④，标签 `a8w4_down_prefill_bm64_{ar,rs}`（Pro AR M ≥ 8192 为 `_ar_sc`：每列块再算 shared Down，下文 Ⓢ）；即 [`Down_tp`](#d-求和藏进-down-的列块) 的计算角色，只有跨卡版。DS 的 prefill 档（DP）走 D 的 H 切 Down，DS AR 没有 prefill 档；DS 形状的 8 B `_ar_sc`（Ⓢ + Ⓣ）现行各层不发。
 - **输入 → 输出**：FP8 `mq` `[M·TOPK, I]`、`ms`、排序行、Down 权重 → 按排序行写 bf16 `routes`（写穿）与 `loc`；`_ar_sc` 的 `mq` / `ms` 末尾多 M 行 shared 中间量，另写 `routes` 的 shared 行。
 - **任务划分**：
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
-  | 8 B 布局 | #7、#8：DS、MTP | 2（寄存器） | 225–229 → 2 | 20 KiB | 64 行（一个排序块）× 一个列块，每步 64 列（一个列步），列步里 K 每步 64 | 4 | 1 → 2 | 1×4 | 每个列步 64 行 × 16 列 |
+  | 8 B 布局 | #7、#8：MTP（DS 形状同一份） | 2（寄存器） | 225–229 → 2 | 20 KiB | 64 行（一个排序块）× 一个列块，每步 64 列（一个列步），列步里 K 每步 64 | 4 | 1 → 2 | 1×4 | 每个列步 64 行 × 16 列 |
   | 16 B 布局 | #7、#8：Pro（ar / rs） | 2（LDS） | 162 / 158 → 3 | 24 KiB | 同上，列步里 K 每步 128 | 4 | 1 → 2 | 1×4 | 同上 |
   | 16 B 布局 + C_s（`a8w4_down_prefill_bm64_ar_sc`） | #7：Pro AR M ≥ 8192 | 2（LDS） | 172 → 2 | 24 KiB（routed 与 shared 块共用一份） | 同上；shared 块 = 64 个 token × 一个列块 | 4 | 1 → 2 | 1×4 | 同上 |
-  | 8 B 布局 + C_s（同名） | #7：DS AR M ≥ 8192 | 2（寄存器） | 232 → 2 | 20 KiB（共用一份） | 同上 | 4 | 1 → 2 | 1×4 | 同上 |
+  | 8 B 布局 + C_s（同名） | 现行各层不发（DS 形状，AR M ≥ 8192） | 2（寄存器） | 232 → 2 | 20 KiB（共用一份） | 同上 | 4 | 1 → 2 | 1×4 | 同上 |
 
-  - grid = `S` × 每列块的计算 WG + 求和 WG（`(S − 1)·(n_X + n_Y) + n_XT + n_YT`，3.5 D）：`H` 切成 `S` 个列块（MTP AR 5、DP 4；DS 10；Pro AR 14、DP 7），每列块的计算 WG = 排序块数上界取整到 XCD 的倍数。
+  - grid = `S` × 每列块的计算 WG + 求和 WG（`(S − 1)·(n_X + n_Y) + n_XT + n_YT`，3.5 D）：`H` 切成 `S` 个列块（MTP AR 5、DP 4；DS 行 10；Pro AR 14、DP 7），每列块的计算 WG = 排序块数上界取整到 XCD 的倍数。
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
@@ -2693,7 +2736,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
   → 从 LDS 读末列步 → 写穿 routes
   → [列块 0] 本块每条有效路由的排序行号写进 loc（与前端写的相同、现在多余，见折叠；放在最后，免得之后每次等读都连带等它）
   → 等写落地 → b → 线程 0 给本列块的完成计数原子加 1（3.5 D 的 C）</pre></details></td></tr>
-<tr><td>shared 块（C_s）</td><td>Pro AR 的 #7（M ≥ 8192）、DS AR 的 #7（M ≥ 8192）：块号越过补齐后的排序块</td></tr>
+<tr><td>shared 块（C_s）</td><td>Pro AR 的 #7（M ≥ 8192）：块号越过补齐后的排序块（DS 形状的 8 B 版现行各层不发）</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · Pro AR（#7，M ≥ 8192） · 主路径 + Ⓢ shared 块</summary><pre>序言
   解出角色（3.5 D）；读总行数 → [本块越界] 直接到收尾的完成计数；[不是计算角色] 转去做 X / Y（3.5 D）
   [shared 块 j] expert 取 E：通道因子 = w_scale 第 E 行，权重 = 其后的 FP8（每个 K128 步每 lane 两条 16 B） ◀Ⓢ
@@ -2719,7 +2762,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 收尾
   [I ≥ 512] 收尾(末列步) → LDS → b
   → 从 LDS 读末列步 → 写穿 routes
-  → 等写落地 → b → 线程 0 给本列块的完成计数原子加 1（3.5 D 的 C）</pre></details><details><summary>完整流程 · DS AR（#7，M ≥ 8192） · 主路径 + Ⓢ shared 块 + Ⓣ 8 B 平铺提前</summary><pre>序言
+  → 等写落地 → b → 线程 0 给本列块的完成计数原子加 1（3.5 D 的 C）</pre></details><details><summary>完整流程 · 现行各层不发（DS 形状的 8 B 版，M ≥ 8192） · 主路径 + Ⓢ shared 块 + Ⓣ 8 B 平铺提前</summary><pre>序言
   解出角色（3.5 D）；读总行数 → [本块越界] 直接到收尾的完成计数；[不是计算角色] 转去做 X / Y（3.5 D）
   [shared 块 j] expert 取 E：通道因子 = w_scale 第 E 行，权重 = 其后的 FP8（每个 64-K 步每 lane 一条 16 B） ◀ⓈⓉ
   发读 a2 第 M·TOPK + 64j 行起的 64 行（越过 M 的读 0）→ 等 → 写进 LDS → b ◀Ⓢ
@@ -2748,7 +2791,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 </tbody>
 </table>
 
-<details><summary>Ⓢ shared 块 · Pro AR 的 #7（M ≥ 8192）、DS AR 的 #7（M ≥ 8192）：shared 块 j 的 A = a2 第 M·TOPK + 64j 起的 64 行，B = w_scale 第 E 行之后的 FP8（直读、不解码），行 scale 只有 ms，不看排序行、不写 loc</summary>
+<details><summary>Ⓢ shared 块 · Pro AR 的 #7（M ≥ 8192）：shared 块 j 的 A = a2 第 M·TOPK + 64j 起的 64 行，B = w_scale 第 E 行之后的 FP8（直读、不解码），行 scale 只有 ms，不看排序行、不写 loc</summary>
 
 ```diff
 -   读本块 expert id
@@ -2766,7 +2809,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 </details>
 
-<details><summary>Ⓣ 8 B 平铺提前 · DS AR 的 #7（M ≥ 8192）：C_s 的 FP8 权重每个 64-K 步每 lane 一条 16 B，不按列步两槽轮换、改为平铺提前 3 个 K 步（本列步第 k+3 步；末 3 步接着发下一列步的前 3 步与通道因子）</summary>
+<details><summary>Ⓣ 8 B 平铺提前 · DS 形状的 8 B 版（现行各层不发）：C_s 的 FP8 权重每个 64-K 步每 lane 一条 16 B，不按列步两槽轮换、改为平铺提前 3 个 K 步（本列步第 k+3 步；末 3 步接着发下一列步的前 3 步与通道因子）</summary>
 
 ```diff
 ~ 「权重 = 其后的 FP8（每个 K128 步每 lane 两条 16 B）」→「权重 = 其后的 FP8（每个 64-K 步每 lane 一条 16 B）」
@@ -2829,8 +2872,8 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 
 #### D. prefill H 切
 
-- **用在哪**：#8 的 DS DP4 prefill 档 `M_r` ≥ 1409（`LayerTune.dp_hsplit`；整条流程见 [3.5 E](#e-h-切的全收集与推送)）的 ④，
-  替换 C 与 `Down_tp`；标签 `a8w4_down_lm256_h_c04` 等（`lm128` / `lm256` = 每项 128 / 256 行，`_cXY` = 从第 X 个列块起的 Y 个列块，
+- **用在哪**：DS DP 的 prefill 档（#8，`M_r` ≥ 1121；整条流程见 [3.5 E](#e-h-切的全收集与推送)）的 ④，
+  代替 MTP / Pro 的 C（`Down_tp`）；标签 `a8w4_down_lm256_h_c04` 等（`lm128` / `lm256` = 每项 128 / 256 行，`_cXY` = 从第 X 个列块起的 Y 个列块，
   一个列组一次 launch）。
 - **输入 → 输出**：全收集的落地槽 uint8（槽 q = 卡 q 的 `I` 切片）、本卡的 w2h（2.1 的对照表：每个 expert 的本卡 1280 行 × 全部 `W·I` = 2304 个 K，
   设权重时各卡交换一次；16 B 布局（2.1），1×128 的 K 重排在转换前，每个 128-K 块是重排后的 128 个 K）
@@ -2842,7 +2885,7 @@ row_quant_fp8（一行由相邻 L 个 lane 分摊，L = 8 / 16；一个 WG 256/L
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
 <tr><td>BM 256</td><td><code>M_r</code> ≥ 4097（<code>W·M_r</code> &gt; 16384）</td><td>1，常驻（LDS）</td><td>256 → 2（0 溢出）</td><td>48 KiB</td><td>一项 = 同一 expert 至多 4 个排序块（256 行）× 256 列，K 每步 128（共 18 步）</td><td>8（两组各 4 个）</td><td>2 → 2</td><td>2×4（两组各管每个 M64 包的一半行；组内每 wave 64 列）</td><td>128 行 × 64 列</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#8，M_r ≥ 4097） · 主路径</summary><pre>常量：K = 2304 = 18 个 K128 步，按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步；w2 同序）；一项 = 256 行（4 个 M64 包 p）× 256 列；
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（prefill 档 H 切，M_r ≥ 4097） · 主路径</summary><pre>常量：K = 2304 = 18 个 K128 步，按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步；w2 同序）；一项 = 256 行（4 个 M64 包 p）× 256 列；
      阶段 s = 4·kb + p，共 72 个；8 个 wave：组 g 管每个 M64 包的第 16g..16g+15、32+16g..47+16g 行（两个 M16 行组），wave w 管 64 列（4 个 N16）
 序言（每个 WG，常驻到本 XCD 的项取完）
   读第一项的 tile、expert → 发读它 K128 步 0 的 W 片 → 等 → 解码写进 LDS
@@ -2871,8 +2914,8 @@ for 每一项
   本项最后一个待并单元并进累加器（不足 P 块的先按块数选位）
   → 本项的收尾（两组同时，没有 MFMA）：× 通道因子 → bf16 → 写进 x 环里本 wave 的 2 KiB → 同一 wave 读回整行 → 写 routes
   → 等 LDS → b（下一项的 x 包 0–1、K128 步 0 的 W 与阶段 0 的组 scale 这时已在途）</pre></details></td></tr>
-<tr><td>BM 128</td><td><code>M_r</code> 1409–4096</td><td>同上</td><td>195 → 2</td><td>64 KiB</td><td>同一 expert 至多 2 个排序块（128 行）× 256 列，同上</td><td>8</td><td>2 → 2</td><td>同上</td><td>64 行 × 64 列</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS DP4（#8，M_r 1409–4096） · 主路径 + Ⓐ BM 128</summary><pre>常量：K = 2304 = 18 个 K128 步，按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步；w2 同序）；一项 = 128 行（2 个 M64 包 p）× 256 列； ◀Ⓐ
+<tr><td>BM 128</td><td><code>M_r</code> 1121–4096</td><td>同上</td><td>195 → 2</td><td>64 KiB</td><td>同一 expert 至多 2 个排序块（128 行）× 256 列，同上</td><td>8</td><td>2 → 2</td><td>同上</td><td>64 行 × 64 列</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · DS DP（prefill 档 H 切，M_r 1121–4096） · 主路径 + Ⓐ BM 128</summary><pre>常量：K = 2304 = 18 个 K128 步，按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步；w2 同序）；一项 = 128 行（2 个 M64 包 p）× 256 列； ◀Ⓐ
      阶段 s = 2·kb + p，共 36 个；8 个 wave：组 g 管每个 M64 包的第 16g..16g+15、32+16g..47+16g 行（两个 M16 行组），wave w 管 64 列（4 个 N16） ◀Ⓐ
 序言（每个 WG，常驻到本 XCD 的项取完）
   读第一项的 tile、expert → 发读它 K128 步 0 的 W 片 → 等 → 解码写进 LDS
@@ -2922,7 +2965,7 @@ for 每一项（上一项的收尾在本项的 K128 步 0 里） ◀Ⓐ
   下一步的第一个阶段每个 wave 把自己 64 列的整块读进寄存器、各包共用（32 个寄存器）；累加器一份（BM 256 每 wave
   32 个 16×16 块 = 128 个寄存器）；BM 128 的收尾在下一项的 K128 步 0 里做，经第三块 LDS（每 wave 2 KiB）转成整行写出，BM 256 则在
   项末借 x 环的 LDS 做收尾。每阶段提前读下一阶段的组 scale（每组一次 8 B，第 r、r+32 行），单元先进部分累加器再并进累加器。
-- **流水线**（一个 WG；两组 wave 每个阶段分内存、计算两部分，组 1 晚一个 b，一组算时另一组搬）。逐行展开的完整流程在上表各行下面：BM 256（`M_r` ≥ 4097）= 主路径（下图），BM 128（1409–4096）= 主路径 + Ⓐ（一项 2 个 M64 包、每 K128 步 2 个阶段，x 提前 3 个阶段，上一项的收尾摊进本项的 K128 步 0）：
+- **流水线**（一个 WG；两组 wave 每个阶段分内存、计算两部分，组 1 晚一个 b，一组算时另一组搬）。逐行展开的完整流程在上表各行下面：BM 256（`M_r` ≥ 4097）= 主路径（下图），BM 128（1121–4096）= 主路径 + Ⓐ（一项 2 个 M64 包、每 K128 步 2 个阶段，x 提前 3 个阶段，上一项的收尾摊进本项的 K128 步 0）：
 
 ```text
 常量：K = 2304 = 18 个 K128 步，按 1×128 组重排（每卡 4 个整 128 组各占一个 K128 步，4 个 64 尾组两两并进最后 2 步；w2 同序）；一项 = 256 行（4 个 M64 包 p）× 256 列；
@@ -2959,7 +3002,7 @@ for 每一项
 记号：`→` 必要先后；`|` 穿插、不定精确顺序；`b` = WG barrier；内存 / 计算部分 = 一个阶段的两半，两组 wave 错开一个 b；
 单元 = 1 个 M16 行组 × 2 个 N16 × 一组的 K（先进部分累加器，再乘组 scale 并进累加器）；`[条件]` = 只在条件成立时做。
 
-<details><summary>Ⓐ BM 128 · DS DP4 的 M_r 1409–4096：一项 128 行（2 个 M64 包），每个 K128 步 2 个阶段，每 wave 的 2 片 W 都在 p = 0 发读、p = 1 解码写进 LDS；x 提前 3 个阶段；上一项的收尾摊进本项 K128 步 0 的内存部分（暂存在第三块 LDS），项末只并进末单元</summary>
+<details><summary>Ⓐ BM 128 · DS DP 的 M_r 1121–4096：一项 128 行（2 个 M64 包），每个 K128 步 2 个阶段，每 wave 的 2 片 W 都在 p = 0 发读、p = 1 解码写进 LDS；x 提前 3 个阶段；上一项的收尾摊进本项 K128 步 0 的内存部分（暂存在第三块 LDS），项末只并进末单元</summary>
 
 ```diff
 ~ 「256 行（4 个 M64 包 p）」→「128 行（2 个 M64 包 p）」
@@ -3067,14 +3110,14 @@ for 每一项
 
 #### A. decode 交换
 
-- **用在哪**：decode 档（#1、#2）的 ④ + ⑤，即 decode Down（[3.4 A](#a-decode-混合)）的最后一步，标签 `a8w4_down_decode_mixed_ar`，DP 换成 `_rs`；DS TP4 M 2–6 在[整层单 kernel](#整层单-kernel) `a8w4_decode_fused_ar` 的 Down WG 末尾（交换本身不变）。
+- **用在哪**：MTP / Pro 的 decode 档（#1、#2）的 ④ + ⑤，即 decode Down（[3.4 A](#a-decode-混合)）的最后一步，标签 `a8w4_down_decode_mixed_ar`，DP 换成 `_rs`；TP 排法的[整层单 kernel](#整层单-kernel)（现行各层不发）在 Down WG 末尾做同样的交换。DS 的 decode 档在[读 w2h 的整层单 kernel](#读-w2h-的整层单-kernel) 里换成按片交换：各卡收本卡列的 4 片、按片序（= 卡号序）相加，每卡每个 token 收发的同样是 `H` 个 f32。
 - **输入 → 输出**：各 wave 写进 LDS 的本卡 f32 partial → bf16 `out` `[M, H]`（DP 只写本卡 token 的行）。
 - **任务划分**（就是本卡 Down 的 WG，grid 与占用同 3.4 A；交换单位是 16 列的一「块」）：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>混合版的末步</td><td>#1、#2：DS / MTP / Pro 整个 decode 档</td><td>2–4（同 3.4 A；Pro 3，寄存器）</td><td>86–104 → 4–5（Pro 68 → 7）</td><td>3.1–6.1 KiB（Pro 4.6 KiB）</td><td>1 个 token × 32 列（两块）</td><td>WG 的 4–8 个里，做交换的 2 个</td><td>同 3.4 A（Pro 2 → 6）</td><td>1×2（每个 wave 换一块）</td><td>wave 0、1 各一块：lane <code>16g + c</code> 管第 <code>c</code> 列、来源卡 <code>g</code>（8 卡还管 <code>g + 4</code>）</td></tr>
+<tr><td>混合版的末步</td><td>#1、#2：MTP / Pro 整个 decode 档（DS 形状的数是 TP 排法的，现行各层不发）</td><td>2–4（同 3.4 A；Pro 3，寄存器）</td><td>86–104 → 4–5（Pro 68 → 7）</td><td>3.1–6.1 KiB（Pro 4.6 KiB）</td><td>1 个 token × 32 列（两块）</td><td>WG 的 4–8 个里，做交换的 2 个</td><td>同 3.4 A（Pro 2 → 6）</td><td>1×2（每个 wave 换一块）</td><td>wave 0、1 各一块：lane <code>16g + c</code> 管第 <code>c</code> 列、来源卡 <code>g</code>（8 卡还管 <code>g + 4</code>）</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · 混合版的末步 · 主路径</summary><pre>b（各 wave 的 partial 已写进 LDS）
 → 交换的 wave（wave 0、1 各一个 16 列块）
    读本块的奇偶位、错误位与各卡 inbox 地址
@@ -3133,15 +3176,15 @@ b（各 wave 的 partial 已写进 LDS）
 
 #### B. 路由求和与跨卡求和合一
 
-- **用在哪**：#3（DS / MTP 的 AR，`M ≤ 1024`；Pro `M ≤ 832`）、#4（DP，`M_r` 2–25；Pro 3–9）的 ⑤，标签 `a8w4_moesum_{ar,rs}_lamport`。
+- **用在哪**：#3（MTP 的 AR，`M ≤ 1024`；Pro `M ≤ 832`）、#4（DP，MTP `M_r` 2–25；Pro 3–9）的 ⑤，标签 `a8w4_moesum_{ar,rs}_lamport`；DS 的 stream 档走 H 切，不用它。
 - **输入 → 输出**：bf16 `routes`、`loc` `[M, 槽列]` → bf16 `out`（AR 各卡全部 `[M, H]`；DP home 卡自己的 `[M_r, H]`）。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>4 卡（DS / MTP）</td><td>#3（AR <code>M ≤ 1024</code>）、#4（DP <code>M_r</code> 2–25）</td><td>8（wave 上限）</td><td>40–41 → 8</td><td>0</td><td>4 个相邻单元（单元 = 1 个 token × 512 列，按 token、列序编号）</td><td>4</td><td>1 → 8</td><td>1×4</td><td>一个单元</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#3、#4） · 主路径</summary><pre>读本单元的奇偶位、错误位、各卡 inbox / landing 地址
+<tr><td>4 卡（MTP）</td><td>#3（AR <code>M ≤ 1024</code>）、#4（DP <code>M_r</code> 2–25）</td><td>8（wave 上限）</td><td>40–41 → 8</td><td>0</td><td>4 个相邻单元（单元 = 1 个 token × 512 列，按 token、列序编号）</td><td>4</td><td>1 → 8</td><td>1×4</td><td>一个单元</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#3、#4） · 主路径</summary><pre>读本单元的奇偶位、错误位、各卡 inbox / landing 地址
 | 读 loc 这一行（lane k 读槽 k）→ 等 → 逐槽取行号、发读各槽的 routes 行（全部在途）
 → 等 → 按槽号序 f32 相加 → 舍入 bf16 → 恰为哨兵的半字换成另一个 NaN（发出去的和自己用的是同一份）
 owner
@@ -3216,15 +3259,15 @@ owner
 
 #### C. Down 之后单独规约
 
-- **用在哪**：#5（DP stream 档、输出 ≥ 1 MiB；DS DP4 `M_r` 256–864 除外，走 H 切，3.5 E2）的 ⑤，标签 `a8w4_moesum_rs_flag`。
+- **用在哪**：#5（MTP / Pro 的 DP stream 档、输出 ≥ 1 MiB）的 ⑤，标签 `a8w4_moesum_rs_flag`；DS 的 stream 档走 H 切（3.5 E2）。
 - **输入 → 输出**：bf16 `routes`、`loc` → bf16 `out`（home 卡自己的 `[M_r, H]`）。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>4 卡：<code>moesum_rs_flag</code>（DS / MTP）</td><td>#5（DP <code>M_r</code> 26–384，MTP 到 341）</td><td>7（SGPR）</td><td>54–56 → 8，SGPR 106 再限到 7</td><td>0</td><td>1 个 tile（1 个 token × <code>H</code> 列），一次一个</td><td>4</td><td>1 → 7</td><td>1×4</td><td>轮流取这个 tile 的 512 列单元</td></tr>
-<tr><td colspan="10"><details><summary>完整流程 · DS / MTP（#5） · 主路径</summary><pre>第一遍：tile = 本 WG 号起，每次加 grid 大小
+<tr><td>4 卡：<code>moesum_rs_flag</code>（MTP）</td><td>#5（DP <code>M_r</code> 26–341）</td><td>7（SGPR）</td><td>54–56 → 8，SGPR 106 再限到 7</td><td>0</td><td>1 个 tile（1 个 token × <code>H</code> 列），一次一个</td><td>4</td><td>1 → 7</td><td>1×4</td><td>轮流取这个 tile 的 512 列单元</td></tr>
+<tr><td colspan="10"><details><summary>完整流程 · MTP（#5） · 主路径</summary><pre>第一遍：tile = 本 WG 号起，每次加 grid 大小
   读本 tile 的 epoch（本次值 = 存的 + 1）
   → 每个单元：读 loc 这一行 → 等 → 发读各槽 routes 行 → 等 → 按槽号序相加、舍入 bf16
      （一个单元的各行一起在途；单元之间有调度屏障，不交叠）
@@ -3287,24 +3330,24 @@ owner
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
-- #5 覆盖 DP stream 档：DS `M_r` 26–255（256–864 走 H 切，3.5 E2；层不建 H 切时到 400，401–704 融进 Down，3.5 D）、MTP 26–341、Pro 10–352。寄存器只要 54–56 个，是 SGPR（106 个）把每 SIMD 限在 7 个 wave。
+- #5 覆盖 DP stream 档：MTP 26–341、Pro 10–352（DS 走 H 切，3.5 E2）。寄存器只要 54–56 个，是 SGPR（106 个）把每 SIMD 限在 7 个 wave。
 - tile = 1 个 token（`H` 5120 为 10 KB bf16）：tile 大则寄存器多、在途的 WG 少；约 10 KB 的 tile 在 DS TP4 比 4 个 token 的快 1.5–1.9%。
 - 只送 home 卡、不写 `landing`，AG 照发：告诉送出方「你的 partial 我读完了」，下次调用才能覆盖（2.4）。
 - 不会死锁：各卡同号 WG 以相同顺序处理相同的 tile，加上按 XCD 编号派发。
-- 为什么 DP 的 stream 档（块 32）不融进 Down：每卡只有 `M_r` 行，X / Y 的开销摊不开（融进 Down 是对照的 1.014–1.059×，`Down → reduce_flag` 是 0.979–0.996×，1.4）；DS DP4 块 64（`M_r` 401–704）融进后快 2–8%（1.4 ⑤；现在只在不建 H 切的层用，其余走 3.5 E2）。
+- 为什么 DP 的 stream 档（块 32）不融进 Down：每卡只有 `M_r` 行，X / Y 的开销摊不开（融进 Down 是对照的 1.014–1.059×，`Down → reduce_flag` 是 0.979–0.996×，1.4）；DS 形状的块 64（`M_r` 401–704）融进后快 2–8%（1.4 ⑤；那个 `_rs` 版现行各层不发，DS 走 3.5 E2）。
 
 </details>
 
 #### D. 求和藏进 Down 的列块
 
-- **用在哪**：#6–#8（输出大）的 ④ + ⑤，标签 `a8w4_down_stream_bmB_ar`（流式：AR，另有 DS DP4 `M_r` 401–704 的 `a8w4_down_stream_bm64_rs_sh`，只在层不建 H 切（`max_local_tokens` > 33946）或 `LayerTune.dp_stream_hsplit` 关时；否则走 3.5 E2）、`a8w4_down_prefill_bm64_{ar,rs}`，后接 `a8w4_down_ar_gather`（DP：`a8w4_down_rs_wait`）。
+- **用在哪**：MTP / Pro 的 #6–#8（输出大）的 ④ + ⑤，标签 `a8w4_down_stream_bmB_ar`（流式，只有 AR；DP 的流式版 `a8w4_down_stream_bm64_rs_sh` 现行各层不发）、`a8w4_down_prefill_bm64_{ar,rs}`，后接 `a8w4_down_ar_gather`（DP：`a8w4_down_rs_wait`）。DS 的各档走 H 切（3.5 E、E2、E3）。
 - **输入 → 输出**：同 3.4 B / C 的 Down，加 `loc` → bf16 `out`（AR 各卡全部行；DP home 卡自己的 `[M_r, H]`）；中间产物 `routes`、`inbox` / `landing`。
 - **任务划分**：
 
 <table>
 <thead><tr><th>变体</th><th>用在哪</th><th>每 CU 几个 WG（受什么限）</th><th>寄存器 → 每 SIMD 最多几个 wave</th><th>LDS / WG</th><th>WG tile</th><th>wave 数</th><th>wave / SIMD（每个 WG → 满载）</th><th>排布</th><th>每个 wave 管什么</th></tr></thead>
 <tbody>
-<tr><td>流式：<code>down_stream_bmB_ar</code>（C、X、Y 同一个 kernel，资源同 C）</td><td>#6（DS / MTP / Pro）；#5 的 DS DP4 <code>M_r</code> 401–704，不建 H 切的层（<code>down_stream_bm64_rs_sh</code>：5 个列块、每 tile 4 个 token，owner 是 home 卡）</td><td>1–3，同 3.4 B 的 <code>Down_tp</code> 行（Pro 块 64 为 1，LDS）</td><td>119–341 → 1–4（Pro 250 → 2）</td><td>20.6–39.1 KiB（Pro 32.5 KiB）</td><td>C：一个排序块 × 512 列；X / Y：一次一个单元（1 个 token × 512 列）</td><td>4</td><td>1 → 1–3</td><td>1×4</td><td>C：同 3.4 B；X / Y：一个单元</td></tr>
+<tr><td>流式：<code>down_stream_bmB_ar</code>（C、X、Y 同一个 kernel，资源同 C）</td><td>#6（MTP / Pro）；DP 的 <code>down_stream_bm64_rs_sh</code>（5 个列块、每 tile 4 个 token，owner 是 home 卡）现行各层不发</td><td>1–3，同 3.4 B 的 <code>Down_tp</code> 行（Pro 块 64 为 1，LDS）</td><td>119–341 → 1–4（Pro 250 → 2）</td><td>20.6–39.1 KiB（Pro 32.5 KiB）</td><td>C：一个排序块 × 512 列；X / Y：一次一个单元（1 个 token × 512 列）</td><td>4</td><td>1 → 1–3</td><td>1×4</td><td>C：同 3.4 B；X / Y：一个单元</td></tr>
 <tr><td colspan="10"><details><summary>完整流程 · 流式：down_stream_bmB_ar（C、X、Y 同一个 kernel，资源同 C） · 主路径</summary><pre>C（计算）
   3.4 B / C 的计算体（空的排序块不计算，也照样往下走）
   → 等写落地 → b → 线程 0 给列块 q 的完成计数原子加 1（设备级）
@@ -3445,7 +3488,7 @@ gather（第二个 kernel：AR 拷，DP 只等）
 
 记号：C / X / Y = 计算 / 送出 / 相加三种 WG；`→` 必要先后；`|` 穿插；`b` = WG barrier；RS / AG = 两种旗（partial 已送到 owner / 和已写回）；「等写落地」= 等本 wave 的读写全部完成；`[条件]` = 只在条件成立时做。
 
-grid 排列与阶段时间线（`X(q)`、`Y(q)` 插在 `C(q+1)` 的 2/8、6/8 处；DS 与 Pro 的 prefill `M ≤ 8192` 在 4/8 处与末尾）：
+grid 排列与阶段时间线（`X(q)`、`Y(q)` 插在 `C(q+1)` 的 2/8、6/8 处；Pro 的 prefill `M ≤ 8192` 在 4/8 处与末尾）：
 
 ```text
 grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S−1)中 Y(S−2) C(S−1)后 | X(S−1) Y(S−1)
@@ -3473,14 +3516,14 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
 
 | 形状 / 档 | 列块宽度（× 512 列） | 每列块 X / Y | 末块 X / Y | `TT` | 每组 tile X / Y |
 |---|---|---|---|---|---|
-| DS AR / DP prefill（#7、#8）`M ≤ 8192`（DP `M_r` ≤ 2048） | 10 等宽：1 | 32 / 16（插在 4/8、8/8 处） | AR 256 / 128、DP 64 / 32 | 4 | 8 / 4 |
-| DS prefill 更大的 M | 10 等宽：1 | AR 32 / 16、DP 64 / 32 | 256 / 128 | 4 | 8 / 4 |
+| DS 行（现行各层走不到）AR / DP prefill `M ≤ 8192`（DP `M_r` ≤ 2048） | 10 等宽：1 | 32 / 16（插在 4/8、8/8 处） | AR 256 / 128、DP 64 / 32 | 4 | 8 / 4 |
+| DS 行（同上）prefill 更大的 M | 10 等宽：1 | AR 32 / 16、DP 64 / 32 | 256 / 128 | 4 | 8 / 4 |
 | MTP AR prefill（#7） | 3 / 3 / 2 / 1 / 1 | 32 / 16 | 256 / 128 | 4 | 8 / 4 |
 | MTP DP prefill（#8） | 4 / 3 / 2 / 1 | 32 / 16 | 256 / 128 | 4 | 8 / 4 |
 | Pro AR prefill（#7）`M ≤ 8192` | 14 等宽：1 | 32 / 16（插在 4/8、8/8 处） | 256 / 128 | 4 | 8 / 4 |
 | Pro AR prefill `M > 8192` | 14 等宽：1 | 48 / 24 | 256 / 128 | 4 | 8 / 4 |
 | Pro DP prefill（#8） | 7 等宽：2 | 64 / 32（`M ≤ 8192` 插在 4/8、8/8 处） | 256 / 128 | 4 | 8 / 4 |
-| stream（DS / MTP #6） | 等宽：DS 10 块 × 1、MTP 5 块 × 2 | 16 / 8 | 128 / 64 | 8 | 4 / 2 |
+| stream（#6：MTP；DS 行的现行各层走不到） | 等宽：MTP 5 块 × 2、DS 行 10 块 × 1 | 16 / 8 | 128 / 64 | 8 | 4 / 2 |
 | Pro stream（#6，块 64） | 等宽：7 块 × 2 | 32 / 16 | 256 / 128 | 8 | 4 / 2 |
 
 **列块**：
@@ -3533,8 +3576,8 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
 
 #### E. H 切的全收集与推送
 
-- **用在哪**：#8 的 DS DP4 prefill 档 `M_r` ≥ 1409（`LayerTune.dp_hsplit`；1408 及以下仍走 D 的 `Down_tp`，界按均匀与 Zipf 0.7 两种路由的最坏损失相近定，实测见 1.4），
-  替换 `Down_tp` + `down_rs_wait`；标签见 README 3.1 的 #8 行与用例 PATHS 的 `ds_dp4` 1409 起各行（基本功能取 1409 与 4097）。
+- **用在哪**：DS DP 的 prefill 档（#8，`M_r` ≥ 1121：stream 档 H 切的上限 `R` 70 之上全部；界按均匀与 Zipf 0.7 两种路由的最坏损失相近定，实测见 1.4），
+  代替 MTP / Pro 的 `Down_tp` + `down_rs_wait`；标签见 README 3.1 的 #8 行与用例 PATHS 的 `ds_dp4` 1409 起各行（基本功能取 1409 与 4097）。
 - **输入 → 输出**：各卡的 FP8 `mid` 与组 scale（本卡 `I` 切片；[3.2 E](#e-prefill-大行-tile-版h-切) 的大行 tile 版
   收尾按 1×128 组量化）→ 每卡收齐四张卡的 `mid`
   （落地槽，按排序行；排序是确定性的，各卡排序行号相同，[3.1 B](#b-排序与量化)）→ 本卡 `H` 四分之一列的全部路由（[3.4 D](#d-prefill-h-切)）
@@ -3544,7 +3587,7 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
   | x 定序 `xag_order` | 本卡行量化之后 | 全卡 1 个 WG | 47 → 8 | 2.1 KiB | 本卡全部 token | 16 | 4 | 不按输出切 | 每线程每轮 4 个 token，按 wave 分段 |
-  | x 全收集发包 `xag_send`（`Down_tp` 档另配等 x 的 `xag_wait`：1 个 wave、5 个寄存器） | 定序、按序排好之后 | 全卡 1 个 WG | 30 → 8（`Down_tp` 档自己推进 epoch 的版本 32） | 0 | 3 条 SDMA 队列 × 本卡行的各段（768 行一段） | 4 | 1 | 不按输出切 | wave k（k < 3）给到 rank+1+k 号卡的队列写包 |
+  | x 全收集发包 `xag_send`（TP 排法的 `Down_tp` 档另配等 x 的 `xag_wait`：1 个 wave、5 个寄存器，现行各层不发） | 定序、按序排好之后 | 全卡 1 个 WG | 30 → 8（`Down_tp` 档自己推进 epoch 的版本 32，现行各层不发） | 0 | 3 条 SDMA 队列 × 本卡行的各段（768 行一段） | 4 | 1 | 不按输出切 | wave k（k < 3）给到 rank+1+k 号卡的队列写包 |
   | 全收集发包 `midag_send` | Gate/Up 之前 | 全卡 1 个 WG | 44 → 8 | 0 | 3 条 SDMA 队列（各到一张对端卡）× 全部段 | 4 | 1 | 不按输出切 | wave k（k < 3）给到 rank+1+k 号卡的队列写包 |
   | Gate/Up `gateup_lm128_g128` | 同 3.2 E | 1，常驻（寄存器） | 253 → 2 | 40.1 KiB | 同 3.2 E | 8 | 2 → 2 | 同 3.2 E | 同 3.2 E |
   | Down C `down_lm{128,256}_h_cXY` | 每个列组一次 | 1，常驻（LDS） | 195 / 256 → 2 | 64 / 48 KiB | 见 3.4 D | 8 | 2 → 2 | 2×4 | 见 3.4 D |
@@ -3571,7 +3614,7 @@ grid：C(0) | C(1)前 X(0) C(1)中 Y(0) C(1)后 | … | C(S−1)前 X(S−2) C(S
   包由 kernel 写进环、敲门铃，引擎按序执行（POLL 在内存里轮询某个字到期望值、COPY 拷贝、FENCE 写旗），全程不经主机；
   X 的结果先写进本卡常驻的 stage（写穿），推送从它拷走。shared 与 C 共用一块 `routes`：bf16 `[rows + M_r, H]`（rows = 排序行数），C 的输出只用它开头的 rows·`H`/4 个元素、看成 `[rows, H/4]`；侧流的 shared Down GEMM 写 `routes[rows : rows + M_r]`（`[M_r, H]`，整 `H` 宽、按本卡 token），Y 把这一段当 shared，按 token t、列 q·`H`/4 + c 读；`loc` 的末列由侧流的中间步写，X 不读。落地槽与段计数在层第一次走 H 切的批次才建（之前 `Down_tp` 档走
   SDMA x 的批次只建队列与旗区，表里先记 0、建时原地补上），推送落地块与 x 定序区也是第一次用到时建（不能在 CUDA graph 捕获里建，[2.4](#24-跨卡同步) 的共享缓冲表）。
-- **流水线**（主流按序发 kernel；SDMA 与主流并行）。逐行展开的完整流程在图下的表里：`M_r` ≥ 4097 = 主路径，1409–4096 = 主路径 + Ⓐ（Down 每项 128 行）：
+- **流水线**（主流按序发 kernel；SDMA 与主流并行）。逐行展开的完整流程在图下的表里：`M_r` ≥ 4097 = 主路径，1121–4096 = 主路径 + Ⓐ（Down 每项 128 行）：
 
 ```text
 常量：M_r = 8192（全部 32768 个 token，约 3250 个排序块 = 51 段，每段 64 块）；本卡 1280 列 = 5 个列块，分 2 个列组（列块 0–3、4）
@@ -3601,7 +3644,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
 <tr><td>BM 256</td><td><code>M_r</code> ≥ 4097</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS DP4（#8，M_r ≥ 4097） · 主路径</summary><pre>常量：M_r = 8192（全部 32768 个 token，约 3250 个排序块 = 51 段，每段 64 块）；本卡 1280 列 = 5 个列块，分 2 个列组（列块 0–3、4）
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（prefill 档 H 切，M_r ≥ 4097） · 主路径</summary><pre>常量：M_r = 8192（全部 32768 个 token，约 3250 个排序块 = 51 段，每段 64 块）；本卡 1280 列 = 5 个列块，分 2 个列组（列块 0–3、4）
 主流
   本卡行量化 → x 定序：本卡 token 按最小 routed expert 号（稳定）排序 → 各卡的行表（token → 入口 inbox 的行）与需求表（[来源卡][e] = 最小号 ≤ e 的行数）
   → 按序排好本卡行 → x 全收集发包：3 条队列各写 [COPY 768 行 → 对端入口 inbox 本卡的槽，FENCE 对端 x 旗 = (epoch, 已到行数)]…
@@ -3619,8 +3662,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
      等 3 张对端卡的推送旗 g（有上限，超时置入口错误位），整个 WG 再写 out[本卡 token, 本组列] = 对端推来的和 + shared
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   x 的各段 → 全收集的各段（POLL 到齐才拷）→ done 旗 → 推送 0 → 推送 1</pre></details></td></tr>
-<tr><td>BM 128</td><td><code>M_r</code> 1409–4096</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS DP4（#8，M_r 1409–4096） · 主路径 + Ⓐ BM 128</summary><pre>常量：M_r = 4096（全部 16384 个 token，约 1720 个排序块 = 27 段，每段 64 块）；本卡 1280 列 = 5 个列块，分 2 个列组（列块 0–3、4） ◀Ⓐ
+<tr><td>BM 128</td><td><code>M_r</code> 1121–4096</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（prefill 档 H 切，M_r 1121–4096） · 主路径 + Ⓐ BM 128</summary><pre>常量：M_r = 4096（全部 16384 个 token，约 1720 个排序块 = 27 段，每段 64 块）；本卡 1280 列 = 5 个列块，分 2 个列组（列块 0–3、4） ◀Ⓐ
 主流
   本卡行量化 → x 定序：本卡 token 按最小 routed expert 号（稳定）排序 → 各卡的行表（token → 入口 inbox 的行）与需求表（[来源卡][e] = 最小号 ≤ e 的行数）
   → 按序排好本卡行 → x 全收集发包：3 条队列各写 [COPY 768 行 → 对端入口 inbox 本卡的槽，FENCE 对端 x 旗 = (epoch, 已到行数)]…
@@ -3641,7 +3684,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 </tbody>
 </table>
 
-<details><summary>Ⓐ BM 128 · DS DP4 的 M_r 1409–4096：Down 每项 128 行（每个 expert 只有 1–5 个排序块，BM 256 一半是空包，3.4 D 的 P 按批）</summary>
+<details><summary>Ⓐ BM 128 · DS DP 的 M_r 1121–4096：Down 每项 128 行（每个 expert 只有 1–5 个排序块，BM 256 一半是空包，3.4 D 的 P 按批）</summary>
 
 ```diff
 ~ 「M_r = 8192（全部 32768 个 token，约 3250 个排序块 = 51 段，每段 64 块）」→「M_r = 4096（全部 16384 个 token，约 1720 个排序块 = 27 段，每段 64 块）」
@@ -3711,18 +3754,18 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   测试文件 bench（3 轮）2048 / 4096 / 8192 0.993 / 1.002 / 0.997×。输出逐位不变（求和次序不变）。
   上界探针（输出不对）：不发 X1（列块计数融进末组 C 的上限）bench 1.002 / 0.990 / 0.997×（2048 / 4096 / 8192）——推送链路与最慢卡的串行链
   几乎等长，单缩一条没用；不发 X0（推送 0 紧跟 C0）0.990 / 0.982 / 0.991×、背靠背 / 能量约 0.98×。
-- **H 切从 `M_r` 1409 起**（M23；M16–M19 从 1249 起，M7–M15 从 1536 起）：M16 在两口径不一致时按背靠背取舍；M23 取均匀与 Zipf 0.7 两种路由的最坏损失相近处（不是交叉点）。M7 的 kernel（Down 16 B 布局 BM 128、Gate/Up 大行 tile IL 1）下 H 切对
+- **H 切对 `Down_tp` 的下沿**：DS 的 prefill 档从 `M_r` 1121 起全走 H 切（stream 档 H 切之上，1.4）；下面是这一段里 H 切与 TP 排法的 `Down_tp` 的对比，即 DS 只存 w2h 的代价。较早一版 kernel（行 scale 版 H 切，Down BM 128、Gate/Up 大行 tile IL 1）下 H 切对
   `Down_tp`（`M_r` > 1024 用持久化 16 B Gate/Up）同窗：1536 / 1792 / 2048 bench 0.972 / 0.985 / 0.989×、背靠背 0.954 / 0.947 / 0.961×、
-  能量 0.953 / 0.929 / 0.938×（2–3 份）；1024 1.148 / 1.098 / 1.083×（大行 tile Gate/Up 795 对 538 µs，加推送与 Y 的固定尾巴），留 `Down_tp`。
-  M6 时 2048 的 H 切三口径都慢（行 scale 版 1.032 / 1.026 / 1.020×，1×128 1.017 / 1.010 / 1.009×）。
-  M16（P24 起头、L46 定界；同进程同窗 ÷ A80，4 进程 × 2 份，bench / 背靠背 / 动态能量）：`Down_tp` 先换 4 wave Gate/Up（1040–1408 为
+  能量 0.953 / 0.929 / 0.938×（2–3 份）；1024 1.148 / 1.098 / 1.083×（大行 tile Gate/Up 795 对 538 µs，加推送与 Y 的固定尾巴）。
+  更早的版本在 2048 三口径都慢（行 scale 版 1.032 / 1.026 / 1.020×，1×128 1.017 / 1.010 / 1.009×）。
+  同进程同窗（÷ 同一个参照版本，4 进程 × 2 份，bench / 背靠背 / 动态能量）：`Down_tp` 先换 4 wave Gate/Up（1040–1408 为
   0.951–0.968 / 0.958–0.994 / 0.975–0.987×），H 切再与它比：1152 0.959 / 1.001 对 0.953 / 0.966，1216 0.944 / 0.984 对 0.951 / 0.963，
   1248 0.914–0.930 / 0.962–0.970 对 0.951–0.955 / 0.958–0.963（两窗），1280 0.916–0.928 / 0.962–0.965 对 0.953–0.954 / 0.961–0.962
-  （另有 P24 两窗 H 切背靠背好 1–3 点），1312 / 1408 H 切两口径都好；1248 背靠背 `Down_tp` 好约 0.5 点 → 界取 1249。H 切的动态能量
+  （另有两窗 H 切背靠背好 1–3 点），1312 / 1408 H 切两口径都好；1248 背靠背 `Down_tp` 好约 0.5 点。H 切的动态能量
   从 1216 起就更低（0.972 对 0.978），背靠背却到 1280 才持平（两口径的差没有单独拆）。
-  M23（均匀与 Zipf 0.7 三个排列 + Zipf 1.0 参考，逐点 1249–2048；数见 1.4「`Down_tp` → H 切」一行）：Zipf 0.7 下 1249 的 H 切背靠背
-  慢 10–12%，到约 1690 才两口径都在 2% 内；均匀下 H 切从 1249 起 bench 就快（1408 时 `Down_tp` 慢 7.5%）。界取两种路由最坏损失相近的 1409：
-  均匀的 `Down_tp` 段最坏 1408 慢 7.5% / 3.3%，Zipf 0.7 的 H 切段最坏 1409–1440 慢 4.4% / 9.3%（bench / 背靠背）。
+  均匀与 Zipf 0.7 三个排列 + Zipf 1.0 参考（逐点 1249–2048；数见 1.4「H 切 ÷ `Down_tp`」一行）：Zipf 0.7 下 1249 的 H 切背靠背
+  慢 10–12%，到约 1690 才两口径都在 2% 内；均匀下 H 切从 1249 起 bench 就快（1408 时 `Down_tp` 慢 7.5%）：均匀路由下 H 切在这一段占优，偏斜路由下
+  `M_r` 1121–1690 是 DS 付的代价（Zipf 0.7 的 1409–1440 慢 4.4% / 9.3%，bench / 背靠背；1121–1248 见 1.4「DS DP：stream H 切 → prefill H 切」一行）。
 - **精度**：`mid` 按 1×128 组量化，不与 `Down_tp` 路径（按行量化）逐位；各卡、两次调用逐位相同（用例逐例核）。行 scale 版（3.4 D 折叠）与
   `Down_tp` 路径的 `mid` 逐位相同（calc_diff 同，`M_r` 8192 5.6e-4）。用例对 H 切行的参考按每卡切片 128 × 4 + 64 分组量化 bf16 中间（`bf16g`；stream 档 H 切按 f32 中间分组，`f32g`，3.5 E2）；精度守护（ds_dp4
   `M_r` 2049）：参考对不量化的相对 L2 误差 1.39%，行 scale 版 1.55%；shared 关时层的输出离 1×128 参考 calc_diff 3.9e-6、
@@ -3752,12 +3795,10 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 
 #### E2. stream 档的 H 切
 
-- **用在哪**：#5 的 DS DP4 stream 档 `M_r` 256–864（`LayerTune.dp_stream_hsplit`，要 `dp_stream_qout` 与并进的 shared；上界
-  `R` 54 是 `dp_stream_hsplit_max_rows`，界与实测见 1.4），替换不建 H 切的层在这一段的做法：3.4 B 的 Down 与 3.5 C 的 `moesum_rs_flag`（块 32，`M_r` 256–400）、
-  3.5 D 的流式 `Down_tp`（块 64，`M_r` 401–704，那种层 stream 档上限仍是 `R` 44）与 #8 的 prefill `Down_tp`（705–864）。
+- **用在哪**：DS DP 的整个 stream 档（#5，`M_r` 5–1120，`R` ≤ 70，界与实测见 1.4）；TP 排法的同一段是 3.4 B 的 Down 加 3.5 B / C 的 `moesum_rs_lamport` / `moesum_rs_flag`（MTP / Pro 现行走它们），下文的对比以它为对照。
   标签：`a8w4_quant_ag[_head]_sort_det` → `a8w4_midag_send_bmB_cs` → `a8w4_gateup_stream_bmB_sh[_ag]_q_h` → `a8w4_down_stream_h_bmB_sh_g128`
-  → `a8w4_route_sum_h_s` → `a8w4_hsplit_push` → `a8w4_hsplit_y_s`（B = 32 / 64；确定性排序（带紧凑起点）并进 64 个 WG 的直写入口，
-  3.1 A 的 Ⓓ；块 64 的入口只发首块，`_head`）。`w2h_only` 的 DP 层整个 stream 档（`M_r` 5–1120，界见 1.4）都走这一节：块 16（`M_r` 5–16）用同一组 kernel 的 B = 16 版（Down H 4 wave、每 wave 2 个 16 列块、前瞻 4，102 VGPR、10 KiB LDS；SDMA 段 32 块），5–15 的确定性排序也并进入口（`a8w4_quant_ag_sort_det`，不同于其他层 5–15 的单独 `stream_sort`，1.4）；不看输出是否过 1 MiB（小批同样走 X → 推送 → Y，不换 `moesum_rs_lamport`）。`max_local_tokens` 超过 33946 的层不建 H 切（同 3.5 E 的 32 位偏移上限），这一段走原来的 TP 路径。
+  → `a8w4_route_sum_h_s` → `a8w4_hsplit_push` → `a8w4_hsplit_y_s`（B = 16 / 32 / 64：`M_r` 5–16 / 17–400 / 401–1120；确定性排序（带紧凑起点）并进 64 个 WG 的直写入口，
+  3.1 A 的 Ⓓ；块 64 的入口只发首块，`_head`，Gate/Up 带 `_ag`）。块 16 用同一组 kernel 的 B = 16 版（Down H 4 wave、每 wave 2 个 16 列块、前瞻 4，102 VGPR、10 KiB LDS；SDMA 段 32 块）。不看输出是否过 1 MiB：小批同样走 X → 推送 → Y。
 - **输入 → 输出**：3.2 B Ⓠ 的落地槽版：FP8 `mid` 与每卡 `I` 切片的 1×128 组 scale（576 = 4 × 128 + 64，5 个 f32），按紧凑行写进本卡落地槽
   → 各卡收齐四张卡的 `mid` → 每卡读 w2h（3.5 E 的那一份，2.1）算本卡 `H`/4 列（1280 列）、整个 `K`（4 片 × 576）→ 按 token 加 → 推给
   token 的 home 卡 → home 卡的 `out`。
@@ -3768,8 +3809,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   |---|---|---|---|---|---|---|---|---|---|
   | 入口并确定性排序 `quant_ag[_head]_sort_det` | 第一个 kernel（3.1 A Ⓓ） | 4（寄存器，也受 LDS） | 107 → 4 | 15.8 KiB | 推的 WG：本卡 4 行一组；排序 WG：一段或连续几段路由（3.1 B） | 4 | 1 → 4 | 推的 WG 4×1；排序 WG 不按输出切 | 推的 WG：一行；排序 WG：每线程一条路由 |
   | 全收集发包 `midag_send_bmB_cs` | 排序之后、Gate/Up 之前 | 全卡 1 个 WG | 44 → 8 | 0 | 3 条 SDMA 队列 × 全部段 | 4 | 1 | 不按输出切 | wave k（k < 3）给到 rank+1+k 号卡的队列写包 |
-  | Gate/Up `gateup_stream_bm32_sh_q_h` / `bm64_sh_ag_q_h` | 同 3.2 B 的 Ⓠ 落地槽版（按 1×128 组；块 64 另带 Ⓐ） | 5 / 4（寄存器；块 64 也受 LDS） | 86 → 5 / 128 → 4（溢出 4 个） | 8.1 / 16 KiB | 32 / 64 行 × 64 个通道（gate、up 各 64 个），走完整个 K | 4 | 1 → 5 / 4 | 1×4 | 一个 16 通道的 gate 块与同通道的 up 块 |
-  | Down H `down_stream_h_bm32_sh_g128` / `bm64_sh_g128` | Gate/Up 之后 | 3 / 1（寄存器；块 64 也受 LDS） | 166 → 3 / 230 → 2 | 19.6 / 39.1 KiB | 32 行 × 128 列 / 64 行 × 256 列，整个 K（4 片 × 5 个单元：4 个 128-K 组 + 64-K 尾） | 4 / 8 | 1 → 3 / 2 → 2 | 1×4 / 1×8 | 32 列（2 个 N16 块）× 块里有效的 M16 块 |
+  | Gate/Up `gateup_stream_bm16_sh_q_h` / `bm32_sh_q_h` / `bm64_sh_ag_q_h` | 同 3.2 B 的 Ⓠ 落地槽版（按 1×128 组；块 64 另带 Ⓐ） | 6 / 5 / 4（寄存器；块 64 也受 LDS） | 块 16 见 3.2 B；86 → 5 / 128 → 4（溢出 4 个） | 8.1 / 8.1 / 16 KiB | 16 / 32 / 64 行 × 64 个通道（gate、up 各 64 个），走完整个 K | 4 | 1 → 6 / 5 / 4 | 1×4 | 一个 16 通道的 gate 块与同通道的 up 块 |
+  | Down H `down_stream_h_bm16_sh_g128` / `bm32_sh_g128` / `bm64_sh_g128` | Gate/Up 之后 | 4 / 3 / 1（寄存器；块 64 也受 LDS） | 102 → 4 / 166 → 3 / 230 → 2 | 9.9 / 19.6 / 39.1 KiB | 16 / 32 行 × 128 列、64 行 × 256 列，整个 K（4 片 × 5 个单元：4 个 128-K 组 + 64-K 尾） | 4 / 4 / 8 | 1 → 4 / 3、2 → 2 | 1×4 / 1×4 / 1×8 | 32 列（2 个 N16 块）× 块里有效的 M16 块 |
   | 求和 X `route_sum_h_s` | Down 之后；只算对端卡的 token | 8（wave 上限） | 63 → 8 | 0 | 256 段（一段 = 一个 token 的 8 列）一轮，跨步取 | 4 | 1 → 8 | 不按输出切（段号跨步） | 每 lane 一段，跨步循环 |
   | 推送 `hsplit_push` | X 之后 | 全卡 1 个 WG | 14 → 8 | 0 | 3 条队列 × 本卡列的 3 个 home 块 | 4 | 1 | 不按输出切 | wave k 给第 k 条队列写包 |
   | 相加 Y `hsplit_y_s` | 推送之后，一次 | 8（wave 上限） | 52 → 8 | 0 | 先本卡 token 的本卡列，再本卡 token 的一段 8 列 × 3 个对端 | 4 | 1 → 8 | 不按输出切（段号跨步） | 每 lane 一段，跨步循环；wave 0 等旗、整 WG barrier |
@@ -3788,7 +3829,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 - **数据放置**：落地槽在层工作区的 fine-grained 对称堆（第一次走这一档的批次才建；不建 3.5 E 的落地槽），每卡一槽，槽内按紧凑行：只放有效行，不放块里的补齐行（块 32 在 `M_r` 256 时
   一半是补齐行，整块拷贝会让 SDMA 字节翻倍）；每行 576 B FP8 + 这一片的 5 个 f32 组 scale（字节 576 + 4k）+ 填充，行距 624 B（`stream.land_row_bytes`：
   16 B 的奇数倍，16 行的 16 B LDS 读落在不同的 bank；592 放不下 5 个 f32，608 读 2 路冲突）；段计数、旗、epoch 与 SDMA 队列沿用 3.5 E。
-  w2：routed 块读 w2h（2.1 的对照表；与 3.5 E 的 down_lm 同一份，16 B 布局、K 按 1×128 组重排，到得了这一档的层就建，`max_local_tokens` ≥ 256），
+  w2：routed 块读 w2h（2.1 的对照表；与 3.5 E 的 down_lm 同一份，16 B 布局、K 按 1×128 组重排，DS 的层建层时就建），
   每片 4 个整组每 lane 读 16 B，片的 64-K 尾每 lane 读 8 B（尾块的一半）；shared 块读 shared w2 的本卡 1280 行（每片一份、各带行 scale，3 MB）。
   块的有效行在 LDS 里的行距 = 落地槽行距，整段直拷。
   推送：每卡给每个对端推一次 `M_r`·`H`/4·2 B（对端 token 在本卡列的和，`M_r` 512 时 1.25 MiB）。
@@ -3827,8 +3868,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>块 32</td><td>#5 的 DS DP4 H 切，<code>M_r</code> 256–400</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS DP4（#5 H 切，M_r 256–400） · 主路径</summary><pre>常量：M_r = 256（全部 1024 个 token × 7 条路由 = 7168 个有效行）；块 32：约 416 个非空排序块（每个 expert 约 16 行有效 + 16 行补齐，shared 32 块）
+<tr><td>块 16 / 32</td><td>DS DP <code>M_r</code> 5–400（5–16 块 16）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（M_r 5–400；常量按 256、块 32） · 主路径</summary><pre>常量：M_r = 256（全部 1024 个 token × 7 条路由 = 7168 个有效行）；块 32：约 416 个非空排序块（每个 expert 约 16 行有效 + 16 行补齐，shared 32 块）
      = 13 段（每段 32 块）；本卡 1280 列 = 10 个列组 × 128 列；整个 K = 4 片 × 576（片 q = 第 q 张卡的 I 切片 = 4 个 128-K 组 + 64-K 尾）
 主流
   入口并确定性排序（一次 launch，3.1 A Ⓓ）：推的 WG 先写穿本卡路由、置 R 旗，再量化本卡 x 行、整行写穿各卡 inbox；
@@ -3850,8 +3891,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   → Y（一次 launch）：本卡 token 的本卡列 = 7 条路由行之和 → out；wave 0 等 3 张对端卡的推送旗 → b → 推来的列写进 out
 SDMA（3 条队列，各到一张对端卡；队列内按序）
   全收集的各段（POLL 到齐才拷）→ done 旗 → 推送</pre></details></td></tr>
-<tr><td>块 64 + 入口只发首块</td><td>#5 的 DS DP4 H 切，<code>M_r</code> 401–864</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS DP4（#5 H 切，M_r 401–864） · 主路径 + Ⓑ 块 64</summary><pre>常量：M_r = 512（全部 2048 个 token × 7 条路由 = 14336 个有效行）；块 64：约 416 个非空排序块（每个 expert 约 32 行有效 + 32 行补齐，shared 32 块） ◀Ⓑ
+<tr><td>块 64 + 入口只发首块</td><td>DS DP <code>M_r</code> 401–1120</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS DP（M_r 401–1120） · 主路径 + Ⓑ 块 64</summary><pre>常量：M_r = 512（全部 2048 个 token × 7 条路由 = 14336 个有效行）；块 64：约 416 个非空排序块（每个 expert 约 32 行有效 + 32 行补齐，shared 32 块） ◀Ⓑ
      = 13 段（每段 32 块）；本卡 1280 列 = 5 个列组 × 256 列；整个 K = 4 片 × 576（片 q = 第 q 张卡的 I 切片 = 4 个 128-K 组 + 64-K 尾） ◀Ⓑ
 主流
   入口并确定性排序（一次 launch，3.1 A Ⓓ）：推的 WG 先写穿本卡路由、置 R 旗，再量化本卡 x 行、整行写进本卡 inbox，其余各卡只写穿每行首 1 KiB； ◀Ⓑ
@@ -3876,7 +3917,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 </tbody>
 </table>
 
-<details><summary>Ⓑ 块 64 · DS DP4 的 M_r 401–864：入口只给其余各卡发每行首 1 KiB（3.1 A Ⓒ），Gate/Up 前置的 8 个推送 WG 边算边推其余 4 段、计算 WG 每段先等旗（3.2 B Ⓐ）；Down H 每个 WG 8 个 wave、256 列（5 个列组），权重前瞻 4 个单元</summary>
+<details><summary>Ⓑ 块 64 · DS DP 的 M_r 401–1120：入口只给其余各卡发每行首 1 KiB（3.1 A Ⓒ），Gate/Up 前置的 8 个推送 WG 边算边推其余 4 段、计算 WG 每段先等旗（3.2 B Ⓐ）；Down H 每个 WG 8 个 wave、256 列（5 个列组），权重前瞻 4 个单元</summary>
 
 ```diff
 ~ 「M_r = 256（全部 1024 个 token × 7 条路由 = 7168 个有效行）；块 32：约 416 个非空排序块（每个 expert 约 16 行有效 + 16 行补齐，shared 32 块）」→「M_r = 512（全部 2048 个 token × 7 条路由 = 14336 个有效行）；块 64：约 416 个非空排序块（每个 expert 约 32 行有效 + 32 行补齐，shared 32 块）」
@@ -3890,14 +3931,14 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 
 </details>
 
-- **关键设计**：stream 档的 TP 路径每条路由写一行整 `H` 的 bf16 partial（10 KB）再由出口读回，功耗墙下这是小 M 每 token 能量的大头；
-  H 切只写 `H`/4 列的路由行，跨卡改成 `mid` 全收集（每行 624 B，发给 3 张对端卡）加 `H`/4 列的 token 和推送。同窗对 TP 路径
-  （同进程两份，M8 的行 scale 版）：`M_r` 512 bench 0.969×、背靠背 0.968×，每 token 动态能量少 6.8 µJ。M17 起 `mid` 按 1×128 组、Down H
-  读与 prefill H 切同一份的 w2h（不再另存 8 B 的 w2s），同窗对 M16 不慢（见折叠）。从 `M_r` 256 起开（1.4）：128 同窗对 TP 路径现行实现 bench 1.001、背靠背 1.021（L41 的一个窗口；L39 的窗口为 1.02–1.04 / 1.02–1.03，两组都 > 1，见折叠；另试的「Gate/Up 不计段、Down 自己发 SDMA」版 1.013 / 1.007），是结构性的——写穿落地槽的能量是大头（去掉写穿，背靠背 1.014 → 1.001，输出作废），Down 分 4 片、每块激活被 10 个列组重读；192 bench 0.978、背靠背 0.994，没到背靠背 ≤ 0.99 的采用门槛（测时 H 切的确定性排序还是单独 launch）；并进入口的确定性排序之后 129–255 没测。
+- **关键设计**：TP 排法的 stream 档每条路由写一行整 `H` 的 bf16 partial（10 KB）再由出口读回，功耗墙下这是小 M 每 token 能量的大头；
+  H 切只写 `H`/4 列的路由行，跨卡改成 `mid` 全收集（每行 624 B，发给 3 张对端卡）加 `H`/4 列的 token 和推送。`mid` 按 1×128 组量化：w2h 每行只有一个整 `K` 的通道因子，按片的行 scale 不能再与片的通道因子相乘（折叠）。
+  同窗对 TP 排法：`M_r` 256–704 bench 0.957–0.977×、背靠背 0.952–0.978×（512 为 0.969 / 0.968×，每 token 动态能量少 6.8 µJ）。
+  小批是 H 切的代价：`M_r` 128 bench 1.001–1.04×、背靠背 1.02–1.03×，192 背靠背 0.994×——写穿落地槽、`mid` 全收集的 SDMA 与 Down 分 4 片、每块激活被 10 个列组重读都是结构性的（折叠）；DS 的层只存 w2h，这一段照付。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
-- **同窗**（M8 的行 scale + w2s 版对 TP 路径，同进程两份；当时两边的排序都是单独 launch）：
+- **同窗**（以前的按行 scale 版对 TP 排法，同进程两份，两边的排序都单独 launch）：
 
   | `M_r` | 256 | 400 | 401 | 512 | 704 |
   |---|---|---|---|---|---|
@@ -3905,15 +3946,12 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   | 背靠背 | 0.998 | 0.966 | 0.964 | 0.968 | 0.952 |
   | 动态能量 µJ/token | −4.1 | −14.3 | −13.5 | −6.8 | −7.6 |
 
-  确定性排序并进入口后（3.1 A Ⓓ，同窗 4 轮对排序单独 launch）：257–704 bench 0.985–0.997、背靠背 0.972–0.992；`M_r` 256 对 TP 路径
-  （它的排序也并进入口）bench 0.957、背靠背 0.978，排序单独 launch 时只到 0.973 / 1.003：256 要配并进的排序才开。
-- **上界 `R` 54（`M_r` 864，M16）**：原先随 `I` ≥ 512 的 stream 上限封在 `R` 44（704），705 起走 prefill `Down_tp`。H 切的 Down 不受
-  那条封顶的理由（TP stream Down 的激活放法），按同窗另定（÷ A80，bench / 背靠背 / 动态能量）：768 0.910 / 0.901 / 0.895×、832 0.931 / 0.926 / 0.915×、
-  864 0.946 / 0.943 / 0.927×；对手是 x 改走 SDMA 的 `Down_tp`（768–960 为 0.960–0.965 / 0.950–0.964 / 0.98×）：872 bench H 切好 0.9 点、背靠背持平，
-  880 背靠背 0.963 对 0.955、896 0.965 对 0.953、960 0.997 对 0.954 → 取 `R` 54。越往上越慢：stream Gate/Up 的耗时随 64 行排序块数涨
-  （每块整读该 expert 的 W1，约 1.3–1.4 µs / 块），`R` 过 56 后溢出到第 2 块的 expert 越来越多（`R` 60 28%、64 47%，P24）。
-  落地槽按层的 `R` 上限建（每卡 4 槽 × min(`W`·`max_local_tokens`, 3456)·7 行 × 624 B，`max_local_tokens` ≥ 864 时 60 MB，704 时为 49 MB；M16 的 592 B 行为 57 / 47 MB）。
-- **128 / 192 不开**：`M_r` 128 开 H 切 bench 1.02–1.04、背靠背 1.02–1.03、动态能量每 token +14–19 µJ（L39 的 3 个窗口，Down 有前瞻 4 / 8 / 16 三版，现行的前瞻 4 为 1.019 / 1.023）；L41 在另一窗口（3 份，现行版）测同一对比为 bench 1.001、背靠背 1.021：跨窗 bench 差约 2 点、背靠背一致，两组都 > 1，结论一致：不开。192 背靠背 0.994（L41）、256 起 ≤ 0.99。
+  确定性排序并进入口后（3.1 A Ⓓ，同窗 4 轮对排序单独 launch）：257–704 bench 0.985–0.997、背靠背 0.972–0.992；`M_r` 256 对 TP 排法
+  （它的排序也并进入口）bench 0.957、背靠背 0.978，排序单独 launch 时只到 0.973 / 1.003。
+- **上界 `R` 70（`M_r` 1120）**：H 切的 Down 不受 `I` ≥ 512 的 stream 上限（`R` 44，TP stream Down 的激活放法）封顶，按同窗另定（1.4「DS DP：stream H 切 → prefill H 切」一行）。越往上越慢：stream Gate/Up 的耗时随 64 行排序块数涨（每块整读该 expert 的 W1，约 1.3–1.4 µs / 块），`R` 过 56 后溢出到第 2 块的 expert 越来越多（`R` 60 28%、64 47%）。
+  对 TP 排法的 `Down_tp`（x 走 SDMA；÷ 同一个参照版本，bench / 背靠背 / 动态能量）：768 0.910 / 0.901 / 0.895×、832 0.931 / 0.926 / 0.915×、864 0.946 / 0.943 / 0.927× 对 `Down_tp` 的 0.960–0.965 / 0.950–0.964 / 0.98×，880 起背靠背慢于它（880 0.963 对 0.955、896 0.965 对 0.953、960 0.997 对 0.954）。
+  落地槽按层的 `R` 上限建（每卡 4 槽 × min(`W`·`max_local_tokens`, 4480)·7 行 × 624 B，`max_local_tokens` ≥ 1120 时 78 MB）。
+- **小批的代价**（`M_r` 128 / 192 对 TP 排法）：128 bench 1.02–1.04、背靠背 1.02–1.03、动态能量每 token +14–19 µJ（3 个窗口，Down 有前瞻 4 / 8 / 16 三版，现行的前瞻 4 为 1.019 / 1.023）；另一窗口（3 份，现行版）bench 1.001、背靠背 1.021：跨窗 bench 差约 2 点、背靠背一致，都 > 1。192 背靠背 0.994、256 起 ≤ 0.99。
   逐项去掉同步的探针（输出作废）：发包 kernel 在关键路径上 8 µs、Gate/Up 段计数的原子争用、写穿落地槽（能量大头）、Down 等段旗约 4 µs、
   Y 等推送约 31 µs；这些全部白给时 128 背靠背也只到 1.000——剩下的是 `mid` 全收集的 SDMA 能量与 Down 分 4 片、每块激活被 10 个列组重读，结构性的。
 - **上界臂**（不对的输出，只量能量）：TP 的 Gate/Up 不变 + `mid` 整段 SDMA 发出 + TP 形状的 Down 只存本卡 1280 列 + X / 推送 / Y：
@@ -3922,9 +3960,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 - **真实现比上界臂多花的**（128 每次约 +20 mJ）：Gate/Up 收尾要等写穿的落地槽写完才能计段（+16–20 µs）；Down 分 4 片、每片
   barrier 与 LDS 搬运（块 32 比 TP 的 Down 慢 12–17 µs）。Down 读落地槽的普通内存副本同速，不是落地槽内存类型所致；
   落地槽 uncached 与 fine-grained 能量差在噪声内。
-- **组 scale 版与 w2h（M17；P25 探测，L50 上线）**：
-  - 为什么：M17 之前 Down H 读按片转换的 8 B w2s，是 3.5 E 的 w2h 之外同一矩阵的第二份（M15 起 469 MB / 层 / 卡）；改读 w2h 后
-    到得了 stream 档的层只存一份 H 切 w2（2.1、2.4）。w2h 每行只有一个整 `K` 的通道因子，按片的行 scale 没法再与片自己的通道因子相乘，
+- **组 scale 版与 w2h**：
+  - 为什么：Down H 读与 3.5 E 同一份的 w2h，不另存按片转换的 8 B w2s（那是同一矩阵的第二份，469 MB / 层 / 卡），层只存一份 H 切 w2（2.1、2.4）。w2h 每行只有一个整 `K` 的通道因子，按片的行 scale 没法再与片自己的通道因子相乘，
     所以 `mid` 改按每卡 `I` 切片的 1×128 组量化（3.2 B Ⓠ 落地槽版），Down H 在 K 循环里合并组 scale（同 3.4 D 的 down_lm G128）：
     每个单元的点积进部分和，acc = fma(部分和, 组 scale, acc)，通道因子最后乘一次。
   - 尾组不浪费：576 = 4.5 个 128-K 块，片的 64-K 尾与另一片的尾同在一个 128-K 块（w2h 的 K 序）。每片的尾单独 2 条 MFMA：lane 16g + i
@@ -3969,31 +4006,31 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 
 </details>
 
-#### E3. ar 层 stream 档的 H 切（`w2h_only`）
+#### E3. ar 层 stream 档的 H 切
 
-- **用在哪**：`w2h_only` 的 DS TP4 AR 层（README 2）过 decode 档的批：eager M 17–2816，CUDA graph 捕获里 10 起（`LayerTune.decode_w2h_max_m_graph`
-  9，1.4）；更大的批（到层的 `W`·`max_local_tokens`）均分成几段、每段 ≤ 2816 行（层的行数更少时取它），
-  每段是一次完整的调用（自己的排序、奇偶），依次跑这一档。默认构造这一段走 3.4 B 的 Down + 3.5 B `moesum_ar_lamport`（M ≤ 512）、
-  3.5 D 的流式 `Down_tp`（513–2816）与 #7 的 prefill（≥ 2817）。标签：`a8w4_stream_prep` → `a8w4_gateup_stream_bmB_sh_q_h_ar`
-  → `a8w4_down_stream_h_bmB_sh_ar` → `a8w4_hsplit_cat_lamport`（B 同 TP 路径的 stream 档：R ≤ 1 取 16、≤ 13 取 32、否则 64）。
-- **输入 → 输出**：各卡同样排序全部 M 行（原 `stream_prep`，不用确定性排序：落地按路由，不按排序行）→ Gate/Up 收尾按每卡 `I`
-  切片一行一个 scale 量化 `mid`（与 TP 路径的 `row_quant_fp8` 逐位相同，3.2 B Ⓠ），FP8 与行 scale 按路由行（token·7 + 槽）
+- **用在哪**：DS AR 层过 decode 档的批（#3）：eager M 17–2816，CUDA graph 捕获里 10 起（`LayerTune.decode_w2h_max_m_graph` 9，1.4）。
+  - 更大的批（到层的 `W`·`max_local_tokens`）均分成几段、每段 ≤ 2816 行（层的行数更少时取它；M4096 2 段、8192 3 段、32768 12 段），每段是一次完整的调用（自己的排序、奇偶），依次跑这一档。
+  - 分段时最后一段的路由（id 与权重）先复制一份：排序按 16 B 一块读路由，读过张量末尾最多 12 B（3.1 B 折叠），而最后一段是整批路由的尾部视图，末尾就是调用方张量的末尾，恰在一段显存映射的末端时访存出错。
+  - 标签：`a8w4_stream_prep` → `a8w4_gateup_stream_bmB_sh_q_h_ar` → `a8w4_down_stream_h_bmB_sh_ar` → `a8w4_hsplit_cat_lamport`（B 同 stream 档：R ≤ 1 取 16、≤ 13 取 32、否则 64，即 M ≤ 64 / ≤ 832 / 更大）。
+  - TP 排法的同一段是 3.4 B 的 Down + 3.5 B `moesum_ar_lamport`（M ≤ 512）、3.5 D 的流式 `Down_tp`（513–2816）与 #7 的 prefill（≥ 2817），MTP / Pro 现行走它们，下文的对比以它为对照。
+- **输入 → 输出**：各卡同样排序全部 M 行（`stream_prep`，不用确定性排序：落地按路由，不按排序行）→ Gate/Up 收尾按每卡 `I`
+  切片一行一个 scale 量化 `mid`（与 `row_quant_fp8` 逐位相同，3.2 B Ⓠ），FP8 与行 scale 按路由行（token·7 + 槽）
   写进 4 张卡落地区的 [本次奇偶, 本卡片] → 每卡的 Down H 读 w2h 算本卡 `H`/4 列（1280 列）、整个 `K`（4 片 × 576），按排序行写
   routes [行, 1280] → 出口按 token 加 7 条路由行、推给各卡、拼列 → 各卡同一个 `out` [M, `H`]。shared 是第 7 条路由（expert `E`
-  的块，读 shared w2 的本卡 1280 行 × 各卡切片）。与默认构造只差求和次序：Down 一次加完整个 `K`（默认是每卡加自己的 576 片、
-  再跨卡按卡号序加），路由和与拼列各舍入一次。
+  的块，读 shared w2 的本卡 1280 行 × 各卡切片）。与 TP 排法只差求和次序：Down 一次加完整个 `K`（TP 排法是每卡加自己的 576 片、
+  再跨卡按卡号序加），路由行与 token 和各舍入一次。
 - **任务划分**（按角色，一行一个 kernel；三种块的完整流程在主路径图下面的表里）：
 
   | 变体 | 用在哪 | 每 CU 几个 WG（受什么限） | 寄存器 → 每 SIMD 最多几个 wave | LDS / WG | WG tile | wave 数 | wave / SIMD（每个 WG → 满载） | 排布 | 每个 wave 管什么 |
   |---|---|---|---|---|---|---|---|---|---|
-  | 排序并量化 x `stream_prep` | 第一个 kernel（同 TP 路径的 stream 档，3.1 B） | 同 3.1 B | 同 3.1 B | 同 3.1 B | 同 3.1 B | 4 | 同 3.1 B | 同 3.1 B | 同 3.1 B |
+  | 排序并量化 x `stream_prep` | 第一个 kernel（3.1 B，shared 并进） | 同 3.1 B | 同 3.1 B | 同 3.1 B | 同 3.1 B | 4 | 同 3.1 B | 同 3.1 B | 同 3.1 B |
   | Gate/Up `gateup_stream_bmB_sh_q_h_ar`（B = 16 / 32 / 64） | 排序之后 | 6 / 5 / 4（寄存器；块 64 也受 LDS） | 76 → 6 / 88 → 5 / 128 → 4（块 64 溢出 2 个） | 8.1 / 8.1 / 16 KiB | 16 / 32 / 64 行 × 64 个通道（gate、up 各 64 个），走完整个 K | 4 | 1 → 6 / 5 / 4 | 1×4 | 一个 16 通道的 gate 块与同通道的 up 块 |
   | Down H `down_stream_h_bmB_sh_ar`（块 32：M 137–832） | Gate/Up 之后 | 4 / 3 / 1（寄存器；块 64 也受 LDS） | 126 → 4 / 161 → 3 / 256 → 2（块 64 溢出 3 个） | 9.4 / 18.6 / 37.1 KiB | 16 / 32 行 × 128 列、64 行 × 256 列，整个 K（4 片 × 5 个单元） | 4 / 4 / 8 | 1 → 4 / 3、2 → 2 | 1×4 / 1×4 / 1×8 | 32 列（2 个 N16 块）× 块里有效的 M16 块 |
   | 同上，块 32、M 65–136 | 同上 | 2（寄存器） | 247 → 2（SGPR 溢出 12 个） | 18.6 KiB | 32 行 × 256 列，整个 K | 4 | 1 → 2 | 1×4 | 64 列（4 个 N16 块）× 块里有效的 M16 块 |
   | 出口 `hsplit_cat_lamport` | Down H 之后 | 8（wave 上限） | 26 → 8 | 0 | 4 个单元（一个单元 = 一个 token 的 256 列） | 4 | 1 → 8 | 不按输出切（单元号 = WG 号 × 4 + wave） | 一个单元 |
 
   - grid = Gate/Up：(`I`/64 = 9, 排序块上界)；Down H：(1280 ÷ 每 WG 列数 = 10 / 10（M ≤ 136：5）/ 5, 排序块上界)；M > 256 时两者的 routed 块按
-    XCD 4 块一组补到整轮（`dp_stream_xcd_chunk`，同 DS DP4 stream 档）；出口 ⌈5M/4⌉ 个 WG。
+    XCD 4 块一组补到整轮（`dp_stream_xcd_chunk`，同 DS DP 的 stream 档）；出口 ⌈5M/4⌉ 个 WG。
 
   | 例子 | grid | WG 数 | 每 CU | 几轮 |
   |---|---|---|---|---|
@@ -4045,8 +4082,8 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>块 16</td><td>DS TP4 <code>w2h_only</code>，M 17–64（捕获里 10–64）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS TP4 w2h_only（M 17–64） · 主路径</summary><pre>常量：M = 32（32 个 token × 7 条路由 = 224 个有效行）；块 16：routed 每个 expert 0–2 行有效，约 150 个非空 routed 块 + shared 2 块；
+<tr><td>块 16</td><td>DS AR，M 17–64（捕获里 10–64）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · DS AR（M 17–64） · 主路径</summary><pre>常量：M = 32（32 个 token × 7 条路由 = 224 个有效行）；块 16：routed 每个 expert 0–2 行有效，约 150 个非空 routed 块 + shared 2 块；
      本卡 1280 列 = 10 个列组 × 128 列；整个 K = 4 片 × 576（片 q = 第 q 张卡的 I 切片 = 4 个 128-K 组 + 64-K 尾）
 主流
   排序并量化 x（stream_prep：各卡同样排全部 M 行，shared 列并进 expert E 的块）
@@ -4070,7 +4107,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
      → 逐字轮询 3 张卡的片（有界，超时置求和错误位）→ 写进 out 的那些列 → 写回全 1 → 翻单元奇偶
      → b → 每个 WG 到达计数 + 1，最后到的翻落地区的奇偶、计数清零</pre></details></td></tr>
 <tr><td>块 32</td><td>M 65–832</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS TP4 w2h_only（M 65–832） · 主路径 + Ⓑ 块 32</summary><pre>常量：M = 136（136 个 token × 7 条路由 = 952 个有效行）；块 32：routed 每个 expert 约 2 行有效，约 340 个非空 routed 块 + shared 5 块； ◀Ⓑ
+<tr><td colspan="2"><details><summary>完整流程 · DS AR（M 65–832） · 主路径 + Ⓑ 块 32</summary><pre>常量：M = 136（136 个 token × 7 条路由 = 952 个有效行）；块 32：routed 每个 expert 约 2 行有效，约 340 个非空 routed 块 + shared 5 块； ◀Ⓑ
      本卡 1280 列 = 5 个列组 × 256 列（M 137–832：10 个列组 × 128 列）；整个 K = 4 片 × 576（片 q = 第 q 张卡的 I 切片 = 4 个 128-K 组 + 64-K 尾） ◀Ⓑ
 主流
   排序并量化 x（stream_prep：各卡同样排全部 M 行，shared 列并进 expert E 的块）
@@ -4094,7 +4131,7 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
      → 逐字轮询 3 张卡的片（有界，超时置求和错误位）→ 写进 out 的那些列 → 写回全 1 → 翻单元奇偶
      → b → 每个 WG 到达计数 + 1，最后到的翻落地区的奇偶、计数清零</pre></details></td></tr>
 <tr><td>块 64</td><td>M 833–2816；更大的批分段跑</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS TP4 w2h_only（M 833–2816，及分段的大批） · 主路径 + Ⓒ 块 64</summary><pre>常量：M = 1024（1024 个 token × 7 条路由 = 7168 个有效行）；块 64：routed 每个 expert 约 16 行有效，384 个非空 routed 块 + shared 16 块； ◀Ⓒ
+<tr><td colspan="2"><details><summary>完整流程 · DS AR（M 833–2816，及分段的大批） · 主路径 + Ⓒ 块 64</summary><pre>常量：M = 1024（1024 个 token × 7 条路由 = 7168 个有效行）；块 64：routed 每个 expert 约 16 行有效，384 个非空 routed 块 + shared 16 块； ◀Ⓒ
      本卡 1280 列 = 5 个列组 × 256 列；整个 K = 4 片 × 576（片 q = 第 q 张卡的 I 切片 = 4 个 128-K 组 + 64-K 尾） ◀Ⓒ
 主流
   排序并量化 x（stream_prep：各卡同样排全部 M 行，shared 列并进 expert E 的块）
@@ -4142,29 +4179,28 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
 
 </details>
 
-- **关键设计**：sglang 的 ar 实例（decode，bs 1–136，CUDA graph）在只建 w2h 时，过 decode 档也得读 w2h，于是跨卡要多一次层中
-  同步：Down 前要拿到 4 张卡的 `mid`。`mid` 全收集用 CU 远端写、按路由落地、数据即旗（不发旗、不计段、不用确定性排序），由 Gate/Up
-  收尾直接写进 4 张卡；出口按单元的 lamport 交换（与 `moesum_lamport` 同一套奇偶 + 哨兵，单元是一个 token 的 256 列，只拼列不相加）。
-  比 TP 路径省掉 `row_quant_fp8` 与半个出口，多出 Gate/Up 的远端写与 Down H 的轮询；同窗对默认构造：CUDA graph 下 M 10–136 持平或更快
-  （±1.5%）、256 慢 1.5%（K / B）、512 快 1.5%，eager bench 协议 M 17–136 持平（±1.3%）、256 慢 2%；M 2048 起跨卡字节多 31% 且没藏住，
-  2048 / 2816 慢 10–25%，分段的 4096 / 8192 慢 1.4–1.6×（见折叠）。
+- **关键设计**：DS 的层只存 w2h，过 decode 档也读它，于是跨卡要多一次层中同步：Down 前要拿到 4 张卡的 `mid`。
+  `mid` 全收集用 CU 远端写、按路由落地、数据即旗（不发旗、不计段、不用确定性排序），由 Gate/Up 收尾直接写进 4 张卡；
+  出口按单元的 lamport 交换（与 `moesum_lamport` 同一套奇偶 + 哨兵，单元是一个 token 的 256 列，只拼列不相加）。
+  比 TP 排法省掉 `row_quant_fp8` 与半个出口，多出 Gate/Up 的远端写与 Down H 的轮询。同窗对 TP 排法：CUDA graph 下 M 10–136 持平或更快（±1.5%）、256 慢 1.5%（K / B）、512 快 1.5%，eager bench 协议 M 17–136 持平（±1.3%）、256 慢 2%；
+  M 2048 起跨卡字节多 31% 且没藏住，2048 / 2816 慢 10–25%，分段的 4096 / 8192 慢 1.4–1.6×（见折叠）：这是 DS AR 层只存 w2h、没有 prefill 档的代价，sglang 的 ar 实例（decode，bs 1–136，CUDA graph）在它之外。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
 
-- 实测（MI300X，GPU 0–3，同窗对默认构造的同一份权重与输入；graph = CUDA graph 的三种口径：K 四次调用一图背靠背、B 每次重放前
-  对齐、F 每次冲缓存；eager = 第 4 节 bench 的协议（冲缓存 + 空等 + 对齐）与背靠背；比值是 3 个独立进程的均值）。默认构造在捕获里 M ≤ 9 是 decode 档、
-  10–16 是 TP 路径的 stream 档（10–12 三行是另一窗、默认在捕获里也走 stream 档时的数），eager 到 16 是 decode 档；`w2h_only` 的 eager 也到 16 是 decode 档（3.2 A 读 w2h 的整层单 kernel）：
+- 实测（MI300X，GPU 0–3，同窗对 TP 排法的层（同 DS 形状）的同一份权重与输入；graph = CUDA graph 的三种口径：K 四次调用一图背靠背、B 每次重放前
+  对齐、F 每次冲缓存；eager = 第 4 节 bench 的协议（冲缓存 + 空等 + 对齐）与背靠背；比值是 3 个独立进程的均值）。TP 排法在捕获里 M ≤ 9 是 decode 档、
+  10–16 是它的 stream 档（10–12 三行是另一窗的数），eager 到 16 是 decode 档；DS 的 eager 也到 16 是 decode 档（3.2 A 读 w2h 的整层单 kernel）：
 
-  | bs | 默认 µs（graph K / B / F） | ÷ 默认：graph K / B / F | ÷ 默认：eager bench / 背靠背 | 走哪档（捕获里；eager） |
+  | bs | TP 排法 µs（graph K / B / F） | ÷ TP 排法：graph K / B / F | ÷ TP 排法：eager bench / 背靠背 | 走哪档（捕获里；eager） |
   |---|---|---|---|---|
   | 8 | 85.2 / 90.9 / 97.1 | 0.976 / 0.995 / 0.992 | 0.999 / 0.781 | 两边 decode；两边 decode |
   | 9 | 94.0 / 98.7 / 105.2 | 0.990 / 1.011 / 0.995 | 1.013 / 0.855 | 同上 |
-  | 10 | 95.1 / 100.3 / 112.6 | 0.989 / 0.979 / 0.966 | 1.022 / 0.981 | 这一档、默认 TP stream；两边 decode |
+  | 10 | 95.1 / 100.3 / 112.6 | 0.989 / 0.979 / 0.966 | 1.022 / 0.981 | 这一档、TP 排法的 stream 档；两边 decode |
   | 11 | 105.7 / 111.3 / 121.3 | 0.999 / 0.982 / 0.995 | 1.023 / 0.943 | 同上 |
   | 12 | 111.6 / 122.5 / 133.7 | 0.991 / 0.975 / 0.984 | 1.023 / 1.022 | 同上 |
   | 13 | 117.7 / 121.9 / 132.4 | 0.990 / 0.992 / 1.010 | 1.039 / 1.025 | 同上 |
   | 16 | 128.5 / 131.6 / 141.3 | 1.000 / 1.004 / 1.018 | 1.041 / 1.043 | 同上 |
-  | 17 | 134.0 / 138.9 / 145.8 | 1.013 / 0.978 / 1.006 | 0.991 / 1.008 | 这一档、默认 TP stream（块 16） |
+  | 17 | 134.0 / 138.9 / 145.8 | 1.013 / 0.978 / 1.006 | 0.991 / 1.008 | 这一档、TP 排法的 stream 档（块 16） |
   | 24 | 178.9 / 178.1 / 184.4 | 1.010 / 0.983 / 1.007 | 1.008 / 1.027 | 同上 |
   | 32 | 218.8 / 211.7 / 222.8 | 0.999 / 0.995 / 0.988 | 1.000 / 0.996 | 同上 |
   | 48 | 296.5 / 278.3 / 289.3 | 1.000 / 0.996 / 0.975 | 1.009 / 1.034 | 同上 |
@@ -4174,30 +4210,30 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   | 136 | 474.1 / 473.4 / 509.5 | 1.002 / 0.997 / 0.976 | 0.989 / 1.005 | 同上（另一窗） |
   | 256 | 541.3 / 545.2 / 583.9 | 1.014 / 1.015 / 0.992 | 1.018 / 1.021 | 同上 |
   | 512 | 608.5 / 596.7 / 644.7 | 0.986 / 0.984 / 0.968 | 0.984 / 0.986 | 同上 |
-  | 1024 | 717.6 / 696.5 / 726.7 | 1.012 / 1.014 / 0.994 | 1.070 / 1.009 | 这一档（块 64）、默认流式 `Down_tp` |
+  | 1024 | 717.6 / 696.5 / 726.7 | 1.012 / 1.014 / 0.994 | 1.070 / 1.009 | 这一档（块 64）、TP 排法的流式 `Down_tp` |
   | 2048 | 927.1 / 910.2 / 925.8 | 1.099 / 1.123 / 1.124 | 1.172 / 1.169 | 同上（2 进程） |
   | 2816 | 1093.9 / 1073.7 / 1084.4 | 1.188 / 1.224 / 1.216 | 1.252 / 1.240 | 同上（2 进程） |
-  | 4096 | 1449.8 / 1423.3 / 1460.2 | 1.405 / 1.438 / 1.411 | 1.417 / 1.453 | 这一档分两段、默认 prefill 档（2 进程） |
+  | 4096 | 1449.8 / 1423.3 / 1460.2 | 1.405 / 1.438 / 1.411 | 1.417 / 1.453 | 这一档分两段、TP 排法的 prefill 档（2 进程） |
   | 8192 | 2382.7 / 2390.5 / 2451.2 | 1.593 / 1.592 / 1.559 | 1.526 / 1.617 | 这一档分三段、同上（2 进程） |
 
   M 10–12 捕获里两边都是 stream 档，这一档快 0.1–3.4%；13–136 在 ±1.5% 内；256 在 K / B 慢 1.5%、F 不慢。块 32 到 M 136 的
   Down H 每个 wave 管 4 个 N16 块（每 WG 256 列，读每个落地行的 WG 少一半）：同窗对每 WG 128 列，M 80 / 96 / 128 / 136 的 K 快
   0.8 / 0.6 / 1.5 / 1.1%、eager bench 快 1.2 / 0.3 / 1.5 / 1.6%，M 256 / 512 的 K 慢 0.5 / 1.2%，所以只用到 136。eager 的 13–16
-  是两边的 decode 档（3.2 A 读 w2h 的整层单 kernel 的代价），8–11 的背靠背受主机下发限（`w2h_only` 的 decode 档一个 kernel，默认
+  是两边的 decode 档（3.2 A 读 w2h 的整层单 kernel 的代价），8–11 的背靠背受主机下发限（DS 的 decode 档一个 kernel，TP 排法
   两个）。M 1024 的 eager bench 慢 7%、graph 不慢（块 64 的 Down H 有 3 个 VGPR 溢出，没查）。M 2048 起跨卡字节露出：逐 kernel（4 卡，
-  torch.profiler）M 2816 的 Gate/Up 765 µs（默认 479 + `row_quant_fp8` 16）、Down H 301 µs（默认带交换的 Down 513）、出口 256 µs
-  （默认收集 14）；每卡收的字节是默认的 1.31 倍（3 张卡各推 `mid` M·7·592 B 与本卡列 M·2560 B，默认 reduce-scatter + all-gather
+  torch.profiler）M 2816 的 Gate/Up 765 µs（TP 排法 479 + `row_quant_fp8` 16）、Down H 301 µs（TP 排法带交换的 Down 513）、出口 256 µs
+  （TP 排法收集 14）；每卡收的字节是 TP 排法的 1.31 倍（3 张卡各推 `mid` M·7·592 B 与本卡列 M·2560 B，TP 排法 reduce-scatter + all-gather
   各 M·2560 B），Gate/Up 收尾的远端写与出口的交换都没藏进计算。
 
 - 数值（M 17–8192，4 卡，每个 M 2 组带屏蔽、补齐行的输入）：对独立 FP32 参考（按行量化的 `mid`）calc_diff 2.8e-6–3.0e-6、err_ratio
-  0.39–0.69%（默认构造到 2816 是 4.2e-6–4.4e-6、0.40–0.65%，2817 起是 prefill 档的 1.0e-4、1.6–2.1%）；对默认构造的输出 err_ratio
+  0.39–0.69%（TP 排法到 2816 是 4.2e-6–4.4e-6、0.40–0.65%，2817 起是 prefill 档的 1.0e-4、1.6–2.1%）；对 TP 排法的输出 err_ratio
   0.4–0.75%（到 2816）；各卡、两次调用逐位相同，无错误位，补齐行为 0；捕获重放与 eager 逐位相同（M 17 / 64 / 136；13 / 16 的 eager
   是 decode 档，两者在判据内）。
-- 为什么按路由落地：不用确定性排序与紧凑起点（P27 的 cp 版比按路由的 cr 版慢约 1–2 µs），落地区按 token·7 + 槽寻址，读的一方
+- 为什么按路由落地：不用确定性排序与紧凑起点（按排序行落地的探针版比按路由的慢约 1–2 µs），落地区按 token·7 + 槽寻址，读的一方
   用块里各行的 token、槽算偏移；代价是落地区按最大批的路由行数开（M·7 行，不是有效排序行）。
-- 为什么 CU 远端写不用 SDMA：P27 的 SDMA 版（Gate/Up 计段、发包 kernel、Down H 等段旗）1.00–1.09×，发包 kernel 5.5–8.3 µs 在关键
+- 为什么 CU 远端写不用 SDMA：SDMA 的探针版（Gate/Up 计段、发包 kernel、Down H 等段旗）1.00–1.09×，发包 kernel 5.5–8.3 µs 在关键
   路径上；Gate/Up 收尾直接写 4 张卡，`mid` 每行 64 B 一次（经 LDS 拼行），各卡 Down H 读本地内存。
-- 为什么行 scale：与默认构造的量化逐位相同（同 `row_quant_fp8`），只差求和次序；1×128 组量化（M17 的 DP 版）误差大一个量级
+- 为什么行 scale：与 TP 排法的量化逐位相同（同 `row_quant_fp8`），只差求和次序；1×128 组量化（DP 版的做法）误差大一个量级
   （对按行参考 3.1–3.6%），且 Gate/Up 收尾多组同步。Down H 每片的 5 个单元接成一条 MFMA 累加链、片末乘一次行 scale（组版每个单元
   乘一次组 scale），块 32 / 64 的 VALU 少 2% / 17%。
 - 数据即旗的条件：落地区的每个字都由写方写到（行 scale 那 16 B 整段写，后 12 B 写 0），读方查到哨兵就整片重读；量化值的字节不会是
@@ -4205,12 +4241,13 @@ SDMA（3 条队列，各到一张对端卡；队列内按序）
   第 n + 1 次出口的发送（对端第 n + 1 次出口要收它），kernel 边界保证复位先落地。复位放在出口的单元里（发出之后、轮询之前），藏在
   等对端的时间里；每个 WG 读奇偶字之后才到达，最后到的翻奇偶。
 - 分段（≥ 2817）：最简单的正确做法，每段一次完整的协议、权重各读一遍；M 2817 / 4096 两段、8192 三段（都过判据、各卡与两次调用
-  逐位）；代价是各段之和，对默认的 prefill 档 4096 慢 1.41–1.45×、8192 慢 1.53–1.62×（上表）。
-- 显存：每层每卡 `memory_allocated` 1746.6 MB（默认构造 1762.3 MB；同 3.2 A 的测法），比只有 decode 档时多 9.1 MB（shared w1 的
+  逐位）；代价是各段之和，对 TP 排法的 prefill 档 4096 慢 1.41–1.45×、8192 慢 1.53–1.62×（上表）。
+  最后一段的路由先复制：它是整批路由张量的尾部视图，排序按 16 B 一块读、读过末尾最多 12 B，整批张量恰止于一段显存映射的末端时（bench 的 M16384 遇到过）访存出错；复制出的张量另行分配，不再与调用方张量共末尾。不分段的调用读调用方的路由张量，约束见 3.1 B 折叠。
+- 显存：每层每卡 `memory_allocated` 1746.6 MB（TP 排法 1762.3 MB；同 3.2 A 的测法），比只有 decode 档时多 9.1 MB（shared w1 的
   stream 布局 5.9 MB、`_sw2s` 2.9 MB）；工作区另 144 MiB（落地区 89 MiB + 收件箱 55 MiB，DS、`max_local_tokens` ≥ 704；256 时 52.4 MiB；对称堆，
   不计进 `memory_allocated`）。
-- 与 P27 探针（cr1）的差别：片内累加链（探针每单元乘一次 scale）、行 scale 整 16 B 写（探针 4 B，读方要分数据字与填充字）、落地区
-  复位挪到出口的单元里（探针在出口开头整段复位、再交换）、重读时每轮直接写 LDS（不带寄存器）；P27 的 cr1 在 M 64–136 慢 1.6–4.9%，
+- 与按路由落地的探针版的差别：片内累加链（探针每单元乘一次 scale）、行 scale 整 16 B 写（探针 4 B，读方要分数据字与填充字）、落地区
+  复位挪到出口的单元里（探针在出口开头整段复位、再交换）、重读时每轮直接写 LDS（不带寄存器）；探针版在 M 64–136 慢 1.6–4.9%，
   这里 −0.3–1.4%（K / B）。
 - 没做的：Down H 先算本卡那一片（片序按卡号轮转，等对端的时间更长）；块 64 的 Down H 有 3 个 VGPR 溢出（M ≥ 833 不是 sglang ar
   实例的范围，没调）；落地区单套（读方算完一块就复位，要块内 10 个列组的到达计数）。
@@ -4309,7 +4346,7 @@ DS DP4 的 prefill 档（`M_r` ≥ 1025）试过把 Down 改成 2×2：每卡只
 | 两个列块一个 item（x 流一遍） | 2560 列 = 5 个 512 列块，不能两两成对，未做 |
 | 起点 | `M_r` 1024 所有窗口 1.04–1.09（Down 持平，交换与量化是净增）→ 从 1025 起 |
 
-**代价**：每层每卡多 0.57 GB 权重；`set_weights` 变成集体调用（DS DP4 本来就是）；代码相对现状 +3446 / −141 行
+**代价**：每层每卡多 0.57 GB 权重；`set_weights` 变成集体调用（DS 的层本来就是）；代码相对现状 +3446 / −141 行
 （11 个文件：新计算体、拷贝引擎队列、交换与逆映射 kernel、Gate/Up 与求和的 2×2 分支、用例）。
 
 **若要再做**：功耗墙下只有减能量的改动会变成稳态时间。按大小：① 权重读（每 64×512 块 288 KiB，最大的一项）：
@@ -4323,7 +4360,7 @@ DS DP4 的 prefill 档（`M_r` ≥ 1025）试过把 Down 改成 2×2：每卡只
 #### G. 跨层：MoE 尾巴能否藏进下一层 GEMM（替身测量，未采用）
 
 问题：MoE 出口的跨卡求和（DP 为 RS）能否藏到下一层的 RMSNorm + GEMM 类算子下面（RMSNorm 太短，要找 GEMM）。
-DS DP4 的 prefill 档（`M_r` 2048 / 4096 / 8192）里这段求和在 Down_tp 内：计算 WG 全部结束后，末列块的 X / Y 与末步等待
+TP 排法的 DS DP4 prefill 档（`M_r` 2048 / 4096 / 8192；DS 的层现走 H 切，3.5 E）里这段求和在 Down_tp 内：计算 WG 全部结束后，末列块的 X / Y 与末步等待
 还要 196 / 242 / 482 µs（下称尾巴；测于末列块 X / Y 256 / 128，下称现状），约占「本层 + 下一层首段」的 7.4 / 5.2 / 5.4%。
 下一层 attention 的输入就是本层输出，能与尾巴重叠的只有不依赖它的工作（两批交错的另一批）。用替身量这部分的上界：
 现状只藏住尾巴的 6–19%；本层与下一层的 kernel 都改后 32–46%，稳态约快 2% → 不为此改框架。
@@ -4348,11 +4385,11 @@ DS DP4 的 prefill 档（`M_r` 2048 / 4096 / 8192）里这段求和在 Down_tp �
 
 \* 另一组进程，÷ 同组的 S；小 tile 版 GEMM 单卡与 hipBLASLt 同速。
 
-现行 `M_r` ≤ 2048 的末列块已是 64 / 32（即上表第二行，3.5 D），4096 / 8192 仍是现状。
+DS 行的 `dp_prefill` 在 `M_r` ≤ 2048 的末列块是 64 / 32（即上表第二行，3.5 D；DS 的层现走 H 切，走不到它），4096 / 8192 是现状。
 
 **为什么藏不住**：
 1. 尾巴里的 CU 被占着：X / Y 与计算 WG 同一个 kernel，每个 WG 占 4 个 wave × 223 个寄存器 + 20 KiB LDS（每 CU 最多 2 个）；
-   末列块的 256 + 128 = 384 个 X / Y（现行 `M_r` ≤ 2048 为 64 + 32 个）排在 grid 最后，计算一结束就铺满 304 个 CU 等数据。
+   末列块的 256 + 128 = 384 个 X / Y（DS 行 `M_r` ≤ 2048 为 64 + 32 个）排在 grid 最后，计算一结束就铺满 304 个 CU 等数据。
    hipBLASLt 的 GEMM 每个 WG 要 432–456 个寄存器、60–63.5 KiB LDS，即一整个 CU：CU 上只要还有一个尾巴 WG 就放不进。
 2. GEMM 的波次：`M_r` 8192 的 GEMM1 只有 301 个 WG（约一波），有 CU 被占就变两波。G 下放行后 RMSNorm 474 µs 才完成
    （单独 59 µs），GEMM1 在层结束后 136 µs 才完成，替身从放行起共 1777 µs（同窗串行 1335）：尾巴里几乎没前进。
@@ -4365,7 +4402,7 @@ DS DP4 的 prefill 档（`M_r` 2048 / 4096 / 8192）里这段求和在 Down_tp �
 - 框架：MoE 层异步返回 +「计算结束」信号（上面的 1 WG 等待 kernel 即原型）；有不依赖本层输出的工作可发（两批交错）。
   按 token 分块就绪在现有 Down_tp 上不成立：它按列块主序，所有 token 要到最后一个列块才齐；
   改成 token 主序就是按 token 分段，每段要再读一遍 w2。
-- 本层 kernel：尾巴让出 CU，末列块 X / Y 减到 64 / 32 即可（层本身不慢；`M_r` ≤ 2048 已采用，3.5 D）；再进一步把 X / Y 挪出计算 kernel 或交给拷贝引擎。
+- 本层 kernel：尾巴让出 CU，末列块 X / Y 减到 64 / 32 即可（层本身不慢；DS 行 `M_r` ≤ 2048 的设置，3.5 D）；再进一步把 X / Y 挪出计算 kernel 或交给拷贝引擎。
 - 下一层 kernel：小资源、多波次的 GEMM（例：64 × 128 tile 的 FP8 GEMM，104 个寄存器、16 KiB LDS）。
 
 <details><summary>为什么这样排 · 实测 · 试过不行的</summary>
@@ -4396,7 +4433,7 @@ DS DP4 的 prefill 档（`M_r` 2048 / 4096 / 8192）里这段求和在 Down_tp �
 
 **末列块 X / Y 减到 64 / 32**（hipBLASLt 替身）：尾巴 179 / 259 / 473 µs，S − G = 2 / 95 / 90 µs，
 G ÷ 现状 S（bench）0.973 / 0.977 / 0.986；层本身 ÷ 现状 0.980 / 0.998 / 0.997（bench）。
-`M_r` 2048 只改这一项，层的 bench 快 2.0%、稳态快 0.4%（现行 `M_r` ≤ 2048 已采用，取值依据与复核见 3.5 D）。
+`M_r` 2048 只改这一项，层的 bench 快 2.0%、稳态快 0.4%（DS 行 `M_r` ≤ 2048 的设置，取值依据与复核见 3.5 D）。
 减到 32 / 16：尾巴变长，`M_r` 8192 的层本身慢 3.2%（bench）/ 2.5%（稳态）。
 
 **下一层 GEMM 换成小 tile 版**（64 × 128 × 128 tile 的 FP8 GEMM；单卡替身 305 / 571 / 1077 µs，hipBLASLt 306 / 558 / 1080）：
@@ -4445,15 +4482,15 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 | 形态 | 适用路径 | 做法 |
 |---|---|---|
-| 混合 | #1（DS M1–16、MTP M1–6、Pro M1–22）、#2（DS、MTP、Pro） | 作末槽列并进 decode Gate/Up 与 Down（[3.2 A](#a-decode)、[3.4 A](#a-decode-混合)） |
-| 折叠 | #3–#5、#6–#8（DS 与 Pro DP 的 #8 除外；stream 档的 DS / Pro 只在下一行的档外） | 三个 kernel 按 `I` 切片算全部 `M` 行，当一条路由并进求和（[3.6 A](#a-折叠)） |
-| 并进 routed | DS / Pro 的 stream 档（#3–#5、#6），按 `M` 分档（`LayerTune.stream_fused_shared`） | 作 expert `E` 的 ⌈M/BM⌉ 个块并进流式 Gate/Up 与 Down，没有侧流（[3.6 C](#c-并进-routedstream-档)） |
-| 折叠 · Down 进 `Down_tp` | Pro AR 的 #7（M ≥ 8192）、DS AR 的 #7（M ≥ 8192）（`LayerTune.shared_in_downtp_min_m`） | Gate/Up 与中间步同折叠；shared Down 不单独发 GEMM，改作 `Down_tp` 每列块的 C_s 任务（[3.6 A](#a-折叠) Ⓓ、[3.4 C](#c-prefill) Ⓢ） |
-| 本地 | DS DP 的 #8（`M_r` ≥ 865，不建 H 切的层 ≥ 705）、Pro DP8 的 #8（`M_r` ≥ 353） | 每卡用完整的 shared 权重只算本卡 `M_r` 行，在侧流上与入口并行，只进 home 卡的求和（[3.6 B](#b-本地)） |
+| 混合 | #1（DS M1–16、MTP M1–6、Pro M1–22）、#2（DS、MTP、Pro） | 作末槽列并进 decode Gate/Up 与 Down（[3.2 A](#a-decode)、[3.4 A](#a-decode-混合)；DS 在读 w2h 的整层单 kernel 里，同样作末槽列） |
+| 折叠 | MTP 的 #3–#8；Pro 的 stream 档 M 257–832 与 AR 的 #7（DS 不用） | 三个 kernel 按 `I` 切片算全部 `M` 行，当一条路由并进求和（[3.6 A](#a-折叠)） |
+| 并进 routed | DS 的整个 stream 档（H 切的第 7 条路由，AR 与 DP 都是）；Pro 的 stream 档按 `M` 分档（`LayerTune.stream_fused_shared`） | 作 expert `E` 的 ⌈M/BM⌉ 个块并进流式 Gate/Up 与 Down，没有侧流（[3.6 C](#c-并进-routedstream-档)） |
+| 折叠 · Down 进 `Down_tp` | Pro AR 的 #7（M ≥ 8192，`LayerTune.shared_in_downtp_min_m`） | Gate/Up 与中间步同折叠；shared Down 不单独发 GEMM，改作 `Down_tp` 每列块的 C_s 任务（[3.6 A](#a-折叠) Ⓓ、[3.4 C](#c-prefill) Ⓢ） |
+| 本地 | DS DP 的 prefill 档（`M_r` ≥ 1121，H 切）、Pro DP8 的 #8（`M_r` ≥ 353） | 每卡用完整的 shared 权重只算本卡 `M_r` 行，在侧流上与入口并行，只进 home 卡的求和（[3.6 B](#b-本地)） |
 
 #### A. 折叠
 
-- **用在哪**：#3–#5、#6–#8 中 DS / MTP / Pro 的 shared 分支（DS 与 Pro DP 的 #8 走 [3.6 B](#b-本地)），标签 `shared_fold_gemm_gateup` → `shared_fold_mid` → `shared_fold_gemm_down`。
+- **用在哪**：MTP 的 #3–#8 与 Pro 的 stream 档 M 257–832、AR 的 #7 的 shared 分支（Pro DP8 的 #8 走 [3.6 B](#b-本地)；DS 不用：stream 档并进 routed，DP 的 prefill 档本地），标签 `shared_fold_gemm_gateup` → `shared_fold_mid` → `shared_fold_gemm_down`。
 - **输入 → 输出**：`xq` FP8 `[M, H]`、`xs`、shared 的 FP8 权重与路由权重 → `routes` 末 `M` 行的 bf16 shared 结果，`loc` 末槽列指向它。
 - **任务划分**：
 
@@ -4486,19 +4523,19 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
 <tr><td>stream 档，求和 kernel 之前汇合</td><td>#3–#5（<code>moesum_lamport</code> / <code>reduce_flag</code> 之前）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP / Pro（#3–#5） · 主路径</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel
+<tr><td colspan="2"><details><summary>完整流程 · MTP / Pro（#3–#5） · 主路径</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → Down → 等侧流 → 求和 kernel
 侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
       （写 routes 末 M 行与 loc 末槽列）</pre></details></td></tr>
 <tr><td>stream 档，<code>Down_tp</code> 之前汇合</td><td>#6（<code>Down_tp</code> 要读 shared 行）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP / Pro AR（#6） · 主路径 + Ⓐ Down_tp 前汇合</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → 等侧流 → Down_tp → gather ◀Ⓐ
+<tr><td colspan="2"><details><summary>完整流程 · MTP / Pro AR（#6） · 主路径 + Ⓐ Down_tp 前汇合</summary><pre>主流：前端 → 记事件 → routed Gate/Up → 行量化 → 等侧流 → Down_tp → gather ◀Ⓐ
 侧流：（主流发出 routed Gate/Up 之后才发）等事件 → shared Gate/Up GEMM → 中间步 → shared Down GEMM
       （写 routes 末 M 行与 loc 末槽列）</pre></details></td></tr>
-<tr><td>prefill 档，不开侧流</td><td>#7、#8（DS 与 Pro DP 的 #8 除外）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · DS / MTP / Pro AR（#7） · 主路径 + Ⓑ 主流串行</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM（写 routes 末 M 行与 loc 末槽列） ◀Ⓑ
-      → routed Gate/Up → 行量化 → Down_tp → gather ◀Ⓑ</pre></details><details><summary>完整流程 · DS / MTP DP（#8） · 主路径 + Ⓑ 主流串行 + Ⓒ 只等不拷</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM（写 routes 末 M 行与 loc 末槽列） ◀Ⓑ
+<tr><td>prefill 档，不开侧流</td><td>MTP 的 #7、#8；Pro AR 的 #7（M &lt; 8192）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · MTP / Pro AR（#7） · 主路径 + Ⓑ 主流串行</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM（写 routes 末 M 行与 loc 末槽列） ◀Ⓑ
+      → routed Gate/Up → 行量化 → Down_tp → gather ◀Ⓑ</pre></details><details><summary>完整流程 · MTP DP（#8） · 主路径 + Ⓑ 主流串行 + Ⓒ 只等不拷</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM（写 routes 末 M 行与 loc 末槽列） ◀Ⓑ
       → routed Gate/Up → 行量化 → Down_tp → wait ◀ⒷⒸ</pre></details></td></tr>
-<tr><td>prefill 档，shared Down 进 <code>Down_tp</code></td><td>Pro AR 的 #7（M ≥ 8192）、DS AR 的 #7（M ≥ 8192）</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Pro / DS AR（#7，M ≥ 8192） · 主路径 + Ⓑ 主流串行 + Ⓓ Down 进 Down_tp</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步（写 a2 / ms 末 M 行与 loc 末槽列） ◀Ⓓ
+<tr><td>prefill 档，shared Down 进 <code>Down_tp</code></td><td>Pro AR 的 #7（M ≥ 8192）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · Pro AR（#7，M ≥ 8192） · 主路径 + Ⓑ 主流串行 + Ⓓ Down 进 Down_tp</summary><pre>主流：前端 → shared Gate/Up GEMM → 中间步（写 a2 / ms 末 M 行与 loc 末槽列） ◀Ⓓ
       → routed Gate/Up → 行量化（写 a2 / ms 前 M·TOPK 行）→ Down_tp（每列块的 C 后接 C_s，写 routes 的 shared 行）→ gather ◀Ⓓ</pre></details></td></tr>
 </tbody>
 </table>
@@ -4532,7 +4569,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 </details>
 
-<details><summary>Ⓓ Down 进 Down_tp · Pro AR 的 #7（M ≥ 8192）、DS AR 的 #7（M ≥ 8192）：中间步把 FP8 结果与 scale 写进 a2 / ms 的末 M 行、不发 shared Down GEMM；Down_tp 每列块在 routed 的 C 之后多 ⌈M/64⌉ 个 C_s 任务算 shared Down，写 routes 的 shared 行（3.4 C Ⓢ）</summary>
+<details><summary>Ⓓ Down 进 Down_tp · Pro AR 的 #7（M ≥ 8192）：中间步把 FP8 结果与 scale 写进 a2 / ms 的末 M 行、不发 shared Down GEMM；Down_tp 每列块在 routed 的 C 之后多 ⌈M/64⌉ 个 C_s 任务算 shared Down，写 routes 的 shared 行（3.4 C Ⓢ）</summary>
 
 ```diff
 - 主流：前端 → shared Gate/Up GEMM → 中间步 → shared Down GEMM（写 routes 末 M 行与 loc 末槽列）
@@ -4601,7 +4638,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 #### B. 本地
 
-- **用在哪**：Pro DP8 prefill 档（#8，`M_r` ≥ 353）与 DS DP prefill 档（`M_r` ≥ 865，不建 H 切的层 ≥ 705）的 shared，标签 `a8w4_row_quant_fp8`（主流、入口之前）→ `a8w4_quant_ag_pq` → `shared_local_fork` → `shared_local_gemm_gateup` → `shared_local_mid` → `shared_local_gemm_down`，`down_prefill_bm64_rs` 之前 `shared_join`；DS DP 的 H 切档（`M_r` ≥ 1409，Ⓗ）`shared_local_gemm_down` 挪到 `lm_tiles` 之后（前面多一个 `shared_local_after`），`shared_join` 挪到 `hsplit_y` 之前。
+- **用在哪**：Pro DP8 prefill 档（#8，`M_r` ≥ 353）与 DS DP prefill 档（`M_r` ≥ 1121，全是 H 切，Ⓗ）的 shared，标签 `a8w4_row_quant_fp8`（主流、入口之前）→ `a8w4_quant_ag_pq` → `shared_local_fork` → `shared_local_gemm_gateup` → `shared_local_mid` → `shared_local_gemm_down`，`down_prefill_bm64_rs` 之前 `shared_join`；DS DP（Ⓗ）的 `shared_local_gemm_down` 挪到 `lm_tiles` 之后（前面多一个 `shared_local_after`），`shared_join` 挪到 `hsplit_y` 之前。
 - **输入 → 输出**：本卡 `x` bf16 `[M_r, H]` 与本卡路由、完整的 shared 权重（FP8 w1 `[2·I_s, H]`、w2 `[H, I_s]`，每行一个 f32 scale：Pro 6144 × 7168、7168 × 3072；DS 4608 × 5120、5120 × 2304，即 4 张卡各 576 的 `I` 切片拼成）→ `routes` 末 `M_r` 行的 bf16 shared 结果；`loc` 末槽列：本卡 token 指向这些行、其余 −1。
 - **任务划分**：
 
@@ -4636,8 +4673,8 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>本地</td><td>Pro DP8 的 #8（<code>M_r</code> 353–2048）；DS DP 的 #8（<code>M_r</code> 865–1408，不建 H 切的层 705 起；入口的 x 走 SDMA，3.1 A）同一流程</td></tr>
-<tr><td colspan="2"><details><summary>完整流程 · Pro DP8 / DS DP（#8） · 主路径</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
+<tr><td>本地</td><td>Pro DP8 的 #8（<code>M_r</code> 353–2048）</td></tr>
+<tr><td colspan="2"><details><summary>完整流程 · Pro DP8（#8） · 主路径</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
       → routed Gate/Up → 行量化 → 等侧流 → Down_tp → wait
 侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → shared Gate/Up GEMM（读 inbox 本卡槽）
       → 中间步（写本卡 token 的 loc 末槽列）→ shared Down GEMM（写 routes 末 M_r 行）</pre></details></td></tr>
@@ -4646,7 +4683,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
       → routed Gate/Up → 行量化 → 等侧流 → Down_tp → wait
 侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → 本卡 x 行量化 → shared Gate/Up GEMM ◀Ⓐ
       → 中间步（写本卡 token 的 loc 末槽列）→ shared Down GEMM（写 routes 末 M_r 行）</pre></details></td></tr>
-<tr><td>本地 · H 切</td><td>DS DP 的 #8（<code>M_r</code> ≥ 1409，H 切档，3.5 E）</td></tr>
+<tr><td>本地 · H 切</td><td>DS DP 的 prefill 档（<code>M_r</code> ≥ 1121，H 切，3.5 E）</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · DS DP（#8，H 切档） · 主路径 + Ⓗ H 切档：shared Down GEMM 等切行 tile、Y 前汇合</summary><pre>主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → x 全收集与入口（3.5 E）→ 排序（不写 loc 末槽列） ◀Ⓗ
       → routed Gate/Up → 切行 tile → 记事件 2 → 每个列组 [Down C → X → 推送] → 等侧流 → Y ◀Ⓗ
 侧流：（主流发出 quant_ag 之后、排序之前发）等事件 → loc 末槽列置 −1 → shared Gate/Up GEMM（读 inbox 本卡槽）
@@ -4654,7 +4691,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 </tbody>
 </table>
 
-<details><summary>Ⓗ H 切档：shared Down GEMM 等切行 tile、Y 前汇合 · DS DP 的 #8（`M_r` ≥ 1409）：routed 链换成 H 切（3.5 E）；shared Down GEMM 等主流切完行 tile 才发、与 Down C0 同时放行（不再夹在 Gate/Up 与 C0 之间），汇合挪到 Y 前</summary>
+<details><summary>Ⓗ H 切档：shared Down GEMM 等切行 tile、Y 前汇合 · DS DP 的 prefill 档（`M_r` ≥ 1121）：routed 链换成 H 切（3.5 E）；shared Down GEMM 等主流切完行 tile 才发、与 Down C0 同时放行（不再夹在 Gate/Up 与 C0 之间），汇合挪到 Y 前</summary>
 
 ```diff
 - 主流：本卡 x 行量化（写 inbox 本卡槽）→ 记事件 → quant_ag_pq（直写，16 个 WG；本卡行只推送）→ 排序（不写 loc 末槽列）
@@ -4714,7 +4751,7 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 
 #### C. 并进 routed（stream 档）
 
-- **用在哪**：Pro 与 DS 的 stream 档，按 `M` 分档（`LayerTune.stream_fused_shared`；DP 按汇集后的 W·`M_r` 行、与 AR 同界，DP 的行才逐位等于 AR 层）：Pro `M` ≤ 256 与 ≥ 833（DP `M_r` ≤ 32 与 ≥ 105）；DS 全部 stream 档。其余 stream 档（Pro `M` 257–832）与 MTP 仍走 [3.6 A](#a-折叠)。标签 `a8w4_gateup_stream_bmB_sh` → `a8w4_row_quant_fp8` → `a8w4_down_stream_bmB_sh`（流式 `Down_tp` 为 `a8w4_down_stream_bmB_ar_sh`；DS DP4 为 `a8w4_gateup_stream_bmB_sh_q` → `a8w4_down_stream_bmB_sh`，3.2 B Ⓠ）。
+- **用在哪**：Pro 与 DS 的 stream 档，按 `M` 分档（`LayerTune.stream_fused_shared`；DP 按汇集后的 W·`M_r` 行、与 AR 同界，DP 的行才逐位等于 AR 层）：Pro `M` ≤ 256 与 ≥ 833（DP `M_r` ≤ 32 与 ≥ 105）；DS 全部 stream 档。其余 stream 档（Pro `M` 257–832）与 MTP 仍走 [3.6 A](#a-折叠)。标签 `a8w4_gateup_stream_bmB_sh` → `a8w4_row_quant_fp8` → `a8w4_down_stream_bmB_sh`（流式 `Down_tp` 为 `a8w4_down_stream_bmB_ar_sh`）；DS 的 stream 档走 H 切，shared 是第 7 条路由：Gate/Up 的 `_sh` 块收尾自己量化（3.2 B Ⓠ），Down H 的 shared 块读 shared w2 的本卡 1280 行 × 各卡切片（3.5 E2、E3）。
 - **输入 → 输出**：同 routed 的 stream 档；`mid` 多一列（`[M, TOPK+1, I]`），shared 行按排序行写进 `routes`，`loc` 末槽列指向它。
 - **任务划分**：前端把 shared 列排成 ⌈M/BM⌉ 个 expert `E` 的块，放在 routed 块之前（第 t 行是 token t；路由权重：算 shared 时取末槽列的权重，否则 0；`loc` 末槽列：算时 t，否则 −1）。块头读到 expert `E` 就换一份计算体，tile、wave 分工与 routed 相同（[3.2 B](#b-stream)、[3.4 B](#b-stream-档)）；Gate/Up 与 Down（流式 `Down_tp` 除外）的 shared 块按 XCD 取发射号（发射号 x 优先、轮流发给 8 个 XCD；把 shared 的（通道组, 块）对按 XCD 顺序、通道组优先分下去，同一通道组的重读落在 1–2 个 XCD 的 L2 上，原来是 4–8 个）；寄存器括号里是 routed 版。
 
@@ -4747,10 +4784,10 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 <table>
 <thead><tr><th>变体</th><th>用在哪</th></tr></thead>
 <tbody>
-<tr><td>stream 档，求和 kernel 之前</td><td>Pro TP <code>M</code> ≤ 256、DP <code>M_r</code> ≤ 32 与 ≥ 105；DS TP <code>M</code> ≤ 512、DP 全部</td></tr>
+<tr><td>stream 档，求和 kernel 之前</td><td>Pro TP <code>M</code> ≤ 256、DP <code>M_r</code> ≤ 32 与 ≥ 105；DS 的整个 stream 档（shared 块同这一行，Gate/Up 收尾自己量化、Down 换 H 切的 Down H，3.5 E2、E3）</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · stream 档，求和 kernel 之前 · 主路径</summary><pre>主流：前端（shared 块排在 routed 块之前）→ Gate/Up（routed 块 + shared 块）→ 行量化（M·(TOPK+1) 行）
       → Down（routed 块 + shared 块）→ 求和 kernel</pre></details></td></tr>
-<tr><td>stream 档的 <code>Down_tp</code> 子档</td><td>Pro TP M ≥ 833；DS TP M ≥ 513</td></tr>
+<tr><td>stream 档的 <code>Down_tp</code> 子档</td><td>Pro TP M ≥ 833</td></tr>
 <tr><td colspan="2"><details><summary>完整流程 · stream 档的 Down_tp 子档 · 主路径 + Ⓐ Down_tp 子档</summary><pre>主流：前端（shared 块排在 routed 块之前）→ Gate/Up（routed 块 + shared 块）→ 行量化（M·(TOPK+1) 行）
       → Down_tp（routed 块 + shared 块）→ gather ◀Ⓐ</pre></details></td></tr>
 </tbody>
@@ -4799,40 +4836,40 @@ DS / MTP / Pro 的 FP8 shared expert 每个 token 都算、输出乘一个路由
 | kernel（形状 / 变体） | 每 WG wave | 寄存器 → 每 SIMD wave | LDS | 每 CU 同时 WG | 提前量 / 在途 |
 |---|---|---|---|---|---|
 | ① `quant_ag` | 4 | 104 → 4 | 0 | 4 | — |
-| ① `quant_ag_head`（DS DP4 #5 块 64 段：直写，只发每行首 1 KiB） | 4 | 105 → 4 | 0 | 4 | — |
-| ① `quant_ag_sort` / `quant_ag[_head]_sort_det`（DS DP4 stream 档，排序并进入口） | 4 | 104 / 107 → 4 | 6.8 / 15.8 KiB | 4（确定性排序版也受 LDS） | 推的 WG 同直写；排序 WG 同 `stream_prep` |
-| ① `quant_ag_pq_head`（DS DP4 prefill 档全部：x 由 SDMA 全收集，入口只推 scale 与路由，64 个 WG） | 4 | 18 → 8 | 0 | 8（上限） | — |
-| ① `xag_order` / `xag_send` / `xag_wait`（DS DP4 的 SDMA x：定序、发包、等齐；`xag_order` 只在 H 切档、`xag_wait` 只在 `Down_tp` 档） | 16 / 4 / 1 | 47 / 30（`Down_tp` 档 32）/ 5 → 8 | 2.1 KiB / 0 / 0 | 全卡各 1 个 WG | x 768 行一段，每段一个 COPY + FENCE |
-| ① `stream_sort_det_count` / `stream_sort_det`（DS DP4 #8 H 切的确定性排序，两次 launch） | 4 | 13 → 8 / 133 → 3 | 15.8 KiB | 4（LDS）/ 3（寄存器） | 同 `stream_prep` |
-| ① `stream_prep`（DP 的 `stream_sort` 是同一个 kernel）：DS、MTP | 4 | 118 → 4 | 3.8–6.8 KiB | 4 | 下一轮 4096 条路由的读在途 |
-| ② `gateup_decode`：MTP 混合 / 混合的 DP 版（142 是 DS 8 B 布局时的；DS 现用 16 B 布局，依据未记录） | 4 | 102 → 4 / 142 → 3 | 5.6 KiB | 4 / 3 | 6 对 / 全部先发 |
-| ② `gateup_decode_ag`：Pro / DS（都是 16 B 布局） | 4 | 158 / 144（DS 8 B 布局时）→ 3 | 7.6 / 5.6 KiB | 3 | 旗到了全部先发 |
+| ① `quant_ag_head`（直写，只发每行首 1 KiB；现行各层不发，DS 发并进排序的版本，下一行） | 4 | 105 → 4 | 0 | 4 | — |
+| ① `quant_ag_sort` / `quant_ag[_head]_sort_det`（排序并进入口：DS DP 的 stream 档发 `_det`；不带 `_det` 的现行各层不发） | 4 | 104 / 107 → 4 | 6.8 / 15.8 KiB | 4（确定性排序版也受 LDS） | 推的 WG 同直写；排序 WG 同 `stream_prep` |
+| ① `quant_ag_pq_head`（DS DP 的 prefill 档：x 由 SDMA 全收集，入口只推 scale 与路由，64 个 WG） | 4 | 18 → 8 | 0 | 8（上限） | — |
+| ① `xag_order` / `xag_send` / `xag_wait`（SDMA x：定序、发包、等齐；DS DP 的 prefill 档发前两个，`xag_wait` 与 `Down_tp` 档的 `xag_send` 只给 TP 排法的 `Down_tp` 档，现行各层不发） | 16 / 4 / 1 | 47 / 30（`Down_tp` 档 32）/ 5 → 8 | 2.1 KiB / 0 / 0 | 全卡各 1 个 WG | x 768 行一段，每段一个 COPY + FENCE |
+| ① `stream_sort_det_count` / `stream_sort_det`（DS DP 的 prefill 档 H 切的确定性排序，两次 launch） | 4 | 13 → 8 / 133 → 3 | 15.8 KiB | 4（LDS）/ 3（寄存器） | 同 `stream_prep` |
+| ① `stream_prep`（DP 的 `stream_sort` 是同一个 kernel）：MTP、DS AR | 4 | 118 → 4 | 3.8–6.8 KiB | 4 | 下一轮 4096 条路由的读在途 |
+| ② `gateup_decode`：MTP 混合 / 混合的 DP 版（142 是 DS 形状 8 B 布局时的） | 4 | 102 → 4 / 142 → 3 | 5.6 KiB | 4 / 3 | 6 对 / 全部先发 |
+| ② `gateup_decode_ag`：Pro（16 B 布局）/ DS 形状（8 B 布局时；现行各层不发） | 4 | 158 / 144 → 3 | 7.6 / 5.6 KiB | 3 | 旗到了全部先发 |
 | ② `gateup_stream`：块 16 / 32 / 64 | 4 | 65–70 → 7 / 82 → 5 / 126–128 → 4 | 8.1 / 8.1 / 16 KiB | 7 / 5 / 4（块 64 也受 LDS） | 权重提前 5 个 64-K 步；激活两组环 |
-| ② `gateup_stream_bm64_sh_ag`（DS DP4 #5 块 64 段，入口并进） | 4 | 128 → 4，溢出 7 个（8 B 布局时 18 个、scratch 每 lane 76 B） | 16 KiB | 4（也受 LDS） | 同块 64；推送 WG 每 wave 2 行在途 |
-| ② `gateup_stream_bmB_sh[_ag]_q[_h]`（DS DP4 stream 档，收尾量化 `mid`；`_h` 按 1×128 组写进 H 切落地槽） | 4 | 块 16 / 32 76 / 88（`_h` 86）→ 6 / 5；块 64 + Ⓐ 128 → 4（溢出 7 个，`_h` 4 个） | 同不量化的版本 | 6 / 5 / 4 | 同不量化的版本 |
-| ② `gateup_stream_bmB_sh_q_h_ar`（DS TP4 `w2h_only` 层 stream 档：行 scale、按路由写进 4 张卡的落地区） | 4 | 块 16 / 32 / 64：76 / 88 / 128 → 6 / 5 / 4（块 64 溢出 2 个） | 8.1 / 8.1 / 16 KiB | 6 / 5 / 4 | 同不量化的版本；收尾每行 64 B 经 LDS 一次写 4 张卡 |
+| ② `gateup_stream_bm64_sh_ag`（入口并进、不量化 `mid`；现行各层不发，DS 发 `_ag_q_h`，下一行） | 4 | 128 → 4，溢出 7 个（8 B 布局时 18 个、scratch 每 lane 76 B） | 16 KiB | 4（也受 LDS） | 同块 64；推送 WG 每 wave 2 行在途 |
+| ② `gateup_stream_bmB_sh[_ag]_q[_h]`（收尾量化 `mid`；DS DP 的 stream 档发 `_h`：按 1×128 组写进 H 切落地槽；不带 `_h` 的现行各层不发） | 4 | 块 16 / 32 76 / 88（`_h` 86）→ 6 / 5；块 64 + Ⓐ 128 → 4（溢出 7 个，`_h` 4 个） | 同不量化的版本 | 6 / 5 / 4 | 同不量化的版本 |
+| ② `gateup_stream_bmB_sh_q_h_ar`（DS AR 的 stream 档：行 scale、按路由写进 4 张卡的落地区） | 4 | 块 16 / 32 / 64：76 / 88 / 128 → 6 / 5 / 4（块 64 溢出 2 个） | 8.1 / 8.1 / 16 KiB | 6 / 5 / 4 | 同不量化的版本；收尾每行 64 B 经 LDS 一次写 4 张卡 |
 | ② `gateup_prefill`：4 wave 版 / 持久化版 | 4 / 8 | 128（钉住）→ 4 / 195 → 2 | 16 / 32 KiB | 4（也受 LDS）/ 1 | 权重 2 个 K-tile，激活 1；持久化版跨项提前，每 CU 约 32 条读在途 |
-| ② `gateup_lm128_g128`（DS DP4 #8 H 切：大行 tile、取票、按项等 x、收尾按 1×128 组量化） | 8 | 253 → 2 | 40.1 KiB | 1，常驻 | x 包提前 3 段发读、W 提前 2 个 K 块；下一张票在项尾第 68 段取 |
-| ③ `row_quant_fp8` | 4 | 16–61 → 8；DS prefill 的 bf16 `mid` 88 → 5 | 0 | 8（上限）；DS prefill 的 bf16 `mid` 5 | — |
-| ④⑤ `down_decode_mixed_{ar,rs}`：DS / MTP | 8 / 4 | 86 → 5 / 104 → 4 | 6.1 / 3.1 KiB | 2 / 4 | 全部先发 |
-| ②④⑤ `decode_fused_ar`（DS TP4 M 2–6：每 WG 一个 / 两个 Gate/Up 任务，或一个 Down） | 8 | 96 → 5 | 6.1 / 11.2 KiB | 2 | Gate/Up 任务同 `gateup_decode`、Down 同 `down_decode_mixed`（权重全部先发，再等 `mid`） |
-| ②④⑤ `decode_fused_h_ar` / `decode_fused_h_ag_rs`（DS TP4 `w2h_only` 层 M 1–16，捕获里 1–9 / DP4 `M_r` 1–4，入口并进：每 WG 一个 / 两个 Gate/Up 任务，或一个 Down 片） | 8 | 96 → 5（M1 先解码 103 → 4）/ 126 → 4 | 6.1 / 11.2 KiB | 2 | 同上；Down 片的 routed wave 全部先发 w2h 的 4 个整 128-K 块与尾组半块（每 lane 4 条 16 B、1 条 8 B） |
-| ④ `down_stream`：块 16 的 DS | 1 | 116 → 4 | 1.1 KiB | 16 | 提前 1 对 |
-| 同上：DS 块 32 / MTP 块 64 | 4 / 8 | 118 → 4 / 184 → 2 | 20.6 / 39.1 KiB | 3（LDS）/ 1（也受 LDS） | 1 对 / 2 对，最多「对数 − 1」 |
-| ④⑤ `down_stream_bm32_ar`：DS | 4 | 161 → 3 | 20.6 KiB | 3（也受 LDS） | 1 对 |
+| ② `gateup_lm128_g128`（DS DP 的 prefill 档 H 切：大行 tile、取票、按项等 x、收尾按 1×128 组量化） | 8 | 253 → 2 | 40.1 KiB | 1，常驻 | x 包提前 3 段发读、W 提前 2 个 K 块；下一张票在项尾第 68 段取 |
+| ③ `row_quant_fp8` | 4 | 16–61 → 8；`I` 576 的 bf16 `mid` 88 → 5 | 0 | 8（上限）；`I` 576 的 bf16 `mid` 5 | — |
+| ④⑤ `down_decode_mixed_{ar,rs}`：DS 形状（现行各层不发）/ MTP | 8 / 4 | 86 → 5 / 104 → 4 | 6.1 / 3.1 KiB | 2 / 4 | 全部先发 |
+| ②④⑤ `decode_fused_ar`（TP 排法的 DS 形状，M 2–6；现行各层不发：每 WG 一个 / 两个 Gate/Up 任务，或一个 Down） | 8 | 96 → 5 | 6.1 / 11.2 KiB | 2 | Gate/Up 任务同 `gateup_decode`、Down 同 `down_decode_mixed`（权重全部先发，再等 `mid`） |
+| ②④⑤ `decode_fused_h_ar` / `decode_fused_h_ag_rs`（DS 的 decode 档：AR M 1–16，捕获里 1–9 / DP `M_r` 1–4，入口并进：每 WG 一个 / 两个 Gate/Up 任务，或一个 Down 片） | 8 | 96 → 5（M1 先解码 103 → 4）/ 126 → 4 | 6.1 / 11.2 KiB | 2 | 同上；Down 片的 routed wave 全部先发 w2h 的 4 个整 128-K 块与尾组半块（每 lane 4 条 16 B、1 条 8 B） |
+| ④ `down_stream`：块 16 的 `I` 576（MTP） | 1 | 116 → 4 | 1.1 KiB | 16 | 提前 1 对 |
+| 同上：`I` 576 的块 32 / MTP 块 64 | 4 / 8 | 118 → 4 / 184 → 2 | 20.6 / 39.1 KiB | 3（LDS）/ 1（也受 LDS） | 1 对 / 2 对，最多「对数 − 1」 |
+| ④⑤ `down_stream_bm32_ar`：DS 形状（现行各层不发） | 4 | 161 → 3 | 20.6 KiB | 3（也受 LDS） | 1 对 |
 | 同上：MTP | 4 | 119 → 4 | 20.6 KiB | 3（LDS） | 1 对 |
 | ④⑤ `down_stream_bm64_ar`：MTP | 4 | 341 → 1 | 39.1 KiB | 1（也受 LDS） | 2 对 |
-| ④⑤ `down_prefill_bm64_{ar,rs}`：DS、MTP | 4 | 225–229 → 2 | 20 KiB | 2 | 1 个列步，均摊在各 64-K 步；收尾延后多 15–21 个寄存器 |
-| ④⑤ `down_prefill_bm64_ar_sc`：DS（8 B 布局，AR M ≥ 8192） | 4 | 232 → 2 | 20 KiB | 2（寄存器） | routed 同上；C_s 的权重平铺提前 3 个 64-K 步 |
-| ④ `down_lm128_h_cXY` / `down_lm256_h_cXY`（标签；kernel 名另带 `_g` 等变体后缀；DS DP4 #8 H 切，1×128） | 8 | 195 / 256 → 2 | 64 / 48 KiB | 1（LDS） | x 包提前 3 / 2 个阶段；组 scale 提前 1 个阶段（一次 8 B 读两行）；W（16 B 布局）提前一个 K128 步、整块持有 |
-| ④ `down_stream_h_bm32_sh_g128` / `bm64_sh_g128`（DS DP4 #5 stream 档 H 切，读 w2h；`w2h_only` 的 DP 层另有 `bm16_sh_g128`：4 wave、102 → 4、9.9 KiB） | 4 / 8 | 166 / 230 → 3 / 2 | 19.6 / 39.1 KiB | 3 / 1（块 64 也受 LDS） | 权重读前瞻 2 / 4 个单元（128-K 组或 64-K 尾，跨片不断）；下一片的行在本片计算时发读；组 scale 在 K 循环里合并 |
-| ④ `down_stream_h_bm16_sh_ar` / `bm32_sh_ar` / `bm64_sh_ar`（DS TP4 `w2h_only` 层 stream 档 H 切，读 w2h；块 32 到 M 136 每个 wave 4 个 N16 块） | 4 / 4 / 8 | 126 / 161（M ≤ 136：247）/ 256 → 4 / 3（2）/ 2（块 32 SGPR 溢出 6（12）个、块 64 VGPR 溢出 3 个） | 9.4 / 18.6 / 37.1 KiB | 4 / 3（2）/ 1（块 64 也受 LDS） | 同 g128 版；片的行按路由系统级读，查到哨兵整片重读 |
+| ④⑤ `down_prefill_bm64_{ar,rs}`：MTP（DS 形状同一份） | 4 | 225–229 → 2 | 20 KiB | 2 | 1 个列步，均摊在各 64-K 步；收尾延后多 15–21 个寄存器 |
+| ④⑤ `down_prefill_bm64_ar_sc`：DS 形状（8 B 布局，AR M ≥ 8192；现行各层不发） | 4 | 232 → 2 | 20 KiB | 2（寄存器） | routed 同上；C_s 的权重平铺提前 3 个 64-K 步 |
+| ④ `down_lm128_h_cXY` / `down_lm256_h_cXY`（标签；kernel 名另带 `_g` 等变体后缀；DS DP 的 prefill 档 H 切，1×128） | 8 | 195 / 256 → 2 | 64 / 48 KiB | 1（LDS） | x 包提前 3 / 2 个阶段；组 scale 提前 1 个阶段（一次 8 B 读两行）；W（16 B 布局）提前一个 K128 步、整块持有 |
+| ④ `down_stream_h_bm32_sh_g128` / `bm64_sh_g128`（DS DP 的 stream 档 H 切，读 w2h；另有 `bm16_sh_g128`：4 wave、102 → 4、9.9 KiB） | 4 / 8 | 166 / 230 → 3 / 2 | 19.6 / 39.1 KiB | 3 / 1（块 64 也受 LDS） | 权重读前瞻 2 / 4 个单元（128-K 组或 64-K 尾，跨片不断）；下一片的行在本片计算时发读；组 scale 在 K 循环里合并 |
+| ④ `down_stream_h_bm16_sh_ar` / `bm32_sh_ar` / `bm64_sh_ar`（DS AR 的 stream 档 H 切，读 w2h；块 32 到 M 136 每个 wave 4 个 N16 块） | 4 / 4 / 8 | 126 / 161（M ≤ 136：247）/ 256 → 4 / 3（2）/ 2（块 32 SGPR 溢出 6（12）个、块 64 VGPR 溢出 3 个） | 9.4 / 18.6 / 37.1 KiB | 4 / 3（2）/ 1（块 64 也受 LDS） | 同 g128 版；片的行按路由系统级读，查到哨兵整片重读 |
 | ⑤ `lm_tiles`（H 切：在设备上切行 tile） | 4 | 15 → 8 | 6.0 KiB | 全卡 1 个 WG | — |
 | ⑤ `route_sum_h_wt_rs_…`（H 切的 X） | 4 | 63 → 8 | 0 | 8（上限） | — |
 | ⑤ `midag_send` / `hsplit_push` / `hsplit_y`（H 切） | 4 / 4 / 4 | 44 / 14 / 72 → 8 / 8 / 7 | 0 | 8 / 8 / 7（上限 / 上限 / 寄存器） | SDMA 包由 kernel 写、引擎执行 |
 | ⑤ `midag_send_bmB_cs` / `route_sum_h_s` / `hsplit_y_s`（stream 档 H 切） | 4 | 44 / 63 / 52 → 8 | 0 | 8（上限） | SDMA 包由 kernel 写、引擎执行 |
 | ⑤ `moesum_{ar,rs}_lamport` | 4 | 40–41 → 8 | 0 | 8（上限） | — |
-| ⑤ `hsplit_cat_lamport`（`w2h_only` 层 stream 档 H 切的出口） | 4 | 26 → 8 | 0 | 8（上限） | — |
+| ⑤ `hsplit_cat_lamport`（DS AR 的 stream 档 H 切的出口） | 4 | 26 → 8 | 0 | 8（上限） | — |
 | ⑤ `moesum_rs_flag` | 4 | 54–56 → 8，SGPR 106 → 7 | 0 | 7（SGPR） | — |
 | ⑤ `down_ar_gather` / `down_rs_wait` | 4 | 7–88 → 5–8 | 0 | 5–8 | — |
 | shared `shared_fold_mid` | 4 | 41–60 → 8 | 0 | 8（上限） | — |

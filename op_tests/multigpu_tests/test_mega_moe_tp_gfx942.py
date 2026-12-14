@@ -596,22 +596,17 @@ def _rows(results, shape):
 
 # ==== Region 1: basic tests (-m basic): every path of the layer, one row each ========================================
 # PATHS (README 3.1): shape, M (ag_rs: M_r), the reference's mid quantization (prefill: BF16), layer.last_path joined by
-# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 2: the whole-layer
-# decode kernel's first, one Gate/Up task a workgroup; ds 1: the two kernels below it; ds_w2h 1: the w2h_only layer's
-# kernel, one Gate/Up task a workgroup), the TP8 shapes' apart, and the first row of each AR_SMALL layer (sglang's ar
-# instance: its own weights, borrowed from the ag_rs layer, w2h_only borrowed from the ar and the ag_rs w2h_only
-# layer). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group; a borrowed layer's calls
-# between its lender's; ds_dp4 256 before ds_w2h_dp4 5, on one workspace: the default layer builds the stream H-split
-# landing for its R 54, the w2h_only layer's first stream batch a larger one for R 70, dp_w2h_stream_max_rows). A row
+# ">" ({X}: PARTS[X], "-": none). Basic: the first row of each path (the first M of its range; ds 1: the whole-layer
+# decode kernel on w2h, one Gate/Up task a workgroup), the TP8 shapes' apart, and the first row of each AR_SMALL layer
+# (sglang's ar instance: its own weights, borrowed from the ag_rs layer, w2h_only borrowed from the ar and the ag_rs
+# w2h_only layer). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group; a borrowed layer's
+# calls between its lender's). A row
 # runs twice on masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
 # bytes off).
 # Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1, the padding token 0,
-# out returned; W2H_ONLY and AR_SMALL rows: the output bitwise
-# their shape's layer's too (w2h_only, of W2H_ONLY or borrowed: where that one decodes or runs the same path; the ar
-# layers' stream H-split within the acceptance of it, its sums in another order: ds_w2h 17 / 65 / 833 its blocks of
-# 16 / 32 / 64, 2817 the first batch it runs in two chunks, ds_w2h_borrow_dp 17 / 136 on the ag_rs layer's weights), a
-# borrowed layer's weight tensors all its lender's; W2H_ONLY rows: the layer holding no TP-layout w2 (routed or shared)
-# nor the TP stream tier's shared w2 (what w2h_only saves) but the shared w1 the stream H-splits read.
+# out returned; W2H_ONLY and AR_SMALL rows: the output bitwise their shape's layer's too (DeepSeek-V4.1-Flash holds w2
+# only as w2h whatever w2h_only says), a borrowed layer's weight tensors all its lender's; every DeepSeek-V4.1-Flash
+# layer's: holding no TP-layout w2 (routed or shared) nor the TP stream tier's shared w2 (what w2h saves).
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "AGS": "a8w4_quant_ag_sort",
@@ -633,93 +628,55 @@ PARTS = {
     "HAR64": "a8w4_stream_prep>a8w4_gateup_stream_bm64_sh_q_h_ar>a8w4_down_stream_h_bm64_sh_ar>a8w4_hsplit_cat_lamport",
 }
 PATHS = """
-ds_layer_tp4   1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_w2h_tp4     1     row   a8w4_decode_fused_h_ar>shared_mixed
-ds_layer_tp4   2     row   a8w4_decode_fused_ar>shared_mixed
-ds_borrow_tp4  2     row   a8w4_decode_fused_ar>shared_mixed
+ds_layer_tp4   1     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   2     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_borrow_tp4  2     row   a8w4_decode_fused_h_ar>shared_mixed
 mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_dp4         1     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
-ds_w2h_dp4     1     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_dp4         1     row   a8w4_decode_fused_h_ag_rs>shared_mixed
 ds_w2h_borrow_dp_tp4 4 row  a8w4_decode_fused_h_ar>shared_mixed
 mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
-ds_layer_tp4   3     row   a8w4_decode_fused_ar>shared_mixed
-ds_layer_tp4   4     row   a8w4_decode_fused_ar>shared_mixed
-ds_layer_tp4   6     row   a8w4_decode_fused_ar>shared_mixed
-ds_layer_tp4   7     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   9     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   10    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   12    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_layer_tp4   16    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_borrow_tp4  1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_borrow_tp4  13    row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_w2h_tp4     2     row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     3     row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     4     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   3     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   4     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   9     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   10    row   a8w4_decode_fused_h_ar>shared_mixed
+ds_layer_tp4   16    row   a8w4_decode_fused_h_ar>shared_mixed
+ds_borrow_tp4  1     row   a8w4_decode_fused_h_ar>shared_mixed
+ds_borrow_tp4  13    row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     8     row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     9     row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     10    row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     16    row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_borrow_tp4 4  row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_borrow_tp4 16 row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_borrow_dp_tp4 13 row a8w4_decode_fused_h_ar>shared_mixed
-ds_dp4         2     row   a8w4_gateup_decode_ag>a8w4_down_decode_mixed_rs>shared_mixed
-ds_dp4         3     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
-ds_dp4         4     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
-ds_w2h_dp4     2     row   a8w4_decode_fused_h_ag_rs>shared_mixed
-ds_w2h_dp4     3     row   a8w4_decode_fused_h_ag_rs>shared_mixed
-ds_w2h_dp4     4     row   a8w4_decode_fused_h_ag_rs>shared_mixed
-ds_layer_tp4   17    row   a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>a8w4_moesum_ar_lamport
-ds_borrow_tp4  17    row   a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>a8w4_moesum_ar_lamport
-ds_w2h_tp4     17    row   {HAR16}
-ds_w2h_borrow_dp_tp4 17 row {HAR16}
+ds_dp4         2     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_dp4         3     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_dp4         4     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_layer_tp4   17    row   {HAR16}
+ds_borrow_tp4  17    row   {HAR16}
 mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
-ds_dp4         5     row   {AG}>a8w4_gateup_stream_bm16_sh_q>a8w4_down_stream_bm16_sh>a8w4_moesum_rs_lamport
+ds_dp4         5     row   a8w4_quant_ag_sort_det>{HS16}
 ds_dp4         256   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-ds_w2h_dp4     5     row   a8w4_quant_ag_sort_det>{HS16}
 mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
-ds_dp4         16    row   {AGS}>a8w4_gateup_stream_bm16_sh_q>a8w4_down_stream_bm16_sh>a8w4_moesum_rs_lamport
-ds_w2h_dp4     16    row   a8w4_quant_ag_sort_det>{HS16}
-ds_dp4         17    row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_lamport
-ds_dp4         26    row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
+ds_dp4         16    row   a8w4_quant_ag_sort_det>{HS16}
+ds_dp4         17    row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
 mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
-ds_dp4         65    row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
-ds_dp4         128   row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
-ds_dp4         193   row   {AGS}>a8w4_gateup_stream_bm32_sh_q>a8w4_down_stream_bm32_sh>a8w4_moesum_rs_flag
-ds_w2h_dp4     17    row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-ds_w2h_dp4     255   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-ds_w2h_dp4     256   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
+ds_dp4         65    row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
 mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
 mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
 ds_dp4         401   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_dp4         704   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_layer_tp4   65    row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
-ds_w2h_tp4     65    row   {HAR32}
-ds_layer_tp4   257   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
-ds_layer_tp4   512   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
-ds_borrow_tp4  136   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_sh>a8w4_moesum_ar_lamport
+ds_layer_tp4   65    row   {HAR32}
+ds_borrow_tp4  136   row   {HAR32}
 mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
-ds_layer_tp4   513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm32_ar_sh>a8w4_down_ar_gather
 mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
-ds_layer_tp4   833   row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
-ds_ar256_tp4   1024  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
-ds_borrow_tp4  1024  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
+ds_layer_tp4   833   row   {HAR64}
+ds_ar256_tp4   1024  row   {HAR64}
+ds_borrow_tp4  1024  row   {HAR64}
 ds_w2h_borrow_tp4 1  row   a8w4_decode_fused_h_ar>shared_mixed
-ds_w2h_tp4     833   row   {HAR64}
-ds_layer_tp4   2816  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
-ds_w2h_tp4     2816  row   {HAR64}
-ds_w2h_tp4     2817  row   {HAR64}>{HAR64}
+ds_layer_tp4   2816  row   {HAR64}
 ds_w2h_tp4     64    row   {HAR16}
 ds_w2h_tp4     136   row   {HAR32}
-ds_w2h_borrow_dp_tp4 136 row {HAR32}
 ds_w2h_tp4     512   row   {HAR32}
 ds_w2h_tp4     832   row   {HAR32}
 ds_w2h_tp4     1024  row   {HAR64}
-ds_dp4         705   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 ds_dp4         864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_w2h_dp4     864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_w2h_dp4     865   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 ds_w2h_dp4     1120  row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 ds_dp4         1409  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1536  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
@@ -729,14 +686,10 @@ ds_dp4         4096  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_
 ds_dp4         2048  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_dp4         1535  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
 ds_w2h_dp4     1121  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_w2h_dp4     1408  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_w2h_dp4     1409  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         865   bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
-ds_dp4         1408  bf16  a8w4_row_quant_fp8>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>shared_local_gemm_down>a8w4_stream_sort>a8w4_xag_wait>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>shared_join>a8w4_down_prefill_bm64_rs>a8w4_down_rs_wait
 mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
-ds_layer_tp4   2817  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
+ds_layer_tp4   2817  row   {HAR64}>{HAR64}
 mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
-ds_layer_tp4   8192  bf16  a8w4_stream_prep>shared_fold_gemm_gateup>shared_fold_mid>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar_sc>a8w4_down_ar_gather
+ds_layer_tp4   8192  row   {HAR64}>{HAR64}>{HAR64}
 ds_layer_tp4   0     row   -
 ds_dp4         0     row   -
 pro_layer_tp8  1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
@@ -801,14 +754,9 @@ def _job_basic(state, shape, M):
     y = layer.forward(x, tw, ids).clone()
     row = _verify(state, shape, M, full, y)[0] if M else {}
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
-    if shape in W2H_ONLY or shape in AR_SMALL:  # bitwise its shape's layer (the TP w2, its own weights); w2h_only
-        # (W2H_ONLY or borrowed): where that one decodes or runs the same path (on the TP w2 else; ar: within the
-        # acceptance of it, the stream H-split summing in another order)
-        base = _layer(state, _base(shape))[0]
-        y0, other = base.forward(x, tw, ids), ">".join(base.last_path)
-        tp_path = layer._w2h_only and other != path and not other.endswith("shared_mixed")
-        row["base"] = torch.equal(y, y0) or (tp_path and (not ar or check(y, y0.float())["ok"]))
-    if shape in W2H_ONLY:  # holding none of the arrays only the TP tiers read
+    if shape in W2H_ONLY or shape in AR_SMALL:  # bitwise its shape's layer (its own weights)
+        row["base"] = torch.equal(y, _layer(state, _base(shape))[0].forward(x, tw, ids))
+    if _base(shape) in W2H_ONLY.values():  # holding none of the arrays only the TP tiers read
         tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w2_s")
         row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
     if AR_SMALL.get(shape):  # weights_from: no weight tensor of its own
@@ -838,17 +786,17 @@ def test_basic(pool, shape, M, path):
         assert r["returned"] and r["copied"] and r.get("base", True) and not r.get("held"), r
 
 
-# Workspace garbage (basic): the DP prefill paths -- Down_tp (865), the H-split's BM128 (1536) and BM256 (4097) Down --,
-# the stream tier's H-split (401: the entry's deterministic sort, compact rows, chunk counts; ds_w2h_dp4 5: blocks of
-# 16) and the whole-layer decode kernels (ds 4, ds_w2h 4 and ds_w2h_dp4 4: on the H-split w2; their mid landings, exit
-# slots, parities and the ag_rs one's entry flags and counters are protocol state, as the decode exchange's inbox: not
-# filled), the w2h_only layer's ar stream H-split (ds_w2h 17: its landing, exit inbox and parities protocol state too;
+# Workspace garbage (basic): the DP prefill H-split's BM128 (1536) and BM256 (4097) Down, the stream tier's H-split
+# (401: the entry's deterministic sort, compact rows, chunk counts; ds_dp4 5: blocks of 16) and the whole-layer decode
+# kernels (ds 4 and ds_dp4 4: on the H-split w2; their mid landings, exit slots, parities and the ag_rs one's entry
+# flags and counters are protocol state, as the decode exchange's inbox: not filled), the ar stream H-split (ds 17: its
+# landing, exit inbox and parities protocol state too;
 # the sort, route rows and FP8 x from the allocator) re-run on the same batch once every rank is idle and their
 # persistent buffers (the entry inbox: FP8 NaN, the mid landings -- prefill and stream --, the push landing, the route
 # sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in the caching allocator hold garbage:
 # output bitwise the first call's (no byte read that the call did not write), no wait gave up.
-GARBAGE = (("ds_dp4", 865), ("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
-GARBAGE += (("ds_w2h_tp4", 4), ("ds_w2h_tp4", 17), ("ds_w2h_dp4", 4), ("ds_w2h_dp4", 5))
+GARBAGE = (("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
+GARBAGE += (("ds_layer_tp4", 17), ("ds_dp4", 4), ("ds_dp4", 5))
 
 
 def _job_garbage(state, shape, M):
@@ -888,25 +836,17 @@ def test_workspace_garbage(pool, shape, M):
 # the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352; the shared expert's
 # fused / folded bounds (stream_fused_shared, by W * M_r; Pro folds 257-832): pro_layer_tp8 256, pro_dp8 32 / 104 / 105;
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384, M_r 2048): pro_layer_tp8 16384, pro_dp8 2048;
-# DeepSeek-V4.1's decode and stream ends (M 16 / 2816, M_r 4 / 864: the stream H-split's R 54; 704 / 705, the sides
-# of R 44, the end on a layer without it: both the H-split here, HSPLIT_CAP_STREAM takes the other layer), M 9 / 10 /
-# 12 / 13 (eagerly decode: the rows GRAPH captures on both sides of decode_max_m_graph), its whole-layer decode kernel's
-# (decode_fused: M 3 the last of one Gate/Up task a workgroup, 4 / 6 the first / last of two, 7 the two kernels again),
-# its fused entry's last batch and the quant_ag decode's first (dp_decode_ag: M_r 2 / 3), its w2h_only layer's
-# (decode_w2h: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, 8 / 9 the last of two / one again,
-# 4, 10 / 16 the decode tier's eagerly (GRAPH captures 10 / 16 on the stream tier), its ar stream H-split's block ends
-# 64 / 832, 136 sglang's largest decode batch, 512, 1024 and 2816 the stream tier's last, one chunk), its w2h_only ag_rs
-# layer's (M_r 2-4: its decode kernel with the entry, two / one Gate/Up tasks a workgroup; 16 / 17 the stream H-split's
-# blocks of 16 / 32, 255 / 256 / 864 the other layer's tiers' bounds, 865 / 1120 past them up to
-# dp_w2h_stream_max_rows, 1121 / 1408 / 1409 the prefill H-split from there on: each also bitwise ds_dp4's where that
-# one decodes or runs the same path), sglang's pair of w2h_only instances (ds_w2h_borrow_dp_tp4: 13 eagerly decode,
-# GRAPH captures it on the stream tier; 17 / 136 the ar stream H-split's blocks of 16 / 32 on the ag_rs layer's weights
-# and shared w2 rows),
-# its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
-# 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1409): ds_dp4 1536,
-# 2048 (sglang pads its batches to multiples of 256 rows) and 2049 (the H-split batch of GRAPH, PEER, DP_RULE and the
-# 1 x 128 guard), the last batch of BM 128: 4096 (HSPLIT_P), and 1535 (with 1536: the sides of its bound before M16);
-# then Down_tp's first and last batches 865 (basic) / 1408 (dp_hsplit): the layer leaves the H-split between two calls.
+# DeepSeek-V4.1-Flash's (w2 only as w2h, LayerTune.w2h; ds_w2h / ds_w2h_dp4: built w2h_only, the same layer): its
+# decode kernel (decode_w2h: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, ds_w2h 8 / ds 9 the
+# last of two / one again, 16 the decode tier's last; 9 / 10 / 16 eagerly decode: GRAPH captures 10 / 16 on the
+# stream tier; M_r 2 / 3 with the entry, two / one Gate/Up tasks a workgroup, 4 the last), its ar stream H-split (ds 65
+# / 833 blocks of 32 / 64, ds_w2h 64 / 832 their ends' other sides, 136 sglang's largest decode batch, 512, 1024, 2816
+# the stream tier's last, one chunk, 2817 / 8192 two / three chunks; ds_borrow 13 / 17 / 136 / 1024 on the ag_rs
+# layer's weights and shared w2 rows), its ag_rs stream H-split (M_r 16 / 17 blocks of 16 / 32, 65 its routed blocks
+# in XCD chunks, 864 and ds_w2h_dp4 1120, its last, of 64 with the entry's head) and prefill H-split (ds_w2h_dp4 1121
+# its first; past its basic one, 1409: ds_dp4 1536, 2048 (sglang pads its batches to multiples of 256 rows) and 2049
+# (the H-split batch of GRAPH, PEER, DP_RULE and the 1 x 128 guard), the last batch of BM 128: 4096 (HSPLIT_P), and
+# 1535 (with 1536: the sides of its bound before M16)).
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -916,11 +856,14 @@ def _job_errors(state):
     from aiter import ActivationType
     from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
-    names = ("ds_layer_tp4", "ds_dp4", "ds_w2h_tp4", "mtp_layer_tp4")
+    names = ("ds_layer_tp4", "ds_dp4", "mtp_layer_tp4")
+    # an 8-GPU pool: the TP8 ag_rs layer too (the shared Down rows of w2_scale: the ar Pro layer's only)
+    pro = _layer(state, "pro_dp8")[0] if state.world >= SHAPES["pro_dp8"].world else None
+    # every rank of the pool (new_group: all processes enter it, in one order): a group of rank 0 and 2 only
+    other = dist.new_group([0, 2], backend="gloo")
     if not state.member(names[0]):
         return []
-    (D, dr, shared), (P, _, _), (Wh, _, _), (_, mr, msh) = (_layer(state, s) for s in names)
-    other = dist.new_group([0, 2], backend="gloo")  # every rank: a group of rank 0 and 2 only
+    (D, dr, shared), (P, _, _), (_, mr, msh) = (_layer(state, s) for s in names)
     if state.rank != 0:
         return []
     wd, wm = to_megamoe_layout(dr), {**to_megamoe_layout(mr), **shared_kwargs(msh)}
@@ -987,27 +930,24 @@ def _job_errors(state):
         (V, "tail", lambda: D.forward(x, tw, ids, tail=object())),
         (TE, "topk_ids", lambda: P.forward(xd, twd, idsd.float())),
         (V, "out", lambda: P.forward(xd, twd, idsd, out=xd.new_empty((32, 5120)))),
-        # w2h_only (a constructor keyword: with the weights): the layers of decode_w2h only, the ag_rs ones within the
-        # H-split's 32-bit offsets
-        (V, "max_local_tokens 33947",
-         lambda: new_layer(state, "ds_dp4", {**ws, "w2h_only": True}, max_local_tokens=33947)),
+        # LayerTune.w2h (DeepSeek-V4.1-Flash, whatever w2h_only says): the ag_rs layers within the H-split's 32-bit
+        # offsets; w2h_only (a constructor keyword: with the weights) on another layer
+        (V, "max_local_tokens 33947", lambda: new_layer(state, "ds_dp4", ws, max_local_tokens=33947)),
         (V, "w2h_only is for", lambda: new_layer(state, "mtp_layer_tp4", {**wm, "w2h_only": True})),
         # ag_rs: the entry inbox of world_size x max_local_tokens rows within 32-bit offsets (the documented limit)
         (V, "past 32-bit byte offsets (at most 102300)",
          lambda: new_layer(state, "ds_dp4", ws, max_local_tokens=102301)),
-        # weights_from (AR_SMALL): another instance of the same layer, group, device and w2h_only holding what it reads
+        # weights_from (AR_SMALL): another instance of the same layer, group and device holding what it reads
         (TE, "are required", lambda: new_layer(state, "ds_layer_tp4", {})),
         (V, "pass no weights", lambda: borrow(P, {"comm_mode": "ar"}, w1=wd["w1"])),
         (V, "must be an open", lambda: borrow(D, weights_from=object())),
         (V, "another layer", lambda: borrow(D, {"experts": 128, "topk": 3})),
         (V, "another process group", lambda: elsewhere(D)),
         (V, "weights_from is on", lambda: borrow(D, device=torch.device("cuda", 1))),
-        (V, "different w2 layouts", lambda: borrow(D, w2h_only=True)),
-        (V, "different w2 layouts", lambda: borrow(Wh)),
         (V, "holds no _shared_full", lambda: borrow(D, {"comm_mode": "ag_rs"})),
-        # an ar layer whose largest batch (4 x 2048 rows) just reaches shared_in_downtp_min_m (8192)
-        (V, "shared Down rows", lambda: borrow(P, {"comm_mode": "ar", "max_local_tokens": 2048})),
     ]
+    if pro is not None:  # an ar layer whose largest batch (8 x 1024 rows) just reaches shared_in_downtp_min_m (8192)
+        cases.append((V, "shared Down rows", lambda: borrow(pro, {"comm_mode": "ar", "max_local_tokens": 1024})))
     failures = []
     for i, (exc, text, call) in enumerate(cases):
         try:
@@ -1022,76 +962,53 @@ def _job_errors(state):
 def test_rejected_arguments(pool):
     failures = pool.run("errors")[0]
     assert not failures, "\n".join(failures)
-    for shape, M in (("ds_layer_tp4", 4), ("ds_w2h_tp4", 4), ("ds_borrow_tp4", 2)):
+    for shape, M in (("ds_layer_tp4", 4), ("ds_borrow_tp4", 2)):
         test_basic(pool, shape, M, PATH_OF[shape, M][0])
 
 
 # --- 2.2 CUDA graph capture and replay: shapes and the benchmark run eagerly ----------------------------------------
-# One batch per fused exit, captured after prepare() and replayed on two other input groups (ds 2 / 4: the whole-layer
-# decode kernel, one / two Gate/Up tasks a workgroup, its parities carried from call to call); ds_dp4 401 / 864 (first
-# and last M_r of dp_stream_ag): the stream Gate/Up pushes the rows and waits on flags of an epoch read on the device;
-# ds_dp4 2049 (dp_hsplit): the SDMA all-gather and pushes, their packets written and doorbells rung by kernels; ds_dp4
-# 865 / 1408 (dp_xag_min_m; Down_tp's first and last): Down_tp's x all-gathered by SDMA, whose send bumps the epoch
-# itself, and waited for (x_wait), the shared expert local on the side stream. ds_dp4 128 (dp_entry_sort,
-# dp_stream_qout): the sort in the entry's launch and the Gate/Up's mid quantization, their arrival counts carried from
-# call to call; ds_dp4 256: the stream tier's H-split with blocks of 32 (401 / 864: of 64). ds_w2h 1 / 4: the w2h_only
-# layer's kernel, one / two Gate/Up tasks a workgroup (its landing and exit slots of every rank, parities carried);
-# ds_w2h 10 / 16 / 17: its ar stream H-split inside capture (the mid stores into every rank's landing of the call's
-# parity, the exit's inbox parities carried; 10 / 16 eagerly decode, PATHS); ds_w2h_dp4 1 / 3: its ag_rs one with the
-# entry, two / one Gate/Up tasks a workgroup (the entry's per-row flags and per-task counters carried); ds_w2h_dp4 5:
-# its stream tier's H-split with blocks of 16, sorted in the entry's launch. ds 9 / 10 (ds_w2h 9 / 10): the last
-# decode and the first stream batch inside capture (tune.decode_max_m_graph, decode_w2h_max_m_graph; eagerly both
-# decode, PATHS), ds 12 / 13 stream ones too: GRAPH_PATH holds the captured path where it is not the row's of PATHS.
-# ds_borrow 2 / 13: sglang's ar instance on the ag_rs layer's weights (weights_from), the whole-layer decode kernel and
-# the stream tier; ds_w2h_borrow_dp 13: its w2h_only pair, captured on the ar stream H-split (its workspace's landing
-# of 1024 rows). ds 833 / 2817: the streamed / prefill Down_tp, its exit gathering the owners' sums (down_ar_gather).
+# One batch per fused exit, captured after prepare() and replayed on two other input groups (ds 1 / 2 / 4: the
+# whole-layer decode kernel on w2h, w2h decoded before the mid arrives (PRE) / one / two Gate/Up tasks a workgroup, its
+# landing and exit slots of every rank and parities carried from call to call); ds 17 / 833: the ar stream H-split
+# (the mid stores into every rank's landing of the call's parity, the exit's inbox parities carried; blocks of 16 /
+# 64), ds 2817 in two chunks; ds 9 / 10 / 16: the last decode and the first stream batches inside capture
+# (tune.decode_max_m_graph; eagerly all decode, PATHS: GRAPH_PATH holds the captured path where it is not the row's of
+# PATHS); ds_dp4 1 / 3: the ag_rs decode kernel with the entry, two / one Gate/Up tasks a workgroup (the entry's
+# per-row flags and per-task counters carried); ds_dp4 5 / 256: the stream tier's H-split with blocks of 16 / 32,
+# sorted in the entry's launch; ds_dp4 401 / 864: of 64, the stream Gate/Up pushes the rows past their head and waits
+# on flags of an epoch read on the device; ds_dp4 2049: the prefill H-split, the SDMA all-gathers and pushes, their
+# packets written and doorbells rung by kernels, the shared expert local on the side stream. ds_borrow 2 / 13:
+# sglang's ar instance on the ag_rs layer's weights (weights_from), the decode kernel and the stream tier (its
+# workspace's landing of 1024 rows).
 # Then the last batch eagerly on its second group: the path of PATHS, the output bitwise the replay's (but for
 # GRAPH_PATH's other tier).
 GRAPH = [("ds_layer_tp4", 2), ("ds_layer_tp4", 4), ("ds_layer_tp4", 17)]
-GRAPH += [("ds_layer_tp4", 9), ("ds_layer_tp4", 10), ("ds_layer_tp4", 12), ("ds_layer_tp4", 13)]
-GRAPH += [("ds_w2h_tp4", 1), ("ds_w2h_tp4", 4), ("ds_w2h_tp4", 9), ("ds_w2h_tp4", 10), ("ds_w2h_tp4", 16)]
-GRAPH += [("ds_w2h_tp4", 17)]
-GRAPH += [("ds_w2h_dp4", 1), ("ds_w2h_dp4", 3), ("ds_w2h_dp4", 5)]
+GRAPH += [("ds_layer_tp4", 9), ("ds_layer_tp4", 10), ("ds_layer_tp4", 16), ("ds_layer_tp4", 1)]
+GRAPH += [("ds_dp4", 3), ("ds_dp4", 5)]
 GRAPH += [("ds_borrow_tp4", 2), ("ds_borrow_tp4", 13)]
-GRAPH += [("ds_w2h_borrow_dp_tp4", 13)]
 GRAPH += [("ds_layer_tp4", 833), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
-GRAPH += [("mtp_dp4", 1), ("ds_dp4", 865)]
+GRAPH += [("mtp_dp4", 1)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353)]
-GRAPH += [("ds_dp4", 401), ("ds_dp4", 864), ("ds_dp4", 2049), ("ds_dp4", 1408)]
-GRAPH += [("ds_dp4", 128), ("ds_dp4", 256)]
+GRAPH += [("ds_dp4", 401), ("ds_dp4", 864), ("ds_dp4", 2049)]
+GRAPH += [("ds_dp4", 256)]
 # GRAPH_FIRST (shape, M_r, max_local_tokens, M_r before): a layer of its own captures its first H-split batch after a
-# batch of another tier was captured (2049 after Down_tp with the SDMA x: its queues and flags only; 256, the stream
-# tier's H-split, after 128: none of its buffers). The H-split's buffers are built by its first batch, collectively: a
-# capture before any eager run of it raises on every rank, before any of its collectives; prepare() builds them, then
-# both graphs replay right (the first one's tables updated in place).
-GRAPH_FIRST = [("ds_dp4", 2049, 2049, 1408), ("ds_dp4", 256, 256, 128)]
-# GRAPH_GROW (shape, M_r, max_local_tokens, the w2h_only layer's M_r): a default layer and a w2h_only one of their own
-# share a workspace; the default one captures a stream H-split batch on its landing (R 54), then the w2h_only one's
-# first stream batch (up to R 70, dp_w2h_stream_max_rows) builds a larger landing (Workspace.add_hland) and every free
-# small block of the caching allocator is taken and filled with ones: the graph still replays right (it keeps the old
-# landing and its pointer table until close; a freed table would send the SDMA to stale addresses).
-GRAPH_GROW = [("ds_dp4", 256, 1120, 1120)]
-GRAPH_PATH = {
-    ("ds_layer_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
-    "a8w4_moesum_ar_lamport",
-    ("ds_borrow_tp4", 13): "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm16_sh>"
-    "a8w4_moesum_ar_lamport",
-    ("ds_w2h_tp4", 10): PARTS["HAR16"],
-    ("ds_w2h_tp4", 16): PARTS["HAR16"],
-    ("ds_w2h_borrow_dp_tp4", 13): PARTS["HAR16"],
-}
-GRAPH_PATH |= {("ds_layer_tp4", m): GRAPH_PATH["ds_layer_tp4", 13] for m in (10, 12)}
+# batch of another tier was captured (2049 after the stream tier's H-split: its queues, flags and counters only; 256,
+# the stream tier's H-split, after the decode tier: none of its buffers). The H-split's buffers are built by its first
+# batch, collectively: a capture before any eager run of it raises on every rank, before any of its collectives;
+# prepare() builds them, then both graphs replay right (the first one's tables updated in place).
+GRAPH_FIRST = [("ds_dp4", 2049, 2049, 864), ("ds_dp4", 256, 256, 4)]
+GRAPH_PATH = {("ds_layer_tp4", m): PARTS["HAR16"] for m in (10, 16)}
+GRAPH_PATH |= {("ds_borrow_tp4", 13): PARTS["HAR16"]}
 
 
-def _job_graph(state, shape, M, tokens=0, first=0, grow=0):
+def _job_graph(state, shape, M, tokens=0, first=0):
     if not state.member(_base(shape)):
         return None
     (layer, raw, shared), s, dev = _layer(state, shape), SHAPES[_base(shape)], state.device
     weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
     if tokens:
         layer = new_layer(state, shape, weights, max_local_tokens=tokens)
-    w2h, dirty, grew = None, None, None
 
     def capture(m, warm=True):
         static = [t.clone() for t in _batch(state, shape, m, 0)[1]]
@@ -1117,15 +1034,6 @@ def _job_graph(state, shape, M, tokens=0, first=0, grow=0):
             except RuntimeError as e:
                 refused = "inside CUDA graph capture" in str(e)
         graphs.append(capture(M))
-        if grow:  # GRAPH_GROW: a w2h_only layer's larger landing on this workspace, then free small blocks dirtied
-            w2h = new_layer(state, shape, {**weights, "w2h_only": True}, max_local_tokens=tokens)
-            before = layer._ws.hland.shape[1]
-            w2h.forward(*_batch(state, shape, grow, 0)[1])
-            torch.cuda.synchronize(dev)
-            grew = w2h._ws is layer._ws and layer._ws.hland.shape[1] > before and not w2h.poll_errors()
-            stats = torch.cuda.memory_stats(dev)
-            free = stats["reserved_bytes.small_pool.current"] - stats["allocated_bytes.small_pool.current"]
-            dirty = [torch.full((64,), -1, dtype=torch.int64, device=dev) for _ in range(free // 512 + 64)]
         rows = []
         for graph, m, static, out, path in graphs:
             for g in (1, 2):
@@ -1139,7 +1047,7 @@ def _job_graph(state, shape, M, tokens=0, first=0, grow=0):
                     row["err"] = layer.poll_errors()
                 else:
                     row = _verify(state, shape, m, full, out)[0]
-                rows.append({**row, "M": m, "refused": refused, **({"grew": grew} if grow else {})})
+                rows.append({**row, "M": m, "refused": refused})
             graph.reset()
         # then the last batch eagerly on its last group: the eager path, bitwise the replay where capture keeps it
         static, out = graphs[-1][2:4]
@@ -1148,27 +1056,22 @@ def _job_graph(state, shape, M, tokens=0, first=0, grow=0):
         rows[-1] |= {"eager": ">".join(layer.last_path), "bits": torch.equal(y, out), "err": err}
         return rows
     finally:
-        del dirty
-        if w2h is not None:
-            w2h.close()
         if tokens:
             layer.close()
 
 
 @pytest.mark.parametrize(
-    "shape,M,tokens,first,grow",
-    [(s, m, 0, 0, 0) for s, m in GRAPH] + [(*f, 0) for f in GRAPH_FIRST]
-    + [(s, m, t, 0, g) for s, m, t, g in GRAPH_GROW],
-    ids=[f"{s}_m{m}" for s, m in GRAPH] + [f"{s}_m{m}_t{t}_after{f}" for s, m, t, f in GRAPH_FIRST]
-    + [f"{s}_m{m}_t{t}_grow{g}" for s, m, t, g in GRAPH_GROW],
+    "shape,M,tokens,first",
+    [(s, m, 0, 0) for s, m in GRAPH] + GRAPH_FIRST,
+    ids=[f"{s}_m{m}" for s, m in GRAPH] + [f"{s}_m{m}_t{t}_after{f}" for s, m, t, f in GRAPH_FIRST],
 )
-def test_cuda_graph(pool, shape, M, tokens, first, grow):
+def test_cuda_graph(pool, shape, M, tokens, first):
     _skip_wide(pool, shape)
-    for r in _rows(pool.run("graph", shape=shape, M=M, tokens=tokens, first=first, grow=grow), shape):
+    for r in _rows(pool.run("graph", shape=shape, M=M, tokens=tokens, first=first), shape):
         eager = PATH_OF[shape, r["M"]][0]
         path = GRAPH_PATH.get((shape, r["M"])) or eager
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"], r
-        assert r["refused"] is (True if first else None) and r.get("grew") is (True if grow else None), r
+        assert r["refused"] is (True if first else None), r
         if "eager" in r:
             assert r["eager"] == eager and (r["bits"] or path != eager), r
 
@@ -1177,25 +1080,23 @@ def test_cuda_graph(pool, shape, M, tokens, first, grow):
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
 # call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
-# right sums. ds_layer_tp4 4: the whole-layer decode kernel (its Down waits on its own Gate/Up's mid, then the
-# exchange); ds_layer_tp4 2817: the prefill Down_tp (its exit gathering the owners' sums);
-# ds_w2h_tp4 4: the w2h_only layer's (its Down on every rank's mid slice, its exit on every rank's
-# partials); ds_w2h_tp4 17: its ar stream H-split (the Down H on every rank's mid rows, reported as the entry, its exit
-# on every rank's columns, as moesum_lamport). ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag)
-# report as the entry too; ds_dp4 2049: the H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4
-# 1408: Down_tp's wait for the x rows all-gathered by SDMA (x_wait) too; ds_dp4 256: the stream tier's H-split (its
-# entry's sort waiting on the routes, the Down on the all-gathered mid, Y on the pushed sums) with blocks of 32 and
-# whole rows from the entry; ds_w2h_dp4 5: the same with blocks of 16 on a w2h_only layer; ds_w2h_dp4 1: that layer's
-# decode kernel (its Gate/Up on the entry's flags, its Down on every rank's mid slice, home's exit on every rank's
-# partials: the entry and decode bits).
-PEER = {("ds_layer_tp4", 17): (4, 4), ("ds_layer_tp4", 4): (2, 2)}
-PEER |= {("ds_layer_tp4", 2817): (1, 1), ("ds_dp4", 1): (8, 10)}
+# right sums. ds_layer_tp4 4: the whole-layer decode kernel on w2h (its Down on every rank's mid slice, its exit on
+# every rank's partials); ds_layer_tp4 17: the ar stream H-split (the Down H on every rank's mid rows, reported as the
+# entry, its exit on every rank's columns, as moesum_lamport). ds_dp4 1: the ag_rs decode kernel (its Gate/Up on the
+# entry's flags, its Down on every rank's mid slice, home's exit on every rank's partials: the entry and decode bits);
+# ds_dp4 401: the stream Gate/Up's waits on the pushed rows (dp_stream_ag) report as the entry too; ds_dp4 2049: the
+# H-split's (the all-gathered mid, the pushed route sums) as well; ds_dp4 256: the stream tier's H-split (its entry's
+# sort waiting on the routes, the Down on the all-gathered mid, Y on the pushed sums) with blocks of 32 and whole rows
+# from the entry; ds_dp4 5: the same with blocks of 16. An ag_rs shape's late call follows one of its ar layer (ds_dp4:
+# on their workspace, the other mode between two decode calls of this one: with the late rank's rows missing the others'
+# Down polls this call's routing, not the warm call's -- host.Workspace.add_dhsplit keeps a decode state per mode).
+PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2)}
+PEER |= {("ds_dp4", 1): (10, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
 PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
-PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8), ("ds_dp4", 1408): (8, 9)}
-PEER |= {("ds_dp4", 256): (8, 8), ("ds_w2h_tp4", 4): (2, 2), ("ds_w2h_dp4", 1): (10, 10), ("ds_w2h_dp4", 5): (8, 8)}
-PEER |= {("ds_w2h_tp4", 17): (12, 12)}
+PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8)}
+PEER |= {("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8)}
 
 
 def _job_peer(state, shape, M):
@@ -1216,7 +1117,10 @@ def _job_peer(state, shape, M):
         time.sleep(delay if last else 0.0)
         return _verify(state, shape, M, full, layer.forward(*args))[0]
 
-    res = {"warm": checked(0), "late": checked(1, 0.5), "raised": ""}
+    res = {"warm": checked(0)}
+    if shape in WEIGHTS_OF:  # ag_rs: a call of its ar layer before the late one
+        _layer(state, WEIGHTS_OF[shape])[0].forward(*_batch(state, shape, M, 1)[0])
+    res |= {"late": checked(1, 0.5), "raised": ""}
     args = _batch(state, shape, M, 2)[1]
     mod.WAIT_S = mod.FIRST_WAIT_S = 0.05
     try:
@@ -1257,8 +1161,8 @@ def test_peer_waits_and_timeouts(pool, shape, M):
 
 
 # --- 2.4 the BF16 intermediate's precision: the prefill references round it as the kernels do (the tolerance can't) --
-# References only, DeepSeek-V4.1-Flash TP4 M 4096 (ds_layer_tp4's first prefill case in the bench): the relative L2
-# error to no quantization ("none") of "bf16" is <= 1.05 x that of "row", and the two references differ.
+# References only, DeepSeek-V4.1-Flash TP4 M 4096 (the prefill rows' "bf16", the H-split's "bf16g" from it): the
+# relative L2 error to no quantization ("none") of "bf16" is <= 1.05 x that of "row", and the two references differ.
 def _job_guard(state, shape, M):
     if not state.member(shape):
         return None
@@ -1275,97 +1179,6 @@ def test_mid_precision_guard(pool):
     r = pool.run("guard", shape="ds_layer_tp4", M=4096)[0]
     print(f"ds_layer_tp4_m4096 relative L2 to 'none': row {r['row']:.4%}, bf16 {r['bf16']:.4%}")
     assert r["differs"] and r["bf16"] <= 1.05 * r["row"], r
-
-
-# --- 2.4b the H-split's 32-bit offsets: a max_local_tokens whose sorted-row capacity puts its landing or route sums ---
-# past 2**31 bytes (ds_dp4: from 33947 rows per rank; the route sums [rows, H / 4] BF16 bind first) keeps the layer on
-# Down_tp: M_r 2049 (an H-split row of PATHS) takes Down_tp's path and passes the acceptance; its x all-gather by SDMA
-# (dp_xag_min_m) grows the workspace by less than HSPLIT_CAP_GROW bytes (its queues' flags: no H-split landing, ~2 GiB).
-# HSPLIT_NONE: a layer whose max_local_tokens stays below dp_hsplit's first M_r (1409) likewise takes no landing on its
-# SDMA x batches (M_r 1408: PATHS' last Down_tp row); HSPLIT_LAZY: nor does one that reaches it, before its first
-# H-split batch. Last column: the H-split w2 copy set_weights builds -- "h" w2h, read by the prefill H-split and the
-# stream tier's (dp_stream_hsplit, M_r >= 256) alike -- only for a layer whose max_local_tokens reaches either, none past
-# the 32-bit cap; the TP w2 arrays keep storages of their own, and w2h's FP4 codes are as many bytes as the TP w2's (one
-# more copy of the matrix: H / world rows x the whole I against H rows x this rank's I slice; _w2_bytes).
-# HSPLIT_SMALL: layers below dp_hsplit's first M_r on a stream-tier batch (PATHS' path): max_local_tokens 255 builds no
-# copy (M_r 193), 256 builds w2h for the stream tier's H-split (M_r 256); neither takes the prefill H-split's landing
-# ("land").
-HSPLIT_CAP = ("ds_dp4", 2049, 33947, "")
-HSPLIT_NONE = ("ds_dp4", 1408, 1408, "h")
-HSPLIT_LAZY = ("ds_dp4", 1408, 2049, "h")
-HSPLIT_SMALL = (("ds_dp4", 193, 255, ""), ("ds_dp4", 256, 256, "h"))
-HSPLIT_CAP_GROW = 1 << 20
-# HSPLIT_CAP's layer around its stream tier's end (M_r, the reference's mid, path): no H-split there either
-# (dp_stream_hsplit), so the tier keeps R 44 (dp_stream_hsplit_max_rows bounds the H-split's batches only): M_r 401
-# keeps the TP stream path, its entry's sort not the deterministic one, and the block-64 Down_tp; 705 (the stream
-# H-split on a layer with it) is a prefill batch, Down_tp with the SDMA x (PATHS' 865 row).
-HSPLIT_CAP_STREAM = (
-    (
-        401,
-        "row",
-        "a8w4_quant_ag_head_sort>a8w4_gateup_stream_bm64_sh_ag_q>a8w4_down_stream_bm64_rs_sh>a8w4_down_rs_wait",
-    ),
-    (705, "bf16", PATH_OF["ds_dp4", 865][0]),
-)
-
-
-def _ws_bytes(ws):
-    return sum(t.untyped_storage().nbytes() for t in vars(ws).values() if isinstance(t, torch.Tensor))
-
-
-def _w2_bytes(layer):
-    # (the TP w2 arrays' bytes, the bytes of the storages holding them, the TP w2's and w2h's FP4 codes' bytes)
-    w = layer._weights
-    tp = (w.w2, w.w2_delta, w.w2_scale)
-    held = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in tp}
-    w2h = layer._w2h_g if layer._w2h_g is not None else layer._w2h
-    codes = 0 if w2h is None else w2h[0].numel() * w2h[0].element_size()
-    return sum(t.numel() * t.element_size() for t in tp), sum(held.values()), w.w2.numel() * w.w2.element_size(), codes
-
-
-def _job_hsplit_cap(state, shape, M, tokens):
-    if not state.member(shape):
-        return None
-    _, raw, shared = _layer(state, shape)
-    big = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}, max_local_tokens=tokens)
-    try:
-        full, args = _batch(state, shape, M, 0)
-        before = _ws_bytes(big._ws)
-        y = big.forward(*args)
-        # this layer's own path picks the reference (_verify reads the pool layer's path)
-        ref = _group_reference(state, shape, raw, shared, full, _mid(shape, M, ">".join(big.last_path)))
-        row = {**check(y, ref[state.rank * M : (state.rank + 1) * M]), "identical": True}
-        grew = _ws_bytes(big._ws) - before
-        w2 = "h" * (big._w2h_g is not None or big._w2h is not None)
-        land = big._ws.gland is not None
-        tp, held, codes, codes_h = _w2_bytes(big)
-        rows = [{**row, "path": ">".join(big.last_path), "err": big.poll_errors(), "grew": grew, "w2": w2, "land": land,
-                 "w2_tp": tp, "w2_held": held, "w2_codes": codes, "w2h_codes": codes_h}]
-        if tokens == HSPLIT_CAP[2]:
-            for m, mid, _ in HSPLIT_CAP_STREAM:
-                full, args = _batch(state, shape, m, 0)
-                y = big.forward(*args)
-                ref = _group_reference(state, shape, raw, shared, full, mid)[state.rank * m : (state.rank + 1) * m]
-                rows.append({**check(y, ref), "path": ">".join(big.last_path), "err": big.poll_errors(), "stream": m})
-        return rows
-    finally:
-        big.close()
-
-
-def test_hsplit_capacity_falls_back(pool):
-    for shape, M, tokens, w2 in (HSPLIT_CAP, HSPLIT_NONE, HSPLIT_LAZY, *HSPLIT_SMALL):
-        _skip_wide(pool, shape)
-        for r in _rows(pool.run("hsplit_cap", shape=shape, M=M, tokens=tokens), shape):
-            assert r["err"] == 0 and r["ok"], r
-            if r.get("stream"):
-                assert r["path"] == {m: p for m, _, p in HSPLIT_CAP_STREAM}[r["stream"]], r
-                continue
-            assert r["w2_held"] == r["w2_tp"] and r["w2h_codes"] == r["w2_codes"] * ("h" in w2), r
-            if (shape, M, tokens, w2) in HSPLIT_SMALL:
-                assert r["path"] == PATH_OF[shape, M][0] and r["w2"] == w2 and not r["land"], r
-                continue
-            assert "a8w4_down_prefill_bm64_rs" in r["path"] and "a8w4_midag_send" not in r["path"], r
-            assert "a8w4_xag_send" in r["path"] and r["grew"] < HSPLIT_CAP_GROW and r["w2"] == w2, r
 
 
 # --- 2.4c the H-split's 1 x 128 intermediate (HSPLIT_G128), ds_dp4 M_r 2049 (an H-split batch): its reference's
@@ -1427,14 +1240,12 @@ def test_hsplit_g128_precision_guard(pool):
 # live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: its prefill row
 # only (its layer folds the shared expert: the rank-order sum, bitwise). The decode tier at M_r 1 only: on _hard_rows
 # its all-+-inf row comes out finite on both layers but not bitwise the same (quant_ag or the fused entry alike).
-# ds_dp4 401 / 704: the block-64 stream's H-split (dp_stream_ag, dp_stream_hsplit: another sum order than the ar
-# layer's, checked as the prefill rows), whose Gate/Up pushes the rows past their first 1 KiB; ds_dp4 865: Down_tp (x
-# all-gathered by SDMA); ds_dp4 2049: the H-split (dp_hsplit); both H-splits' w2 re-exchanged by every set_weights
-# (each rank's H quarter over all I). ds_dp4 128: the stream tier's blocks of 32 in XCD chunks (dp_stream_xcd_chunk)
-# after an entry of 32 workgroups (dp_entry_wgs: up to 64) with the sort in its launch (dp_entry_sort), the mid
-# quantized in the Gate/Up (dp_stream_qout).
+# ds_dp4 (w2 only as w2h): the decode kernel with the entry against the ar one; 401: the block-64 stream's H-split
+# (dp_stream_ag: its Gate/Up pushes the rows past their first 1 KiB; another sum order and mid quantization than the
+# ar layer's stream H-split, checked as the prefill rows); 2049: the prefill H-split; both H-splits' w2 re-exchanged by
+# every set_weights (each rank's H quarter over all I).
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill rows' M_r)
-    "ds_dp4": ({1: 1, 5: 5, 32: 26, 128: 128}, (401, 704, 865, 2049)),
+    "ds_dp4": ({1: 1}, (401, 2049)),
     "mtp_dp4": ({}, (342,)),
     "pro_dp8": ({1: 1, 4: 3, 32: 10, 33: 33, 128: 10}, (353,)),
 }
@@ -1506,38 +1317,6 @@ def test_dp_entry_and_sum_order(pool, shape):
         assert r["err"] == 0 and r["path"] == want[r["M"]] and r["same"], r
     for m in same_rows:  # the inf / NaN / 3e38 rows aside
         assert sum(r["kept"] for r in rows if r["M"] == m) >= world * m - 3, rows
-
-
-# --- 2.6 the whole-layer decode kernel, bitwise: the tolerance passes another kernel's bits --------------------------
-# ds M 2 / 3 (decode_fused: one Gate/Up task a workgroup) and 4 / 6 (two), two input groups each: the layer's output
-# is bitwise that of the two kernels it replaces (_fused_tasks stubbed to 0, as at M 1 / 7). test_dp_entry_and_sum_order
-# reaches M 4 only (ar M = 4 M_r).
-FUSED_BITS_M = (2, 3, 4, 6)
-
-
-def _job_fused_bits(state):
-    if not state.member("ds_layer_tp4"):
-        return None
-    layer, rows = _layer(state, "ds_layer_tp4")[0], []
-    for M, g in itertools.product(FUSED_BITS_M, (1, 2)):
-        args = _batch(state, "ds_layer_tp4", M, g, masked=True)[1]
-        y, fused = layer.forward(*args).clone(), ">".join(layer.last_path)
-        layer._fused_tasks = lambda *_: 0
-        try:
-            two, path = layer.forward(*args).clone(), ">".join(layer.last_path)
-        finally:
-            del layer._fused_tasks
-        rows.append({"M": M, "paths": (fused, path), "same": torch.equal(y, two), "err": layer.poll_errors()})
-    return rows
-
-
-def test_decode_fused_bitwise(pool):
-    _skip_wide(pool, "ds_layer_tp4")
-    want = (PATH_OF["ds_layer_tp4", 2][0], PATH_OF["ds_layer_tp4", 1][0])
-    rows = _rows(pool.run("fused_bits"), "ds_layer_tp4")
-    assert len(rows) == 4 * 2 * len(FUSED_BITS_M), rows
-    for r in rows:
-        assert r["err"] == 0 and r["paths"] == want and r["same"], r
 
 
 # --- 2.7 weights_from across calls: the shapes' layers take their weights once and stay open ------------------------
