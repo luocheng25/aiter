@@ -161,10 +161,10 @@ def _decode16(raw4, delta, j):
 
 
 def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_CH=40, XCDS=8, CUS=304, PF=2, WPF=None,
-                           SKIP=2, IL=None, PK=0, DYN=1, TKS=None, XRDY=0, WORLD=4):
-    """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, M, stream)
-    of a8w4_gateup_lm<64 P>_g128 on CUS persistent workgroups of 512 threads; XRDY 1 (DYN, M8: x arrives while it runs):
-    (x, ..., tick, xrow, xneed, flags, epoch, err, M, rank, limit, stream).
+                           SKIP=2, IL=None, PK=0, DYN=1, TKS=None, WORLD=4):
+    """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, xrow,
+    xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_gateup_lm<64 P>_g128 on CUS persistent workgroups of 512
+    threads (DYN; M8: x arrives while it runs).
 
     x FP8 [M, K] by token, x_scale f32 [M]; w / w_delta: the 16-byte A8W4 layout of [E, N, K] (N = 2 I: gate rows, then
     up rows; I % 64 == 0, K % 512 == 0); w_scale f32 [E, N]; sorted_ids int32 token | slot << 24 (token >= M: padding
@@ -191,7 +191,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     phases a packet in the next item's first stages. DYN: the next item's ticket in the stages TKS (default S - TK_END,
     S = 2 NBLK: in the peeled end).
 
-    XRDY: x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs, flags[XAG
+    x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs, flags[XAG
     + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of expert e is taken once
     every other rank's count reaches xneed int32 [WORLD, E][s][e] (wave 0 waits, at most limit, then ERR_ENTRY in err;
     loaded into LDS at the start)."""
@@ -218,10 +218,10 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     HEAD = KB_CNT + 1  # peeled K blocks at an item's start
     tk_take, tk_resolve, tk_search, tk_tile, tk_ctx = TKS or [NBLK * P - b for b in TK_END]
     TAIL = max(2, RS)  # peeled K blocks at its end (loads for the next item, this item's epilogue table)
-    assert not XRDY or (DYN and tk_take >= NBLK * P // 2), (XRDY, DYN, TKS)
+    assert DYN and tk_take >= NBLK * P // 2, (DYN, TKS)
     if DYN and tk_take >= NBLK * P // 2:
         TAIL = max(TAIL, NBLK - tk_take // P)  # the next item's ticket in the peeled end
-        assert tk_ctx + XRDY < (NBLK - 2) * P, TKS  # its context (XRDY: x rows a stage later) before its first loads
+        assert tk_ctx + 1 < (NBLK - 2) * P, TKS  # its context (x rows a stage later) before its first loads
     elif DYN:
         HEAD = max(HEAD, -(-(tk_ctx + 1) // P))  # the next item's ticket in peeled stages
     HEAD += (NBLK - HEAD - TAIL) % RS
@@ -236,9 +236,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     KEYS = [(p, r, gu) for p in range(P) for r in range(4) for gu in range(2)]
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
-    XR_AT = TM + T_LDS  # XRDY: xneed [WORLD][E], then the seen counts [WORLD]
+    XR_AT = TM + T_LDS  # xneed [WORLD][E], then the seen counts [WORLD]
 
-    def body(tid, lane, wave, L, lds, ptrs, M, xr=None):
+    def body(tid, lane, wave, L, lds, ptrs, M, xr):
         p_x, p_w, p_d, p_land, p_cnt, p_ids, p_se, p_nv, p_ws, p_xs, p_tk = ptrs
         grp = wave >> 2
         g4, r16 = lane >> 4, lane & 15
@@ -348,17 +348,16 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
 
         if not DYN:
             _loop(tid, n_k, 512, tile_word)
-        if XRDY:
-            # every rank's need per expert into LDS; the rows of each source seen landed so far (-1: none yet)
-            p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit = xr
-            xrow_rsrc = _rsrc(_address(p_xrow), M * 4)
-            need_rsrc = _rsrc(_address(p_xneed), WORLD * E * 4)
-            base = x_tag(_uniform(fx.Int32(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0])), 0)
-            # [e][source] words, read whole by every lane (no per-lane address lives across the item loop)
-            xr_need, xr_seen = lds + XR_AT, lds + XR_AT + WORLD * E * 4
-            _loop(tid, WORLD * E, 512, lambda i: _lds_put(xr_need + ((i % E) * WORLD + i // E) * 4,
-                                                          _load(need_rsrc, i * 4, 0, 1)[0]))
-            _lds_put((tid < WORLD).select(xr_seen + tid * 4, dummy), -1)
+        # every rank's need per expert into LDS; the rows of each source seen landed so far (-1: none yet)
+        p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit = xr
+        xrow_rsrc = _rsrc(_address(p_xrow), M * 4)
+        need_rsrc = _rsrc(_address(p_xneed), WORLD * E * 4)
+        base = x_tag(_uniform(fx.Int32(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0])), 0)
+        # [e][source] words, read whole by every lane (no per-lane address lives across the item loop)
+        xr_need, xr_seen = lds + XR_AT, lds + XR_AT + WORLD * E * 4
+        _loop(tid, WORLD * E, 512, lambda i: _lds_put(xr_need + ((i % E) * WORLD + i // E) * 4,
+                                                      _load(need_rsrc, i * 4, 0, 1)[0]))
+        _lds_put((tid < WORLD).select(xr_seen + tid * 4, dummy), -1)
         gpu.barrier()
 
         def x_wait(e):
@@ -451,7 +450,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             return out
 
         def row_loads(nb, sids):
-            # XRDY: the packets' rows of x in the inbox
+            # the packets' rows of x in the inbox
             return [_load_if(xrow_rsrc, ok, token * 4, 1)[0] for token, ok in a_live(nb, sids)]
 
         def a_offs(nb, sids, rows=None):
@@ -755,8 +754,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                     nxt["item"] = live.select(it2, kn["item"])
                     t_n = nxt["item"] // NT
                     e_n = search_wave(t_n)
-                    if XRDY:
-                        x_wait(e_n)
+                    x_wait(e_n)
                     nxt["b0"], nxt["nb"] = tile_of(t_n, e_n, _uniform)
                     nxt["nt"] = nxt["item"] - t_n * NT
                 elif s_g == tk_tile:
@@ -764,12 +762,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                     nxt["sids"] = sid_loads(nxt["b0"])
                 elif s_g == tk_ctx:
                     nxt["e"] = _uniform(fx.Int32(nxt["e"]))
-                    if XRDY:
-                        nxt["rows"] = row_loads(nxt["nb"], nxt["sids"])
-                    else:
-                        nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"])
+                    nxt["rows"] = row_loads(nxt["nb"], nxt["sids"])
                     nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
-                elif XRDY and s_g == tk_ctx + 1:
+                elif s_g == tk_ctx + 1:
                     nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"], nxt.pop("rows"))
             elif s_g == 0:
                 nxt["word"] = _lds_word(tw_at + kn[0] * 4)
@@ -933,16 +928,15 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             if DYN:
                 t0 = it0 // NT
                 e0 = search_wave(t0)
-                if XRDY:
-                    x_wait(e0)
-                    gpu.barrier()
+                x_wait(e0)
+                gpu.barrier()
                 b00, nb0 = tile_of(t0, e0, _uniform)
                 nt0 = it0 - t0 * NT
             else:
                 nt0, b00, nb0 = split(item_of(fx.Int32(0)), _lds_word(tw_at))
             e0 = _uniform(fx.Int32(_load(se_rsrc, b00 * 4, 0, 1)[0]))
             sids0 = sid_loads(b00)
-            aoff0 = a_offs(nb0, sids0, row_loads(nb0, sids0) if XRDY else None)
+            aoff0 = a_offs(nb0, sids0, row_loads(nb0, sids0))
             cx0 = context(nt0, b00, nb0, e0)
             raws = [load_w(cx0, j) for j in range(RS)]
             init = [_raw(fx.Int32(v)) for v in (nt0, b00, nb0, e0)] + [_raw(v) for v in aoff0]
@@ -985,46 +979,16 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
         else:
             _when(n_k > 0, run)
 
-    def entry(ptrs, M, xr=None):
+    def entry(ptrs, M, xr):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
-        lds = _lds_base(XR_AT + (WORLD * (E + 1) * 4 if XRDY else 0))
+        lds = _lds_base(XR_AT + WORLD * (E + 1) * 4)
         L = fx.Int32(gpu.block_id("x"))
         body(tid, lane, wave, L, lds, ptrs, M, xr)
 
-    if XRDY:
-
-        @flyc.kernel(known_block_size=[512, 1, 1], name=kernel_name(P))
-        def a8w4_gateup_lm_xr(
-            p_x: fx.Pointer,
-            p_w: fx.Pointer,
-            p_d: fx.Pointer,
-            p_land: fx.Pointer,
-            p_cnt: fx.Pointer,
-            p_sorted_ids: fx.Pointer,
-            p_sorted_experts: fx.Pointer,
-            p_num_valid: fx.Pointer,
-            p_w_scale: fx.Pointer,
-            p_x_scale: fx.Pointer,
-            p_tick: fx.Pointer,
-            p_xrow: fx.Pointer,
-            p_xneed: fx.Pointer,
-            p_flags: fx.Pointer,
-            p_epoch: fx.Pointer,
-            p_err: fx.Pointer,
-            M: fx.Int32,
-            rank: fx.Int32,
-            limit: fx.Int32,
-        ):
-            ptrs = (p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
-                    p_tick)
-            entry(ptrs, M, (p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit))
-
-        return launcher(a8w4_gateup_lm_xr, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=bool(PK))
-
     @flyc.kernel(known_block_size=[512, 1, 1], name=kernel_name(P))
-    def a8w4_gateup_lm(
+    def a8w4_gateup_lm_xr(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
         p_d: fx.Pointer,
@@ -1036,10 +1000,17 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
         p_w_scale: fx.Pointer,
         p_x_scale: fx.Pointer,
         p_tick: fx.Pointer,
+        p_xrow: fx.Pointer,
+        p_xneed: fx.Pointer,
+        p_flags: fx.Pointer,
+        p_epoch: fx.Pointer,
+        p_err: fx.Pointer,
         M: fx.Int32,
+        rank: fx.Int32,
+        limit: fx.Int32,
     ):
         ptrs = (p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
                 p_tick)
-        entry(ptrs, M)
+        entry(ptrs, M, (p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit))
 
-    return launcher(a8w4_gateup_lm, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=bool(PK))
+    return launcher(a8w4_gateup_lm_xr, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=bool(PK))

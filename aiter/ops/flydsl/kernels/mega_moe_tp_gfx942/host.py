@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host side of MegaMoeTPGfx942, shared per communicator (kernels.md 2.4): Comm, the collectives no kernel fuses
-(aiter's custom ones, else RCCL), and Workspace, the fused sums' symmetric buffers."""
-
-import math
+"""Host side of MegaMoeTPGfx942, shared per communicator (kernels.md 2.4): Comm, the TP group's communicator, and
+Workspace, the fused sums' symmetric buffers."""
 
 import torch
 import torch.distributed as dist
@@ -12,7 +10,6 @@ import torch.distributed as dist
 from . import cross_rank, decode, down_tp, hsplit, midag, sdma, stream
 
 _AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
-AG_RCCL_MIN_BYTES = {4: 6 << 20}
 
 
 def _align_ipc_pool_seq(cpu_group):
@@ -25,7 +22,7 @@ def _align_ipc_pool_seq(cpu_group):
 
 
 class Comm:
-    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca); last_ag: the latest op."""
+    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca)."""
 
     def __init__(self, group, cpu_group, device):
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
@@ -46,38 +43,6 @@ class Comm:
         _align_ipc_pool_seq(cpu_group)
         ca = CustomAllreduce(group=cpu_group, device=device)
         self.ca = None if ca.disabled else ca
-        self.last_ag = None
-
-    def all_gather(self, x, topk_ids, topk_weights):
-        """x BF16 [m, H], topk_ids int32 / topk_weights f32 [m, K] (contiguous, the same m on every rank) of every
-        rank -> new tensors [world * m, ...], rank r's rows at r * m; sets last_ag."""
-        world, m = self.world, x.shape[0]
-        if self.ca is not None and x.numel() * x.element_size() < AG_RCCL_MIN_BYTES.get(
-            world, math.inf
-        ):
-            # None on every rank alike where one launch cannot take them (no rank goes to RCCL alone).
-            got = self.ca.custom_all_gatherv([x, topk_ids, topk_weights])
-            if got is not None:
-                self.last_ag = "custom_all_gather"
-                return tuple(got)
-        xs = x.new_empty((world * m, x.shape[1]))
-        dist.all_gather_into_tensor(xs, x, group=self.group)
-        got = (
-            self.ca.custom_all_gatherv([topk_ids, topk_weights])
-            if self.ca is not None
-            else None
-        )
-        if got is None:
-            k = topk_ids.shape[1]
-            packed = torch.cat([topk_ids, topk_weights.view(torch.int32)], dim=1)
-            every = packed.new_empty((world * m, 2 * k))
-            dist.all_gather_into_tensor(every, packed, group=self.group)
-            got = (
-                every[:, :k].contiguous(),
-                every[:, k:].contiguous().view(torch.float32),
-            )
-        self.last_ag = "rccl_all_gather"
-        return (xs, *got)
 
     def close(self):
         if self.ca is not None:
@@ -212,10 +177,12 @@ class Workspace:
         return heap, made
 
     def add_entry(self):
-        """Collective: quant_ag's buffers, once; a no-op when they exist or the inbox would pass 32-bit offsets."""
-        nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
-        if self.qinbox is not None or nbytes >= 2**31:
+        """Collective: quant_ag's buffers, once (the inbox within 32-bit offsets: the layer's constructor checks it);
+        a no-op when they exist."""
+        if self.qinbox is not None:
             return
+        nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
+        assert nbytes < 2**31, nbytes
         flag_words = (cross_rank.ag_entry_flag_words(self.world),)
         # flags zeroed before publishing: every flag's first wait is for epoch 1
         heap, (inbox, flags) = self._heap(
@@ -265,8 +232,8 @@ class Workspace:
         """Collective (after add_entry and add_dhsplit): decode.compile_decode_fused_h AG's entry flags dheflags
         (decode.FUSED_FLAG_BYTES, 0) on a heap of its own, dhetab int64 [2, world] as int32 (every rank's quant_ag inbox,
         dheflags) and its call counters dhecnt / dhpcnt (decode.fused_entry_words: Gate/Up tasks, pushers; 0), once; a
-        no-op when they exist or without the quant_ag inbox."""
-        if self.dheflags is not None or self.qinbox is None:
+        no-op when they exist."""
+        if self.dheflags is not None:
             return
         heap, (flags,) = self._heap(((decode.FUSED_FLAG_BYTES // 4,), torch.int32, 0))
         self.dhetab = torch.stack([self.qtab.view(torch.int64)[0], heap.p2p_table(flags)]).view(torch.int32)

@@ -904,10 +904,9 @@ def test_workspace_garbage(pool, shape, M):
 # and shared w2 rows),
 # its block-64 stream (ds 833, ds_dp4 401), ds_dp4 193 and its stream tier fused throughout (stream_fused_shared): ds
 # 257 / 512 (512: moesum_lamport's last), ds_dp4 65 / 128; the H-split's rows past its basic one (1409): ds_dp4 1536,
-# 2049 (past dp_shared_preq's first tier: the SDMA x all-gather quantizes this rank's rows first anyway), the last
-# batches under its bounds (inclusive): 2048 (dp_shared_preq), 4096 (HSPLIT_P: BM 128), and 1535 (with 1536: the
-# sides of its bound before M16); then Down_tp's first and last batches 865 (basic) / 1408 (dp_hsplit): the layer
-# leaves the H-split between two calls.
+# 2048 (sglang pads its batches to multiples of 256 rows) and 2049 (the H-split batch of GRAPH, PEER, DP_RULE and the
+# 1 x 128 guard), the last batch of BM 128: 4096 (HSPLIT_P), and 1535 (with 1536: the sides of its bound before M16);
+# then Down_tp's first and last batches 865 (basic) / 1408 (dp_hsplit): the layer leaves the H-split between two calls.
 # --- 2.1 rejected arguments: shapes and the benchmark pass valid ones only -------------------------------------------
 # Rank 0 alone: each raises with its text before any collective (else it would hang); the layers then still compute.
 def _job_errors(state):
@@ -993,6 +992,9 @@ def _job_errors(state):
         (V, "max_local_tokens 33947",
          lambda: new_layer(state, "ds_dp4", {**ws, "w2h_only": True}, max_local_tokens=33947)),
         (V, "w2h_only is for", lambda: new_layer(state, "mtp_layer_tp4", {**wm, "w2h_only": True})),
+        # ag_rs: the entry inbox of world_size x max_local_tokens rows within 32-bit offsets (the documented limit)
+        (V, "past 32-bit byte offsets (at most 102300)",
+         lambda: new_layer(state, "ds_dp4", ws, max_local_tokens=102301)),
         # weights_from (AR_SMALL): another instance of the same layer, group, device and w2h_only holding what it reads
         (TE, "are required", lambda: new_layer(state, "ds_layer_tp4", {})),
         (V, "pass no weights", lambda: borrow(P, {"comm_mode": "ar"}, w1=wd["w1"])),

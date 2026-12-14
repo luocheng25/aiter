@@ -184,7 +184,7 @@ def compile_x_wait(*, WORLD):
 
 @functools.cache
 def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
-    """Launcher (ids, perm, tab, rank, m, stream), one workgroup of 1024 threads before compile_x_send (HSPLIT_XAG 2):
+    """Launcher (ids, perm, tab, rank, m, stream), one workgroup of 1024 threads before compile_x_send (the H-split's):
     this rank's m tokens (ids int32 [m, COLS], the first TOPK routed, -1 masked) by their least routed expert (E: none;
     in any order within one) -> perm int64 [m] (row j of the order: token perm[j]); into every rank's tables (tab int64
     [2, WORLD] as int32: every rank's xrow int32 [WORLD m], xneed int32 [WORLD, E]), written through: xrow[rank m + t]

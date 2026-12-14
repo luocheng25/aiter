@@ -177,23 +177,6 @@ def _first(block, subs):
     )
 
 
-def _spread(blk, rows, M, BM, mode=1):
-    # Launch block -> sorted block: the ceil(M / BM) shared blocks (sorted first) every q-th launch block (mode 1)
-    # or last (mode 2).
-    sb = (M + (BM - 1)) // BM
-    if mode == 2:
-        cap = rows // BM
-        moved = blk + sb
-        moved = (moved >= cap).select(moved - cap, moved)
-        return (blk < cap).select(moved, blk)
-    q = (rows // BM) // sb
-    q = (q > 1).select(q, fx.Int32(1))
-    k = blk // q
-    head = blk < sb * q
-    shared = head & (blk - k * q == 0)
-    return shared.select(k, head.select(sb + blk - k - 1, blk))
-
-
 def _xcd_shared(group, blk, M, BM, G, X):
     # Launch (channel group, block) -> the one it computes: the ceil(M / BM) shared blocks (sorted first) all re-read
     # the same weight slice per channel group, so their G * sb launch ids (x-fastest, dealt round robin over X XCDs)
@@ -318,7 +301,6 @@ def compile_a8w4_gateup_stream(
     W16=False,
     SHARED=False,
     WAVES_PER_EU=None,
-    SPREAD=False,
     SHARED_AUX=0,
     XCDS=0,
     AG=0,
@@ -338,9 +320,8 @@ def compile_a8w4_gateup_stream(
     I of zero-padded weights (padded channels of out stored as 0). W16: w / w_delta in the 16-byte layout of
     common.py (K % 128 == 0, an even SYNC, no I_REAL). SHARED (no I_REAL): blocks of expert E are the shared FP8
     expert's, shared_w in weights.shared_stream_w1's order of this layout, shared_scale f32 [N]. WAVES_PER_EU: the
-    occupancy the registers must allow. SPREAD (SHARED): the shared blocks launched interleaved (1) or last (2).
-    SHARED_AUX: the shared weight loads' cache policy bits. XCDS (SHARED, no SPREAD): the shared blocks' launch ids
-    taken XCD by XCD over that many XCDs (_xcd_shared).
+    occupancy the registers must allow. SHARED_AUX: the shared weight loads' cache policy bits. XCDS (SHARED): the
+    shared blocks' launch ids taken XCD by XCD over that many XCDs (_xcd_shared).
     AG = WORLD (ag_rs, K % 1024 == 0, ACT_STEPS > 1; kernels.md 3.2 B): the entry's row all-gather fused in, launcher
     args (..., [shared_w, shared_scale,] tab, epoch, err, m, rank, limit, task_num, stream): x is this rank's
     quant_ag inbox (Workspace.entry_views, tab = Workspace.qtab) after quant_ag HEAD = AG_FROM, which wrote this
@@ -348,8 +329,8 @@ def compile_a8w4_gateup_stream(
     min(AG_PUSHERS, 64 / AG) workgroups (grid rows before the blocks', AG_PUSH_ROWS rows per wave in flight) send the
     rest of this rank's rows 1024 K-bytes at a time to every peer and flag each chunk with epoch[0]; the blocks wait
     for a chunk's flags before loading its activations (limit, ERR_ENTRY in err).
-    RXCD > 0 (no SPREAD): the routed blocks in XCD chunks of RXCD sorted blocks, every channel group of a chunk on one
-    XCD (_xcd_routed; the grid pads the routed blocks to whole rounds).
+    RXCD > 0: the routed blocks in XCD chunks of RXCD sorted blocks, every channel group of a chunk on one XCD
+    (_xcd_routed; the grid pads the routed blocks to whole rounds).
     QOUT (no I_REAL, W 2 / 4, BLOCK_M <= 16 W; kernels.md 3.2 B): out is FP8 [M, TOPK, I] with launcher args (...,
     qscale, qsync, qerr, qlimit, task_num, stream) after the others: qscale f32 [M * TOPK] and out
     compile_row_quant_fp8's bits of the f32 mid; qsync int32 [task_num * QSYNC_WORDS] zero when allocated, then only
@@ -375,7 +356,6 @@ def compile_a8w4_gateup_stream(
     PB = I // 16 - NB
     assert 0 <= PB <= NB, f"I_REAL={I_REAL} with I={I}"
     assert not (SHARED and PB), f"SHARED with I_REAL={I_REAL}"
-    assert not (RXCD and SPREAD), (RXCD, SPREAD)
     X_DEV = XCDS or COMMON_XCDS  # RXCD: the device's XCDs
     assert NB % W == 0, f"I={I} must be a multiple of {16 * W}" + (
         "" if I_REAL is None else f" (real blocks: I_REAL={I_REAL})"
@@ -1019,9 +999,7 @@ def compile_a8w4_gateup_stream(
             blk = blk - PROWS
         if const_expr(RXCD):
             group, blk = _xcd_routed(group, blk, M, BLOCK_M, G, RXCD, X_DEV, SHARED)
-        if const_expr(SHARED and SPREAD):
-            blk = _spread(blk, rows, M, BLOCK_M, SPREAD)
-        if const_expr(SHARED and XCDS and not SPREAD):
+        if const_expr(SHARED and XCDS):
             group, blk = _xcd_shared(group, blk, M, BLOCK_M, NB // W, XCDS)
         lut_bytes = _LUT_LDS if LUT_LDS else 0
         lds = _lds_base(lut_bytes + ACT_LDS)
@@ -1667,9 +1645,7 @@ def compile_a8w4_down_stream(
     XCDS=XCDS,
     W16=False,
     SHARED=False,
-    SPREAD=False,
     SHARED_AUX=0,
-    SHARED_XCD=False,
     RXCD=0,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
@@ -1683,12 +1659,10 @@ def compile_a8w4_down_stream(
     tpq, limit (TP only); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w / w_delta in the 16-byte
     layout (K % 128 == 0; not ATOMIC, K_REAL or the split layout). SHARED (not ATOMIC or K_REAL): blocks of expert E
     are the shared FP8 expert's, shared_w in weights.shared_stream_w2's order of this layout, shared_scale f32 [N].
-    SPREAD (SHARED): the shared blocks launched interleaved (1) or last (2); SHARED_AUX: the shared weight loads' cache
-    policy bits; SHARED_XCD (SHARED, no TP or SPREAD): the shared blocks' launch ids taken XCD by XCD (_xcd_shared).
-    RXCD > 0 (no SPREAD): the routed blocks in XCD chunks of RXCD sorted blocks (_xcd_routed, as the Gate/Up; TP: of
-    each column block's compute workgroups, _xcd_routed_tp, NX / NY multiples of XCDS)."""
+    SHARED_AUX: the shared weight loads' cache policy bits; SHARED without TP: the shared blocks' launch ids taken XCD
+    by XCD (_xcd_shared). RXCD > 0: the routed blocks in XCD chunks of RXCD sorted blocks (_xcd_routed, as the
+    Gate/Up; TP: of each column block's compute workgroups, _xcd_routed_tp, NX / NY multiples of XCDS)."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
-    assert not (RXCD and SPREAD), (RXCD, SPREAD)
     assert not (RXCD and TP is not None) or (TP.NX % XCDS == 0 and TP.NY % XCDS == 0), (RXCD, TP)
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
@@ -2292,9 +2266,7 @@ def compile_a8w4_down_stream(
             ci = _xcd_routed_tp(idx, M, BLOCK_M, GPB, RXCD, XCDS, SHARED) if RXCD else idx
             blk = ci // GPB
             group = part * GPB + (ci - blk * GPB)
-        if const_expr(SHARED and SPREAD):
-            blk = _spread(blk, rows, M, BLOCK_M, SPREAD)
-        if const_expr(SHARED and SHARED_XCD and TP is None and not SPREAD):
+        if const_expr(SHARED and TP is None):
             group, blk = _xcd_shared(group, blk, M, BLOCK_M, N // (16 * R * W), XCDS)
         lut_lds = _lds_base(LDS)
         scale_lds = lut_lds + _LUT_LDS
@@ -2449,7 +2421,6 @@ def compile_a8w4_down_stream_h(
     XCDS=XCDS,
     SHARED=False,
     SHARED_AUX=0,
-    SHARED_XCD=False,
     RXCD=0,
     ROWB=None,
     AR=False,
@@ -2468,8 +2439,8 @@ def compile_a8w4_down_stream_h(
     midag.compile_ag_send's; at most limit, then ERR_ENTRY in err): the SDMA lands a queue's chunks in order, and a
     block's last landing line may hold the next block's first bytes. SHARED: blocks of expert E take shared_w ([WORLD]
     x weights.shared_stream_w2 of each quarter [N, K]) and shared_scale f32 [WORLD, N] (each group's dot product x its
-    scale x the quarter's channel factor); SHARED_XCD / RXCD: compile_a8w4_down_stream's launch orders. LA: weight
-    loads in flight a wave in 64-K steps (the routed blocks: LA // 2 128-K units).
+    scale x the quarter's channel factor), launched as compile_a8w4_down_stream's shared blocks; RXCD: its launch
+    order. LA: weight loads in flight a wave in 64-K steps (the routed blocks: LA // 2 128-K units).
     AR (the ar stream H-split, kernels.md 3.5 E3; flags and cs unread): land is the landing every rank's Gate/Up QPUSH
     writes, uint8 [2 parities, WORLD slots of slot bytes] (epoch[0]: this call's parity), route (token, slot)'s row at
     token TOPK + slot of each slot, ROWB (default ar_land_row_bytes(K)) bytes: K FP8 then the row's f32 scale; a
@@ -2842,7 +2813,7 @@ def compile_a8w4_down_stream_h(
         blk = fx.Int32(gpu.block_id("y"))
         if const_expr(RXCD):
             group, blk = _xcd_routed(group, blk, M, BLOCK_M, G, RXCD, XCDS, SHARED)
-        if const_expr(SHARED and SHARED_XCD):
+        if const_expr(SHARED):
             group, blk = _xcd_shared(group, blk, M, BLOCK_M, G, XCDS)
         lut_lds = _lds_base(LDS)
         _lut_table(lut_lds, lane)

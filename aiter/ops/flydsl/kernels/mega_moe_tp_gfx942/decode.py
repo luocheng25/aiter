@@ -1603,7 +1603,7 @@ FUSED_H_NAME = "a8w4_decode_fused_h_ar"
 
 
 def fused_h_name(DEST, AG=0):
-    # compile_decode_fused_h's symbol and label: FUSED_H_NAME ("ar"), a8w4_decode_fused_h[_ag]_rs ("dp"; AG: the entry
+    # compile_decode_fused_h's symbol and label: FUSED_H_NAME ("ar"), a8w4_decode_fused_h_ag_rs ("dp", AG: the entry
     # fused in).
     return tp_name("a8w4_decode_fused_h" + ("_ag" if AG else ""), DEST)
 
@@ -2046,8 +2046,7 @@ def _exit_home(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, lim
 
 @functools.cache
 def compile_decode_fused_h(
-    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", PREQUANT=False, AG=0,
-    PRE=False,
+    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", AG=0, PRE=False,
 ):
     """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2h, w2h_delta,
     w2h_scale, shared_w2h, shared_w2h_scale, out, M, land, ltab, xtab, err, rank, limit, gpar, dpar, stream): the ar
@@ -2067,10 +2066,9 @@ def compile_decode_fused_h(
     E8M0 code is within MAX_DELTA of its w2h row's largest. Deadlock-free by launch order: a Gate/Up task never
     waits, a Down waits on Gate/Up tasks (lower ids) and on the slices of its (j, t) (adjacent ids). PRE ("ar"): the
     Down's routed waves decode their weights before polling the mid row (same outputs, more VGPRs).
-    DEST "dp" (the ag_rs decode tier; symbol fused_h_name("dp")): x / topk_ids / topk_weight are every rank's M = WORLD
-    m rows (quant_ag's), token t's slices go to its home rank t // m only, which alone sums them into out (its tokens'
-    rows of [M, H]); outputs bitwise the ag_rs decode tier's two kernels. PREQUANT: x FP8 [M, H] with x_scale f32 [M]
-    (one more launch argument after dpar). AG = WORLD ("dp", not PREQUANT): the ag_rs entry fused in as
+    DEST "dp" (the ag_rs decode tier; symbol fused_h_name("dp", AG)), AG = WORLD: token t's slices go to its home rank
+    t // m only, which alone sums them into out (its tokens' rows of [M, H]); outputs bitwise the ag_rs decode tier's
+    two kernels; the ag_rs entry fused in as
     compile_a8w4_gateup_decode_mixed AG's (x, topk_ids, topk_weight: this rank's m rows; M = AG m; four more launch
     arguments after dpar: etab int64 [2, WORLD] as int32 -- every rank's quant_ag inbox and entry flags
     (FUSED_FLAG_BYTES, 0 at first) --, ecnt / pcnt int32 [fused_entry_words(TOPK, I, WORLD)] (0 at first), m), but
@@ -2079,12 +2077,11 @@ def compile_decode_fused_h(
     routing after this rank's landing (parity as the mid rows'), which the token's Down workgroups poll before their
     weight loads. A Gate/Up task then waits for its row's entry flag; the pushers (the first AG tasks) push first."""
     assert DEST in DESTS, DEST
-    assert not AG or (AG == WORLD and DEST == "dp" and not PREQUANT), (AG, WORLD, DEST, PREQUANT)
+    assert AG == (WORLD if DEST == "dp" else 0), (AG, WORLD, DEST)
     assert not PRE or DEST == "ar", (PRE, DEST)
     LROWS = MAX_M * TOPK
     _, gu_body, NJ, SLOTS, THREADS = _gateup_decode_parts(
-        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, PREQUANT=PREQUANT, W_AUX=GU_W_AUX,
-        W16=True, AG=AG
+        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, SHARED=True, W_AUX=GU_W_AUX, W16=True, AG=AG
     )
     SPLIT, WAVES = _down_mixed_waves(I, TOPK, True)
     N = H // WORLD
@@ -2103,7 +2100,6 @@ def compile_decode_fused_h(
     class FusedStorage:
         buf: fx.Array[fx.Uint8, max(GUW * GU_BYTES, DN_BYTES), 16]
 
-    XS = fx.Pointer if PREQUANT else fx.Constexpr
     AGP = fx.Pointer if AG else fx.Constexpr
     AGI = fx.Int32 if AG else fx.Constexpr
 
@@ -2132,7 +2128,6 @@ def compile_decode_fused_h(
         limit: fx.Int32,
         p_gpar: fx.Pointer,
         p_dpar: fx.Pointer,
-        p_xs: XS = None,
         p_etab: AGP = None,
         p_ecnt: AGP = None,
         p_pcnt: AGP = None,
@@ -2161,8 +2156,6 @@ def compile_decode_fused_h(
                 head = (p_x, p_ids, p_w1, p_w1_delta, p_w1_scale, p_land, p_shared_w1, p_shared_w1_scale, M)
                 if const_expr(AG):
                     gu_body(*head, None, p_tw, None, None, p_etab, None, p_err, m, rank, limit, hooks=hooks)
-                elif const_expr(PREQUANT):
-                    gu_body(*head, p_xs, hooks=hooks)
                 else:
                     gu_body(*head, hooks=hooks)
 
@@ -2237,14 +2230,11 @@ def fused_h_compile_arms(zt):
           "DOWN_W_AUX": 2}
     head = [zt(bf16), zt(i32), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8), zt(f32), zt(u8), zt(u8), zt(f32), zt(fp8),
             zt(f32), zt(bf16), 4, zt(i32), zt(i32), zt(i32), zt(i32), 0, 50000, zt(i32), zt(i32)]
-    dp = [zt(fp8), *head[1:], zt(f32)]
     ag = [*head, zt(i32), zt(i32), zt(i32), 1]
     return {
         "fused_h_ar1": ({**ds, "GUW": 1}, head),
         "fused_h_ar1_pre": ({**ds, "GUW": 1, "PRE": True}, head),
         "fused_h_ar2": ({**ds, "GUW": 2}, head),
-        "fused_h_rs1": ({**ds, "GUW": 1, "DEST": "dp", "PREQUANT": True}, dp),
-        "fused_h_rs2": ({**ds, "GUW": 2, "DEST": "dp", "PREQUANT": True}, dp),
         "fused_h_ag1": ({**ds, "GUW": 1, "DEST": "dp", "AG": 4}, ag),
         "fused_h_ag2": ({**ds, "GUW": 2, "DEST": "dp", "AG": 4}, ag),
     }
