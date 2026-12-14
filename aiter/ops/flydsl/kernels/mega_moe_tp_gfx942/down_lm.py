@@ -114,98 +114,77 @@ def compile_a8w4_down_lm(
     N,
     K,
     P=4,
-    XCD_CH=40,
     XCDS=8,
     CUS=304,
-    ROWB=640,
     WORLD=4,
     CHB=64,
     CH_MAX=1024,
-    CB0=0,
-    NCB=0,
+    CB0,
+    NCB,
     PF=2,
     EPI_NEXT=1,
-    G128=0,
-    SX2=0,
-    CPRIO=3,
-    GBLOCK=0,
     EXTRA=-1,
     TRIM=False,
 ):
     """Build a8w4_down_lm<64 P>_h, the H-split Down's C; returns launch(land, w, w_delta, out, sorted_ids,
     sorted_expert_ids, w_scale, tiles, n_tiles, flags, epoch, err, rscale, M, rank, rows, limit, stream) (n_tiles int32
-    [1] on the device: hsplit.compile_lm_tiles' count; sorted_ids, M unused).
+    [1] on the device: hsplit.compile_lm_tiles' count; sorted_ids, M and rscale unused).
 
-    x is the mid all-gather's landing uint8 [WORLD, rows, ROWB] (midag.py; slot q: rank q's quarter of K by sorted row
-    -- the hybrid's a2 layout: a tile's x is contiguous; prefill.compile_a8w4_gemm1 QOUT: FP8 of K q IQ .. + IQ - 1 and
-    its f32 scale s_q at byte IQ); w / w_delta: the 16-byte A8W4 layout of [E, N, K]; w_scale f32 [E, N];
-    sorted_expert_ids int32 per 64-row sorted block; tiles int32 [n_tiles]: first sorted block | blocks << 24 (1 .. P
-    consecutive blocks of one expert). Writes the tiles' rows of out BF16 [rows, N] (by sorted row): out[r, n] =
-    bf16_rta(sum_k x[r, k] W_e[n, k] w_scale[e, n]) on the last quarter's scale: the accumulators go from quarter q's
-    scale to q + 1's (x s_q / s_q+1) where K crosses into q + 1, rscale f32 [rows] = that s of each row it wrote
-    (system scope: the route sum multiplies by it). Before an item's rows are read: until flags[q CH_MAX + c] is
-    epoch[0] (ag_send's) for every other rank q and chunk c (CHB sorted blocks) of its rows, at most limit (then
-    ERR_ENTRY in err, rows read as they are).
+    x is the mid all-gather's landing uint8 [WORLD, ...] (midag.py; slot q: rank q's quarter of K, IQ = K / WORLD = 128
+    NF + 64, in blocks of 64 sorted rows: the block's FP8 rows of IQ bytes, then their f32 scales of its 1 x 128 groups
+    group-major [NF + 1 groups][64 rows] -- gateup_lm's); w / w_delta: the 16-byte A8W4 layout of [E, N, K], K
+    reordered as the groups (K block kb < WORLD NF is quarter kb // NF's group kb % NF, the last WORLD / 2 blocks two
+    64-K tail groups each: quarters 2 t, 2 t + 1); w_scale f32 [E, N]; sorted_expert_ids int32 per 64-row sorted block;
+    tiles int32 [n_tiles]: first sorted block | blocks << 24 (1 .. P consecutive blocks of one expert). Writes the
+    tiles' rows of out BF16 [rows, N] (by sorted row): out[r, n] = bf16_rta(sum_g s_g[r] sum_(k in g) x[r, k] W_e[n, k]
+    w_scale[e, n]) over the 1 x 128 groups g. Before an item's rows are read: until flags[q CH_MAX + c] is epoch[0]
+    (ag_send's) for every other rank q and chunk c (CHB sorted blocks) of its rows, at most limit (then ERR_ENTRY in
+    err, rows read as they are).
 
-    Item = tile x 256 columns; CUS persistent workgroups, workgroup g (XCD g % XCDS) runs its XCD's items (chunks of
-    XCD_CH consecutive items, chunk c on XCD c % XCDS) g // XCDS, + CUS / XCDS, ...; no MFMAs on a tile's packets past
-    its blocks. An item's epilogue runs in the next item's first K block (memory part of stage p: its packet p's two
-    slices, before the stage's MFMAs overwrite their accumulators; staging in a third LDS area). PF: stages between a
-    load and the LDS write of its data (x packets; W pieces: 2 row groups x 128 K a wave, one 16-byte load a lane = a
-    row's 32-K group; BM 256 issued in stage 0 / 1 and decoded in stage 2 / 3 whatever PF, BM 128 both in 0 and 1). CB0, NCB > 0: only column blocks CB0 .. CB0 + NCB - 1 (of BN columns) of
-    every tile (the H-split's column groups: one launch each, their pushes under the next one). Whole rounds (L8): with
-    n_extra = n_tiles % CUS, EXTRA >= 0 appends column block EXTRA of the last n_extra tiles to the items, TRIM leaves
-    them out (the one-column-block group after the EXTRA one: its items whole rounds of the CUS workgroups; XCD_CH =
-    CUS / XCDS keeps an XCD's chunks whole rounds too).
+    Item = tile x 256 columns of column blocks CB0 .. CB0 + NCB - 1 (of BN columns; the H-split's column groups: one
+    launch each, their pushes under the next one); CUS persistent workgroups, workgroup g (XCD g % XCDS) runs its XCD's
+    items (chunks of CUS / XCDS consecutive items, chunk c on XCD c % XCDS) g // XCDS, + CUS / XCDS, ...; no MFMAs on a
+    tile's packets past its blocks. An item's epilogue runs in the next item's first K block (memory part of stage p:
+    its packet p's two slices, before the stage's MFMAs overwrite their accumulators; staging in a third LDS area). PF:
+    stages between a load and the LDS write of its data (x packets; W pieces: 2 row groups x 128 K a wave, one 16-byte
+    load a lane = a row's 32-K group; BM 256 issued in stage 0 / 1 and decoded in stage 2 / 3 whatever PF, BM 128 both
+    in 0 and 1). Whole rounds (L8): with n_extra = n_tiles % CUS, EXTRA >= 0 appends column block EXTRA of the last
+    n_extra tiles to the items, TRIM leaves them out (the one-column-block group after the EXTRA one: its items whole
+    rounds of the CUS workgroups, an XCD's chunks whole rounds too).
 
-    PF 1: x one stage less ahead (registers); EPI_NEXT 0: the epilogue at the item's end, staged in the x ring; CPRIO:
-    the compute part's s_setprio. G128 (M6; ROWB = IQ = 128 NF + 64): 1 x 128 block scales -- the landing's slots in
-    blocks of 64 sorted rows (GBLOCK; else chunks of CHB blocks), each its FP8 rows then their f32 scales group-major
-    ([NF + 1 groups][64 rows]); K reordered (w2 the same way): K block kb < WORLD NF is quarter kb // NF's group kb % NF,
-    the last WORLD / 2 blocks two 64-K tail groups each (quarters 2 t, 2 t + 1); a unit (1 M slice x 2 N slices over one
-    group's K) accumulates into a partial whose elements the next unit's MFMAs retire (acc = fma(partial, s, acc), one
-    pinned FMA per MFMA; the hybrid kloop's issue_pairs), scales one stage ahead (SX2: rows r, r + 32 in one 8-byte
-    load), a skipped packet's pending unit retired by a select over the candidates at the next K block (retire_tail);
-    out = the scaled sums (rscale not written)."""
+    PF 1: x one stage less ahead (registers); EPI_NEXT 0: the epilogue at the item's end, staged in the x ring. A unit
+    (1 M slice x 2 N slices over one group's K) accumulates into a partial whose elements the next unit's MFMAs retire
+    (acc = fma(partial, s, acc), one pinned FMA per MFMA; the hybrid kloop's issue_pairs), the scales one stage ahead
+    (rows r, r + 32 in one 8-byte load), a skipped packet's pending unit retired by a select over the candidates at
+    the next K block (retire_tail); the compute part at s_setprio 0."""
     assert P in (2, 4) and K % WORLD == 0 and N % BN == 0 and CUS % XCDS == 0, (P, K, N)
-    assert not TRIM or NCB == 1, (TRIM, NCB)
+    assert NCB > 0 and (not TRIM or NCB == 1), (TRIM, NCB)
     assert K % 128 == 0, K
     NBLK = K // 128  # K blocks of 128
     KQ = delta_dwords_w16(K)  # delta dwords of a lane: 4 K blocks each
     W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes_w16(N, K)
     WT_BYTES = 16 * NBLK * W16_BLOCK_BYTES  # an expert's weights of one item (16 row groups of 16 W rows)
     DT_BYTES = 16 * KQ * W16_D_BLOCK_BYTES
-    NT = NCB if NCB else N // BN  # column blocks of an item's tile in this launch, from CB0
+    NT = NCB  # column blocks of an item's tile in this launch, from CB0
     assert CB0 + NT <= N // BN, (CB0, NT, N)
     S = NBLK * P  # stages of an item: K block kb, packet p
     O_PITCH = N * 2
     STG_LDS = 8 * 2048 if EPI_NEXT else 0  # per wave 16 rows x 128 B
     LDS_BYTES = B_LDS + A_LDS + STG_LDS
     CPX = CUS // XCDS  # workgroups per XCD
+    XCD_CH = CPX  # items of an XCD chunk: an XCD's chunks whole rounds of its workgroups
     AW = 4  # words of an x packet in registers
-    IQ = K // WORLD  # K of a rank's quarter
-    BQ = IQ // 16  # 16-byte blocks of a quarter
-    # A K128 block crossing a quarter boundary has it 64 bytes in (lane j >= 4 past it): BQ = 4 (mod 8).
-    assert IQ % 64 == 0 and BQ % 8 == 4 and ROWB >= IQ + (0 if G128 else 4) and ROWB % 16 == 0, (IQ, ROWB)
+    IQ = K // WORLD  # K of a rank's quarter (FP8 bytes of a landing row)
     assert 2 * (WORLD - 1) <= 64 and WORLD & (WORLD - 1) == 0, WORLD
-    # (K block, K64 half) where quarter q + 1 starts: the accumulators x s_q / s_q+1 before its MFMAs
-    RESC = {divmod((IQ // 64) * (q + 1), 2): q for q in range(WORLD - 1)}
-    if G128:
-        RESC = {}
-    GA = 1  # G128: the scales loaded one stage ahead
-    if G128:
-        assert ROWB == IQ and IQ % 128 == 64 and WORLD % 2 == 0, (ROWB, IQ)
-        NF = IQ // 128  # full 128-K groups of a quarter (then its 64-K tail group)
-        NFULL = WORLD * NF  # K blocks of one full group each
-        assert NBLK == NFULL + WORLD // 2, NBLK
-        # M6: the landing in blocks of 64 sorted rows (the Gate/Up's G128 writes a block's FP8 rows, then its
-        # scales; the all-gather's chunks are whole blocks: rows of IQ + 4 (NF + 1) bytes on average)
-        CH_ROWS = 64 if GBLOCK else CHB * 64
-        CHUNK_BYTES = CH_ROWS * (IQ + 4 * (NF + 1))
-    # The stages whose memory part loads the scales of a rescale RS_AHEAD stages later (the packet's rows)
-    RS_AHEAD = 2
-    RS_LOAD = {kb * P + p - RS_AHEAD: (kb, p) for (kb, _), _ in RESC.items() for p in range(P)}
-    assert all(s >= 0 for s in RS_LOAD), RS_LOAD
+    GA = 1  # the scales loaded one stage ahead
+    assert IQ % 128 == 64 and WORLD % 2 == 0, IQ
+    NF = IQ // 128  # full 128-K groups of a quarter (then its 64-K tail group)
+    NFULL = WORLD * NF  # K blocks of one full group each
+    assert NBLK == NFULL + WORLD // 2, NBLK
+    # the landing in blocks of 64 sorted rows (gateup_lm writes a block's FP8 rows, then its scales; the all-gather's
+    # chunks are whole blocks: rows of IQ + 4 (NF + 1) bytes on average)
+    CH_ROWS = 64
+    CHUNK_BYTES = CH_ROWS * (IQ + 4 * (NF + 1))
     # K block kb + 1's W pieces q (row group 2 wave + q): issued in stage B_LD[q], decoded into LDS in B_WR[q] (after
     # stage 0's read of block kb: the block's W is held in registers).
     B_LD, B_WR = ([0, 1], [2, 3]) if P == 4 else ([0, 0], [1, 1])
@@ -214,7 +193,7 @@ def compile_a8w4_down_lm(
     assert PF in (1, 2) and S % 2 == 0 and S - PF - 3 > 2, S
 
     def body(tid, lane, wave, L, lds, ptrs, hs):
-        p_x, p_w, p_d, p_out, p_se, p_ws, p_tiles, p_nt, p_fl, p_ep, p_err, p_rs = ptrs
+        p_x, p_w, p_d, p_out, p_se, p_ws, p_tiles, p_nt, p_fl, p_ep, p_err = ptrs
         rank, rows_cap, limit = hs
         n_tiles = _uniform(fx.Int32(_load(_rsrc(_address(p_nt), 4), 0, 0, 1)[0]))
         grp, wv = wave >> 2, wave & 3
@@ -243,19 +222,13 @@ def compile_a8w4_down_lm(
         a_col = (tid & 7) * 16
         want = _uniform(fx.Int32(_load(_rsrc(_address(p_ep), 4), 0, 0, 1, aux=SYS)[0]))
         fl_rsrc = _rsrc(_address(p_fl), (WORLD * CH_MAX + 2 * WORLD) * 4)
-        rs_rsrc = _rsrc(_address(p_rs), rows_cap * 4)
-        slot = rows_cap * ROWB  # a rank's slot of the landing
-        if G128:  # whole chunks
-            slot = ((rows_cap + CH_ROWS - 1) // CH_ROWS) * CHUNK_BYTES
-        # x: lane offsets of every load (a straddling K block: lanes j >= 4 read the next quarter), the rows' offsets
+        slot = ((rows_cap + CH_ROWS - 1) // CH_ROWS) * CHUNK_BYTES  # a rank's slot of the landing: whole chunks
+        # x: lane offsets of every load (a tail block: lanes j >= 4 read the next quarter's tail), the rows' offsets
         # scalar. Padding rows are read as they are (their out rows are never summed).
-        a_vo = a_row * ROWB + a_col
-        a_vs = a_vo + ((tid & 7) >> 2) * (slot - IQ)
+        a_vo = a_row * IQ + a_col
+        a_hi = (tid & 7) >> 2  # lanes j >= 4
         acc_row = 16 * grp + r16  # the lane's accumulator row (MFMA output token l % 16) of a tile, + 32 r + 64 p
-        sc_vo, rs_vo = acc_row * ROWB, acc_row * 4
-        if G128:
-            a_vt = a_vo + ((tid & 7) >> 2) * (slot - 64)  # a tail block: lanes j >= 4 the next quarter's tail
-            sc_vr = [rs_vo + 128 * r for r in range(2)]  # the scale of accumulator row r (+ 32 r) of a packet
+        a_vt = a_vo + a_hi * (slot - 64)
 
         # Items of this XCD: XCD-local index i = g // XCDS + CPX k, chunk i // XCD_CH of the XCD = global chunk
         # (i // XCD_CH) * XCDS + xcd.
@@ -308,42 +281,14 @@ def compile_a8w4_down_lm(
             # packet p's rows (past the tile's blocks: its first packet's again)
             b0_, nb_ = bn
             row0 = (fx.Int32(p) < nb_).select(b0_ * 64 + 64 * p, b0_ * 64)
-            if G128:
-                base = (row0 // CH_ROWS) * CHUNK_BYTES + (row0 % CH_ROWS) * IQ
-                if kb < NFULL:
-                    q, j = divmod(kb, NF)
-                    return _load(x_rsrc, a_vo, base + q * slot + 128 * j, 4)
-                return _load(x_rsrc, a_vt, base + 2 * (kb - NFULL) * slot + 128 * NF, 4)
-            qlo, qhi = (8 * kb) // BQ, (8 * kb + 7) // BQ
-            soff = row0 * ROWB + qlo * slot + (8 * kb - BQ * qlo) * 16
-            return _load(x_rsrc, a_vs if qhi != qlo else a_vo, soff, 4)
+            base = (row0 // CH_ROWS) * CHUNK_BYTES + (row0 % CH_ROWS) * IQ
+            if kb < NFULL:
+                q, j = divmod(kb, NF)
+                return _load(x_rsrc, a_vo, base + q * slot + 128 * j, 4)
+            return _load(x_rsrc, a_vt, base + 2 * (kb - NFULL) * slot + 128 * NF, 4)
 
         def put_a(dst, words):
             _lds_store(dst, list(words))
-
-        def scale_loads(b0, nb, kb, p):
-            # For the rescale at K block kb of packet p: s_q, s_q+1 of the lane's two accumulator rows of the packet
-            # (rows past the tile's blocks: 0).
-            q = [rq for (rkb, _), rq in RESC.items() if rkb == kb][0]
-            row0 = (fx.Int32(p) < nb).select(b0 * 64 + 64 * p, b0 * 64)  # (past the blocks: unused)
-            return [_load(x_rsrc, sc_vo, (row0 + 32 * r) * ROWB + IQ + (q + i) * slot, 1)[0] for i in range(2)
-                    for r in range(2)]
-
-        def ratios(b0, nb, kb, p, sc):
-            # s_q / s_q+1 of the packet's two accumulator rows (1 without scales); past the last boundary the last
-            # quarter's scale into rscale (one lane a row: lane group 0 of the column-0 waves), system scope.
-            q = [rq for (rkb, _), rq in RESC.items() if rkb == kb][0]
-            f = [fx.Uint32(v).bitcast(fx.Float32) for v in sc]
-            out = []
-            for r in range(2):
-                den = f[2 + r]
-                out.append((den == 0.0).select(fx.Float32(1.0), f[r] / den))
-            if q == WORLD - 2:
-                ok = (wv == 0) & (g4 == 0) & (fx.Int32(p) < nb)
-                for r in range(2):
-                    _store_s(rs_rsrc, [fx.Uint32(sc[2 + r])], ok.select(rs_vo, fx.Int32(_DROP)),
-                             (b0 * 64 + 64 * p + 32 * r) * 4, SYS)
-            return out
 
         def flag_at(b0, nb):
             # Lanes 0 .. 2 (WORLD - 1) - 1 read the flags of the rows' chunks (at most 2) of every other rank.
@@ -393,53 +338,23 @@ def compile_a8w4_down_lm(
         def op(v, w):
             return _pack64(v[2 * w], v[2 * w + 1])
 
-        def compute(acc, first, p, nb, held, aops, resc=None):
-            keys = [(2 * p + r, n) for r in range(2) for n in range(4)]
-
-            def run(mfmas):
-                new = {k: acc.get(k, zero) for k in keys}
-                if mfmas:
-                    for h in range(2):
-                        if resc is not None and resc[0] == h:  # into the next quarter's scale
-                            for key in keys:
-                                rr = resc[1][key[0] - 2 * p]
-                                new[key] = Vec.from_elements([new[key][e] * rr for e in range(4)], fx.Float32)
-                        for w in range(2):
-                            for n in range(4):
-                                bop = op(held[(n, h)], w)
-                                for r in range(2):
-                                    key = (2 * p + r, n)
-                                    src = zero if (first and h == 0 and w == 0) else new[key]
-                                    new[key] = _mfma(bop, op(aops[(r, h)], w), src)
-                return [_raw(new[k]) for k in keys]
-
-            if p == 0:
-                vals = run(True)
-            else:  # no MFMAs on packets past the tile's blocks
-                vals = _if_vals(fx.Int32(p) < nb, lambda: run(True), lambda: run(False), [T.f32x4] * len(keys))
-            for k, v in zip(keys, vals):
-                acc[k] = Vec(v)
-
         def g_groups(kb):
-            # G128: (quarter, group) of K block kb's halves (a full block: one)
+            # (quarter, group) of K block kb's halves (a full block: one)
             if kb < NFULL:
                 return [divmod(kb, NF)]
             t = kb - NFULL
             return [(2 * t, NF), (2 * t + 1, NF)]
 
         def g_scales(kb, p, b0, nb):
-            # G128: per group of K block kb, the scales of the lane's two accumulator rows of packet p (past the
-            # tile's blocks: its first packet's rows)
+            # per group of K block kb, the scales of the lane's two accumulator rows of packet p (past the tile's
+            # blocks: its first packet's rows): rows r, r + 32 of a 64-row block adjacent, one 8-byte load a group
             row0 = (fx.Int32(p) < nb).select(b0 * 64 + 64 * p, b0 * 64)
             base = (row0 // CH_ROWS) * CHUNK_BYTES + CH_ROWS * IQ + (row0 % CH_ROWS) * 4
-            if SX2:  # rows r, r + 32 of a 64-row block adjacent: one 8-byte load a group
-                return [[fx.Uint32(v).bitcast(fx.Float32) for v in
-                         _load(x_rsrc, acc_row * 8, base + q * slot + j * (CH_ROWS * 4), 2)] for q, j in g_groups(kb)]
-            return [[fx.Uint32(_load(x_rsrc, sc_vr[r], base + q * slot + j * (CH_ROWS * 4), 1)[0]).bitcast(fx.Float32)
-                     for r in range(2)] for q, j in g_groups(kb)]
+            return [[fx.Uint32(v).bitcast(fx.Float32) for v in
+                     _load(x_rsrc, acc_row * 8, base + q * slot + j * (CH_ROWS * 4), 2)] for q, j in g_groups(kb)]
 
         def g_units(kb):
-            # G128: a stage's units (M slice r, N pair n2, halves): one group's K each; hybrid order
+            # a stage's units (M slice r, N pair n2, halves): one group's K each; hybrid order
             halves = [(0, 1)] if kb < NFULL else [(0,), (1,)]
             return [(r, n2, hs) for hs in halves for n2 in range(2) for r in range(2)]
 
@@ -455,7 +370,7 @@ def compile_a8w4_down_lm(
             return part * s if mul else fx.Float32(fx.fma(part, s, old))
 
         def g_stage(acc, gst, kb, p, nb, held, aops, scs):
-            # G128: the stage's units; each MFMA of a unit retires (at most) one element of the previous unit
+            # the stage's units; each MFMA of a unit retires (at most) one element of the previous unit
             # (gst: its partial pb, scale sb, target keys, mul: its K block is the item's first -- acc = partial x s).
             units = g_units(kb)
             pkeys, pmul = gst["keys"], gst["mul"]
@@ -496,7 +411,7 @@ def compile_a8w4_down_lm(
             gst.update(pb=[Vec(vals[-3]), Vec(vals[-2])], sb=fx.Float32(vals[-1]), keys=g_keys(last[0], last[1], p),
                        mul=kb == 0)
         def g_tail(acc, gst, kb, nb):
-            # G128: a tile of nb < P blocks -- the pending unit is packet nb - 1's last of K block kb: retired
+            # a tile of nb < P blocks -- the pending unit is packet nb - 1's last of K block kb: retired
             # by a select over the candidates (no branch changes an accumulator index), then zeroed.
             cands = [g_keys(1, 1, c) for c in range(P - 1)]
             keys = [k for ks in cands for k in ks]
@@ -522,7 +437,7 @@ def compile_a8w4_down_lm(
             gst["pb"] = [Vec(vals[-2]), Vec(vals[-1])]
 
         def g_finish(acc, gst, nb):
-            # G128, the item's end: the pending unit (outside any MFMA shadow)
+            # the item's end: the pending unit (outside any MFMA shadow)
             g_tail(acc, gst, NBLK - 1, nb)
             for pi, key in enumerate(gst["keys"]):
                 acc[key] = Vec.from_elements(
@@ -550,10 +465,10 @@ def compile_a8w4_down_lm(
             a_q = [[fx.Uint32(v) for v in vals[4 + AW * i : 4 + AW * (i + 1)]] for i in range(NA)]
             cx = context(nt, b0, nb, e)
             o = 4 + AW * NA
-            sc_q, gst = [], {"pb": None, "sb": None, "keys": None, "mul": False}
-            if G128:  # the scales of stages 0 .. GA - 1 (full blocks: one group each)
-                sc_q = [[[fx.Float32(v) for v in vals[o + 2 * i : o + 2 * i + 2]]] for i in range(GA)]
-                o += 2 * GA
+            gst = {"pb": None, "sb": None, "keys": None, "mul": False}
+            # the scales of stages 0 .. GA - 1 (full blocks: one group each)
+            sc_q = [[[fx.Float32(v) for v in vals[o + 2 * i : o + 2 * i + 2]]] for i in range(GA)]
+            o += 2 * GA
             acc, cs_o, out_o = unpack_old(vals[o:]) if EPI_NEXT else ({}, None, None)
             put_a(a_w, a_q.pop(0))
             rocdl.s_waitcnt(lgkmcnt=0)
@@ -562,10 +477,9 @@ def compile_a8w4_down_lm(
             k_n = (k + 1 < n_k).select(k + 1, k)  # the last item prefetches itself again (harmless)
             item_n = item_of(k_n)
             nxt, b_ld, held, cs = {}, {}, None, None
-            sc_ahead = {}  # (kb, p) -> scales loaded RS_AHEAD stages before its rescale
 
             def g_load(s):
-                # G128: the scales of stage s + GA (past S: the next item's)
+                # the scales of stage s + GA (past S: the next item's)
                 u = s + GA
                 if u < S:
                     sc_q.append(g_scales(*divmod(u, P), b0, nb))
@@ -575,7 +489,7 @@ def compile_a8w4_down_lm(
             for s in range(S):
                 kb, p = divmod(s, P)
                 first, last = kb == 0, kb == NBLK - 1
-                scs = sc_q.pop(0) if G128 else None
+                scs = sc_q.pop(0)
                 # memory part
                 _prio(0)
                 if s + 1 < S:
@@ -597,10 +511,7 @@ def compile_a8w4_down_lm(
                     nxt["fl"] = flag_vals(nxt["b0"], nxt["nb"])
                 if s == S - PF - 3:  # the next item's rows landed
                     flags_wait(nxt["b0"], nxt["nb"], nxt["fl"])
-                if s in RS_LOAD:  # the scales of a rescale RS_AHEAD stages on
-                    sc_ahead[RS_LOAD[s]] = scale_loads(b0, nb, *RS_LOAD[s])
-                if G128:
-                    g_load(s)
+                g_load(s)
                 t = s + PF + 1  # x packet of stage t (past S: the next item's)
                 tkb, tp = divmod(t - S if t >= S else t, P)
                 a_q.append(load_a(tkb, tp, (nxt["b0"], nxt["nb"]) if t >= S else (b0, nb)))
@@ -613,24 +524,16 @@ def compile_a8w4_down_lm(
                     epilogue(acc, cs_o, out_o, [2 * p, 2 * p + 1])
                 rocdl.s_waitcnt(lgkmcnt=0)
                 _stage_end()
-                # compute part
-                _prio(CPRIO)
-                resc = None
-                for (rkb, rh), rq in RESC.items():
-                    if rkb == kb:
-                        resc = (rh, ratios(b0, nb, kb, p, sc_ahead.pop((kb, p))))
-                if G128:
-                    if p == 0 and kb > 0:
-                        g_tail(acc, gst, kb - 1, nb)
-                    g_stage(acc, gst, kb, p, nb, held, aops, scs)
-                else:
-                    compute(acc, first, p, nb, held, aops, resc)
+                # compute part, at priority 0 as well (the symbol's _cp0)
+                _prio(0)
+                if p == 0 and kb > 0:
+                    g_tail(acc, gst, kb - 1, nb)
+                g_stage(acc, gst, kb, p, nb, held, aops, scs)
                 _prio(0)
                 _stage_end()
             _when(grp == 0, _stage_end)  # realign the groups
-            assert not b_ld and len(a_q) == NA and not sc_ahead and len(sc_q) == (GA if G128 else 0)
-            if G128:
-                g_finish(acc, gst, nb)
+            assert not b_ld and len(a_q) == NA and len(sc_q) == GA
+            g_finish(acc, gst, nb)
             if not EPI_NEXT:
                 epilogue(acc, f32s(cs), cx["out"])
             rocdl.s_waitcnt(lgkmcnt=0)
@@ -673,21 +576,20 @@ def compile_a8w4_down_lm(
             for t in range(NA):
                 tkb, tp = divmod(t, P)
                 init += _u32s(load_a(tkb, tp, (b00, nb0)))
-            if G128:
-                init += [_raw(v) for t in range(GA) for g in g_scales(*divmod(t, P), b00, nb0) for v in g]
+            init += [_raw(v) for t in range(GA) for g in g_scales(*divmod(t, P), b00, nb0) for v in g]
             if EPI_NEXT:  # no previous item: nb 0 drops it
                 init += pack_old({}, None, (fx.Int32(0), fx.Int32(0), fx.Int32(0)))
             vals = _carry(0, n_k, init, item)
             if EPI_NEXT:  # the last item's epilogue
-                acc_l, cs_l, out_l = unpack_old(vals[4 + AW * NA + (2 * GA if G128 else 0) :])
+                acc_l, cs_l, out_l = unpack_old(vals[4 + AW * NA + 2 * GA :])
                 epilogue(acc_l, cs_l, out_l)
 
         _when(n_k > 0, run)
 
-    VAR = ("_g" if G128 else "") + ("" if PF == 2 else f"_pf{PF}") + ("" if EPI_NEXT else "_e0") + ("_x2" if SX2 else "")
-    VAR += "" if CPRIO == 3 else f"_cp{CPRIO}"
+    # the symbol of M6's options: _g (1 x 128 group scales), [_pf1] [_e0], _x2 (8-byte scale loads), _cp0 (compute prio)
+    VAR = "_g" + ("" if PF == 2 else f"_pf{PF}") + ("" if EPI_NEXT else "_e0") + "_x2_cp0"
 
-    @flyc.kernel(known_block_size=[512, 1, 1], name=f"a8w4_down_lm{64 * P}_h" + VAR + (f"_c{CB0}{NT}" if NCB else ""))
+    @flyc.kernel(known_block_size=[512, 1, 1], name=f"a8w4_down_lm{64 * P}_h" + VAR + f"_c{CB0}{NT}")
     def a8w4_down_lm_h(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
@@ -712,7 +614,7 @@ def compile_a8w4_down_lm(
         wave = _uniform(tid >> 6)
         lds = _lds_base(LDS_BYTES)
         L = fx.Int32(gpu.block_id("x"))
-        P_ = (p_x, p_w, p_d, p_out, p_sorted_experts, p_w_scale, p_tiles, p_ntiles, p_flags, p_epoch, p_err, p_rscale)
+        P_ = (p_x, p_w, p_d, p_out, p_sorted_experts, p_w_scale, p_tiles, p_ntiles, p_flags, p_epoch, p_err)
         body(tid, lane, wave, L, lds, P_, (rank, rows, limit))
 
     def grid(a):

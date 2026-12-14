@@ -90,7 +90,7 @@ HSPLIT_GROUPS = ((None, (4, 1)),)
 # group scales in its K loop over w2h reordered by K group (_g128_order); HSPLIT_G128_DOWN: down_lm's options by batch.
 # HSPLIT_G128: always on (no per-row H-split mid any more), kept for readers of the flag.
 HSPLIT_G128 = True
-HSPLIT_G128_DOWN = ((16384, {"SX2": 1, "CPRIO": 0}), (None, {"PF": 1, "EPI_NEXT": 0, "SX2": 1, "CPRIO": 0}))
+HSPLIT_G128_DOWN = ((16384, {}), (None, {"PF": 1, "EPI_NEXT": 0}))
 # The H-split's Gate/Up gateup_lm (kernels.md 3.2 E): row tiles of 2 sorted blocks x 128-column groups in sorted
 # order, XCD chunks of HSPLIT_GU_XCD_CH items; 16-byte w1 and at most gateup_lm.E_MAX experts.
 HSPLIT_GU_XCD_CH = 40
@@ -2341,15 +2341,11 @@ class MegaMoeTPGfx942:
                 P=P,
                 XCDS=t.xcds,
                 CUS=cus,
-                XCD_CH=cus // t.xcds,
-                ROWB=I,
                 WORLD=world,
                 CHB=HSPLIT_CHB,
                 CH_MAX=midag.CH_MAX,
                 CB0=cb0,
                 NCB=ncb,
-                G128=1,
-                GBLOCK=1,
                 **_by_batch(HSPLIT_G128_DOWN, M),
                 **whole,
             )

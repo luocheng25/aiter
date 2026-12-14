@@ -3,7 +3,7 @@
 
 """a8w4_gateup_lm<BM>_g128: the H-split's large-row-tile prefill Gate/Up (kernels.md 3.2 E): row tiles of P sorted
 blocks of one expert, x streamed through an LDS ring shared by 8 waves, the 1 x 128 quantized mid in the landing
-blocks of prefill.compile_a8w4_gemm1(G128), counted per chunk for midag.compile_ag_send."""
+blocks of down_lm, counted per chunk for midag.compile_ag_send."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -48,8 +48,10 @@ from .common import (
     weight_bytes,
 )
 from .midag import XAG, x_tag
-from .prefill import G128_CLAMP, _bf16_rne_bits, _pin
+from .prefill import _bf16_rne_bits, _pin
 from .stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
+
+G128_CLAMP = 2.0**126  # the largest reciprocal of a group's scale (a tiny amax's codes 0, not NaN)
 
 BNC = 8  # 16-channel blocks of an item, one per wave: 128 channels = one 1 x 128 group
 PB = 8192  # bytes of an LDS packet: 64 rows x 128 B of FP8
@@ -176,9 +178,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     at its end); DYN 0 a fixed share each (items_per_wg(...) <= TW_MAX).
 
     land uint8 [blocks, 64, QOUT] (QOUT = I + 4 NT; the rows of a tile's blocks, every one of them): a block's 64 x I
-    FP8 by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32) -- bitwise those of
-    prefill.compile_a8w4_gemm1(G128): mid = BF16 of SiLU(gate) * up (acc * w_scale * x_scale, clamped by
-    SWIGLU_LIMIT), scale = amax / 240 of the row's group (0: 1), FP8 = RN(x * min(1 / scale, G128_CLAMP)).
+    FP8 by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32): mid = BF16 of SiLU(gate) * up (acc *
+    w_scale * x_scale, clamped by SWIGLU_LIMIT), scale = amax / 240 of the row's group (0: 1), FP8 = RN(x * min(1 /
+    scale, G128_CLAMP)).
     cnt int32 [chunks]: chunk c of CHB blocks gets 1 per item and block of the item in c (NT x its blocks in all), each
     once the item's stores are complete (ag_send NB = NT).
 
