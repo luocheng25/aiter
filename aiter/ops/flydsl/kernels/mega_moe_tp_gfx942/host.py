@@ -11,7 +11,6 @@ import torch.distributed as dist
 
 from . import cross_rank, decode, down_tp, hsplit, midag, sdma, stream
 
-AR_RCCL_MIN_BYTES = {2: 6 << 20, 4: 13 << 20}
 _AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
 AG_RCCL_MIN_BYTES = {4: 6 << 20}
 
@@ -26,7 +25,7 @@ def _align_ipc_pool_seq(cpu_group):
 
 
 class Comm:
-    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca); last / last_ag: latest ops."""
+    """A TP group's communicator (group, its gloo cpu_group, aiter's CustomAllreduce ca); last_ag: the latest op."""
 
     def __init__(self, group, cpu_group, device):
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
@@ -47,24 +46,7 @@ class Comm:
         _align_ipc_pool_seq(cpu_group)
         ca = CustomAllreduce(group=cpu_group, device=device)
         self.ca = None if ca.disabled else ca
-        self.last = self.last_ag = None
-
-    def uses_custom(self, y):
-        nbytes = y.numel() * y.element_size()
-        return (
-            self.ca is not None
-            and nbytes < AR_RCCL_MIN_BYTES.get(self.world, math.inf)
-            and self.ca.should_custom_ar(y)
-        )
-
-    def all_reduce(self, y):
-        """Sum of y over the group: a new tensor (custom all-reduce) or y itself (RCCL, in place); sets last."""
-        if self.uses_custom(y):
-            self.last = "custom_all_reduce"
-            return self.ca.custom_all_reduce(y)
-        self.last = "rccl_all_reduce"
-        dist.all_reduce(y, group=self.group)
-        return y
+        self.last_ag = None
 
     def all_gather(self, x, topk_ids, topk_weights):
         """x BF16 [m, H], topk_ids int32 / topk_weights f32 [m, K] (contiguous, the same m on every rank) of every
