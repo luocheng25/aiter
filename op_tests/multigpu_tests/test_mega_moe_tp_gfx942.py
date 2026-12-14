@@ -7,8 +7,9 @@ again). Region 2, other tests (``-m "not basic"``): the other rows of PATHS (the
 shape covers. Region 3, the benchmark (``python <file>``): 101 cases (the 66 SPEC ones and ds_dp4 M_r 1280 first)
 against a8w4_ptpc, then
 the DeepSeek-V4-Pro cases (DP8 also against ROCm/aiter#8530's EP8 MegaMoEGfx942), then CUDA graph cases (sglang's
-decode). Every rank of a group gets the same inputs and its own weight slice; the reference is independent FP32 torch
-summed over the group; min(8, GPUs) pool processes run it (rank r: GPU r; the TP8 rows skip on fewer than 8).
+decode), then the w2h_only layers' (W2H_ONLY). Every rank of a group gets the same inputs and its own weight slice; the
+reference is independent FP32 torch summed over the group; min(8, GPUs) pool processes run it (rank r: GPU r; the TP8
+rows skip on fewer than 8).
 """
 
 import argparse
@@ -64,9 +65,10 @@ START_TIMEOUT, JOB_TIMEOUT, GRACE = 300, 900, 30
 
 
 def parse_case(name):
-    """(shape, M) of a case <shape>_m<M>, or of a CUDA graph one <shape>_g<M> (graph_case, Region 3)."""
+    """(shape, M) of a case <shape>_m<M>, or of a CUDA graph one <shape>_g<M> (graph_case, Region 3); shape: one of
+    SHAPES or of W2H_ONLY (its layer w2h_only)."""
     hit = re.fullmatch(r"(.+)_[mg](\d+)", name)
-    assert hit and hit[1] in SHAPES, f"unknown shape in case {name!r}"
+    assert hit and (hit[1] in SHAPES or hit[1] in W2H_ONLY), f"unknown shape in case {name!r}"
     return hit[1], int(hit[2])
 
 
@@ -1618,8 +1620,14 @@ def test_borrowed_weights_outlive_lender(pool):
 # between replays) after an alignment, two untimed, then GRAPH_REPLAYS timed, the graph freed --; per call: the median
 # over those of the slowest rank's replay time / GROUPS (bursts of slow replays spread the medians of 30 by up to 9%, of
 # 120 by up to 2%); flops and bytes as the eager case of that M. The last replay's outputs pass the acceptance as the
-# eager ones (ar: bitwise the same on every rank), no error bits; INFO shows the captured paths (inside capture ds M
-# 13-16 take the stream tier: TUNE's decode_max_m_graph). --kernels skips them.
+# eager ones (ar: bitwise the same on every rank), no error bits; INFO shows the captured paths (inside capture ds and
+# ds_w2h M 10-16 take the stream tier: TUNE's decode_max_m_graph, decode_w2h_max_m_graph). --kernels skips them. Added
+# after those, their order kept: ds_layer_tp4 M 10 / 12, then the w2h_only ar layer's.
+# The w2h_only layers' cases (W2H_ONLY, last: sglang's instances built w2h_only hold no TP-layout w2): each on its
+# shape's weights and inputs, so with that shape's reference, a8w4_ptpc, flops and bytes; ds_w2h_tp4 under CUDA graph as
+# above, M 1 (its decode kernel, w2h decoded before the mid arrives: PRE), 8 (that kernel without PRE), 64 / 136 (the ar
+# stream H-split, blocks of 16 / 32); ds_w2h_dp4 eagerly as ds_dp4's, M_r 4 (the DP whole-layer decode kernel), 64 /
+# 1024 (the stream tier's H-split, M_r 5-1120 on such a layer: blocks of 32 / 64), 4096 (the large-M H-split).
 # --kernels (off by default): after a case's timing, KERNEL_CALLS more calls of ours and a8w4_ptpc each with the same
 # protocol under torch.profiler: per GPU op the slowest rank's median device time with kernel_cost's FLOPs, HBM and
 # XGMI bytes against PEAK_* (spec) and REACH_* (measured here; XGMI per link) (MF_KERNEL lines, not metrics; a table).
@@ -1633,8 +1641,10 @@ CASES += [f"mtp_dp4_m{1 << i}" for i in range(14)]
 CASES += ["mtp_layer_tp4_m1152", "mtp_layer_tp4_m1280", "mtp_dp4_m320"]
 CASES += [f"pro_layer_tp8_m{m}" for m in sorted({1 << i for i in range(16)} | {1280})]
 CASES += [f"pro_dp8_m{1 << i}" for i in range(13)]
-GRAPH_TOKENS = {"ds_layer_tp4": (1, 2, 4, 8, 13, 16, 32, 64, 136)}  # the CUDA graph cases, after the others
+# the CUDA graph cases, after the others (ds_layer_tp4's M 10 / 12 after its first ones: their order kept)
+GRAPH_TOKENS = {"ds_layer_tp4": (1, 2, 4, 8, 13, 16, 32, 64, 136, 10, 12), "ds_w2h_tp4": (1, 8, 64, 136)}
 CASES += [f"{s}_g{m}" for s, ms in GRAPH_TOKENS.items() for m in ms]
+CASES += [f"ds_w2h_dp4_m{m}" for m in (4, 64, 1024, 4096)]  # last: the w2h_only ag_rs layer's
 WARMUP, ITERS, GROUPS = 3, 30, 4
 GRAPH_REPLAYS = 120  # timed replays of a CUDA graph case
 FLUSH_BYTES, IDLE_US = 512 << 20, 200
@@ -1947,11 +1957,16 @@ def _job_side_streams(state):
 
 def _job_bench_setup(state, shape):
     state.release()
-    if not state.member(shape):
+    if not state.member(_base(shape)):
         return None
     ref_op, ref_info = load_ref()
-    began, s = time.time(), SHAPES[shape]
-    state.layers[shape] = state.build(shape)
+    began, s = time.time(), SHAPES[_base(shape)]
+    if shape in W2H_ONLY:  # its shape's weights, the layer w2h_only
+        raw, shared = state.weights(_base(shape))
+        weights = {**to_megamoe_layout(raw), **shared_kwargs(shared), "w2h_only": True}
+        state.layers[shape] = (new_layer(state, _base(shape), weights), raw, shared)
+    else:
+        state.layers[shape] = state.build(shape)
     _, raw, shared = state.layers[shape]
     w = (raw["w1"], raw["w1_scale"], raw["w2"], raw["w2_scale"])
     bench = {"shape": shape, "comm": RefComm(*state.tp[s.world], state.device, s.world)}
@@ -1972,15 +1987,15 @@ def _job_bench_setup(state, shape):
 
 def _bench_calls(state, case):
     """(the case's GROUPS input groups of the whole batch, this rank's rows of them, {implementation: its call of group
-    g}) on this rank (collective; bench_setup has run)."""
+    g}) on this rank (collective; bench_setup has run). W2H_ONLY: its shape's inputs."""
     shape, M = parse_case(case)
     bench, ref_op = state.bench, load_ref()[0]
     assert bench is not None and bench["shape"] == shape, "bench_setup has not run"
-    s, dev, layer = SHAPES[shape], state.device, state.layers[shape][0]
+    s, dev, layer = SHAPES[_base(shape)], state.device, state.layers[shape][0]
     comm, dp, limit = bench["comm"], s.mode == "ag_rs", LIMIT if s.ds else 0.0
     rows = s.world * M if dp else M
     mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(0, M)
-    fulls = [state.inputs(shape, rows, g) for g in range(GROUPS)]
+    fulls = [state.inputs(_base(shape), rows, g) for g in range(GROUPS)]
     args = [tuple(t[mine] for t in full) for full in fulls]
     parts = [torch.empty((rows, s.H), dtype=torch.bfloat16, device=dev) for _ in fulls]
     outs = [torch.empty((M, s.H), dtype=torch.bfloat16, device=dev) for _ in fulls]
@@ -2011,11 +2026,12 @@ def _bench_calls(state, case):
 
 def _job_bench(state, case, warmup, iters):
     shape, M = parse_case(case)
-    if not state.member(shape):
+    base = _base(shape)  # W2H_ONLY: its shape's inputs, weights and reference
+    if not state.member(base):
         return None
     fulls, mine, impls = _bench_calls(state, case)
     bench, ref_op = state.bench, load_ref()[0]
-    s, dev = SHAPES[shape], state.device
+    s, dev = SHAPES[base], state.device
     layer, raw, shared = state.layers[shape]
     group, cpu = state.tp[s.world]
     comm, dp = bench["comm"], s.mode == "ag_rs"
@@ -2068,13 +2084,13 @@ def _job_bench(state, case, warmup, iters):
     g128 = "a8w4_down_lm" in paths[OURS] and L.HSPLIT_G128
     mid = "f32g" if _stream_g128(paths[OURS]) else "bf16g" if g128 else None
     for g, full in enumerate(fulls):
-        want = group_reference(state, shape, raw, shared, full)[mine]
+        want = group_reference(state, base, raw, shared, full)[mine]
         ours = want
         if mid:
-            ours = _group_reference(state, shape, raw, shared, full, mid)[mine]
+            ours = _group_reference(state, base, raw, shared, full, mid)[mine]
         routed = None  # EP_REF's: its quantization, no shared expert
         if len(impls) > 2:
-            routed = group_reference(state, shape, raw, None, full, "g128")[mine]
+            routed = group_reference(state, base, raw, None, full, "g128")[mine]
         for impl, fn in impls.items():
             y = last[impl][g].clone()
             ref = ours if impl == OURS else want
@@ -2098,7 +2114,7 @@ def _job_bench(state, case, warmup, iters):
         st |= {"p10": q[0], "p90": q[-1], "ok": not bad, "same": not differs}
         st |= {"calc_diff": diff, "err_ratio": ratio, "error_flag": int(bits)}
         st["host_us"] = host[impl]
-    flops, nbytes = _bench_cost(state, shape, M, fulls)
+    flops, nbytes = _bench_cost(state, base, M, fulls)
     return {"flops": flops, "bytes": nbytes, "idle_us": idle_us, "impls": res}
 
 
@@ -2122,16 +2138,17 @@ def _job_bench_graph(state, case, warmup, replays):
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
 
     shape, M = parse_case(case)
-    if not state.member(shape):
+    base = _base(shape)  # W2H_ONLY: its shape's inputs, weights and reference
+    if not state.member(base):
         return None
     fulls, mine, impls = _bench_calls(state, case)
     bench, ref_op = state.bench, load_ref()[0]
-    s, dev = SHAPES[shape], state.device
+    s, dev = SHAPES[base], state.device
     layer, raw, shared = state.layers[shape]
     group, cpu = state.tp[s.world]
     comm, cur = bench["comm"], torch.cuda.current_stream(dev)
     assert s.mode == "ar" and list(impls) == [OURS, REF], "CUDA graph cases: ar shapes, ours and a8w4_ptpc"
-    flops, nbytes = _bench_cost(state, shape, M, fulls)
+    flops, nbytes = _bench_cost(state, base, M, fulls)
     res, wants, side = {}, {}, torch.cuda.Stream(device=dev)
 
     def settle():
@@ -2191,8 +2208,8 @@ def _job_bench_graph(state, case, warmup, replays):
         mid = "f32g" if impl == OURS and _stream_g128(paths) else "bf16g" if g128 else None
         for g, full in enumerate(fulls):
             if g not in wants:
-                wants[g] = group_reference(state, shape, raw, shared, full)[mine]
-            r = check(ys[g], _group_reference(state, shape, raw, shared, full, mid)[mine] if mid else wants[g])
+                wants[g] = group_reference(state, base, raw, shared, full)[mine]
+            r = check(ys[g], _group_reference(state, base, raw, shared, full, mid)[mine] if mid else wants[g])
             new = (not r["ok"], not identical(ys[g], group), r["calc_diff"], r["err_ratio"])
             flags = [max(a, float(b)) for a, b in zip(flags, new)]
         bits = max(layer.error_flag().abs().max().item(), layer.poll_errors()) if impl == OURS else 0
@@ -2223,7 +2240,7 @@ def _job_kernels(state, case, idle_us):
     from torch.autograd import DeviceType
     from torch.profiler import ProfilerActivity, profile
 
-    shape = parse_case(case)[0]
+    shape = _base(parse_case(case)[0])
     if not state.member(shape):
         return None
     fulls, _, impls = _bench_calls(state, case)
@@ -2306,7 +2323,7 @@ def report(case, r, failures):
         failures.append(case)
         print(f"FAIL case={case} impl={OURS} {ours}", flush=True)
     # ag_rs: the reference's streaming Down adds atomically, its second call may differ
-    ok = ref["ok"] and (ref["same"] or SHAPES[parse_case(case)[0]].mode == "ag_rs")
+    ok = ref["ok"] and (ref["same"] or SHAPES[_base(parse_case(case)[0])].mode == "ag_rs")
     if not ok:
         failures.append(f"{case}:{REF}")
         print(f"FAIL case={case} impl={REF} {ref}", flush=True)
@@ -2501,7 +2518,7 @@ def report_kernels(case, results, r):
     bytes against PEAK_* (pct_*) and REACH_* (reach_*; XGMI per link: its bytes over the world - 1 links), "overlap"
     where rank 0's op runs beside another (a side stream: they share the GPU); e2e: the case's timed median, span /
     sum: a call's first op start to last op end / op times (all: the slowest rank's)."""
-    s = SHAPES[parse_case(case)[0]]
+    s = SHAPES[_base(parse_case(case)[0])]
     ranks = [x for x in results if x is not None]
     c = {**s._asdict(), **ranks[0]["routing"]}
     table = []
@@ -2580,7 +2597,7 @@ def bench_main(argv=None):
         shape = None
         # in CASES order, a setup per run of one shape's cases
         for case in sorted(args.cases, key=CASES.index):
-            if SHAPES[parse_case(case)[0]].world > p.world:
+            if SHAPES[_base(parse_case(case)[0])].world > p.world:
                 print(f"INFO case={case} skipped ({p.world} GPUs)", flush=True)
                 continue
             if parse_case(case)[0] != shape:
