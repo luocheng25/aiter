@@ -528,3 +528,13 @@ def prepare_moe_a8w4_ptpc_weight(
         w1_w16=w1_w16,
         **stream_s,
     )
+
+
+def w2h_k_order(world, inter):
+    """The w2h family's K order of w2h (this rank's H / world rows over every rank's ``inter`` slice, kernels.md 2.1)
+    in 64-K units: every rank's full 128-K groups in rank order, then -- ``inter`` % 128 == 64 -- the ranks' 64-K tail
+    groups (rank 2 t's and 2 t + 1's in 128-K block t of the tail); the identity when ``inter`` % 128 == 0."""
+    assert inter % 64 == 0 and (inter % 128 == 0 or world % 2 == 0), (world, inter)
+    nf, units = inter // 128, inter // 64
+    order = [q * units + 2 * j + h for q in range(world) for j in range(nf) for h in range(2)]
+    return order + [q * units + 2 * nf for q in range(world) if inter % 128]

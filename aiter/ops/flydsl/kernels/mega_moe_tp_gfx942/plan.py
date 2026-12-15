@@ -20,6 +20,10 @@ from . import (
     sdma,
     stream,
 )
+from .w2h import down_lm as w2h_down_lm
+from .w2h import gateup_lm as w2h_gateup_lm
+from .w2h import spec as w2h_spec
+from .w2h import xfer
 
 # The fused shared expert's weight loads non-temporal (SHARED_AUX 2) up to this many shared blocks, else cached.
 SHARED_NT_MAX_BLOCKS = 8
@@ -98,6 +102,25 @@ class Prefill:
 
 
 @dataclasses.dataclass(frozen=True)
+class HPrefill:
+    """A prefill-tier row of the w2h family (ModelLayer.w2h_modes, ag_rs; kernels.md 1.7, 3.5 E): x all-gathered by
+    SDMA, the whole shared expert of this rank's rows local on the side stream (its Down once lm_tiles completed), the
+    mid all-gathered by SDMA, down_lm's row tiles of 64 x P rows (P 2 / 4); groups: its column groups ((CB, blocks),
+    ...) of this rank's H / world columns, a group's push under the next's Down, the last group one block (whole rounds
+    where it has the CB of the one before); wgs: quant_ag DIRECT's workgroups (the entry sends the scales and
+    routing)."""
+
+    P: int
+    groups: tuple
+    wgs: int = 16
+    shared = "local"  # not a field: always the local shared expert (plan.first)
+    down = "w2h"
+
+
+PREFILLS = (Prefill, HPrefill)
+
+
+@dataclasses.dataclass(frozen=True)
 class Table:
     """A model layer's tiers in one comm mode. rows: (bound, recipe) pairs by increasing bound, Decode rows, then
     Stream rows, then Prefill rows, a bound being the row's largest batch (ar: M, ag_rs: M_r; an int or R; None, the
@@ -123,7 +146,8 @@ class Step:
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "prefill",
-    "prefill_h": plan.Prefill's tp and h), its table row (chunks: the first chunk's) and its steps in launch order."""
+    "prefill_h": plan.Prefill's tp and h; "prefill_w2h": plan.HPrefill, the w2h family's), its table row (chunks: the
+    first chunk's) and its steps in launch order."""
 
     tier: str
     row: object
@@ -249,6 +273,8 @@ def plan(model, mode, M, *, graph, mlt):
     row = _row(model, mode, M // model.world if mode == "ag_rs" else M, graph)
     if isinstance(row, Decode):
         return Plan("decode", row, _decode_steps(model, mode, row))
+    if isinstance(row, HPrefill):
+        return Plan("prefill_w2h", row, _hprefill_steps(row))
     if isinstance(row, Prefill):
         return Plan("prefill" + "_h" * (row.down == "h"), row, _prefill_steps(model, mode, M, row))
     if row is not None:
@@ -387,6 +413,42 @@ def _hsplit_steps(row):
     return (*steps, _LOCAL_JOIN, Step("y", hsplit.Y_NAME), Step("mark", "hsplit_y"))
 
 
+def _hprefill_steps(row):
+    # The w2h family's prefill (Executor._prefill): its entry (own_quant, x_order, x_send, quant_ag's WGS), the shared
+    # chain, the deterministic sort, send, gateup_lm, lm_tiles' P; per column group down_lm's CB / CB0 / NCB / WHOLE
+    # (the last two groups: "extra", "trim"), its route sums and push; Y.
+    steps = [Step("own_quant", _QUANT), Step("x_order", midag.XORDER_NAME), Step("x_send", xfer.XSEND_NAME)]
+    steps += [Step("quant_ag", cross_rank.ag_name(True, True), (("WGS", row.wgs),)), *_LOCAL[:3]]
+    steps += [Step("prep_count", "a8w4_stream_sort_det_count")]
+    steps += [Step("prep", "a8w4_stream_sort_det", (("BM", 64), ("FUSED", False), ("DET", True), ("CSTART", False)))]
+    steps += [Step("send", xfer.SEND_NAME), Step("gateup_lm", w2h_gateup_lm.NAME)]
+    steps += [Step("lm_tiles", hsplit.LM_TILES_NAME, (("P", row.P),)), Step("local_after", "shared_local_after")]
+    steps += [_LOCAL[3]]
+    col0, n = 0, len(row.groups)
+    same = row.groups[-2][0] == row.groups[-1][0]  # whole rounds: the last group's block of the CB before it
+    for gi, (cb, ncb) in enumerate(row.groups):
+        whole = same * ("extra" * (gi == n - 2) + "trim" * (gi == n - 1))
+        kw = (("CB", cb), ("CB0", col0 // cb), ("NCB", ncb), ("WHOLE", whole))
+        steps += [Step("down_lm", w2h_down_lm.kernel_name(row.P, cb, col0 // cb, ncb), kw)]
+        steps += [Step("route_sum", f"{hsplit.ROUTE_SUM_NAME}_wt_rs_c{col0}")]
+        steps += [Step("push", xfer.PUSH_NAME + f"_g{gi}" * (gi > 0))]
+        col0 += cb * ncb
+    return (*steps, _LOCAL_JOIN, Step("y", hsplit.Y_NAME), Step("mark", "hsplit_y"))
+
+
+def _hprefill_rules(model, mode, row):
+    groups, hn = row.groups, model.hidden // model.world
+    starts = [sum(cb * n for cb, n in groups[:i]) for i in range(len(groups))]
+    blocks = all(cb in w2h_spec.CB_CHOICES and n > 0 and at % cb == 0 for (cb, n), at in zip(groups, starts))
+    whole = len(groups) > 1 and groups[-1][1] == 1
+    return (
+        (mode == "ag_rs" and mode in model.w2h_modes, "HPrefill on the ag_rs table of a ModelLayer.w2h_modes mode"),
+        (row.P in (2, 4) and row.wgs > 0, "HPrefill: P 2 / 4, wgs"),
+        (blocks and len(groups) <= midag.PUSH_GROUPS and sum(cb * n for cb, n in groups) == hn and whole,
+         "HPrefill's column groups: H / world in (CB 128 / 256, blocks), 2 .. midag.PUSH_GROUPS, the last one block"),
+    )
+
+
 def _stream_rules(model, mode, row):
     h, ag_rs = row.down in ("h", "h_ar"), mode == "ag_rs"
     downs = ("lamport", "flag", "h") if ag_rs else ("lamport", "tp", "h_ar")
@@ -427,6 +489,7 @@ def _premises(model):
     rows = [row for mode in model.modes for _, row in getattr(model, mode).rows]
     used = {row.kernel if isinstance(row, Decode) else row.down for row in rows}
     prefill_h = any(isinstance(row, Prefill) and row.down == "h" for row in rows)
+    hpre = any(isinstance(row, HPrefill) for row in rows)
     W, H, I, ag_rs = model.world, model.hidden, model.inter, "ag_rs" in model.modes
     cols = model.topk + 1  # the routing columns: topk, then the shared expert's
     return (
@@ -450,27 +513,32 @@ def _premises(model):
         (not prefill_h or model.experts <= midag.E_MAX, f"prefill h: at most midag.E_MAX ({midag.E_MAX}) experts"),
         (not prefill_h or HSPLIT_XAG_ROWS * H <= sdma.CHUNK,
          f"prefill h: HSPLIT_XAG_ROWS ({HSPLIT_XAG_ROWS}) rows of H bytes within sdma.CHUNK ({sdma.CHUNK})"),
+        *(w2h_spec.premises(W, H, I, model.experts, model.w1_w16, hpre) if model.w2h_modes else ()),
     )
 
 
 def check(model):
     """Raise ValueError where a model layer's tables break their contracts, else where its shape breaks premises of the
     kernels its tables take (listing them; ModelLayer, so on building MODELS)."""
+    if not set(model.w2h_modes) <= set(model.modes):
+        raise ValueError(f"{model.name}: w2h_modes {model.w2h_modes} among its comm modes {model.modes}")
     for mode in ("ar", "ag_rs"):
         t = getattr(model, mode)
         if (t is None) == (mode in model.modes):
             raise ValueError(f"{model.name}: a table for each of the comm modes {model.modes}, {mode}: {t}")
         if t is None:
             continue
-        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, Stream, Prefill)
+        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, Stream, PREFILLS)
         for i, (b, row) in enumerate(t.rows):
             hi, kind = bound(b, model, mode), next((k for k in kinds if isinstance(row, k)), None)
-            end = b is None and i == len(t.rows) - 1 and kind is Prefill
+            end = b is None and i == len(t.rows) - 1 and kind is PREFILLS
             if kind is None or not (isinstance(hi, int) and hi > last or end):
                 rule = "Decode rows by increasing bound, then Stream rows, then Prefill rows (the last bound: None)"
                 raise ValueError(f"{model.name} {mode}: row {(b, row)}: {rule}")
             kinds, fused = kinds[kinds.index(kind) :], kind is Decode and row.kernel == "fused_h"
-            rules = (_stream_rules if kind is Stream else _prefill_rules)(model, mode, row) if kind is not Decode else (
+            rule_of = _stream_rules if kind is Stream else _prefill_rules
+            rule_of = _hprefill_rules if isinstance(row, HPrefill) else rule_of
+            rules = rule_of(model, mode, row) if kind is not Decode else (
                 (unit * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"),
                 (fused == model.w2h and (fused or row.kernel == "two"), "fused_h on w2h layers, two on others"),
                 (not row.entry or mode == "ag_rs", "entry on ag_rs only"),

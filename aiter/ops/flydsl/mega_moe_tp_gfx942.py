@@ -28,8 +28,9 @@ from .kernels.mega_moe_tp_gfx942 import (
     plan,
     stream,
 )
-from .kernels.mega_moe_tp_gfx942.plan import Decode, Prefill, R, Stream, Table
+from .kernels.mega_moe_tp_gfx942.plan import Decode, HPrefill, Prefill, R, Stream, Table
 from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
+from .kernels.mega_moe_tp_gfx942.w2h import exec as w2h_exec
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
     _to_w16_layout,
@@ -40,6 +41,7 @@ from .kernels.mega_moe_tp_gfx942.weights import (
     shared_stream_w2,
     unshuffle_codes,
     unshuffle_experts,
+    w2h_k_order,
     whole_shared,
 )
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
@@ -73,7 +75,7 @@ SHARED_MID_WAVE_ROW_MAX_M = 512
 HSPLIT_CHB = 64
 # M6 (kernels.md 3.5 E): the H-splits' mid quantized per 1 x 128 group of each rank's I slice ([128] x 4 + [64] for I
 # 576) -- the Gate/Up quantizes in its epilogue into 64-row blocks of 64 x (I + 4 groups) bytes, down_lm merges the
-# group scales in its K loop over w2h reordered by K group (_g128_order).
+# group scales in its K loop over w2h reordered by K group (weights.w2h_k_order).
 # HSPLIT_G128: always on (no per-row H-split mid any more), kept for readers of the flag.
 HSPLIT_G128 = True
 # The H-split's Gate/Up gateup_lm (kernels.md 3.2 E): row tiles of 2 sorted blocks x 128-column groups in sorted
@@ -83,14 +85,6 @@ HSPLIT_GU_XCD_CH = 40
 # group of the rank's I slice, its Down H reads w2h -- its down_h: the table row's): the mid all-gather's SDMA chunks
 # of that many sorted blocks (a FENCE a chunk serializes its queue), by block rows.
 STREAM_HSPLIT_CHB = {16: 32, 32: 32, 64: 32}
-
-
-def _g128_order(world, iq):
-    # down_lm G128's K order in 64-K units: each quarter's full 128-K groups, then the quarters' 64-K tails
-    assert iq % 128 == 64, iq
-    nf, q64 = iq // 128, iq // 64
-    order = [q * q64 + 2 * j + h for q in range(world) for j in range(nf) for h in range(2)]
-    return order + [q * q64 + 2 * nf for q in range(world)]
 
 
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
@@ -147,6 +141,9 @@ class ModelLayer:
     # tables' h / h_ar rows: kernels.md 3.5 E2 / E3), ag_rs past it the prefill H-split (its h rows: M5) on the local
     # shared expert.
     w2h: bool = False
+    # The comm modes whose tables' w2h rows (plan.HPrefill) run the w2h family (kernels/mega_moe_tp_gfx942/w2h,
+    # kernels.md 1.7) on w2 as w2h (as w2h does; besides the TP-layout w2 of the other rows): Pro ("ag_rs",).
+    w2h_modes: tuple = ()
     # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD: the prefill tier's, the
     # streamed Down_tp and the stream tier's with the fused shared expert (gateup_lm: a power of two, at most
     # gateup_lm.XCDS_MAX).
@@ -222,7 +219,7 @@ MODELS = (
     # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
     # takes equal widths).
     ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), serving={}, xcds=8, w1_w16=True,
-               w2_w16=True, decode_w_aux=(2, 2), ar=Table((
+               w2_w16=True, decode_w_aux=(2, 2), w2h_modes=("ag_rs",), ar=Table((
         (22, Decode()),
         (R(0.75), Stream(16)),
         (256, Stream(32)),
@@ -240,10 +237,10 @@ MODELS = (
         (104, Stream(32, shared="fold", down="flag", wgs=16)),
         (R(25), Stream(32, down="flag", wgs=16)),
         (R(44), Stream(64, down="flag", wgs=16)),
-        # the whole shared expert of this rank's rows, up to M_r 2048 on the rows the entry quantized (preq)
-        (1024, Prefill(shared="local", wgs=16, preq=True, tp=_tp_fields(7, 64, 32, 4, GX=8, GY=4, AX=4, AY=8, XS=1))),
-        (2048, Prefill(shared="local", wgs=16, preq=True, tp=_tp_fields(7, 64, 32, 4, GX=8, GY=4, XS=1))),
-        (None, Prefill(shared="local", wgs=16, tp=_tp_fields(7, 64, 32, 4, GX=8, GY=4, XS=1))),
+        # the whole shared expert of this rank's rows on the rows the entry quantized (preq); past M_r 576 the w2h
+        # family's prefill (w2h_modes): H / world = 896 columns in groups of 3 blocks of 256 and 1 of 128
+        (576, Prefill(shared="local", wgs=16, preq=True, tp=_tp_fields(7, 64, 32, 4, GX=8, GY=4, AX=4, AY=8, XS=1))),
+        (None, HPrefill(2, ((256, 3), (128, 1)))),
     ))),
 )
 
@@ -746,8 +743,11 @@ class MegaMoeTPGfx942:
         world_size`` rows over every rank's ``inter_dim``), no TP-layout copy, read by every tier (README 2, 3.1: the
         decode tier's whole-layer kernel, past it the stream tier's H-split; an ar layer's batches past its stream tier
         in chunks of it, an ag_rs layer's on the prefill H-split); their ``set_weights`` is collective and an ar
-        layer's workspace holds its stream H-split's landing and exit inbox. ``w2h_only``: no effect there (kept for
-        the callers that pass it), ValueError on the other layers.
+        layer's workspace holds its stream H-split's landing and exit inbox. An instance whose comm mode its
+        ``ModelLayer.w2h_modes`` holds (DeepSeek-V4-Pro TP8 ag_rs) keeps ``w2`` as w2h too, for its tables' w2h family
+        rows (kernels.md 1.7; besides the TP-layout copy of its other rows), exchanged by its ``set_weights``
+        (collective). ``w2h_only``: no effect on these two (kept for the callers that pass it), ValueError on the other
+        layers.
 
         ``weights_from`` (no weights given then): another open instance of the same layer -- the same ``world_size``,
         ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group`` and ``device`` -- whose
@@ -803,7 +803,9 @@ class MegaMoeTPGfx942:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
         self._w2h_only = self._model.w2h  # whatever w2h_only says
-        if w2h_only and not self._w2h_only:
+        # the w2h family's tiers (ModelLayer.w2h_modes): w2 as w2h too
+        self._w2h_exec = w2h_exec.Executor(self) if cfg.comm_mode in self._model.w2h_modes else None
+        if w2h_only and not self._w2h_only and self._w2h_exec is None:
             raise ValueError(
                 f"MegaMoeTPGfx942: w2h_only is for the layers with ModelLayer.w2h (DeepSeek-V4.1 TP4), got "
                 f"comm_mode={cfg.comm_mode!r} for {self._model.name}: the other layers read the TP-layout w2"
@@ -901,7 +903,7 @@ class MegaMoeTPGfx942:
         a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
         right after. An ag_rs layer with local prefill rows (Pro, DeepSeek-V4.1) also gathers every rank's shared slice
         into the whole shared expert, a layer with ``ModelLayer.w2h`` (DeepSeek-V4.1) exchanges ``w2``'s rows and the
-        shared expert's w2 rows with every rank: collective.
+        shared expert's w2 rows with every rank, one of ``ModelLayer.w2h_modes`` (Pro ag_rs) ``w2``'s rows: collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -948,7 +950,7 @@ class MegaMoeTPGfx942:
             )
             if has_shared and self._holds()["_shared_full"]:
                 self._shared_rows = shared_slice_rows(*shared)
-            if self._w2h_only:
+            if self._w2h_only or self._w2h_exec is not None:
                 self._hsplit_rows = (w2, w2_scale)  # converted by _hsplit_weights (collective)
         self._shared = has_shared
         if self._shared_rows is not None and self._comm is not None:
@@ -969,7 +971,7 @@ class MegaMoeTPGfx942:
         return {
             "_shared_full": local,
             "_sw2s": (local and self._stream_hsplits()) or (self._w2h_only and self.cfg.comm_mode == "ar"),
-            "_w2h_g": self._w2h_only,
+            "_w2h_g": self._w2h_only or self._w2h_exec is not None,
             "_sw2h": self._w2h_only,
         }
 
@@ -1032,11 +1034,11 @@ class MegaMoeTPGfx942:
         return cap
 
     def _hsplit_weights(self):
-        # Collective (a w2h layer, ModelLayer.w2h): the H-split Downs' w2 of this rank, its
-        # rows rank x H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its
-        # rows' slice; in the 16-byte layout, K in down_lm G128's order (_g128_order: the full 128-K groups, then the
-        # 64-K tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order), read by
-        # the prefill H-split's down_lm, the stream tier's Down H and the decode kernel alike. Exchanged and
+        # Collective (a w2h layer, ModelLayer.w2h, or one of the w2h family, w2h_modes): the H-split Downs' w2 of this
+        # rank, its rows rank x H / world .. over the whole I (every rank's slice in rank order): each rank sends every
+        # other its rows' slice; in the 16-byte layout, K in weights.w2h_k_order (the full 128-K groups, then the 64-K
+        # tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order), read by the
+        # prefill H-split's down_lm, the stream tier's Down H and the decode kernel alike. Exchanged and
         # converted a chunk of experts at a time (convert_experts: each chunk's all-to-alls, the same chunks on every
         # rank). Also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h), in place of its
         # TP-layout ones.
@@ -1067,7 +1069,7 @@ class MegaMoeTPGfx942:
                     del plain
                 self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None, shared_w2_s=None)
                 del w, rows
-            order = torch.tensor(_g128_order(world, cfg.inter_dim), device=self.device)
+            order = torch.tensor(w2h_k_order(world, cfg.inter_dim), device=self.device)
 
             def load(a, b):
                 # experts [a, b) of this rank's rows over every rank's I slice (FP4 bytes, E8M0 codes)
@@ -1164,6 +1166,12 @@ class MegaMoeTPGfx942:
             self.last_path = tuple(self._path)
             return part
         home = torch.empty_like(x_local) if out is None else out
+        if tier.endswith("_w2h"):  # the w2h family (ModelLayer.w2h_modes)
+            self._w2h_exec.run(c, x_local, tw, ids, home)
+            assert c.done(), c.plan
+            self._seen.add(M)
+            self.last_path = tuple(self._path)
+            return home
         if tier == "decode":
             part = self._decode(c, M, x_local, tw, ids, home=home)
             assert c.done(), c.plan
