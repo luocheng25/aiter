@@ -8,10 +8,15 @@ state."""
 import dataclasses
 import functools
 
-from . import cross_rank, decode, down_tp, hsplit, midag, stream
+from . import common, cross_rank, decode, down_tp, gateup_lm, hsplit, midag, stream
 
 # The fused shared expert's weight loads non-temporal (SHARED_AUX 2) up to this many shared blocks, else cached.
 SHARED_NT_MAX_BLOCKS = 8
+# The TP prefill tier, H >= 5120: from XCD_MIN_ROUTES_H5120 routes its Gate/Up's and Down's sorted blocks dealt to the
+# XCDs in chunks of that many (XCD_CHUNK); the Gate/Up persistent on few waves (PERSIST, no XCD chunks) from
+# GATEUP_FEW_WAVES_MIN_ROUTES routes of GATEUP_FEW_WAVES_MIN_E experts (H a multiple of 512).
+GATEUP_XCD_CHUNK_H5120, DOWN_XCD_CHUNK_H5120, XCD_MIN_ROUTES_H5120 = 1, 4, 16384
+GATEUP_FEW_WAVES_MIN_E, GATEUP_FEW_WAVES_MIN_ROUTES = 256, 98304
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25,7 +30,7 @@ class R:
 @dataclasses.dataclass(frozen=True)
 class Decode:
     """A decode-tier row. kernel "two": decode.compile_a8w4_gateup_decode_mixed, then compile_down_decode_mixed_tp (the
-    TP-layout w2); "fused_h": compile_decode_fused_h, the whole layer on the H-split w2h (the LayerTune.w2h layers
+    TP-layout w2); "fused_h": compile_decode_fused_h, the whole layer on the H-split w2h (the ModelLayer.w2h layers
     only). entry (ag_rs): the Gate/Up takes this rank's rows and gathers every rank's (fused_h: always), else
     quant_ag gathers them first. tasks: fused_h's Gate/Up tasks a workgroup (GUW); pre (fused_h, ar): its Down
     decodes w2h before its mid rows arrive (PRE)."""
@@ -42,7 +47,7 @@ class Stream:
     streamed (stream.py). shared: "fused" (the shared expert as blocks of expert E in the routed kernels) or "fold"
     (its GEMM chain on the side stream, one more route of the exit's sum: _SharedFold). down, the Down and the exit:
     "lamport" (moesum_lamport), "flag" (ag_rs: reduce_flag), "tp" (ar: the streamed Down_tp of the DownTP fields tp,
-    then its gather), "h" (ag_rs, LayerTune.w2h: the stream H-split, kernels.md 3.5 E2), "h_ar" (ar, w2h: the ar
+    then its gather), "h" (ag_rs, ModelLayer.w2h: the stream H-split, kernels.md 3.5 E2), "h_ar" (ar, w2h: the ar
     stream H-split, its Down H's (waves, column blocks a wave, loads in flight) down_h, 3.5 E3). rxcd (H-splits):
     the routed blocks in XCD chunks of that many sorted blocks. The ag_rs entry: wgs, quant_ag DIRECT on that many
     workgroups (0: not DIRECT); head, it sends only the rows' first head 1024-byte chunks, the Gate/Up the rest;
@@ -60,12 +65,32 @@ class Stream:
 
 
 @dataclasses.dataclass(frozen=True)
+class Prefill:
+    """A prefill-tier row: the routes sorted into blocks of 64 rows. down: "tp" (prefill.py's Gate/Up, then Down_tp of
+    the DownTP fields tp -- ag_rs: owned by the tokens' home ranks -- and its gather) or "h" (ag_rs, ModelLayer.w2h: the
+    prefill H-split, kernels.md 3.5 E, x all-gathered by SDMA; lm: (P, down_lm's row tiles of 64 x P rows; its column
+    groups in 256-column blocks of this rank's H / world, a group's push under the next's Down, the last group one
+    block (whole rounds); down_lm's options)). shared: "fold" (_SharedFold, its GEMM chain after the sort), "c_s" (ar,
+    w2_w16: that chain's Down as Down_tp's C_s tasks, kernels.md 3.6) or "local" (ag_rs: _SharedLocal, the whole shared
+    expert of this rank's rows on the side stream from the entry on; h: its Down once lm_tiles completed). The ag_rs
+    entry: wgs, quant_ag DIRECT on that many workgroups (0: not DIRECT); preq (local), this rank's rows quantized
+    first, for the shared chain too."""
+
+    down: str = "tp"
+    tp: tuple = ()
+    shared: str = "fold"
+    wgs: int = 0
+    preq: bool = False
+    lm: tuple = ()
+
+
+@dataclasses.dataclass(frozen=True)
 class Table:
-    """A model layer's tiers in one comm mode. rows: (bound, recipe) pairs by increasing bound, Decode rows first, a
-    bound being the row's largest batch (ar: M, ag_rs: M_r; an int or R); a batch takes the first row it fits, past
-    the last one the tier the layer picks itself (plan's "legacy" step) or, chunks (ar), equal chunks of at most the
-    last bound, each by its rows. graph_hi (ar): inside CUDA graph capture (and prepare()'s warm-up of it) the decode
-    rows end at this M."""
+    """A model layer's tiers in one comm mode. rows: (bound, recipe) pairs by increasing bound, Decode rows, then
+    Stream rows, then Prefill rows, a bound being the row's largest batch (ar: M, ag_rs: M_r; an int or R; None, the
+    last row's: any batch); a batch takes the first row it fits, past the last one -- chunks (ar) -- equal chunks of at
+    most the last bound, each by its rows. graph_hi (ar): inside CUDA graph capture (and prepare()'s warm-up of it) the
+    decode rows end at this M."""
 
     rows: tuple
     graph_hi: int | None = None
@@ -84,8 +109,8 @@ class Step:
 
 @dataclasses.dataclass(frozen=True)
 class Plan:
-    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "legacy"), its
-    table row (None: legacy; chunks: the first chunk's) and its steps in launch order."""
+    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "prefill",
+    "prefill_h": plan.Prefill's tp and h), its table row (chunks: the first chunk's) and its steps in launch order."""
 
     tier: str
     row: object
@@ -97,8 +122,8 @@ class Plan:
         return tuple(s.label for s in self.steps if s.label)
 
 
-LEGACY = Plan("legacy", None, (Step("legacy"),))
 _MIXED = Step("mark", "shared_mixed")  # the decode kernels' shared expert (a route of theirs)
+_QUANT = "a8w4_row_quant_fp8"
 _TIERS = {"h": "stream_h", "h_ar": "stream_ar"}
 # _SharedFold's chain on the side stream (after the routed Gate/Up's launch) and the wait for it
 _FORK = (Step("fold_fork", "shared_fork"), Step("fold_gateup", "shared_fold_gemm_gateup"),
@@ -106,11 +131,16 @@ _FORK = (Step("fold_fork", "shared_fork"), Step("fold_gateup", "shared_fold_gemm
 _JOIN = Step("fold_join", "shared_join")
 # the stream H-split's exit: route sums of the other ranks' tokens, pushed home by SDMA, Y
 _HSS = (Step("route_sum", hsplit.ROUTE_SUM_NAME + "_s"), Step("push", midag.PUSH_NAME), Step("y", hsplit.Y_NAME + "_s"))
+# _SharedLocal's chain (its Down: local_down) and the wait for it
+_LOCAL = (Step("local_fork", "shared_local_fork"), Step("local_gateup", "shared_local_gemm_gateup"),
+          Step("local_mid", "shared_local_mid"), Step("local_down", "shared_local_gemm_down"))
+_LOCAL_JOIN = Step("local_join", "shared_join")
 
 
 class Cursor:
     """The executor's walk through a plan's steps: next (the next role, None after the last), take(role) the next step
-    (AssertionError for another role: the executor out of step with the plan), done() whether all were taken."""
+    (AssertionError for another role: the executor out of step with the plan), peek(role) the next one of that role
+    (not taken: its options read ahead of its launch), done() whether all were taken."""
 
     __slots__ = ("i", "plan")
 
@@ -126,6 +156,12 @@ class Cursor:
         steps, i = self.plan.steps, self.i
         assert i < len(steps) and steps[i].role == role, (role, i, self.plan)
         self.i = i + 1
+        return steps[i]
+
+    def peek(self, role):
+        steps, i = self.plan.steps, self.i
+        while steps[i].role != role:
+            i += 1
         return steps[i]
 
     def done(self):
@@ -175,6 +211,16 @@ def has_fused(model):
     return any(isinstance(row, Stream) and row.shared == "fused" for row in rows)
 
 
+def first(model, mode, shared):
+    """The smallest batch's M (ag_rs: world * M_r) of the mode's table rows with that shared expert (None: none)."""
+    last = 0
+    for b, row in getattr(model, mode).rows:
+        if getattr(row, "shared", None) == shared:
+            return (model.world if mode == "ag_rs" else 1) * (last + 1)
+        last = bound(b, model, mode)
+    return None
+
+
 def graph_window(model, mode):
     """(lo, hi): the batches lo < M <= hi whose plan depends on CUDA graph capture, an ar table's decode rows past its
     graph_hi ((0, 0): none)."""
@@ -190,11 +236,11 @@ def plan(model, mode, M, *, graph, mlt):
     row = _row(model, mode, M // model.world if mode == "ag_rs" else M, graph)
     if isinstance(row, Decode):
         return Plan("decode", row, _decode_steps(model, mode, row))
+    if isinstance(row, Prefill):
+        return Plan("prefill" + "_h" * (row.down == "h"), row, _prefill_steps(model, mode, M, row))
     if row is not None:
         return Plan(_TIERS.get(row.down, "stream"), row, _stream_steps(model, mode, M, row))
-    if not t.chunks:
-        return LEGACY
-    cap = bound(t.rows[-1][0], model, mode)  # equal chunks of at most the last row's batch
+    cap = bound(t.rows[-1][0], model, mode)  # chunks: equal chunks of at most the last row's batch
     size = -(-M // -(-M // cap))
     parts = [(lo, min(M, lo + size)) for lo in range(0, M, size)]
     rows = [_row(model, mode, hi - lo, False) for lo, hi in parts]
@@ -202,11 +248,11 @@ def plan(model, mode, M, *, graph, mlt):
 
 
 def _row(model, mode, n, graph):
-    # The first row n fits (inside capture past graph_hi, not a Decode one), else None.
+    # The first row n fits (inside capture past graph_hi, not a Decode one), else None (past the chunks' last row).
     t = getattr(model, mode)
     capture = graph and t.graph_hi is not None and n > t.graph_hi
     for b, row in t.rows:
-        if n <= bound(b, model, mode) and not (capture and isinstance(row, Decode)):
+        if (b is None or n <= bound(b, model, mode)) and not (capture and isinstance(row, Decode)):
             return row
     return None
 
@@ -252,8 +298,8 @@ def _stream_steps(model, mode, M, row):
     fork, join = ((), ()) if fused else (_FORK, (_JOIN,))
     steps = (*steps, gate, *fork, Step("row_quant", "a8w4_row_quant_fp8"))
     if row.down == "tp":  # the fold's rows before the Down_tp that reads them
-        spec = down_tp.DownTP(WORLD=model.world, H=model.hidden, TOPK=model.topk + 1, **dict(row.tp))
-        down = Step("down_tp", spec.down_name("stream", B) + sh, (("tp", row.tp),))
+        spec = _down_tp(model, mode, row.tp)
+        down = Step("down_tp", spec.down_name("stream", B) + sh, (("TP", spec),))
         return (*steps, *join, down, Step("gather", spec.gather_name()))
     if row.down == "lamport":
         out = Step("moesum", cross_rank.moesum_lamport_name("ar" if mode == "ar" else "dp"))
@@ -275,17 +321,86 @@ def _ar_steps(row, lo, hi):
     )
 
 
+def _down_tp(model, mode, tp):
+    # The DownTP of a row's tp fields (ag_rs: owned by the tokens' home ranks).
+    home = {"OWNER": common.OWN_HOME} if mode == "ag_rs" else {}
+    return down_tp.DownTP(WORLD=model.world, H=model.hidden, TOPK=model.topk + 1, **dict(tp), **home)
+
+
+def _prefill_steps(model, mode, M, row):
+    # The ag_rs entry: own_quant (PREQ), x_order / x_send (h: the rows sent by SDMA, HEAD 0), quant_ag's WGS / HEAD /
+    # PREQ; the shared expert's chain (local: before the sort, its Down past lm_tiles on h; fold / c_s: after it, c_s
+    # without the Down); the sort; the H-split's steps, or the Gate/Up's XCD_CHUNK / PERSIST, row quant, the Down_tp's
+    # XCD_CHUNK / TP / SHARED_C (c_s) and its gather.
+    h, local, ag_rs, sc = row.down == "h", row.shared == "local", mode == "ag_rs", row.shared == "c_s"
+    steps = [Step("own_quant", _QUANT)] * row.preq
+    steps += [Step("x_order", midag.XORDER_NAME), Step("x_send", midag.XSEND_NAME)] * h
+    entry = (("WGS", row.wgs), ("HEAD", 0 if h else None), ("PREQ", row.preq))
+    steps += [Step("quant_ag", cross_rank.ag_name(row.preq, h), entry)] * ag_rs
+    if local:
+        steps += [_LOCAL[0], *[Step("local_quant", _QUANT)] * (not row.preq), *_LOCAL[1 : 3 if h else 4]]
+    sort = ("a8w4_stream_sort" + "_det" * h) if ag_rs else "a8w4_stream_prep"
+    steps += [Step("prep_count", sort + "_count")] * h
+    steps += [Step("prep", sort, (("BM", 64), ("FUSED", False), ("DET", h), ("CSTART", False)))]
+    if h:
+        return (*steps, *_hsplit_steps(row))
+    routes, wide = M * model.topk, model.hidden >= 5120
+    xcd = wide and routes >= XCD_MIN_ROUTES_H5120
+    persist = wide and model.hidden % 512 == 0 and model.experts >= GATEUP_FEW_WAVES_MIN_E
+    persist = persist and routes >= GATEUP_FEW_WAVES_MIN_ROUTES
+    gate = (("XCD_CHUNK", 0 if persist else GATEUP_XCD_CHUNK_H5120 * xcd), ("PERSIST", int(persist)))
+    spec = _down_tp(model, mode, row.tp)
+    down = (("XCD_CHUNK", DOWN_XCD_CHUNK_H5120 * xcd), ("TP", spec), ("SHARED_C", sc))
+    steps += _FORK[1 : 3 + (not sc)] * (not local)
+    steps += [Step("gateup_prefill", "a8w4_gateup_prefill_bm64_bn128_tk128", gate), Step("row_quant", _QUANT)]
+    steps += [_LOCAL_JOIN] * local + [Step("down_prefill", spec.down_name("prefill", 64) + "_sc" * sc, down)]
+    return (*steps, Step("gather", spec.gather_name()))
+
+
+def _hsplit_steps(row):
+    # The prefill H-split past its sort: lm_tiles' P; per column group down_lm's CB0 / NCB / options (EXTRA / TRIM:
+    # whole rounds, the last group's other tiles' items appended to the one before), its route sums and push; Y.
+    P, groups, opts = row.lm
+    steps, cb0 = [Step("hsplit_send", midag.SEND_NAME), Step("gateup_lm", gateup_lm.kernel_name())], 0
+    steps += [Step("lm_tiles", hsplit.LM_TILES_NAME, (("P", P),)), Step("local_after", "shared_local_after"), _LOCAL[3]]
+    for gi, ncb in enumerate(groups):
+        whole = (("EXTRA", cb0 + ncb),) if gi == len(groups) - 2 else (("TRIM", True),) if gi == len(groups) - 1 else ()
+        kw = (("CB0", cb0), ("NCB", ncb), *opts, *whole)
+        steps += [Step("down_lm", f"a8w4_down_lm{64 * P}_h_c{cb0}{ncb}", kw)]
+        steps += [Step("route_sum", f"{hsplit.ROUTE_SUM_NAME}_wt_rs_c{256 * cb0}")]
+        steps += [Step("push", midag.PUSH_NAME + f"_g{gi}" * (gi > 0))]
+        cb0 += ncb
+    return (*steps, _LOCAL_JOIN, Step("y", hsplit.Y_NAME), Step("mark", "hsplit_y"))
+
+
 def _stream_rules(model, mode, row):
     h, ag_rs = row.down in ("h", "h_ar"), mode == "ag_rs"
     downs = ("lamport", "flag", "h") if ag_rs else ("lamport", "tp", "h_ar")
     return (
         (row.block in (16, 32, 64) and row.shared in ("fused", "fold"), "block 16 / 32 / 64, shared fused / fold"),
         (row.down in downs, f"down one of {downs}"),
-        (h == model.tune.w2h and (not h or row.shared == "fused"), "h / h_ar (fused) on w2h layers, TP downs else"),
+        (h == model.w2h and (not h or row.shared == "fused"), "h / h_ar (fused) on w2h layers, TP downs else"),
         (bool(row.tp) == (row.down == "tp") and len(row.down_h) == 3 * (row.down == "h_ar"), "tp (tp), down_h (h_ar)"),
         (not row.rxcd or h, "rxcd on the H-splits"),
         (ag_rs or not (row.wgs or row.head is not None or row.sort_in), "the entry (wgs, head, sort_in) on ag_rs"),
         (row.head is None and not row.sort_in or row.wgs > 0 and row.shared == "fused", "head / sort_in: wgs, fused"),
+    )
+
+
+def _prefill_rules(model, mode, row):
+    h, ag_rs, local = row.down == "h", mode == "ag_rs", row.shared == "local"
+    _, groups, _ = row.lm if len(row.lm) == 3 else (0, (0,), ())
+    hn, lm_ok = model.hidden // model.world, row.preq and model.w1_w16 and model.experts <= gateup_lm.E_MAX
+    return (
+        (row.down in ("tp", "h") and h == model.w2h and (ag_rs or not h), "down h (ag_rs) on w2h layers, tp else"),
+        (bool(row.tp) != h and len(row.lm) == 3 * h, "tp (tp), lm (h)"),
+        (row.shared in ("fold", "c_s", "local") and (local or not h), "shared fold / c_s / local (h: local)"),
+        (local <= ag_rs and (row.shared != "c_s" or not ag_rs and model.w2_w16), "local on ag_rs, c_s on ar w2_w16"),
+        (ag_rs or not (row.wgs or row.preq), "the entry (wgs, preq) on ag_rs"),
+        (not row.preq or local and row.wgs > 0, "preq: local, wgs"),
+        (not h or lm_ok, "h: preq, w1_w16, at most gateup_lm.E_MAX experts"),
+        (not h or 256 * sum(groups) == hn and 1 < len(groups) <= midag.PUSH_GROUPS and groups[-1] == 1,
+         "lm's column groups: H / world in 256-column blocks, 2 .. midag.PUSH_GROUPS, the last one block"),
     )
 
 
@@ -297,17 +412,17 @@ def check(model):
             raise ValueError(f"{model.name}: a table for each of the comm modes {model.modes}, {mode}: {t}")
         if t is None:
             continue
-        unit, last, decoding = (model.world if mode == "ag_rs" else 1), 0, True
-        for b, row in t.rows:
-            hi, decoding = bound(b, model, mode), decoding and isinstance(row, Decode)
-            kinds = (Decode,) if decoding else (Stream,)
-            if not isinstance(row, kinds) or not isinstance(hi, int) or hi <= last:
-                rule = "Decode rows by increasing bound, then Stream rows"
+        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, Stream, Prefill)
+        for i, (b, row) in enumerate(t.rows):
+            hi, kind = bound(b, model, mode), next((k for k in kinds if isinstance(row, k)), None)
+            end = b is None and i == len(t.rows) - 1 and kind is Prefill
+            if kind is None or not (isinstance(hi, int) and hi > last or end):
+                rule = "Decode rows by increasing bound, then Stream rows, then Prefill rows (the last bound: None)"
                 raise ValueError(f"{model.name} {mode}: row {(b, row)}: {rule}")
-            fused = row.kernel == "fused_h" if decoding else None
-            rules = _stream_rules(model, mode, row) if not decoding else (
+            kinds, fused = kinds[kinds.index(kind) :], kind is Decode and row.kernel == "fused_h"
+            rules = (_stream_rules if kind is Stream else _prefill_rules)(model, mode, row) if kind is not Decode else (
                 (unit * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"),
-                (fused == model.tune.w2h and (fused or row.kernel == "two"), "fused_h on w2h layers, two on others"),
+                (fused == model.w2h and (fused or row.kernel == "two"), "fused_h on w2h layers, two on others"),
                 (not row.entry or mode == "ag_rs", "entry on ag_rs only"),
                 (not fused or mode == "ar" or row.entry, "fused_h's ag_rs variant with the entry"),
                 (row.tasks in (1, 2) and (fused or row.tasks == 1), "tasks 1 / 2 (fused_h)"),
@@ -321,3 +436,5 @@ def check(model):
             raise ValueError(f"{model.name} {mode}: graph_hi {t.graph_hi} within an ar table's decode rows")
         if t.chunks and not (mode == "ar" and isinstance(row, Stream) and row.down == "h_ar"):
             raise ValueError(f"{model.name} {mode}: chunks past an ar table's last row, an h_ar one")
+        if t.chunks == (b is None):
+            raise ValueError(f"{model.name} {mode}: past the last row chunks, else the last row's bound None")
