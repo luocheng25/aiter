@@ -147,7 +147,10 @@ class ModelLayer:
     # tables' h / h_ar rows: kernels.md 3.5 E2 / E3), ag_rs past it the prefill H-split (its h rows: M5) on the local
     # shared expert.
     w2h: bool = False
-    xcds: int = common.XCDS  # the device's XCDs the prefill / streamed Down_tp kernels deal work to
+    # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD: the prefill tier's, the
+    # streamed Down_tp and the stream tier's with the fused shared expert (gateup_lm: a power of two, at most
+    # gateup_lm.XCDS_MAX).
+    xcds: int = common.XCDS
     w1_w16: bool = False  # w1 in the 16-byte layout of common.py (the Gate/Up of Pro and DeepSeek-V4.1)
     w2_w16: bool = False  # w2 in that layout (Pro's Down)
     decode_w_aux: tuple = (0, 0)  # cache policy bits of the decode Gate/Up's and mixed Down's weight loads
@@ -173,7 +176,7 @@ class ModelLayer:
 # layers w2h), prefill (attention CP4) on the ag_rs layer, decode (attention TP4) on an ar layer on its weights
 # (weights_from); the deployment of its MTP layer and of DeepSeek-V4-Pro is unknown.
 MODELS = (
-    # Fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
+    # Fitted on 4x MI300X (kernels.md 1.4); H-split columns: H / world 1280 = 5 blocks of 256 (column groups 4 / 1).
     ModelLayer("DeepSeek-V4.1-Flash TP4", 4, 5120, 384, 6, 576, True, ("ar", "ag_rs"), serving={
         "ar": Serving(max_local_tokens=256, max_m=256, graph_max_m=136),
         "ag_rs": Serving(max_local_tokens=8192, max_m=4096),

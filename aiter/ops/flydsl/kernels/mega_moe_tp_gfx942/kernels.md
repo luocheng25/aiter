@@ -234,7 +234,7 @@ kernel：各档一个文件（decode.py / stream.py / prefill.py）+ 跨卡求�
 **档表**：每个模型层每种模式（AR / DP）一张，一行 = 上界（AR 按 `M`、DP 按 `M_r`）+ 配方（这一档的 kernel 与随批变的选项）。
 批取第一条装得下的行，由它定出依次发的 kernel 步；import 时（建 `MODELS`）校验各表的行序与配方，再查表里用到的 kernel 对形状的前提（卡数、`H` 的倍数、路由宽、`I` 的尾组、`E` 的上限等），不满足的一次列全：只拒不放，出路是新写 kernel 变体或不开那条路径。
 三档都在表里：decode、stream、prefill 行依次排（stream 档到 AR / DP：DS 2816 / 1120，MTP 1365 / 341，Pro 3584 / 352），末行不设上界；只有 DS AR 表没有 prefill 行，过了它的末行（2816）的批均分成至多 2816 行的子批、每个子批再查表。
-各表的行、三种配方的字段、`MODELS` 每行的 7 个钩子与各条 kernel 前提在折叠里。
+各表的行、三种配方的字段、`MODELS` 每行的 7 个钩子与各条 kernel 前提在折叠里。接新模型的步骤与三个例子见 1.6。
 
 边界按实测或规则定（MTP 在 MI308X，DS 在 4×MI300X、Pro 在 8×MI300X），没有可移植的成本模型；有的只知道落在哪两个测点之间（如持久化门槛），排序块的界 12 / 28 依据未记录（Pro 的是实测交叉点，DS 的见下一段），实测逐条见折叠里的表；换形状要重测（清单也在折叠里）。调参按模型层一行（`MODELS`；DS 主干与它的 MTP 层各一行）。MTP 的 decode 界 6（DP `M_r` 1）是 MI308X 上的实测交叉点（折叠「decode → stream」一行）。
 
@@ -287,7 +287,7 @@ DS（Flash 主干，4 卡）的调参按 4×MI300X 实测拟合（同进程轮�
   prefill 行：只存 w2h 的层用 H 切（h，只在 DP 表），其余层用 `Down_tp`（tp）；`tp` 只随 tp、`lm` 只随 h；shared 折叠、C_s 或本地，H 切只用本地；本地只在 DP，C_s 只在 AR 且 w2 是 16 B 布局；入口字段（`wgs`、`preq`）只在 DP，先量化要本地且直写；H 切要先量化、16 B 布局的 w1 与 `E` ≤ 512（gateup_lm 的 expert 表）；`lm` 的列组合计本卡 `H`/`W` 的 256 列块、2–8 组、末组 1 块。
   表尾：不设上界的只能是末行（prefill 行）；不设子批的表，末行必须不设上界。
   kernel 前提（表都合规之后才查；只查表里用到的 kernel，不满足的在一条 ValueError 里全列出，每条的文字带 kernel 模块里的常量名与值，同 kernel 里的断言）：全层激活在激活表里、`W` ∈ {2, 4, 8}、`H` 是 512 的倍数；有 DP 表时路由宽（`TOPK` + 1）≤ 15、`H` 是 1024 的倍数；有两 kernel decode 行时路由宽 ≤ 16；有 `Down_tp` 行（stream 或 prefill 的 tp）时 `W` ∈ {4, 8}；有整层单 kernel 行时 `W` = 4、路由宽 7、`I` = 512k + 64；有 H 切（整层单 kernel、h、h_ar）时 w1 用 16 B 布局、`I` = 128k + 64；有 h 行时 `W` = 4；有 h_ar 行时 `H`/`W` 是 256 的倍数；有 prefill H 切行时 `E` ≤ 510、768 行 `x` 的字节 ≤ 4 MiB。为什么、出路见下面的「kernel 前提与写死项」。
-  不查的两条（调优规则，由各表的界体现）：TP stream Down 的 LDS 上限（下表「同上，`I ≥ 512`」）与 `moesum_lamport` 的 1 MiB 门槛（下表 ⑤ 一行）。
+  不查的两条（调优规则，由各表的界体现）：TP stream Down 的 LDS 上限（下表「同上，`I ≥ 512`」）与 `moesum_lamport` 的 1 MiB 门槛（下表 ⑤ 一行）；另有几条结构约束在规划、设权重或编译时才断言（`Down_tp` 的列块字段、16 B 布局的 w2、shared 的形状、混合 decode 的 LDS），见 1.6 折叠。
 
 decode 行的配方：
 
@@ -337,7 +337,7 @@ prefill 行的配方（排序块都是 64 行；Gate/Up 换持久化版与 XCD �
 
 | 管什么 | 钩子 | 设了的层 |
 |---|---|---|
-| 权重布局（2.1） | `w2h`（只存 H 切的 w2h，各档都读它）；`w1_w16`、`w2_w16`（w1 / w2 用 16 B 布局） | `w2h` 只 DS；`w1_w16` DS、Pro；`w2_w16` 只 Pro |
+| 权重布局（2.1） | `w2h`（只存 H 切的 w2h，各档都读它）；`w1_w16`、`w2_w16`（w1 / w2 用 16 B 布局；`w2_w16` 要本卡 `I` 补零到 64 的倍数后是 128 的倍数，设权重时断言、建表不查） | `w2h` 只 DS；`w1_w16` DS、Pro；`w2_w16` 只 Pro |
 | 资源 | `xcds`（按几个 XCD 分活，默认 4：prefill 与流式 `Down_tp`、stream 档并进 shared 的块、H 切的各 kernel；H 切的 Gate/Up 按它排取票队列，至多 8 个、2 的幂）；`decode_w_aux`（decode 的 Gate/Up 与混合 Down 读权重的缓存策略）；`stream_gateup_waves`（按排序块：并进 shared 的 stream Gate/Up 每 EU 几个 wave） | `xcds`、`decode_w_aux` DS、Pro；`stream_gateup_waves` 只 DS |
 | 激活 | `act`（激活表的键：各档 Gate/Up 的收尾与 shared 的中间步按它算；层按各行的 `act` 受理配置的 `activation`，Silu 对应 SwiGLU） | 三种层都是 SwiGLU（默认值；限幅由 `swiglu_limit` 给） |
 
@@ -380,7 +380,7 @@ prefill 行的配方（排序块都是 64 行；Gate/Up 换持久化版与 XCD �
 **实测用的路由**：bench 与用例相同，每个 token 均匀随机取不重复的 routed expert（DS / MTP 末槽列是 FP8 shared）。路由偏斜时每个 expert 按自己的行数补整块，`R` 只是平均值；这些边界会不会移动大多没有评估，列为风险（[README 第 6 节](README.md#6-风险与待定)）。例外：DS DP 的 stream → prefill 界按均匀与 Zipf 0.7 两种路由定，H 切对 `Down_tp` 的代价也按两种路由测（上表「DS DP：stream H 切 → prefill H 切」与「H 切 ÷ `Down_tp`」两行）；stream 档按 XCD 分块按 Zipf 0.7 测过（上表）。
 
 **换新形状要重测什么**（上表右栏的实测都只在这几种形状上做过）：
-- 先过形状约束：建表时查的 kernel 前提（上面「建表校验」的末段，如 `H` 是 512 的倍数、DP 入口要 1024 的倍数），另有 `I` 补零到 64 的倍数、混合 decode 的 LDS 放得下（编译时断言）；再在 `MODELS` 加一行（含两张档表与钩子）并加用例。
+- 先过形状约束：建表时查的 kernel 前提（上面「建表校验」的末段，如 `H` 是 512 的倍数、DP 入口要 1024 的倍数），另有 `I` 补零到 64 的倍数、混合 decode 的 LDS 放得下（编译时断言）；再在 `MODELS` 加一行（含两张档表与钩子）并加用例（步骤见 1.6）。
 - 写成 `H`、`I`、`R`、字节的规则可以直接套，阈值本身要在新形状上复测。
 - 写成具体 M 或形状的只能重测：
   - decode：上限、各 kernel 先发多少（看寄存器与占用，第 4 节）；
@@ -411,7 +411,7 @@ prefill 行的配方（排序块都是 64 行；Gate/Up 换持久化版与 XCD �
   - 定不了、要重测的：decode 上限、上述阈值本身、AR 的 `moesum_lamport` 行数、`Down_tp` 列块宽度与 X / Y 个数、各提前量（寄存器随形状变）。
   - 重调的做法：以最接近的现有形状（这里是 DS）的调参为起点；先用 bench 按 2 的幂扫 M，定出每条边界落在哪两点之间；再在边界两侧逐点同窗 A/B 两种做法（同进程交替计时），耗时比跨过 1.00× 处就是新边界；先发与提前量按编译产物的寄存器档位（每 SIMD 能驻几个 wave）挑候选，以 bench 的中位耗时定。
 
-**kernel 前提与写死项**（改它们要改代码，不是调参）：现有 kernel 的结构前提在建表（import）时按表里用到的 kernel 一处查，不满足的一次列全（上面「建表校验」的末段），只拒不放；报错列出不满足的各条，每条的文字以下表第一列括号里的规则名开头、带 kernel 模块里的常量名与值，kernel 里的断言引同一个常量。
+**kernel 前提与写死项**（改它们要改代码，不是调参）：现有 kernel 的结构前提在建表（import）时按表里用到的 kernel 一处查（`Down_tp` 的列块字段等几条除外，到规划、设权重或编译时才断言，1.6 折叠），不满足的一次列全（上面「建表校验」的末段），只拒不放；报错列出不满足的各条，每条的文字以下表第一列括号里的规则名开头、带 kernel 模块里的常量名与值，kernel 里的断言引同一个常量。
 DS 碰巧的值已改由形状、设备或 kernel 常量推出，不再写死：H 切的旗区（段旗、done 旗、推送旗、x 旗）按卡数 `W` 排；X、Y 的 WG 都是 4 × CU 数（层按设备传，MI300X 1216）；X、Y、gateup_lm、down_lm 的 CU 数、XCD 数与卡数都由层传（生成器不再带 MI300X 与 4 卡的默认值）；落地行字节由 `I` 算；列组的列块宽取 down_lm 的常量；两种 H 切的 Down H 列宽都写在表行的 `down_h` 里。
 
 | 前提（报错的规则名） | 哪些 kernel、为什么 | 现有的层 | 出路：新写 kernel 变体，或不开这条路径 |
@@ -425,7 +425,7 @@ DS 碰巧的值已改由形状、设备或 kernel 常量推出，不再写死：
 | x 的段：prefill H 切 768 行 × `H` B ≤ 4 MiB（`prefill h: HSPLIT_XAG_ROWS`） | 一段 x 是一个 SDMA COPY 包，一个包至多 4 MiB | DS 3.75 MiB | 段行数按 `H` 取，不用新写 kernel |
 | 激活在激活表里（`act one of common.ACTS`） | 激活表的一项 = 限幅段（`swiglu_limit` > 0 时 gate 限到 ≤ L、up 限到 [−L, L]）+ 激活段 + kernel 名后缀 + 手排收尾的 VALU 权重；6 个 Gate/Up 生成器（含 shared 的中间步）都按它算；层按各行的钩子 `act` 受理配置的 `activation`，其余报 unsupported activation | 都是 SwiGLU（DS / MTP 限幅 10） | 激活表加一项、层的受理表加对应、用例的参考加这种激活 |
 
-不在建表校验里、仍写死的：shared expert 只收一个 FP8（权重转换与各档 kernel 都按路由的末列是一个 FP8 shared 写）。
+不在建表校验里、仍写死的：shared expert 只收一个 FP8，且 `H`、`I` 与 routed 相同（设权重时查；权重转换与各档 kernel 都按路由的末列是一个 FP8 shared 写）。
 
 **舍入次数**：
 
@@ -469,6 +469,110 @@ DS 碰巧的值已改由形状、设备或 kernel 常量推出，不再写死：
 - **机理**：空等超过一个门槛后，功耗固件（PMFW）在下一次调用开头压时钟：调用内平均功率先冲过 750 W 再被压，`M_r` 1024 的 Gate/Up 段 bench 605–656 MHz、背靠背 790–839 MHz；空等短于门槛时，调用吃到空等后的高时钟。
 - **门槛**：旧机器在 1.06–1.65 ms 之间（`M_r` 4096 空等 413 µs 无惩罚、1653 µs 时钟低 10–14%）；新机器 0.8–1 ms 且更深（单卡 FP8 GEMM 空等 400 µs 不慢，800 / 1000 / ≥ 1300 µs 是背靠背的 1.16 / 1.22 / 1.25 倍；拷贝不受影响）。
 - **后果**：`M_r` 1024 的空等（旧机器 1.0–1.06 ms、新机器 1.26–1.98 ms）落在两个门槛之间，所以 1024 bench 对 hybrid-eval 从旧机器的 1.003 变成新机器的 1.067（README 第 4 节来源表的判定，测于只存 w2h 之前：1024 那时走 `Down_tp` 档、现在是 stream 档 H 切，4096 那时已是 prefill H 切，现行代码都没有复测，1.4「DS 档的演变」）；2048–8192 的空等在两台机器上都过门槛。新机器上仍慢的 1024 两种口径与 4096 bench 由用户定为已知差距（数在 README 第 4 节来源表，列在第 6 节），依据是没有不改数值、两种口径都成立的杠杆。
+
+### 1.6 接新模型
+
+加一个模型层 = `MODELS` 加一行（形状、模式、部署的批、7 个钩子）+ AR / DP 两张档表 + 用例（README 3.3）；表外的形状不受理，没有通用回退。
+import（建 `MODELS`）时先逐行查各表的契约（一次报一条），再查表里用到的 kernel 对这个形状的前提（一次列全）；任一行不过，整个模块 import 失败。
+前提只拒不放：出路是新写 kernel 变体，或不开那条路径（不设钩子 `w2h`、不收 DP、表里不设 decode 行）；各条的为什么与出路在 1.4 折叠「kernel 前提与写死项」。
+档界与调参没有可移植的成本模型：写成 `H`、`I`、`R`、字节的规则直接套，阈值本身与写成具体 M 的界只能在新形状上同窗重测（1.4 折叠「换新形状要重测什么」）。
+
+| 步骤 | 做什么 | 要点 |
+|---|---|---|
+| ① 加一行 | 名字；形状（`W`、`H`、`E`、`TOPK`、本卡 `I`、shared：现只能有一个 FP8）；模式；部署的批（只作记录）；7 个钩子 | 钩子管各档共用、不随批变的东西（1.4 折叠「档表与钩子」）；不设即默认：TP 排法的 w2、8 B 布局、4 个 XCD、默认缓存策略、层常量里的 wave 数、SwiGLU |
+| ② 写两张档表 | AR 表按 `M`、DP 表按 `M_r`；decode、stream、prefill 行依次排、上界递增，界写整数或 R 界；末行不设上界（AR 表设子批时除外） | 从最接近的现有层抄起：R 界按新层的 `E`、`TOPK` 重新解析，抄来的行可能不再递增；配方的字段见 1.4 折叠的三张配方表 |
+| ③ import 校验 | 表契约 → kernel 前提（上面两段） | `Down_tp` 的列块字段、16 B 布局的 w2、shared 的形状、混合 decode 的 LDS 不在建表校验里，到规划、设权重或编译时才断言（折叠） |
+| ④ 激活 | 不是 SwiGLU：激活表加一项，层的受理表加对应，用例的参考加这种激活 | 一项 = 限幅段 + 激活段 + kernel 名后缀 + 手排收尾的 VALU 权重；6 个 Gate/Up 生成器（含 shared 的中间步）都按它算；限幅（`swiglu_limit`）的语义随之定 |
+| ⑤ 调参与重测 | 按下表定各项：写成规则的直接套，其余在新形状上重测（1.4 折叠「换新形状要重测什么」） | 起点取最接近的现有层：2 的幂扫 M 定区间，界两侧逐点同窗 A/B；先发与提前量按编译产物的寄存器档位挑候选；按 `H` ≥ 5120 写的 prefill 规则（XCD 分块、持久化 Gate/Up）在更小的 `H` 上全关 |
+| ⑥ 用例与文档 | 每个表行至少一行路径表，CPU 核对规划与覆盖；README 1 / 3.1 / 4 / 5、本文 1.4 的表与调参依据 | bench 区冻结（改要换基线），新形状的用例另起形状字典（折叠） |
+
+换形状时各项能定到哪一步（「依据未记录」的当新参数测）：
+
+| 选择 | 写成规则、直接套 | 要在新形状上重测 | 依据未记录或缺 |
+|---|---|---|---|
+| 档界 | R 界按新的 `E`、`TOPK` 解析成批（如 stream 上限 `R` 44）；⑤ 的 1 MiB 门槛（`M·H·2`）；持久化与 XCD 分块按路由数且 `H` ≥ 5120 | 写成具体批的界（decode 上限、AR 的 `moesum_lamport` 行数、DS 捕获里的 9）与各阈值本身（如 DS DP 的 stream → prefill `R` 70） | 没有可移植的成本模型 |
+| 排序块 `BM` | 表行的 R 界（DS AR 1 / 13、Pro AR 0.75 / 13、DP 的 25）换成批 | 界的位置 | MTP 的 12 / 28 依据未记录 |
+| 列组（prefill H 切） | 2–8 组，合计本卡 `H`/`W` 的 256 列块，末组 1 块（建表校验） | 前面几组怎么分 | `H`/`W` 不是 256 的倍数（8 卡的 640、896）要 128 列块的变体 |
+| WG 数与列块 | H 切的大行 tile Gate/Up 与 Down 常驻 CU 数个 WG，H 切出口的 X、Y 各 4 × CU 数（层按设备取） | 入口直写的 WG 数（表行 `wgs`：DS 64、Pro 16）；`Down_tp` 的列块数与每列块的 X / Y 个数；Down H 每 WG 的 wave 数与列宽（看寄存器） | MTP 流式 `Down_tp` 的 X / Y 16 / 8 依据未记录 |
+| 其余常量 | SDMA 一个包 ≤ 4 MiB（代码断言）：mid 段的块数 × 块行数 × 行字节、x 段的行数 × `H` 都不能超 | stream 档 SDMA 段长（32 块有实测）、各提前量 | prefill H 切的 SDMA 段 64 块、入口到达计数一代 128 依据未记录 |
+
+**要不要开 H 切**（钩子 `w2h`）：一开就是整层，各档都只读 w2h：decode 行只能是整层单 kernel、stream 只能是两种 H 切（shared 并进）、prefill 只有 DP 的 H 切，AR 过了 stream 档只能分子批；不能按档与 TP 排法的 w2 混用（两种都存的旧 DS 层已删）。不开就读 TP 排法的 w2（MTP、Pro 的做法）。下表的收益与代价只在 DS（4 卡、`I` 576、`H` 5120）上测过：
+
+| 项 | 内容 |
+|---|---|
+| 前提 | 整层单 kernel：`W` = 4、路由宽 7、`I` = 512k + 64；各 H 切：w1 用 16 B 布局、`I` = 128k + 64；DP 的 H 切：`W` = 4；AR 的 H 切：`H`/`W` 是 256 的倍数；prefill H 切：`E` ≤ 510、768 行 `x` ≤ 4 MiB（即 `H` ≤ 5120）、列组铺满 `H`/`W` 的 256 列块；8 卡的 `H`/`W`（5120 → 640、7168 → 896）只有 128 列块的变体能接 |
+| 省什么 | Down 的 `K` 从 `I` 变 `W·I`、配大行 tile，不再写回、读回按路由的整 `H` partial，功耗墙下省能量（1.1）：DP prefill `M_r` 8192 / 4096 是 `Down_tp` 的 0.931 / 0.963×（1.3）；DP stream `M_r` 256 / 512 / 704 bench 0.957 / 0.969 / 0.977×（对 TP 排法，1.4 表） |
+| 代价 | AR 大批每卡收的跨卡字节是 TP 排法的 1.31 倍、没藏进计算：子批 M ≥ 4096 是对照的 1.20–1.31×（3.5 E3、README 4）；小批多 3 个 kernel：DP `M_r` 128 bench 1.001–1.04×、背靠背 1.02–1.03×（192 背靠背已不慢，0.994×；1.4 表）；偏斜路由下 prefill H 切的下沿慢：Zipf 0.7 `M_r` 1121–1690 至多约 15%（1.4 表）；decode 只能用整层单 kernel：两个 kernel 的 H 切慢 2–7%（3.2 A）；`set_weights` 成集体，DP 的 `max_local_tokens` 受 32 位偏移限（DS 33946） |
+| 显存 | 不是开的理由：w2h 与 TP 排法的 w2 差不多大（DS 形状每层每卡 579.4 对 592.5 MiB，整层 1746.6 对 1762.3 MiB，2.1、3.5 E3）；DS 省的 596 MiB 是对两种都存的旧层 |
+
+判据（推断，没有成本模型）：前提都满足（或值得为它新写变体），且部署的批主要落在 DP 的中大批（DS 上 stream `M_r` 约 192 起不慢、256 起快，prefill 均匀路由 1249 起快）时开；AR 为主（尤其 M ≥ 2048）、小批为主、8 卡，或要新写多个变体时不开。
+
+**三个例子**（import 时会报什么、要新写什么；报错原文与推导在折叠里）：
+
+| 例子 | import 时会报 | 要新写的 kernel 变体，或不开的路径 | 只需写表与调参 |
+|---|---|---|---|
+| Kimi K3.1 Pro TP8：路由 MoE 在 `H` 3584 的 latent 上，`E` 896、`TOPK` 16、本卡 `I` 384、8 卡、SiTU v2、2 个 BF16 shared；AR + DP，不开 H 切 | 前提 4 条：激活不在激活表；DP 入口路由宽 17 > 15；DP 入口 `H` 不是 1024 的倍数；两 kernel 的 decode 17 > 16 列（表里有两 kernel decode 行时） | 激活表加 SiTU v2；DP 入口放宽行尾、按 512 B 段发行（Kimi 要 DP，不能不收）；混合 decode Down 一个 wave 管多列，或表里不设 decode 行（推断：M 1 起走 stream 档，要实测）；shared 建表不查，但层只收一个与 routed 同 `H`、`I` 的 FP8：2 个 BF16 要新写（推断：两列 shared 或合并后 `I` 不同的 shared 路径，加 BF16 → FP8 与判据） | 8 卡、`I` 384（两种 16 B 布局都可用）、`E` 896 不碰前提（TP 排法的 kernel 里没有 `E` 的断言）；R 界按 `E` 896 / `TOPK` 16 解析（R1 = M 56、DP `M_r` 7）；输出 < 1 MiB 到 M 146（DP `M_r` 18）；流式 `Down_tp` 只能等宽，且每块 ⌈TT × 宽 / 4⌉ × 17 ≤ 64：3584 = 7 × 512 只能切 7 块（Pro 表的 stream 行照用）；AR prefill 行的 14 列块要改成 7 块或不等宽（规划时断言 (3584, 14)）；`H` < 5120，prefill 的 XCD 分块与持久化全关；各界全部重测 |
+| 假想形状（1.4 折叠的例）：4 卡、`H` 7168、`E` 256、`TOPK` 8、`I` 576、1 个 FP8 shared | 不开 H 切：无。开（表照 DS 抄）：先报列组（本卡 1792 列 = 7 个 256 列块，4 / 1 铺不满），改 6 / 1 后报整层单 kernel 的路由宽（9 ≠ 7）与 x 段（768 × 7168 B = 5.25 MiB > 4 MiB） | 不开：无。开：整层单 kernel 的 9 列版，或 w2h 层不设 decode 行（建表可过，M 1 起走 stream 档 H 切，快慢要实测）；x 段行数按 `H` 取（`H` 7168 至多 585 行；主机侧改，不是 kernel 变体） | 不开：两张表 + 调参（规则直接得出的界见 1.4 折叠的例；`I` 576 不是 128 的倍数，w2 只能 8 B 布局，所以没有 C_s 行）。开：列组、Down H 列宽（128、256 列都整除 1792）与各界重测 |
+| Pro 开 H 切：8 卡、`H` 7168、`E` 384、`TOPK` 6、`I` 384 | 表契约先卡住：DS 的 AR 表块 32 到 M136 那行 Down H 每 WG 256 列，不整除本卡 896 列（都改 128 列可过）；DP 表的 prefill H 切行铺不满 896 列（3.5 个 256 列块），而 DP 表必须以不设上界的 prefill 行收尾。只留 AR 时前提报 3 条：整层单 kernel（8 卡、`I` 384）、H 切的 64 尾组、AR 出口的 256 列；有 DP 时另有 DP H 切的卡数与 x 段（表契约过不了，跳过契约直查前提所得） | 新 kernel：整层单 kernel 的 8 卡出口与无尾组版；无尾组的 w2h K 序（Down、落地槽、Gate/Up 收尾量化）；8 卡的 SDMA 发包与推送（7 条对端队列）；128 列块的 AR 出口与 down_lm；另 x 段行数按 `H` 取（不是 kernel 变体） | 值不值按上面的判据，在新写的变体上实测；不开就是现行的 Pro |
+
+<details><summary>代码位置 · 钩子的默认值 · 规则名与出路 · 建表不查的约束 · 用例与文档清单 · 例子的报错原文</summary>
+
+**① 一行**（层的 `ModelLayer`；`MODELS` 是层模块的元组，建它时每行的 `__post_init__` 调 plan 的 `check`）：`name`；`world`、`hidden`、`experts`、`topk`、`inter`（本卡 `I`，即配置的 `inter_dim`）、`shared`（只能 True：层的路由宽恒为 `topk` + 1，kernel 都按末列一个 FP8 shared 写；建表不查）；`modes`（`"ar"` / `"ag_rs"` 的子集，各配一张表，另一张必须是 None）；`serving`（{模式: `Serving(max_local_tokens, max_m, graph_max_m)`}，代码不读，未知写 `{}`）；7 个钩子；`ar` / `ag_rs`。层按（形状、`act`、模式）配行；同 (`W`, `H`) 的行共用工作区，`moesum_lamport` 的缓冲按它们表里的最大批开。
+
+| 钩子 | 默认 | 新模型怎么定（约束在哪查） |
+|---|---|---|
+| `w2h` | False | 见正文的判据；开了 `set_weights` 成集体（w2 行 all-to-all） |
+| `w1_w16` | False | `H` 是 512 的倍数（前提）就能开；H 切要求开（`the H-splits` 前提） |
+| `w2_w16` | False | 本卡 `I` 补零到 64 的倍数后是 128 的倍数才能开（设权重时转换权重的断言，建表不查）；C_s 行要求开（prefill 规则） |
+| `xcds` | 4（`common.XCDS`） | 设备的 XCD 数（MI300X 8、MI308X 4）；prefill H 切的 Gate/Up（gateup_lm）要它 ≤ `gateup_lm.XCDS_MAX`（8）且是 2 的幂，gateup_lm 与 down_lm 都要 CU 数是它的倍数（编译断言） |
+| `decode_w_aux` | (0, 0) | decode 的 Gate/Up、混合 Down 与整层单 kernel 读权重的缓存策略位；DS、Pro 取 (2, 2)，新形状同窗比 |
+| `stream_gateup_waves` | () | （块行数, 每 EU wave 数）：并进 shared 的 stream Gate/Up 盖过层常量 `STREAM_GATEUP_SHARED_WAVES`（16 / 32 / 64 → 7 / 5 / 4）；看编译产物的寄存器与溢出 |
+| `act` | "swiglu" | 激活表 `common.ACTS` 的键（④） |
+
+**② 表**（plan 的 `Decode(kernel, entry, tasks, pre)`、`Stream(block, shared, down, tp, rxcd, down_h, wgs, head, sort_in)`、`Prefill(down, tp, shared, wgs, preq, lm)`、`Table(rows, graph_hi, chunks)`、`R(rows)`；`tp` 用层的 `_tp_fields` 写）。契约的规则名（行的报错「<名字> <模式>: row (…): <规则>」、表尾的「<名字> <模式>: <规则>」，一次一条）：
+- 每表：`a table for each of the comm modes`；`Decode rows by increasing bound, then Stream rows, then Prefill rows (the last bound: None)`。
+- decode 行（`check` 内联）：`at most decode.MAX_M (32) rows`、`fused_h on w2h layers, two on others`、`entry on ag_rs only`、`fused_h's ag_rs variant with the entry`、`tasks 1 / 2 (fused_h)`、`pre on fused_h ar only`。
+- stream 行（`_stream_rules`）：`block 16 / 32 / 64, shared fused / fold`、`down one of (…)`、`h / h_ar (fused) on w2h layers, TP downs else`、`tp (tp), down_h (h_ar) and h`、`down_h: H / world in 16 R W-column blocks`、`rxcd on the H-splits`、`the entry (wgs, head, sort_in) on ag_rs`、`head / sort_in: wgs, fused`。
+- prefill 行（`_prefill_rules`）：`down h (ag_rs) on w2h layers, tp else`、`tp (tp), lm (h)`、`shared fold / c_s / local (h: local)`、`local on ag_rs, c_s on ar w2_w16`、`the entry (wgs, preq) on ag_rs`、`preq: local, wgs`、`h: preq, w1_w16, at most gateup_lm.E_MAX experts`、`lm's column groups: H / world in 256-column blocks, 2 .. midag.PUSH_GROUPS, the last one block`。
+- 表尾：`graph_hi … within an ar table's decode rows`、`chunks past an ar table's last row, an h_ar one`、`past the last row chunks, else the last row's bound None`。
+
+**③ 前提的规则名 → 1.4「kernel 前提与写死项」表的行**（plan 的 `_premises`；表都合规才查，只查表里用到的 kernel；报错「<名字> <形状>: the kernels of its tables need <规则>; …」）：
+
+| 规则名（报错原文的开头） | 何时查 | 写死项表的行 · 出路要点 |
+|---|---|---|
+| `act one of common.ACTS ('swiglu',)` | 总查 | 激活 · ④ |
+| `world one of common.WORLDS (2, 4, 8)` | 总查 | 卡数 · 跨卡 kernel 只认 2 的幂 |
+| `H a multiple of stream.PREP_CHUNK (512)` | 总查 | `H` · 排序一个 wave 量化 512 列 |
+| `ag_rs: at most cross_rank.AG_WIDTH_MAX (15) routing columns` | 有 DP 表 | 路由宽 · 放宽入口行尾，或不收 DP |
+| `ag_rs: H a multiple of cross_rank.AG_CHUNK (1024)` | 有 DP 表 | `H` · 按 512 B 段发行的入口，或不收 DP |
+| `two: at most decode.MIXED_COLS_MAX (16) routing columns` | 有两 kernel 的 decode 行 | 路由宽 · 一个 wave 管多列，或不设 decode 行 |
+| `tp: world one of down_tp.WORLDS (4, 8)` | 有 `Down_tp` 行 | 卡数 · 2 卡版要新写 |
+| `fused_h: world decode.FUSED_H_WORLD (4), decode.FUSED_H_COLS (7) routing columns, I = 512 k + 64` | 有整层单 kernel 行 | 卡数、路由宽、`I` 的尾组 · 按 `W` 与列数推广，或不设 decode 行（推断） |
+| `the H-splits: w1_w16, I = 128 k + 64` | 有整层单 kernel 或 H 切行 | `I` 的尾组 · 无尾组的 K 序，或不开 H 切 |
+| `h: world one of midag.WORLDS (4,)` | 有 DP 的 H 切行（stream 或 prefill） | 卡数 · 发包与推送多管几条对端队列，或不开 |
+| `h_ar: H / world a multiple of hsplit.CAT_UNIT_COLS (256)` | 有 AR 的 stream H 切行 | H 切的列宽 · 128 列单元的出口 |
+| `prefill h: at most midag.E_MAX (510) experts` | 有 prefill H 切行 | `E` · x 定序加计数器 |
+| `prefill h: HSPLIT_XAG_ROWS (768) rows of H bytes within sdma.CHUNK (4194304)` | 有 prefill H 切行 | x 的段 · 段行数按 `H` 取 |
+
+**建表不查、另处断言的约束**：
+- `Down_tp` 的字段：规划到该行时建 `DownTP`，断言 `H` 是 512 × 列块数的倍数（或 CW 合计 `H`/512）、列块数 ≤ 16、TT ∈ {4, 8}、每列块 ⌈TT × 宽 / 4⌉ × 路由宽 ≤ 64（宽以 512 列计）、GY × `W` ≤ 64 等；第一个落到该行的批（或 CPU 用例规划路径表时）报 AssertionError。
+- 设权重（构造或 `set_weights`）时：16 B 布局的 w2 要本卡 `I` 补零到 64 的倍数后是 128 的倍数（AssertionError）；shared 只收一个、FP8、形状同 routed 的 `H`、`I`（ValueError；2 个或 BF16 的 shared 都过不了）。
+- 编译时（首个用到的批）：混合 decode Down 要 2 ≤ 路由宽 ≤ 16 且 LDS 放得下（路由宽 ×（补零后的 `I` + 128 + 一套小表 96）≤ 64 KiB）；流式 `Down_tp` 只收等宽列块（不带 CW、XS）；prefill H 切的 Gate/Up（gateup_lm）的 XCD 数 ≤ 8、2 的幂。构造时：DP 入口 inbox `W·max_local_tokens·(H + 128)` B < 2³¹；只存 w2h 的 DP 层的落地槽与路由和在 32 位偏移内。
+- 层的模块常量（`STREAM_*`、`GATHER_*`、`SHARED_*`、`HSPLIT_*`）按现有层调、全层共用，名字带 `_H5120` 的对所有 `H` 都用；`SHARED_GEMM` 没有新 shared 的 (N, K) 时走通用 tile 规则。
+
+**④ 激活**：common 的 `Act(clamp, act, suffix, clamp_valu, act_valu, lm_valu)` 加进 `ACTS`；按 `ACT` 取它的 6 个生成器：decode 的 Gate/Up、整层单 kernel、stream 的 Gate/Up、prefill 的 Gate/Up、gateup_lm、shared 的中间步；层的 `ACTIVATIONS` 加 {`ActivationType` 成员: 键}（aiter 的枚举已有 `Situv2`；aiter 里 Kimi K3 同形状的 AOT 配置写明 SiTU v2 不设硬限幅、两个常数 beta 4 / linear_beta 25 烘进 kernel，见 `aiter/aot/flydsl/mega_moe.py`，可写成激活段的常数），行设 `act`；`_check_config` 只受理 `MODELS` 各行的激活（现只有 Silu，其余报 unsupported activation）。
+
+**⑥ 用例与文档**：
+- 路径表 `PATHS` 每个表行至少一行（`test_tables_covered`：本形状 `W` × `max_local_tokens` 内走得到的每个表行都要被 `PATHS` 或 `GRAPH` 规划到）；`test_paths_planned` 逐行核规划出的 kernel 序列 = 字面路径、bf16 `mid` 恰在 prefill 档；新规则 / 前提在 `test_tables_checked` 加反例。
+- bench 区（Region 3）冻结，`SHAPES` 在它的闭包里，加行要换基线重新冻结：新形状的用例另起形状字典，`_base`、`_plan_of` 等按形状找 `MODELS` 行的地方要认它；8 卡形状要 8 卡池。跨树逐位核对（任务工具）的池与 ISA 参考加新形状。
+- 文档：README 1（部署矩阵一行）、3.1（各档、⑤ 与路径表的 M 区间）、4、5；本文 1.4（现行表、钩子表「设了的层」、调参依据一段、写死项表「现有的层」）、1.1 与第 3、4 节（新 kernel 变体的地图、卡片与占用）。
+
+**例子的报错原文**（CPU 上替换 `MODELS` 行的字段建行）：
+- Kimi（Pro 的两张表、`act` 设 `"situ_v2"`）：`Kimi (8, 3584, 896, 16, 384, True): the kernels of its tables need act one of common.ACTS ('swiglu',); ag_rs: at most cross_rank.AG_WIDTH_MAX (15) routing columns; ag_rs: H a multiple of cross_rank.AG_CHUNK (1024); two: at most decode.MIXED_COLS_MAX (16) routing columns`。这两张表的 R 界在 Kimi 上解析成 AR 22 · 42 · 256 · 728 · 3136 · 8191 · 8192、DP 2 · 5 · 9 · 32 · 104 · 175 · 308 · 1024 · 2048（仍递增，所以只报前提）；跳过前提再逐批规划（AR `M`、DP `M_r` 到 16384）：只有 AR 的 prefill 行（M 3137 起，14 个列块）断言 (3584, 14)，DP 的 prefill 行（7 个列块）与各 stream 行都无断言。
+- 假想形状，不开 H 切：示意的两张表（未调，`Down_tp` 的字段抄 Pro，stream 行 shared 并进；AR 16 两 kernel · R12 块 16 · R28 块 32 · R44 块 64 `Down_tp` 7 列块 · 不设 prefill 14 列块；DP 4 两 kernel 并进 · 18 块 16（输出 < 1 MiB）· R12 块 16 flag · R44 块 64 flag · 不设 prefill 本地 shared 7 列块）建行通过，AR `M`、DP `M_r` 到 8192 的批规划都无断言，界解析成 AR 16 · 384 · 896 · 1408、DP 4 · 18 · 96 · 352；照抄 MTP 的 AR 表则报行序（R28 解析成 896，小于上一行的 1024）。开 H 切照抄 DS 的表：`Hyp ag_rs: row (4096, Prefill(down='h', …)): lm's column groups: …`；列组改 6 / 1 后：`Hyp (4, 7168, 256, 8, 576, True): the kernels of its tables need fused_h: …; prefill h: HSPLIT_XAG_ROWS (768) rows of H bytes within sdma.CHUNK (4194304)`；再去掉两张表的 decode 行（与 `graph_hi`）：只剩 x 段那一条。
+- Pro 开 H 切（设 `w2h`、照抄 DS 的两张表）：`DeepSeek-V4-Pro TP8 ar: row (136, Stream(block=32, …, down_h=(4, 4, 4), …)): down_h: H / world in 16 R W-column blocks`；Down H 都改 (4, 2, 4) 后：`… ag_rs: row (4096, Prefill(down='h', …)): lm's column groups: …`；DP 表去掉 prefill 行：`… ag_rs: past the last row chunks, else the last row's bound None`；只留 AR：`DeepSeek-V4-Pro TP8 (8, 7168, 384, 6, 384, True): the kernels of its tables need fused_h: …; the H-splits: w1_w16, I = 128 k + 64; h_ar: H / world a multiple of hsplit.CAT_UNIT_COLS (256)`；两种模式都留、跳过表契约直查前提：另有 `h: world one of midag.WORLDS (4,)` 与 x 段那一条。
+
+</details>
 
 ## 2. 公共机制
 
