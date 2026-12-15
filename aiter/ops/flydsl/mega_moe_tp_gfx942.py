@@ -73,7 +73,7 @@ GATHER_ITEMS = 4
 GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
 SHARED_MID_WAVE_ROW_MAX_M = 512
-# M5 (kernels.md 3.5 E): the ag_rs prefill tier's H-split Down (tune.dp_hsplit): down_lm row tiles of 64 HSPLIT_P
+# M5 (kernels.md 3.5 E): the ag_rs prefill tier's H-split Down (LayerTune.w2h): down_lm row tiles of 64 HSPLIT_P
 # rows over K = world x I and this rank's H / world columns, the mid all-gather's landing in SDMA chunks of HSPLIT_CHB
 # sorted blocks; HSPLIT_ROWB: the landing row bytes of _hsplit_ok's 32-bit offsets check.
 HSPLIT_P = ((16384, 2), (None, 4))
@@ -97,16 +97,15 @@ HSPLIT_GU_XCD_CH = 40
 # queues, chunks of HSPLIT_XAG_ROWS rows) instead of quant_ag's CU stores: this rank's rows quantized first, quant_ag
 # sends only their scales and routing (HEAD 0, on HSPLIT_XAG_WGS workgroups); the rows sent by their least routed
 # expert (compile_x_order), the Gate/Up from the sort on, each item once its expert's rows landed (gateup_lm).
-# Down_tp batches of tune.dp_xag_min_m: the same all-gather, the Gate/Up after every peer's rows landed (x_wait).
 HSPLIT_XAG_ROWS = 768
 HSPLIT_XAG_WGS = 64
-# M8 (kernels.md 3.5 E2): the stream tier's H-split (tune.dp_stream_hsplit; its Gate/Up quantizes the mid per 1 x 128
+# M8 (kernels.md 3.5 E2): the ag_rs stream tier's H-split (LayerTune.w2h; its Gate/Up quantizes the mid per 1 x 128
 # group of the rank's I slice, its Down H reads w2h): the mid all-gather's SDMA chunks of that many
 # sorted blocks (a FENCE a chunk serializes its queue), and the H-split Down's (waves, 16-row column blocks a wave,
-# weight loads in flight a wave), by block rows (16: a w2h_only ag_rs layer's smallest stream batches only).
+# weight loads in flight a wave), by block rows (16: the smallest stream batches only).
 STREAM_HSPLIT_CHB = {16: 32, 32: 32, 64: 32}
 STREAM_HSPLIT_DOWN = {16: (4, 2, 4), 32: (4, 2, 4), 64: (8, 2, 8)}
-# M21 (kernels.md 3.5 E3): a w2h_only layer's ar stream tier as the H-split -- the Gate/Up's FP8 mid (row scales of
+# M21 (kernels.md 3.5 E3): a w2h layer's ar stream tier as the H-split -- the Gate/Up's FP8 mid (row scales of
 # its I slice, row_quant_fp8's bits) by route into every rank's landing by CU stores, the Down H's (waves, 16-row column
 # blocks a wave, weight loads in flight a wave) by block rows (by batch: _by_batch), the exit concatenating the ranks'
 # columns. Blocks of 32 up to M 136: 64 columns a wave (half the workgroups read each landing row; graph / eager 1-1.5%
@@ -131,12 +130,10 @@ class LayerTune:
     takes the first one M fits."""
 
     decode_max_m: int  # at most decode.MAX_M
-    prefill: object  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them
+    prefill: object = None  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them (None: w2h)
     # ar inside CUDA graph capture (and prepare()'s warm-up of those batches): the decode tier up to this M instead
     # (at most decode_max_m; None: decode_max_m); the stream tier past it (kernels.md 1.4).
     decode_max_m_graph: int | None = None
-    # The same for a w2h_only layer (its decode and stream tiers read w2h; None: decode_max_m_graph).
-    decode_w2h_max_m_graph: int | None = None
     stream: object = None  # the ar stream tier's Down_tp fields (every batch _fuses sums there)
     dp_prefill: object = dataclasses.field(default_factory=dict)
     mid_max_m: int = 0  # ar: moesum_lamport up to this M
@@ -149,39 +146,31 @@ class LayerTune:
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
     w1_w16: bool = False  # w1 in that layout (the Gate/Up of Pro and DeepSeek-V4.1)
     # w2 only as the H-split w2h (this rank's H / world rows over every rank's I: _hsplit_weights), whatever
-    # MegaMoeTPGfx942's w2h_only says, read by every tier (the paths of its w2h_only layers: decode_w2h's decode
-    # kernel, then the stream H-split, ag_rs past it the prefill H-split).
+    # MegaMoeTPGfx942's w2h_only says, read by every tier: decode_w2h's whole-layer kernel, then the stream H-split (ar:
+    # _stream_ar; ag_rs: kernels.md 3.5 E2, up to dp_stream_hsplit_max_rows), ag_rs past it the prefill H-split (M5,
+    # _prefill_hsplit; gateup_lm: 16-byte w1, at most gateup_lm.E_MAX experts, x all-gathered by SDMA in expert order:
+    # HSPLIT_XAG_*, dp_entry_wgs > 0) on the local shared expert.
     w2h: bool = False
     # (block rows, waves per EU) of the stream Gate/Up with the fused shared expert where STREAM_GATEUP_SHARED_WAVES
     # does not fit (DeepSeek-V4.1's 16-byte block 16: 7 waves spill).
     stream_gateup_waves: tuple = ()
-    # ag_rs prefill tier's Down_tp path, by the batch's rows: the persistent Gate/Up (None: _gateup_persist's rule).
-    dp_gateup_persist: object = None
-    # The 4-wave (non-persistent) Gate/Up's XCD chunk of sorted blocks, H >= 5120 (None: GATEUP_XCD_CHUNK_H5120).
-    gateup_xcd_chunk: object = None
-    # ag_rs prefill tier's Down_tp: a sorted block with at most 16 valid rows computes 16 (else 32 or 64; Q16).
-    dp_down_q16: bool = False
     dp_shared_local: bool = False  # ag_rs prefill: the shared expert whole, own rows
     # ag_rs prefill with dp_shared_local, by the batch's rows (W * M_r): this rank's rows quantized once, before the
     # entry (quant_ag PREQ), for both the entry and the shared chain (always on the SDMA x all-gather's batches).
     dp_shared_preq: object = False
     dp_entry_wgs: object = 0  # ag_rs past decode, by the batch's rows: DIRECT quant_ag on <= this many WGs
     # ag_rs stream tier with the fused shared expert and a DIRECT entry, by the batch's rows: the sort in the entry's
-    # launch (stream.compile_stream_prep ENTRY: the routes pushed first, sorted while the rows go out; on
-    # dp_stream_hsplit's batches their deterministic sort, DET + CSTART).
+    # launch (stream.compile_stream_prep ENTRY: the routes pushed first, sorted while the rows go out; w2h: the stream
+    # H-split's deterministic sort, DET + CSTART).
     dp_entry_sort: object = False
     # ag_rs decode tier (a shared expert): the entry fused into the Gate/Up, no quant_ag (pairs by batch: _by_batch)
     dp_decode_ag: object = False
-    # ar decode tier with the mixed Down (a shared expert, 16-byte w1, 8-byte w2), by the batch's rows: the whole layer
-    # in one kernel (decode.compile_decode_fused) whose workgroups take that many Gate/Up tasks (1 / 2; False: the two
-    # kernels).
-    decode_fused: object = False
-    # A w2h_only layer's (MegaMoeTPGfx942(w2h_only=True)) decode tier, by the batch's rows: the whole layer in one
-    # kernel on the H-split w2 (decode.compile_decode_fused_h; ag_rs: its "dp" variant, the entry fused in) whose
-    # workgroups take that many Gate/Up tasks (1 / 2); False: no w2h_only layer.
+    # A w2h layer's decode tier, by the batch's rows: the whole layer in one kernel on the H-split w2
+    # (decode.compile_decode_fused_h; ag_rs: its "dp" variant, the entry fused in) whose workgroups take that many
+    # Gate/Up tasks (1 / 2).
     decode_w2h: object = False
-    # A w2h_only ar layer's decode tier, by the batch's rows: that kernel's Down decodes its w2h before its mid rows
-    # arrive (compile_decode_fused_h PRE).
+    # A w2h ar layer's decode tier, by the batch's rows: that kernel's Down decodes its w2h before its mid rows arrive
+    # (compile_decode_fused_h PRE).
     decode_w2h_pre: object = False
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
@@ -191,42 +180,13 @@ class LayerTune:
     # into the Gate/Up but for the rows' first that many 1024-byte chunks (quant_ag HEAD sends those, the scales and
     # the routing).
     dp_stream_ag: object = None
-    # ag_rs stream tier past FUSED_MIN_BYTES, by the batch's rows: the cross-rank sum streamed in the Down (Down_tp,
-    # OWN_HOME; a dict: more DownTP fields over stream's) instead of Down -> reduce_flag (None / False).
-    dp_stream_tp: object = None
-    # ag_rs stream tier, by the batch's rows: the routed blocks of the stream Gate/Up and Down (the streamed Down_tp's
-    # compute workgroups too) in XCD chunks of that many sorted blocks, a chunk's channel groups on one
-    # XCD, so that an expert's blocks share an L2 (0: launch order).
+    # A w2h layer's stream tier (ar and ag_rs), by the batch's rows: the routed blocks of the stream Gate/Up and Down H
+    # in XCD chunks of that many sorted blocks, a chunk's channel groups on one XCD, so that an expert's blocks share
+    # an L2 (0: launch order).
     dp_stream_xcd_chunk: object = 0
-    # ag_rs stream tier with the fused shared expert, by the batch's rows: the Gate/Up quantizes its mid itself (FP8 +
-    # row scale, row_quant_fp8's bits; the channel-group workgroups of a sorted block share the rows' abs-max), no
-    # f32 mid round trip and no row_quant_fp8.
-    dp_stream_qout: object = False
-    # ag_rs prefill tier with dp_shared_local, by the batch's rows: the H-split Down (M5, _prefill_hsplit) instead of
-    # Down_tp: the Gate/Up's FP8 mid by sorted row all-gathered by SDMA while it runs, every rank the whole K of its
-    # H / world columns, its route sums pushed to the tokens' home ranks (w2 exchanged once, _hsplit_weights, by a
-    # layer whose world x max_local_tokens reaches an open tier; the landing built by the first such batch). Its Gate/Up
-    # is gateup_lm: 16-byte w1 (w1_w16) and at most gateup_lm.E_MAX experts; its x all-gathered by SDMA in expert
-    # order (HSPLIT_XAG_*: dp_entry_wgs > 0 on its batches).
-    dp_hsplit: object = False
-    # ag_rs prefill tier with dp_shared_local, Down_tp batches from this many rows (0: none): x all-gathered by SDMA as
-    # the H-split's (the Gate/Up after every peer's rows landed: x_wait).
-    dp_xag_min_m: int = 0
-    # ag_rs stream tier with dp_stream_qout, by the batch's rows: the H-split (kernels.md 3.5 E2): the Gate/Up's FP8 mid
-    # all-gathered by SDMA while it runs, every rank the whole K of its H / world columns, the route sums pushed to the
-    # tokens' home ranks (w2 exchanged once, _hsplit_weights, by a layer reaching an open tier; its landing built by
-    # the first such batch). Tied to dp_hsplit's 32-bit check (_hsplit_ok).
-    dp_stream_hsplit: object = False
-    # ag_rs: the stream tier's routes per expert at most on dp_stream_hsplit's batches (None: as the others'): their
-    # Down is the H-split's, not capped by _stream_max_rows (the TP stream Down's); a layer without the H-split keeps
-    # the others' bound.
+    # A w2h ag_rs layer: the stream tier's routes per expert at most (its Down is the H-split's, not capped by
+    # _stream_max_rows, the TP stream Down's); past it the prefill H-split.
     dp_stream_hsplit_max_rows: int | None = None
-    # A w2h_only ag_rs layer: the stream tier's routes per expert at most, every stream batch on the H-split (None:
-    # dp_stream_hsplit_max_rows); past it the prefill H-split, whatever dp_hsplit says.
-    dp_w2h_stream_max_rows: int | None = None
-    # A w2h_only ag_rs layer's stream tier, by the batch's rows: its H-split's deterministic sort in the entry's launch
-    # (dp_entry_sort there).
-    dp_w2h_entry_sort: object = False
 
 
 def _down_fields(NSPLIT, NX, NY, TT, **fields):
@@ -283,7 +243,7 @@ class ModelLayer:
 # The model layers (README 1), supported in their comm modes at any batch within max_local_tokens; any other layer is
 # rejected. The rows of one (world_size, model_dim) share a workspace (host.Workspace). serving, what sglang runs:
 # DeepSeek-V4.1-Flash on 8x MI325X as two 4-GPU instances (luocheng25/sglang deepseek_v4.1_mi325, scheme C; both
-# layers w2h_only), prefill (attention CP4) on the ag_rs layer, decode (attention TP4) on an ar layer on its weights
+# layers w2h), prefill (attention CP4) on the ag_rs layer, decode (attention TP4) on an ar layer on its weights
 # (weights_from); the deployment of its MTP layer and of DeepSeek-V4-Pro is unknown.
 MODELS = (
     # Fitted on 4x MI300X (kernels.md 1.4); column blocks of 512 (H 5120 = 10 x 512).
@@ -292,25 +252,10 @@ MODELS = (
         "ag_rs": Serving(max_local_tokens=8192, max_m=4096),
     }, tune=LayerTune(
         decode_max_m=16,
-        # In CUDA graph capture the stream tier from M 10, as a w2h_only layer's (kernels.md 1.4: inside a decode step,
-        # between an attention stand-in and its all-reduce, the MoE at M 10 / 11 / 12 takes 0.93 / 0.89 / 0.88 of the
-        # decode tier's time; at M 9 0.97, but 1.06 on a flushed cache); eagerly decode up to 16: its host issue is half
-        # the stream tier's (back to back M13 1.2-1.3x).
+        # In CUDA graph capture the stream tier (the H-split) from M 10 (kernels.md 1.4; same window against its decode
+        # tier, graph 4 calls back to back / aligned / cold: M9 0.955 / 0.973 / 1.033, M10 0.890 / 0.901 / 0.967, M12
+        # 0.867 / 0.943 / 0.983); eagerly decode up to 16.
         decode_max_m_graph=9,
-        # w2h_only: its stream tier (the H-split) from M 10 in capture (same window against its decode tier, graph 4
-        # calls back to back / aligned / cold: M9 0.955 / 0.973 / 1.033, M10 0.890 / 0.901 / 0.967, M12 0.867 / 0.943 /
-        # 0.983).
-        decode_w2h_max_m_graph=9,
-        prefill=(
-            (8192, _down_fields(10, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
-            (None, _down_fields(10, 32, 16, 4, GX=8, GY=4)),
-        ),
-        stream=_down_fields(10, 16, 8, 8, NXT=128, NYT=64),
-        dp_prefill=(
-            (8192, {"XS": 1, "NSPLIT": 10, "NXT": 64, "NYT": 32}),
-            (None, {"XS": 1, "NSPLIT": 10, "NX": 64, "NY": 32}),
-        ),
-        mid_max_m=512,
         stream_bm_rows=(1, 13),
         dp_stream_bm_rows=(1, 25),
         decode_w_aux=(2, 2),
@@ -318,71 +263,30 @@ MODELS = (
         w1_w16=True,
         w2h=True,
         stream_gateup_waves=((16, 6),),
-        # The persistent 16-byte Gate/Up on Down_tp's batches from M_r 1696 (W * M_r > 6780), which only a layer without
-        # the H-split reaches (dp_hsplit's batches start at M_r 1409): the 4-wave one is not slower anywhere in M_r
-        # 1249-2048 (uniform and Zipf 0.7 routing: bench 0.953-0.999, back to back 0.973-1.015 of it), so the bound is
-        # not a crossover; past 2048 unmeasured (kernels.md 1.4).
-        dp_gateup_persist=((6780, False), (None, True)),
-        # 4 blocks an XCD chunk: an expert's 2nd block shares the XCD's L2 with its 1st (1024: W reads 2.02 -> 1.81 GB)
-        gateup_xcd_chunk=4,
-        # Down_tp: 16-row tiles for blocks of <= 16 valid rows (M_r 1024 / 2048: back to back 0.995, energy 0.996)
-        dp_down_q16=True,
         dp_shared_local=True,
-        # The stream tier's entry on 64 WGs (no side-stream shared there; quantizing this rank's rows, not XGMI, bounds
-        # it: L40 same window against 16, M_r 128 / 256 / 401 / 512 / 704 bench 0.997 / 0.994 / 0.992 / 0.991 / 0.992,
-        # back to back 0.998 / 0.996 / 0.988 / 0.993 / 0.995); 16 past it, the CUs left to the side-stream shared (the
-        # SDMA x entry of dp_xag_min_m takes HSPLIT_XAG_WGS).
-        dp_entry_wgs=((3456, 64), (None, 16)),
-        # The stream tier's sort in its entry's launch, off the critical path, M_r 16-864 (L40 same window against
-        # A71, 4 rounds, M_r 16-512: bench 0.977-0.994, back to back and energy 0.976-0.995; M_r 8 back to back is host
-        # bound and bimodal); from M_r 256 the H-split's deterministic sort (DET + CSTART) in it (L43).
-        dp_entry_sort=((60, False), (3456, True), (None, False)),
-        shared_in_downtp_min_m=8192,
-        dp_decode_ag=((8, True), (None, False)),
-        decode_fused=((1, False), (3, 1), (6, 2), (None, False)),
-        # w2h_only: one Gate/Up task a workgroup up to M 2 and past 8, two at M 3-8 (graph, same window against the
-        # default layer: kernels.md 3.2 A).
+        # The entry on 64 WGs (the stream tier: no side-stream shared there; quantizing this rank's rows, not XGMI,
+        # bounds it: L40 same window against 16, M_r 128 / 256 / 401 / 512 / 704 bench 0.997 / 0.994 / 0.992 / 0.991 /
+        # 0.992, back to back 0.998 / 0.996 / 0.988 / 0.993 / 0.995; the prefill H-split's SDMA x: HSPLIT_XAG_WGS).
+        dp_entry_wgs=64,
+        # The stream tier's (H-split's deterministic) sort in its entry's launch, off the critical path (L43; same
+        # window against the separate sort, M_r 5 / 8 / 12 / 15: bench uniform 0.968 / 0.976 / 0.981 / 0.978, Zipf 0.7
+        # 0.960 / 0.968 / 0.972 / 0.976; back to back 0.95-0.96 at M_r 5 / 8, within its noise at 12 / 15).
+        dp_entry_sort=True,
+        # One Gate/Up task a workgroup up to M 2 and past 8, two at M 3-8 (graph, same window against the TP-layout
+        # layer: kernels.md 3.2 A).
         decode_w2h=((2, 1), (8, 2), (None, 1)),
-        # w2h_only ar: the Down's weights decoded before its mid rows arrive, at M 1 only (in a decode step's context
-        # its MoE 1.056 -> 1.030 of the default layer's; slower at M 2-8: kernels.md 3.2 A).
+        # ar: the Down's weights decoded before its mid rows arrive, at M 1 only (in a decode step's context its MoE
+        # 1.056 -> 1.030 of the TP-layout layer's; slower at M 2-8: kernels.md 3.2 A).
         decode_w2h_pre=((1, True), (None, False)),
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
-        # The stream tier's cross-rank sum in its Down from M_r 401 (block 64; L21 same window against Down ->
-        # reduce_flag: M_r 448 / 512 / 640 bench 0.953 / 0.926 / 0.917, back to back 0.982 / 0.981 / 0.976, energy
-        # 0.984 / 0.975 / 0.974; M_r 256 / 384 not faster: 1.017 / 0.975 bench, 1.031 / 0.998 back to back).
-        dp_stream_tp=((1600, None), (None, {"NSPLIT": 5, "TT": 4, "NX": 32, "NY": 16, "NXT": 128, "NYT": 64})),
         # The stream tier's routed blocks in XCD chunks of 4 from M_r 65 (W * M_r > 256; L26 same window, skewed
         # routing: Zipf 0.7 M_r 256 / 512 bench 0.979 / 0.981, back to back 0.975 / 0.973, energy 0.974 / 0.968;
         # uniform M_r 128-512 bench 0.996-1.001, back to back 0.987-0.993; M_r 64 back to back 1.007: off).
         dp_stream_xcd_chunk=((256, 0), (None, 4)),
-        # The stream tier's mid quantized in its Gate/Up (kernels.md 3.2 B; FP8 and scales row_quant_fp8's bits; same
-        # window against M7, M_r 8-512: bench 0.998-1.004, back to back M_r 128 / 256 / 512 0.992 / 0.983 / 0.989,
-        # energy 0.986 / 0.972 / 0.980).
-        dp_stream_qout=True,
-        # The stream tier's H-split (kernels.md 3.5 E2) from M_r 256 (same window against the TP stream path, M_r
-        # 400 / 401 / 512 / 704: bench 0.962 / 0.966 / 0.969 / 0.977, back to back 0.966 / 0.964 / 0.968 / 0.952, dynamic
-        # energy -14.3 / -13.5 / -6.8 / -7.6 uJ a token; M_r 256 against A71: bench 0.967, back to back 0.988; M_r 128
-        # slower: 1.02-1.04 / 1.02-1.03).
-        dp_stream_hsplit=((1020, False), (None, True)),
-        # The stream tier's H-split up to R 54 (M_r 864; R 44, M_r 704, on a layer without it): past it Down_tp with
-        # the SDMA x is faster (kernels.md 1.4).
-        dp_stream_hsplit_max_rows=54,
-        # A w2h_only layer's up to R 70 (M_r 1120), its entry past M_r 864 as at 864: against the prefill H-split, the
-        # faster one at M_r 1024 (uniform / Zipf 0.7) and 1152 (Zipf 0.7), the slower one at 1088 / 1152 (uniform)
-        # (kernels.md 1.4).
-        dp_w2h_stream_max_rows=70,
-        # Its sort in the entry's launch from M_r 5 (same window against the separate sort, M_r 5 / 8 / 12 / 15: bench
-        # uniform 0.968 / 0.976 / 0.981 / 0.978, Zipf 0.7 0.960 / 0.968 / 0.972 / 0.976; back to back 0.95-0.96 at M_r
-        # 5 / 8, within its noise at 12 / 15).
-        dp_w2h_entry_sort=True,
-        # The H-split from M_r 1409 (M 5636): the worst losses under uniform and Zipf 0.7 routing about even (user
-        # 12-13, kernels.md 1.4): uniform, Down_tp below it at worst at M_r 1408 (bench 7.5%, back to back 3.3% slower
-        # than the H-split); Zipf 0.7, the H-split from it at worst near M_r 1409-1440 (slower by 4.4% bench, 9.3% back
-        # to back).
-        dp_hsplit=((5632, False), (None, True)),
-        # Every Down_tp batch's x all-gathered by SDMA (M_r 768-992: bench 0.960-0.965, back to back 0.950-0.964).
-        dp_xag_min_m=1,
+        # The stream tier up to R 70 (M_r 1120): against the prefill H-split the faster one at M_r 1024 (uniform / Zipf
+        # 0.7) and 1152 (Zipf 0.7), the slower one at 1088 / 1152 (uniform) (kernels.md 1.4).
+        dp_stream_hsplit_max_rows=70,
     )),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), serving={}, tune=LayerTune(
@@ -643,7 +547,6 @@ def _stream_down_kernel(
     w16=False,
     shared=False,
     aux=0,
-    rxcd=0,
 ):
     shared_lds, eight, options = _stream_down_params(N, K, block_m)
     tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared_lds else {}  # noqa: C408
@@ -661,10 +564,6 @@ def _stream_down_kernel(
             options["SHARED_AUX"] = aux
         if tp is None and xcds != common.XCDS:
             # the fused shared blocks taken XCD by XCD (the Down, not Down_tp: compile_a8w4_down_stream)
-            options["XCDS"] = xcds
-    if rxcd:
-        options["RXCD"] = rxcd
-        if xcds != common.XCDS:
             options["XCDS"] = xcds
     return stream.compile_a8w4_down_stream(
         N=N,
@@ -1022,8 +921,8 @@ class MegaMoeTPGfx942:
         self._shared_full = self._shared_rows = None
         self._w2h = self._w2h_g = self._hsplit_rows = None
         self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2h_g)
-        self._sw2h = None  # w2h_only: the shared expert's w2 rows of this rank's H / world from every rank
-        self._xag = 0  # this forward's x all-gather by SDMA (1: a Down_tp batch's, 2: the H-split's; 0: none)
+        self._sw2h = None  # w2h: the shared expert's w2 rows of this rank's H / world from every rank
+        self._xag = False  # this forward's x all-gathered by SDMA (the prefill H-split's)
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
@@ -1053,8 +952,6 @@ class MegaMoeTPGfx942:
             )
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
-            if self._fused_decode_layer():
-                self._ws.add_dfused(self._width(), self._weights.inter_padded)
             if self._w2h_only:
                 # the decode tier's whole-layer kernel: the state of its DEST, shared by the workspace's layers of it
                 dest = "dp" if cfg.comm_mode == "ag_rs" else "ar"
@@ -1099,9 +996,8 @@ class MegaMoeTPGfx942:
         of 128), folded to per-row scales. The previous weights are released first; the routed experts are converted
         a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
         right after. An ag_rs layer with ``LayerTune.dp_shared_local`` (Pro, DeepSeek-V4.1) also gathers every rank's
-        shared slice into the whole shared expert, a layer with the H-split w2 (an ag_rs one reaching an H-split tier,
-        or ``w2h_only``) exchanges ``w2``'s rows (``w2h_only``: and the shared expert's w2 rows) with every rank:
-        collective.
+        shared slice into the whole shared expert, a layer with ``LayerTune.w2h`` (DeepSeek-V4.1) exchanges ``w2``'s
+        rows and the shared expert's w2 rows with every rank: collective.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -1149,7 +1045,7 @@ class MegaMoeTPGfx942:
             local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
             if has_shared and local:
                 self._shared_rows = shared_slice_rows(*shared)
-            if self._hsplits() or self._stream_hsplits() or self._w2h_only:
+            if self._w2h_only:
                 self._hsplit_rows = (w2, w2_scale)  # converted by _hsplit_weights (collective)
         self._shared = has_shared
         if self._shared_rows is not None and self._comm is not None:
@@ -1158,21 +1054,19 @@ class MegaMoeTPGfx942:
             self._hsplit_weights()
 
     def _shared_tail(self):
-        # Whether w2_scale carries the folded shared Down's rows (Down_tp's C_s, prefill SHARED_C): an ar layer with
-        # the TP-layout w2 some of whose batches (M <= world x max_local_tokens) reach shared_in_downtp_min_m.
+        # Whether w2_scale carries the folded shared Down's rows (Down_tp's C_s, prefill SHARED_C): an ar layer some of
+        # whose batches (M <= world x max_local_tokens) reach shared_in_downtp_min_m.
         cfg, low = self.cfg, self._tune().shared_in_downtp_min_m
-        tp = cfg.comm_mode == "ar" and not self._w2h_only
-        return tp and 0 < low <= cfg.world_size * cfg.max_local_tokens
+        return cfg.comm_mode == "ar" and 0 < low <= cfg.world_size * cfg.max_local_tokens
 
     def _holds(self):
         # The converted arrays besides _weights the layer's batches read, on set_weights' conditions (_gather_shared:
-        # _shared_full, _sw2s; _hsplit_weights: the rest, a w2h_only ar layer's _sw2s): weights_from borrows these.
+        # _shared_full, _sw2s; _hsplit_weights: the rest, a w2h ar layer's _sw2s): weights_from borrows these.
         local = self.cfg.comm_mode == "ag_rs" and self._tune().dp_shared_local
-        hsplit, stream_hsplit = self._hsplits(), self._stream_hsplits()
         return {
             "_shared_full": local,
-            "_sw2s": (local and stream_hsplit) or (self._w2h_only and self.cfg.comm_mode == "ar"),
-            "_w2h_g": hsplit or stream_hsplit or self._w2h_only,
+            "_sw2s": (local and self._stream_hsplits()) or (self._w2h_only and self.cfg.comm_mode == "ar"),
+            "_w2h_g": self._w2h_only,
             "_sw2h": self._w2h_only,
         }
 
@@ -1190,11 +1084,6 @@ class MegaMoeTPGfx942:
             )
         if self.device != other.device:
             raise ValueError(f"MegaMoeTPGfx942: weights_from is on {other.device}, this layer on {self.device}")
-        if self._w2h_only != other._w2h_only:
-            raise ValueError(
-                f"MegaMoeTPGfx942: weights_from has w2h_only={other._w2h_only}, this layer {self._w2h_only}: they "
-                "hold different w2 layouts"
-            )
 
     def _borrow(self, other):
         # weights_from: the converted weights of `other` this layer's batches read, the same tensors (none converted or
@@ -1215,62 +1104,17 @@ class MegaMoeTPGfx942:
             setattr(self, name, getattr(other, name) if on else None)
 
     def _hsplit_ok(self):
-        # An ag_rs layer with the local shared expert and tune.dp_hsplit whose sorted rows of max_local_tokens keep
-        # the H-split's landing [world, rows, HSPLIT_ROWB] and route sums [rows, H / world] within the kernels' 32-bit
-        # offsets: else Down_tp throughout, and no stream-tier H-split either.
-        cfg, t = self.cfg, self._tune()
-        tiers = t.dp_hsplit if isinstance(t.dp_hsplit, tuple) else ((None, t.dp_hsplit),)
-        world = cfg.world_size
+        # Whether the sorted rows of max_local_tokens keep the H-split's landing [world, rows, HSPLIT_ROWB] and route
+        # sums [rows, H / world] within the kernels' 32-bit offsets (a w2h ag_rs layer: else rejected).
+        cfg, world = self.cfg, self.cfg.world_size
         rows = stream.stream_prep_sizes(cfg.max_local_tokens * world, cfg.topk, cfg.experts, 64)[1]
-        fits = rows * max(world * HSPLIT_ROWB, cfg.model_dim // world * 2) < _MAX_BYTES
-        return cfg.comm_mode == "ag_rs" and t.dp_shared_local and any(f for _, f in tiers) and fits
-
-    def _reaches(self, spec):
-        # Whether a batch of this layer (M <= world x max_local_tokens) falls into an open tier of spec (the tune's by
-        # batch: a tier from the M past the bound before it).
-        m_max = self.cfg.world_size * self.cfg.max_local_tokens
-        tiers = spec if isinstance(spec, tuple) and spec and isinstance(spec[0], tuple) else ((None, spec),)
-        lows = [0] + [up for up, _ in tiers[:-1]]
-        return any(bool(on) and low < m_max for low, (_, on) in zip(lows, tiers))
-
-    def _hsplits(self):
-        # Whether some batch of this layer runs the prefill H-split Down (tune.dp_hsplit): set_weights builds its
-        # w2h (and the batch its landing) only then.
-        return self._hsplit_ok() and self._reaches(self._tune().dp_hsplit)
+        return rows * max(world * HSPLIT_ROWB, cfg.model_dim // world * 2) < _MAX_BYTES
 
     def _stream_hsplits(self):
-        # Whether some batch of this layer runs the stream tier's H-split (tune.dp_stream_hsplit; a w2h_only ag_rs
-        # layer: every stream batch): set_weights builds its w2h and shared rows only then.
-        t, cfg = self._tune(), self.cfg
-        if self._w2h_only:
-            return cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > t.decode_max_m
-        return self._hsplit_ok() and bool(t.stream_fused_shared) and self._reaches(t.dp_stream_hsplit)
-
-    def _stream_hsplit_of(self, M):
-        # Whether an M-row ag_rs stream-tier batch with the fused shared expert runs the H-split (the tune's
-        # dp_stream_hsplit over dp_stream_qout; a w2h_only layer: every such batch): its own deterministic sort
-        # (CSTART), never the entry's (dp_entry_sort).
-        t = self._tune()
-        if self._w2h_only:
-            return self._sw2s is not None and self._w2h_g is not None and bool(_by_batch(t.dp_stream_qout, M))
-        return (
-            self._sw2s is not None
-            and self._w2h_g is not None
-            and self._fuses(M)
-            and bool(_by_batch(t.dp_stream_qout, M))
-            and bool(_by_batch(t.dp_stream_hsplit, M))
-        )
-
-    def _hsplit_of(self, M):
-        # Whether an M-row prefill-tier batch with the local shared expert runs the H-split (tune.dp_hsplit; a
-        # w2h_only layer: every such batch).
-        return self._w2h_g is not None and (self._w2h_only or bool(_by_batch(self._tune().dp_hsplit, M)))
-
-    def _x_wait(self, M, limit):
-        # Until every peer's rows of x landed (the SDMA x of a Down_tp batch; compile_x_send's).
-        cfg, ws = self.cfg, self._ws
-        wait = _kernel(midag.compile_x_wait, self.device.index, WORLD=cfg.world_size)
-        self._launch(midag.XWAIT_NAME, wait, ws.gflags, ws.gepoch, self._err, cfg.rank, M // cfg.world_size, limit)
+        # Whether some batch of this layer runs the ag_rs stream tier's H-split (a w2h layer's batches past its decode
+        # tier): set_weights builds its shared rows only then.
+        cfg, t = self.cfg, self._tune()
+        return self._w2h_only and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > t.decode_max_m
 
     def _midag_rows(self):
         # The prefill H-split landing's rows a slot (its block counters' too): the sorted rows of max_local_tokens.
@@ -1285,13 +1129,13 @@ class MegaMoeTPGfx942:
         return cap
 
     def _hsplit_weights(self):
-        # Collective (the H-splits some batch of the layer runs, or w2h_only): the H-split Downs' w2 of this rank, its
+        # Collective (a w2h layer, LayerTune.w2h): the H-split Downs' w2 of this rank, its
         # rows rank x H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its
         # rows' slice; in the 16-byte layout, K in down_lm G128's order (_g128_order: the full 128-K groups, then the
         # 64-K tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order), read by
-        # the prefill H-split's down_lm, the stream tier's Down H and w2h_only's decode kernel alike. Exchanged and
+        # the prefill H-split's down_lm, the stream tier's Down H and the decode kernel alike. Exchanged and
         # converted a chunk of experts at a time (convert_experts: each chunk's all-to-alls, the same chunks on every
-        # rank). w2h_only: also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h), in place of its
+        # rank). Also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h), in place of its
         # TP-layout ones.
         (w2, s2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
@@ -1376,11 +1220,8 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
-        ar inside CUDA graph capture: batches past ``LayerTune.decode_max_m_graph`` (a ``w2h_only`` layer's
-        ``decode_w2h_max_m_graph``; DeepSeek-V4.1: M 10-16 both) take the stream tier, not the decode tier eager calls
-        take; their outputs agree within the acceptance, not bitwise. A ``w2h_only`` ar layer's stream tier (and
-        batches past it) agree with the default layer's within the acceptance (another summation order); its decode
-        tier is bitwise the default layer's.
+        ar inside CUDA graph capture: batches past ``LayerTune.decode_max_m_graph`` (DeepSeek-V4.1: M 10-16) take the
+        stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise.
 
         Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
         another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, an ``out``
@@ -1394,7 +1235,7 @@ class MegaMoeTPGfx942:
             self.last_path = ()
             return torch.empty_like(x_local) if out is None else out
         self._path = []
-        self._xag = 0
+        self._xag = False
         ids = topk_ids.to(torch.int32).contiguous()
         tw = topk_weights.to(torch.float32).contiguous()
         if cfg.comm_mode == "ar":
@@ -1415,27 +1256,27 @@ class MegaMoeTPGfx942:
         prefill = M > t.decode_max_m and not self._streams(M, True)
         if self._shared_full is not None and t.dp_shared_local and prefill:
             local = _SharedLocal(self, x_local, ids, tw)
-        # The decode tier's entry fused into its Gate/Up (a w2h_only layer's: into its whole-layer kernel, always): it
-        # takes this rank's rows and gathers every rank's.
+        # The decode tier's entry fused into its Gate/Up (a w2h layer's: into its whole-layer kernel, always): it takes
+        # this rank's rows and gathers every rank's.
         entry = M <= t.decode_max_m and (self._w2h_only or bool(_by_batch(t.dp_decode_ag, M)))
         # The stream tier's row all-gather fused into its Gate/Up (the fused shared expert only: nothing else reads x)
         # but for the rows' first head chunks.
-        head, me = _by_batch(t.dp_stream_ag, M), self._entry_rows(M)
+        head = _by_batch(t.dp_stream_ag, M)
         ag = (
             head is not None
-            and (_by_batch(t.dp_entry_wgs, me) or 0) > 0
+            and (_by_batch(t.dp_entry_wgs, M) or 0) > 0
             and M > t.decode_max_m
             and self._streams(M, True)
             and self._fused_shared(M)
         )
         # The stream tier's sort in the entry's launch: quant_ag runs as the sort's first workgroups (_prep); on the
-        # stream H-split's batches its deterministic sort (DET + CSTART; a w2h_only layer: dp_w2h_entry_sort).
+        # stream H-split's batches its deterministic sort (DET + CSTART).
         sort_in = (
-            (_by_batch(t.dp_entry_wgs, me) or 0) > 0
+            (_by_batch(t.dp_entry_wgs, M) or 0) > 0
             and M > t.decode_max_m
             and self._streams(M, True)
             and self._fused_shared(M)
-            and bool(_by_batch(t.dp_w2h_entry_sort, M) if self._w2h_only else _by_batch(t.dp_entry_sort, me))
+            and bool(_by_batch(t.dp_entry_sort, M))
         )
         pending = None
         if entry:
@@ -1528,19 +1369,6 @@ class MegaMoeTPGfx942:
             cfg.comm_mode == "ag_rs" or M > self._tune().mid_max_m
         )
 
-    def _fused_decode_layer(self):
-        # Whether some ar decode batch of this layer runs the whole-layer kernel (tune): its state built with the layer.
-        w, spec = self._weights, self._tune().decode_fused
-        specs = [v for _, v in spec] if isinstance(spec, tuple) else [spec]
-        tp = self.cfg.comm_mode == "ar" and not self._w2h_only
-        return bool(tp and w.w1_w16 and not w.w2_w16 and any(specs))
-
-    def _fused_tasks(self, M, home):
-        # Gate/Up tasks a workgroup of the decode tier's whole-layer kernel takes for an M-row batch (0: two kernels).
-        if home is not None or self._ws.dland is None or not self._fused_decode_layer():
-            return 0
-        return int(_by_batch(self._tune().decode_fused, M) or 0)
-
     def _limit_of(self, M):
         # The `limit` launch argument of an M-row batch's waits.
         return _wait_limit(WAIT_S if M in self._seen else FIRST_WAIT_S)
@@ -1594,12 +1422,8 @@ class MegaMoeTPGfx942:
         return bool(_by_batch(self._tune().stream_fused_shared, M))
 
     def _graph_max_m(self):
-        # The ar decode tier's last M inside CUDA graph capture (tune.decode_max_m_graph; w2h_only:
-        # decode_w2h_max_m_graph, else that), None: no other bound.
-        t = self._tune()
-        if self._w2h_only and t.decode_w2h_max_m_graph is not None:
-            return t.decode_w2h_max_m_graph
-        return t.decode_max_m_graph
+        # The ar decode tier's last M inside CUDA graph capture (tune.decode_max_m_graph), None: no other bound.
+        return self._tune().decode_max_m_graph
 
     def _decodes(self, M):
         # Whether an M-row batch runs the decode tier (tune.decode_max_m; ar inside CUDA graph capture or
@@ -1613,27 +1437,18 @@ class MegaMoeTPGfx942:
 
     def _streams(self, M, dp):
         # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
-        return M * self.cfg.topk <= self._stream_rows(M, dp) * self._weights.experts
+        return M * self.cfg.topk <= self._stream_rows(dp) * self._weights.experts
 
-    def _stream_rows(self, M, dp):
-        # The stream tier's routes per expert at most for an M-row batch (tune; dp: ag_rs): dp_stream_hsplit_max_rows
-        # on the stream H-split's batches (a w2h_only layer's: dp_w2h_stream_max_rows), else capped by _stream_max_rows.
+    def _stream_rows(self, dp):
+        # The stream tier's routes per expert at most (tune; dp: ag_rs): a w2h layer's dp_stream_hsplit_max_rows (its
+        # H-split), else capped by _stream_max_rows.
         t = self._tune()
-        if dp and t.dp_stream_hsplit_max_rows and self._fused_shared(M) and self._stream_hsplit_of(M):
-            return (self._w2h_only and t.dp_w2h_stream_max_rows) or t.dp_stream_hsplit_max_rows
+        if dp and self._w2h_only:
+            return t.dp_stream_hsplit_max_rows
         rows = t.stream_max_rows
         if dp and t.dp_stream_max_rows is not None:
             rows = t.dp_stream_max_rows
         return _stream_max_rows(self.cfg.model_dim, self._weights.inter_padded, rows)
-
-    def _entry_rows(self, M):
-        # The rows an ag_rs batch reads the entry fields (dp_entry_wgs, dp_entry_sort but on a w2h_only layer) at: a
-        # w2h_only layer's stream batch past the other layers' stream tier (dp_stream_hsplit_max_rows) takes that
-        # tier's last batch's entry.
-        t = self._tune()
-        if self._w2h_only and t.dp_w2h_stream_max_rows and M > t.decode_max_m and self._streams(M, True):
-            return min(M, t.dp_stream_hsplit_max_rows * self._weights.experts // self.cfg.topk)
-        return M
 
     def _quantize(self, x, rows, cols, dtype, out=None):
         # Per-row FP8 of x [rows, cols] of dtype "bf16" or "f32" (compile_row_quant_fp8's).
@@ -1660,7 +1475,7 @@ class MegaMoeTPGfx942:
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         if self._w2h_only:
             # ag_rs (home): the entry fused in (x, ids, tw are this rank's rows); each token's sum on its home rank
-            assert (home is None) != entry and xs is None, "w2h_only: the decode tier's rows"
+            assert (home is None) != entry and xs is None, "w2h: the decode tier's rows"
             gu_aux, down_aux = t.decode_w_aux
             dp = {} if home is None else {"DEST": "dp", "AG": cfg.world_size}
             pre = home is None and bool(_by_batch(t.decode_w2h_pre, M))
@@ -1686,28 +1501,6 @@ class MegaMoeTPGfx942:
                 state += (ws.dhetab, ws.dhecnt, ws.dhpcnt, m)
             name = decode.fused_h_name(dest, entry)
             self._launch(name, launch, x, ids, tw, *w1, *sw1, *self._w2h_g, *self._sw2h, out, M, *state)
-            self._path.append("shared_mixed")
-            return
-        tasks = self._fused_tasks(M, home)
-        if tasks:
-            gu_aux, down_aux = t.decode_w_aux
-            launch = _kernel(
-                decode.compile_decode_fused,
-                dev,
-                H=H,
-                I=I,
-                KP=w.shared_w2.shape[1],
-                TOPK=cols,
-                E=w.experts,
-                WORLD=cfg.world_size,
-                SWIGLU_LIMIT=self._limit,
-                GUW=tasks,
-                GU_W_AUX=gu_aux,
-                DOWN_W_AUX=down_aux,
-            )
-            sw1, sw2 = (w.shared_w1, w.shared_w1_scale), (w.shared_w2, w.shared_w2_scale)
-            state = (ws.dland, ws.dgpar, ws.ddpar)
-            self._launch(decode.FUSED_NAME, launch, x, ids, tw, *w1, *sw1, *w2, *sw2, *tail, *state)
             self._path.append("shared_mixed")
             return
         mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
@@ -1838,11 +1631,9 @@ class MegaMoeTPGfx942:
         # Few shared blocks stream their weights like the routed ones; many re-read them from the caches.
         aux = 2 if fused and -(-M // block_m) <= STREAM_SHARED_NT_MAX_BLOCKS else 0
         cols = topk + int(fused)
-        # ag_rs with the fused shared expert (tune.dp_stream_qout): the Gate/Up writes the FP8 mid and its row scales.
-        qout = home is not None and fused and bool(_by_batch(t.dp_stream_qout, M))
-        # The H-split (tune.dp_stream_hsplit, kernels.md 3.5 E2): the deterministic sort with compact block starts,
-        # the mid quantized per 1 x 128 group of the I slice into the landing (QLAND).
-        hs = qout and self._stream_hsplit_of(M)
+        # A w2h ag_rs layer's H-split (kernels.md 3.5 E2): the deterministic sort with compact block starts, the
+        # Gate/Up quantizing the mid per 1 x 128 group of the I slice into the landing (QLAND).
+        hs = home is not None and fused and self._w2h_only
         sort, loc_ids, xq, xs = self._prep(
             x, tw, ids, block_m, out, xs, fused=fused, det=hs, cstart=hs, entry=entry
         )
@@ -1871,24 +1662,19 @@ class MegaMoeTPGfx942:
             ag_from=ag[1] if ag else 0,
             waves=dict(t.stream_gateup_waves).get(block_m, 0) if fused else 0,
             rxcd=rxcd,
-            qout=qout,
+            qout=hs,
             qland=(stream.land_row_bytes(I), STREAM_HSPLIT_CHB[block_m]) if hs else None,
         )
         sh = "_sh" if fused else ""
         sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
         sw2 = (w.shared_w2_s, w.shared_w2_scale) if fused else ()
-        limit, fuses = self._limit_of(M), self._fuses(M)
+        limit = self._limit_of(M)
         if hs:
             # this rank's landing slot by compact row (the Gate/Up quantizes into it, the SDMA sends it on)
             land = self._stream_hsplit_send(M, block_m, sort, limit)
             qsync = self._q_sync(task_num * (I // 128), "_qsyncs_g")
             quant = (self._ws.gcnt, qsync, self._err, limit, self._cs)
             mid = land
-        elif qout:
-            mq = torch.empty((M * cols, I), dtype=torch.float8_e4m3fnuz, device=dev)
-            ms = torch.empty((M * cols,), dtype=torch.float32, device=dev)
-            quant = (ms, self._q_sync(task_num), self._err, limit)
-            mid = mq
         else:
             mid = torch.empty((M, cols, I), dtype=torch.float32, device=dev)
             quant = ()
@@ -1899,27 +1685,18 @@ class MegaMoeTPGfx942:
             assert fused and not fold, "the fused entry: only the Gate/Up reads x"
             entry = (ws.qtab, ws.qepoch, self._err, ag[0], cfg.rank, limit)
             name += "_ag"
-        if qout:
-            name += "_q"
         if hs:
-            name += "_h"
+            name += "_q_h"
         self._launch(name, gateup, *args, M, *sw1, *entry, *quant, task_num)
         if fold:
             fold.fork()
-        if not qout:
-            mq, ms = self._quantize(mid, M * cols, I, "f32")
         if hs:
             self._stream_hsplit(M, block_m, sort, loc_ids, home, limit, aux, rxcd)
             return True
+        mq, ms = self._quantize(mid, M * cols, I, "f32")
         down = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale)
-        spec = None
-        if fuses and home is None:
-            spec = self._down_tp(t.stream, M)
-        elif fuses and _by_batch(t.dp_stream_tp, M):
-            # ag_rs (tune.dp_stream_tp): the cross-rank sum in the Down too, owned by the tokens' home ranks.
-            over = _by_batch(t.dp_stream_tp, M)
-            over = {**_HOME_OWNERS, **(over if isinstance(over, dict) else {})}
-            spec = self._down_tp(t.stream, M, **over)
+        fuses = self._fuses(M)
+        spec = self._down_tp(t.stream, M) if fuses and home is None else None
         kernel = _stream_down_kernel(
             H,
             I,
@@ -1932,7 +1709,6 @@ class MegaMoeTPGfx942:
             w.w2_w16,
             fused,
             aux,
-            rxcd=rxcd,
         )
         if spec is not None:
             # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather (ag_rs:
@@ -2000,12 +1776,9 @@ class MegaMoeTPGfx942:
 
     def _stream_hsplit_rows(self):
         # The stream H-split landing's rows a slot: every route row (and the fused shared one) of the stream tier's
-        # largest H-split batch (_stream_rows) of up to max_local_tokens a rank.
+        # largest batch (_stream_rows) of up to max_local_tokens a rank.
         cfg, w, t = self.cfg, self._weights, self._tune()
-        rows = (self._w2h_only and t.dp_w2h_stream_max_rows) or t.dp_stream_hsplit_max_rows or _stream_max_rows(
-            cfg.model_dim, w.inter_padded, t.dp_stream_max_rows or t.stream_max_rows
-        )
-        m = min(cfg.max_local_tokens * cfg.world_size, rows * w.experts // cfg.topk)
+        m = min(cfg.max_local_tokens * cfg.world_size, t.dp_stream_hsplit_max_rows * w.experts // cfg.topk)
         return m * self._width()
 
     def _stream_hsplit(self, M, block_m, sort, loc, home, limit, aux, rxcd):
@@ -2065,14 +1838,14 @@ class MegaMoeTPGfx942:
         self._launch(hsplit.Y_NAME + "_s", y, *args)
 
     def _ar_tokens(self):
-        # The rows of a w2h_only layer's ar stream H-split batch at most (its landing and exit inbox, add_har): the
+        # The rows of a w2h layer's ar stream H-split batch at most (its landing and exit inbox, add_har): the
         # stream tier's last batch, or the layer's rows if fewer; _stream_ar runs larger batches in chunks.
         cfg, w = self.cfg, self._weights
         rows = _stream_max_rows(cfg.model_dim, w.inter_padded, self._tune().stream_max_rows)
         return min(cfg.max_local_tokens * cfg.world_size, rows * w.experts // cfg.topk)
 
     def _stream_ar(self, x, tw, ids, out):
-        # A w2h_only ar layer past the decode tier: the ar stream H-split (kernels.md 3.5 E3), a batch past _ar_tokens
+        # A w2h ar layer past the decode tier: the ar stream H-split (kernels.md 3.5 E3), a batch past _ar_tokens
         # in equal chunks of at most that many rows.
         M, cap = x.shape[0], self._ar_tokens()
         chunks = -(-M // cap)
@@ -2159,14 +1932,12 @@ class MegaMoeTPGfx942:
         cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
         M, H = x.shape
         topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
-        over = {} if home is None else {**_HOME_OWNERS, **_by_batch(t.dp_prefill, M)}
-        spec = self._down_tp(t.prefill, M, **over)
         limit = self._limit_of(M)
         local = isinstance(fold, _SharedLocal)
         # C_s: the folded shared Down as more compute tasks of Down_tp (kernels.md 3.6).
         sc = fold is not None and not local and home is None
         sc = sc and 0 < t.shared_in_downtp_min_m <= M
-        hsplit = home is not None and local and self._hsplit_of(M)
+        hsplit = local and self._w2h_only  # a w2h layer's (ag_rs) prefill tier
         loc_ids = fold.launch(M, 64, hsplit) if local else None
         sort, loc_ids, xq, xs = self._prep(x, tw, ids, 64, out, xs, loc_ids, det=hsplit)
         grid = sort[2].numel()
@@ -2190,10 +1961,10 @@ class MegaMoeTPGfx942:
         if hsplit:
             self._prefill_hsplit(M, xq, xs, sort, loc_ids, tw, routes, home, fold, limit)
             return
+        over = {} if home is None else {**_HOME_OWNERS, **_by_batch(t.dp_prefill, M)}
+        spec = self._down_tp(t.prefill, M, **over)
         mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
         persist = _gateup_persist(H, I, E, M * topk)
-        if home is not None and t.dp_gateup_persist is not None:
-            persist = bool(_by_batch(t.dp_gateup_persist, M))
         xcds = {} if t.xcds == common.XCDS else {"XCDS": t.xcds}
         w1_16 = {"W16": True} if w.w1_w16 else {}
         gateup = _kernel(
@@ -2204,16 +1975,12 @@ class MegaMoeTPGfx942:
             TOPK=topk,
             E=E,
             SWIGLU_LIMIT=self._limit,
-            XCD_CHUNK=(
-                0 if persist else _xcd_chunk(t.gateup_xcd_chunk or GATEUP_XCD_CHUNK_H5120, H, M * topk)
-            ),
+            XCD_CHUNK=0 if persist else _xcd_chunk(GATEUP_XCD_CHUNK_H5120, H, M * topk),
             PERSIST=int(persist),
             **xcds,
             **w1_16,
         )
         name = "a8w4_gateup_prefill_bm64_bn128_tk128"
-        if self._xag:
-            self._x_wait(M, limit)
         self._launch(
             name, gateup, xq, w.w1, w.w1_delta, mid, *sort, w.w1_scale, xs, M, grid
         )
@@ -2224,8 +1991,6 @@ class MegaMoeTPGfx942:
         if fold:
             fold.join()
         w16 = {"W16": True} if w.w2_w16 else {}
-        if home is not None and t.dp_down_q16:
-            w16["Q16"] = 1
         if sc:
             w16["SHARED_C"] = True
             mq, ms = a2, s2
@@ -2249,7 +2014,7 @@ class MegaMoeTPGfx942:
         self._gather(M, spec, dst, limit)
 
     def _prefill_hsplit(self, M, xq, xs, sort, loc, tw, routes, home, fold, limit):
-        # M5 (tune.dp_hsplit; kernels.md 3.5 E), x all-gathered by SDMA before it (_quant_gather, by expert order):
+        # M5 (LayerTune.w2h; kernels.md 3.5 E), x all-gathered by SDMA before it (_quant_gather, by expert order):
         # ag_send (an SDMA queue to each other rank POLLs the chunk counts, COPYs this rank's rows of its landing slot
         # to theirs, FENCEs their flags), gateup_lm quantizing this rank's I slice of the mid into the slot (items of
         # two sorted blocks of an expert x one 128-column group in sorted order, each once its expert's x rows landed;
@@ -2265,7 +2030,7 @@ class MegaMoeTPGfx942:
         rows = grid * 64
         self._midag_ws()
         rowb = I + 4 * (-(-I // 128))
-        assert self._xag == 2, "the H-split's x: the SDMA all-gather by expert order (tune.dp_entry_wgs > 0)"
+        assert self._xag, "the H-split's x: the SDMA all-gather by expert order (tune.dp_entry_wgs > 0)"
         assert w.w1_w16 and E <= gateup_lm.E_MAX, "the H-split's Gate/Up gateup_lm: 16-byte w1, E <= E_MAX"
         assert ws.growb >= rowb and ws.grows % 64 == 0, (ws.growb, rowb, ws.grows)
         assert midag.chunks_max(ws.grows, HSPLIT_CHB) <= midag.CH_MAX, ws.grows
@@ -2409,13 +2174,11 @@ class MegaMoeTPGfx942:
         # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
         # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too;
         # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest; with a _SharedLocal
-        # on an H-split or dp_xag_min_m batch: the rows sent by SDMA, quant_ag sends no chunk).
+        # on a w2h layer, the prefill H-split's batch: the rows sent by SDMA, quant_ag sends no chunk).
         cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
-        wgs = (_by_batch(t.dp_entry_wgs, self._entry_rows(M)) or 0) if M > t.decode_max_m else 0
-        xag, hsplit = 0, local is not None and self._hsplit_of(M)
-        if wgs and local is not None and (hsplit or 0 < t.dp_xag_min_m <= M):
-            xag = 2 if hsplit else 1
+        wgs = (_by_batch(t.dp_entry_wgs, M) or 0) if M > t.decode_max_m else 0
+        xag = bool(wgs) and local is not None and self._w2h_only
         preq = bool(wgs and local is not None and (xag or _by_batch(t.dp_shared_preq, M)))
         assert wgs or head is None
         if wgs:
@@ -2432,27 +2195,20 @@ class MegaMoeTPGfx942:
             out = (xq[own], xs[own])
             local.quantized(*self._quantize(x_local, m, cfg.model_dim, "bf16", out))
         if xag:
-            # this rank's rows to every peer by SDMA (2: in their order of x_order, staged), quant_ag sends their scales
-            # and routing (and publishes x_order's tables); the SDMA queues and flags (Workspace.add_xag), the
-            # H-split's landing on its first batch only
-            if hsplit:
-                self._midag_ws()
-            else:
-                ws.add_xag()
-            src = xq[cfg.rank * m : (cfg.rank + 1) * m]
-            if xag == 2:
-                ws.add_xorder(self._weights.experts)
-                perm = ws.xperm[:m]
-                order = _kernel(midag.compile_x_order, dev.index, WORLD=cfg.world_size, TOPK=cfg.topk, COLS=width,
-                                E=self._weights.experts)
-                self._launch(midag.XORDER_NAME, order, ids, perm, ws.xtab, cfg.rank, m)
-                rows, src = src.view(torch.int64), ws.xstage[:m]
-                torch.index_select(rows, 0, perm, out=src.view(torch.int64))
-            send = _kernel(midag.compile_x_send, dev.index, WORLD=cfg.world_size, H=cfg.model_dim,
-                           CROWS=HSPLIT_XAG_ROWS, BUMP=int(not hsplit))
+            # this rank's rows to every peer by SDMA in their order of x_order (staged), quant_ag sends their scales and
+            # routing (and publishes x_order's tables); the H-split's landing, queues and flags on its first batch only
+            self._midag_ws()
+            ws.add_xorder(self._weights.experts)
+            perm = ws.xperm[:m]
+            order = _kernel(midag.compile_x_order, dev.index, WORLD=cfg.world_size, TOPK=cfg.topk, COLS=width,
+                            E=self._weights.experts)
+            self._launch(midag.XORDER_NAME, order, ids, perm, ws.xtab, cfg.rank, m)
+            rows, src = xq[cfg.rank * m : (cfg.rank + 1) * m].view(torch.int64), ws.xstage[:m]
+            torch.index_select(rows, 0, perm, out=src.view(torch.int64))
+            send = _kernel(midag.compile_x_send, dev.index, WORLD=cfg.world_size, H=cfg.model_dim, CROWS=HSPLIT_XAG_ROWS)
             args = (ws.gsdma.desc, src, ws.qtab, ws.gtab, ws.gepoch, self._err, cfg.rank, m, self._limit_of(M))
             self._launch(midag.XSEND_NAME, send, *args)
-            head, wgs, self._xag = 0, HSPLIT_XAG_WGS, xag
+            head, wgs, self._xag = 0, HSPLIT_XAG_WGS, True
         grid = cross_rank.ag_grid(m, *([wgs] if wgs else []))
         sync = (cfg.rank, self._limit_of(M), grid)
         if sort:

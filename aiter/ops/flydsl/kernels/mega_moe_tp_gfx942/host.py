@@ -72,7 +72,7 @@ def _table(heap, *bufs):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
-    mid_m rows), the decode tier's whole-layer kernels (add_dfused, add_dhsplit, add_dhsplit_entry), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
+    mid_m rows), the decode tier's whole-layer kernel (add_dhsplit, add_dhsplit_entry), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
     add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max. Creation, the
     add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on first use is
     never built inside CUDA graph capture (_heap raises)."""
@@ -84,7 +84,6 @@ class Workspace:
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
         self.gpheap = self.gpush = self.gptab = None
-        self.dfheap = self.dland = self.dgpar = self.ddpar = None
         self.dh = {}  # DEST ("ar" / "dp") -> DecodeH (add_dhsplit)
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
@@ -173,20 +172,6 @@ class Workspace:
         )
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
-    def add_dfused(self, topk, inter):
-        """Collective: decode.compile_decode_fused's state, once: dland int32 [decode.fused_landing_words] (SENTINEL; on a
-        heap of its own, uncached, read by this rank only) and its parity words dgpar / ddpar (0); a no-op when they
-        exist (for the same topk and inter)."""
-        words = decode.fused_landing_words(topk, inter)
-        if self.dland is not None:
-            assert self.dland.numel() == words, (self.dland.numel(), words)
-            return
-        heap, (land,) = self._heap(((words,), torch.int32, decode.SENTINEL))
-        g, d = decode.fused_parity_words(topk, inter, self.H)
-        self.dgpar = torch.zeros(g, dtype=torch.int32, device=self.comm.device)
-        self.ddpar = torch.zeros(d, dtype=torch.int32, device=self.comm.device)
-        self.dfheap, self.dland = heap, land
-
     def add_dhsplit(self, topk, inter, dest):
         """Collective: decode.compile_decode_fused_h's state of DEST dest ("ar" / "dp"), once, on a heap of its own
         (uncached; peers write into both) -> dh[dest]: land int32 [decode.fused_h_landing_words] and exit int32
@@ -250,11 +235,9 @@ class Workspace:
         self.arheap, self.arland, self.arbox = heap, land.view(torch.uint8).view(2, self.world, slot), box
 
     def add_xag(self):
-        """Collective: the SDMA x all-gather's buffers (midag.compile_x_send / compile_x_wait), once: gflags
-        (midag.FLAG_WORDS), gepoch, gtab int64 [2, world] as int32 (row 1: every rank's gflags; row 0: add_midag's
-        gland, 0 until then) and gsdma: an SDMA queue to each other rank (rank + 1 + k); a no-op when they exist.
-        All that a batch without the H-split takes (the rows land in add_entry's inbox); the H-splits' flags and
-        queues too."""
+        """Collective: the SDMA queues and flags of the H-splits (midag.py), once: gflags (midag.FLAG_WORDS), gepoch,
+        gtab int64 [2, world] as int32 (row 1: every rank's gflags; row 0: add_midag's gland, 0 until then) and gsdma:
+        an SDMA queue to each other rank (rank + 1 + k); a no-op when they exist."""
         if self.gheap is not None:
             return
         i32, dev = torch.int32, self.comm.device
@@ -315,15 +298,11 @@ class Workspace:
     def add_hland(self, nbytes):
         """Collective (after add_xag): the stream tier's H-split landing hland uint8 [world, nbytes] (slot r: rank r's
         quarter of the mid) in fine-grained memory (the Down's re-reads stay in L2), htab (every rank's hland, gflags),
-        once; a larger request (a w2h_only layer's longer stream tier after another layer's first batch) builds a
-        larger one, the old heap and htab kept until close (a captured graph keeps both addresses: its ag_send reads
-        that htab, its Gate/Up and Down that landing)."""
-        old = getattr(self, "hland", None)
-        if old is not None and old.shape[1] >= nbytes:
+        once (the layers of a workspace ask for one size); a no-op when it exists."""
+        if getattr(self, "hland", None) is not None:
+            assert self.hland.shape[1] >= nbytes, (self.hland.shape, nbytes)
             return
         heap, (land,) = self._heap(((self.world, nbytes), torch.uint8, 0), memory="finegrained")
-        if old is not None:
-            self.hold = [*getattr(self, "hold", []), (self.hheap, self.htab)]
         self.hheap, self.hland = heap, land
         self.htab = torch.stack([heap.p2p_table(land), self.gheap.p2p_table(self.gflags)]).view(torch.int32)
 
@@ -373,10 +352,6 @@ class Workspace:
         self.minbox.fill_(cross_rank.SENTINEL)
         self.mland.fill_(cross_rank.SENTINEL)
         self.mparity.zero_()
-        if self.dland is not None:
-            self.dland.fill_(decode.SENTINEL)
-            self.dgpar.zero_()
-            self.ddpar.zero_()
         for dh in self.dh.values():
             dh.land.fill_(decode.SENTINEL)
             dh.exit.fill_(decode.SENTINEL)
@@ -405,9 +380,6 @@ class Workspace:
     def close(self):
         """Collective."""
         self.heap.close()
-        if self.dfheap is not None:
-            self.dfheap.close()
-            self.dfheap = self.dland = self.dgpar = self.ddpar = None
         for dh in self.dh.values():
             dh.heap.close()
         self.dh = {}
@@ -435,10 +407,8 @@ class Workspace:
                     heap.close()
             self.gheap.close()
             if getattr(self, "hheap", None) is not None:
-                for heap in (*(old for old, _ in getattr(self, "hold", [])), self.hheap):
-                    heap.close()
+                self.hheap.close()
                 self.hheap = self.hland = self.htab = None
-                self.hold = []
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None

@@ -192,29 +192,6 @@ def _xcd_routed(group, blk, M, BM, G, C, X, shared):
     return routed.select(v - (v // G) * G, group), routed.select(sb + v // G, blk)
 
 
-def _xcd_routed_tp(idx, M, BM, GPB, C, X, shared):
-    # Down_tp compute index of a column block (task_pad of them; compute WG idx runs on XCD idx % X: its segments'
-    # bases are multiples of X) -> the one it computes: past the head round (the shared blocks' rounded up to X),
-    # chunks of C blocks (GPB each) on one XCD as _xcd_routed; _routed_pad pads task_pad to whole rounds.
-    sb = (M + (BM - 1)) // BM if shared else fx.Int32(0)
-    h = (sb * GPB + (X - 1)) // X * X
-    S = C * GPB
-    u = idx - h
-    j = u // X
-    k = u - j * X
-    v = ((j // S) * X + k) * S + (j - (j // S) * S)
-    return (idx >= h).select(h + v, idx)
-
-
-def _routed_pad(blocks, M, BM, GPB, C, X, shared):
-    # task_pad with _xcd_routed_tp: the head round, then whole rounds of X C blocks (padding WGs compute nothing).
-    # Traced launch values: no negative numerators (blocks * GPB > h - X).
-    sb = (M + (BM - 1)) // BM if shared else 0
-    h = (sb * GPB + (X - 1)) // X * X
-    per = X * C * GPB
-    return h + (blocks * GPB - h + (per - 1)) // per * per
-
-
 def _routed_rows(blocks, M, BM, C, X, shared):
     # Grid blocks with _xcd_routed: the routed ones padded to whole rounds of X C (padding blocks are dead; traced
     # launch values: no negative numerators, blocks >= the shared ones).
@@ -1541,7 +1518,6 @@ def compile_a8w4_down_stream(
     W16=False,
     SHARED=False,
     SHARED_AUX=0,
-    RXCD=0,
 ):
     """Streaming Down launcher (x, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids,
     w_scale, x_scale, M, [loc, final, ctr, tab, epoch, err, rank, tpq, limit,] [shared_w, shared_scale,] task_num,
@@ -1554,10 +1530,8 @@ def compile_a8w4_down_stream(
     SHARED: blocks of expert E are the shared FP8 expert's, shared_w in weights.shared_stream_w2's order of this
     layout, shared_scale f32 [N].
     SHARED_AUX: the shared weight loads' cache policy bits; SHARED without TP: the shared blocks' launch ids taken XCD
-    by XCD (_xcd_shared). RXCD > 0: the routed blocks in XCD chunks of RXCD sorted blocks (_xcd_routed, as the
-    Gate/Up; TP: of each column block's compute workgroups, _xcd_routed_tp, NX / NY multiples of XCDS)."""
+    by XCD (_xcd_shared)."""
     assert K % 64 == 0, f"Down K={K} must be a multiple of 64"
-    assert not (RXCD and TP is not None) or (TP.NX % XCDS == 0 and TP.NY % XCDS == 0), (RXCD, TP)
     assert N % (16 * R * W) == 0, f"Down N={N} must be a multiple of {16 * R * W}"
     assert BLOCK_M in (16, 32, 64), f"BLOCK_M={BLOCK_M} must be 16, 32 or 64"
     assert (
@@ -2009,13 +1983,10 @@ def compile_a8w4_down_stream(
         if const_expr(TP is None):
             group = fx.Int32(gpu.block_id("x"))
             blk = fx.Int32(gpu.block_id("y"))
-            if const_expr(RXCD):
-                group, blk = _xcd_routed(group, blk, M, BLOCK_M, N // (16 * R * W), RXCD, XCDS, SHARED)
         else:
             role, idx, part = TP.roles(fx.Int32(gpu.block_id("x")), task_pad)
-            ci = _xcd_routed_tp(idx, M, BLOCK_M, GPB, RXCD, XCDS, SHARED) if RXCD else idx
-            blk = ci // GPB
-            group = part * GPB + (ci - blk * GPB)
+            blk = idx // GPB
+            group = part * GPB + (idx - blk * GPB)
         if const_expr(SHARED and TP is None):
             group, blk = _xcd_shared(group, blk, M, BLOCK_M, N // (16 * R * W), XCDS)
         lut_lds = _lds_base(LDS)
@@ -2120,8 +2091,6 @@ def compile_a8w4_down_stream(
 
     def grid(a):
         if TP is None:
-            if RXCD:
-                return (N // (16 * R * W), _routed_rows(blocks(a), a["M"], BLOCK_M, RXCD, XCDS, SHARED), 1)
             return (N // (16 * R * W), blocks(a), 1)
         return (TP.grid(a["task_pad"]), 1, 1)
 
@@ -2129,8 +2098,6 @@ def compile_a8w4_down_stream(
     if TP is not None:
         # Compute workgroups per column block: whole XCD rounds (the block bases stay multiples of the XCD count).
         derived["task_pad"] = lambda a: (blocks(a) * GPB + (XCDS - 1)) // XCDS * XCDS
-        if RXCD:
-            derived["task_pad"] = lambda a: _routed_pad(blocks(a), a["M"], BLOCK_M, GPB, RXCD, XCDS, SHARED)
     return launcher(
         a8w4_down_stream,
         grid,

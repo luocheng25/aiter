@@ -1748,7 +1748,6 @@ def compile_a8w4_gemm2(
     XCDS=XCDS,
     W16=False,
     SHARED_C=False,
-    Q16=0,
 ):
     """Prefill Down launcher with TP's (a DownTP) streamed cross-rank sum. N = H (% 256), K = I (% 64, zero-padded
     weights), BLOCK_TILE_SIZE_M % 64 == 0 with BLOCK_TILE_SIZE_M * K <= 64 KiB. Launch arguments: x FP8 [M, TOPK, K],
@@ -1761,7 +1760,7 @@ def compile_a8w4_gemm2(
     of the folded shared Down from x rows M * TOPK + t (FP8, K zero-padded) with x_scale[M * TOPK + t] (the shared
     weight included) and B = w_scale's rows past E (row E: the column factors, then the FP8 weight in
     weights.shared_w2_c's order of the layout, read straight), into routes row pad(task_num) * BM + t. A block computes
-    BM / 2 rows when its row BM / 2 is padding; Q16: BM / 4 when its row BM / 4 is."""
+    BM / 2 rows when its row BM / 2 is padding."""
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
     per = XCDS * max(XCD_CHUNK, 1)
@@ -1823,7 +1822,7 @@ def compile_a8w4_gemm2(
         bm: [
             [t for t in range(bm // 16) if t * NK // (bm // 16) == k] for k in range(NK)
         ]
-        for bm in (BM, BM // 2) + ((BM // 4,) if Q16 else ())
+        for bm in (BM, BM // 2)
     }
     WRITE_AT = {
         bm: min(NK - 1, 1 + max([k for k in range(NK) if at[k]], default=-1))
@@ -2194,8 +2193,7 @@ def compile_a8w4_gemm2(
                         for c in range_constexpr(BLOCK_K // 32):
                             frag_w[None, 0, c, kb].store(fp4x8_to_fp8(raw[c], lut))
 
-                # Q16's 16-row tiles: 8-byte pieces (256 threads over 16 x BLOCK_N)
-                c_bits = 128 if bm >= 32 else 64
+                c_bits = 128
                 tcopyLDS, cp_ldsc = ops.get_tiled_copy_coalesced_mn(
                     ldsC[None, None, 0], copy_atom_bits=c_bits, num_threads=256
                 )
@@ -2343,22 +2341,12 @@ def compile_a8w4_gemm2(
             if const_expr(cs):
                 body(BM, fxh.FlyObjCache())
                 return
-            # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice (Q16: BM/4 when row BM/4 is).
+            # Valid rows lead a sorted block: when row BM/2 is padding, BM/2 rows suffice.
             half_id = fx.Int32(rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 2]))
-            if const_expr(Q16):
-                q_id = fx.Int32(rocdl.readfirstlane(T.i32, arg_p_sorted_ids[BM // 4]))
-                if (q_id & 0xFFFFFF) >= M:
-                    body(BM // 4, fxh.FlyObjCache())
-                else:
-                    if (half_id & 0xFFFFFF) >= M:
-                        body(BM // 2, fxh.FlyObjCache())
-                    else:
-                        body(BM, fxh.FlyObjCache())
+            if (half_id & 0xFFFFFF) >= M:
+                body(BM // 2, fxh.FlyObjCache())
             else:
-                if (half_id & 0xFFFFFF) >= M:
-                    body(BM // 2, fxh.FlyObjCache())
-                else:
-                    body(BM, fxh.FlyObjCache())
+                body(BM, fxh.FlyObjCache())
 
             # Sorted row of each valid route (padding rows store nothing), after the main loop: earlier, its store would
             # delay every later wait for loads (vmcnt order).

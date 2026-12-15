@@ -609,7 +609,6 @@ def _rows(results, shape):
 # layer's: holding no TP-layout w2 (routed or shared) nor the TP stream tier's shared w2 (what w2h saves).
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
-    "AGS": "a8w4_quant_ag_sort",
     "AGL": "a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>"
     "shared_local_gemm_down>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",

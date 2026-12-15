@@ -6,10 +6,10 @@ blocks are the same on every rank), to the other ranks by SDMA while the Gate/Up
 Gate/Up's QLAND: each block's stores counted in its chunk of CHB sorted blocks). ag_send (before the Gate/Up) has one SDMA queue per peer POLL each
 chunk's count, COPY its rows into the peer's landing slot of this rank and FENCE the peer's chunk flag, then its done
 flag; push sends the route sums to their home ranks on the same queues, ag_wait waits for the peers' push flags.
-x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes (x_wait: until they landed;
-x_order: in the order of their least routed expert, with the tables gateup_lm takes them by).
-Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows); x_send / x_wait alone:
-Workspace.add_xag (the queues and flags, no landing)."""
+x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes (x_order: in the order of their
+least routed expert, with the tables gateup_lm takes them by).
+Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows); the queues and flags:
+Workspace.add_xag."""
 
 import functools
 
@@ -52,7 +52,6 @@ SEND_NAME = "a8w4_midag_send"
 WAIT_NAME = "a8w4_midag_wait"
 PUSH_NAME = "a8w4_hsplit_push"
 XSEND_NAME = "a8w4_xag_send"
-XWAIT_NAME = "a8w4_xag_wait"
 XORDER_NAME = "a8w4_xag_order"
 XO_WAVES, XO_KEYS = 16, 512  # compile_x_order: waves, counters (least expert 0 .. E)
 
@@ -86,15 +85,14 @@ def _idle_wait(ring, wptr, p_err, first, limit):
 
 
 @functools.cache
-def compile_x_send(*, WORLD, H, CROWS, BUMP=0):
+def compile_x_send(*, WORLD, H, CROWS):
     """Launcher (desc, src, qtab, tab, epoch, err, rank, m, limit, stream), one workgroup of 256 threads, once this
     rank's m rows of x are quantized in src (FP8 [m, H], SDMA-readable: uncached; this rank's slot of the entry inbox,
     or the rows in compile_x_order's order): wave k of queue k of desc (to rank + 1 + k, idle, else waits up to limit)
     submits per chunk c of CROWS rows COPY them -> this rank's slot of the peer's inbox (qtab int64 [2, WORLD] as
     int32: row 0 every rank's inbox, xq [WORLD m, H] first), FENCE the peer's flags[XAG + rank] = x_tag(e, its rows so
     far) (e = epoch[0] + 1: this call's, ag_send's later; tab: ag_send's, only its row 1 read: every rank's flags); then
-    the ring's done. compile_ag_send(IDLE=False) appends after these packets. BUMP 1 (no ag_send in the call): epoch[0]
-    = e here."""
+    the ring's done. compile_ag_send(IDLE=False) appends after these packets."""
     assert WORLD == 4 and 0 < CROWS * H <= sdma.CHUNK, (WORLD, CROWS, H)
     PEERS = WORLD - 1
 
@@ -138,8 +136,6 @@ def compile_x_send(*, WORLD, H, CROWS, BUMP=0):
 
         busy = _when_int(sending, lambda: _idle_wait(ring, wptr, p_err, first, limit))
         _when(sending & (busy == 0), submit)
-        if BUMP:
-            _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
     @flyc.kernel(name=XSEND_NAME, known_block_size=[256, 1, 1])
     def kernel(
@@ -156,30 +152,6 @@ def compile_x_send(*, WORLD, H, CROWS, BUMP=0):
         body(p_desc, p_src, p_qtab, p_tab, p_epoch, p_err, rank, m, limit)
 
     return launcher(kernel, lambda a: (1, 1, 1), (256, 1, 1))
-
-
-@functools.cache
-def compile_x_wait(*, WORLD):
-    """Launcher (flags, epoch, err, rank, m, limit, stream), one wave after this call's ag_send (or BUMP x_send): until
-    every other rank's m rows of x landed here (flags[XAG + src] >= x_tag(epoch[0], m)), at most limit (then ERR_ENTRY
-    in err)."""
-
-    @flyc.kernel(name=XWAIT_NAME, known_block_size=[64, 1, 1])
-    def kernel(p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, rank: fx.Int32, m: fx.Int32,
-               limit: fx.Int32):
-        lane = fx.Int32(gpu.thread_id("x")) & 63
-        base = x_tag(_epoch(p_epoch), 0)
-        flags = _rsrc(_address(p_flags), FLAG_WORDS * 4)
-        peer = (lane < WORLD) & (lane != rank)
-
-        def pending():
-            seen = fx.Int32(_load_if(flags, peer, (XAG + lane) * 4, 1, aux=SYS)[0])
-            return _ballot_any(peer & ((seen - base) < m))
-
-        late = _spin(pending, limit)
-        _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
-
-    return launcher(kernel, lambda a: (1, 1, 1), (64, 1, 1))
 
 
 @functools.cache
