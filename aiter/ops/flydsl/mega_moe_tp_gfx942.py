@@ -25,8 +25,10 @@ from .kernels.mega_moe_tp_gfx942 import (
     host,
     hsplit,
     midag,
+    plan,
     stream,
 )
+from .kernels.mega_moe_tp_gfx942.plan import Decode, Table
 from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
@@ -128,14 +130,10 @@ _PAGE = 4096
 
 @dataclasses.dataclass(frozen=True)
 class LayerTune:
-    """A model layer's dispatch tuning (``ModelLayer.tune``): a field given as pairs (largest batch or None, value)
-    takes the first one M fits."""
+    """A model layer's dispatch tuning past its tables' decode rows (``ModelLayer.tune``): a field given as pairs
+    (largest batch or None, value) takes the first one M fits."""
 
-    decode_max_m: int  # at most decode.MAX_M
     prefill: object = None  # Down_tp fields (_down_fields); ag_rs: dp_prefill's over them (None: w2h)
-    # ar inside CUDA graph capture (and prepare()'s warm-up of those batches): the decode tier up to this M instead
-    # (at most decode_max_m; None: decode_max_m); the stream tier past it (kernels.md 1.4).
-    decode_max_m_graph: int | None = None
     stream: object = None  # the ar stream tier's Down_tp fields (every batch _fuses sums there)
     dp_prefill: object = dataclasses.field(default_factory=dict)
     mid_max_m: int = 0  # ar: moesum_lamport up to this M
@@ -148,7 +146,7 @@ class LayerTune:
     w2_w16: bool = False  # w2 in the 16-byte layout of common.py (Pro's Down)
     w1_w16: bool = False  # w1 in that layout (the Gate/Up of Pro and DeepSeek-V4.1)
     # w2 only as the H-split w2h (this rank's H / world rows over every rank's I: _hsplit_weights), whatever
-    # MegaMoeTPGfx942's w2h_only says, read by every tier: decode_w2h's whole-layer kernel, then the stream H-split (ar:
+    # MegaMoeTPGfx942's w2h_only says, read by every tier: the whole-layer decode kernel, then the stream H-split (ar:
     # _stream_ar; ag_rs: kernels.md 3.5 E2, up to dp_stream_hsplit_max_rows), ag_rs past it the prefill H-split (M5,
     # _prefill_hsplit; gateup_lm: 16-byte w1, at most gateup_lm.E_MAX experts, x all-gathered by SDMA in expert order:
     # HSPLIT_XAG_*, dp_entry_wgs > 0) on the local shared expert.
@@ -165,15 +163,6 @@ class LayerTune:
     # launch (stream.compile_stream_prep ENTRY: the routes pushed first, sorted while the rows go out; w2h: the stream
     # H-split's deterministic sort, DET + CSTART).
     dp_entry_sort: object = False
-    # ag_rs decode tier (a shared expert): the entry fused into the Gate/Up, no quant_ag (pairs by batch: _by_batch)
-    dp_decode_ag: object = False
-    # A w2h layer's decode tier, by the batch's rows: the whole layer in one kernel on the H-split w2
-    # (decode.compile_decode_fused_h; ag_rs: its "dp" variant, the entry fused in) whose workgroups take that many
-    # Gate/Up tasks (1 / 2).
-    decode_w2h: object = False
-    # A w2h ar layer's decode tier, by the batch's rows: that kernel's Down decodes its w2h before its mid rows arrive
-    # (compile_decode_fused_h PRE).
-    decode_w2h_pre: object = False
     shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as C_s (w2_w16)
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
@@ -223,7 +212,8 @@ class Serving:
 class ModelLayer:
     """A row of ``MODELS``: a model layer's name, ``MegaMoeTPConfig`` shape (``world_size``, ``model_dim``, routed
     ``experts``, ``topk``, this rank's ``inter_dim``), whether it has an FP8 shared expert, its comm modes, how sglang
-    runs it by comm mode (empty: unknown) and its tuning."""
+    runs it by comm mode (empty: unknown), its tuning and its tier table of each comm mode (``plan.Table``; checked by
+    ``plan.check`` here)."""
 
     name: str
     world: int
@@ -235,6 +225,11 @@ class ModelLayer:
     modes: tuple
     serving: dict
     tune: LayerTune
+    ar: Table | None = None
+    ag_rs: Table | None = None
+
+    def __post_init__(self):
+        plan.check(self)
 
     @property
     def shape(self):
@@ -253,11 +248,6 @@ MODELS = (
         "ar": Serving(max_local_tokens=256, max_m=256, graph_max_m=136),
         "ag_rs": Serving(max_local_tokens=8192, max_m=4096),
     }, tune=LayerTune(
-        decode_max_m=16,
-        # In CUDA graph capture the stream tier (the H-split) from M 10 (kernels.md 1.4; same window against its decode
-        # tier, graph 4 calls back to back / aligned / cold: M9 0.955 / 0.973 / 1.033, M10 0.890 / 0.901 / 0.967, M12
-        # 0.867 / 0.943 / 0.983); eagerly decode up to 16.
-        decode_max_m_graph=9,
         stream_bm_rows=(1, 13),
         dp_stream_bm_rows=(1, 25),
         decode_w_aux=(2, 2),
@@ -266,43 +256,32 @@ MODELS = (
         w2h=True,
         stream_gateup_waves=((16, 6),),
         dp_shared_local=True,
-        # The entry on 64 WGs (the stream tier: no side-stream shared there; quantizing this rank's rows, not XGMI,
-        # bounds it: L40 same window against 16, M_r 128 / 256 / 401 / 512 / 704 bench 0.997 / 0.994 / 0.992 / 0.991 /
-        # 0.992, back to back 0.998 / 0.996 / 0.988 / 0.993 / 0.995; the prefill H-split's SDMA x: HSPLIT_XAG_WGS).
-        dp_entry_wgs=64,
-        # The stream tier's (H-split's deterministic) sort in its entry's launch, off the critical path (L43; same
-        # window against the separate sort, M_r 5 / 8 / 12 / 15: bench uniform 0.968 / 0.976 / 0.981 / 0.978, Zipf 0.7
-        # 0.960 / 0.968 / 0.972 / 0.976; back to back 0.95-0.96 at M_r 5 / 8, within its noise at 12 / 15).
+        dp_entry_wgs=64,  # the stream tier's entry (the prefill H-split's: HSPLIT_XAG_WGS)
         dp_entry_sort=True,
-        # One Gate/Up task a workgroup up to M 2 and past 8, two at M 3-8 (graph, same window against the TP-layout
-        # layer: kernels.md 3.2 A).
-        decode_w2h=((2, 1), (8, 2), (None, 1)),
-        # ar: the Down's weights decoded before its mid rows arrive, at M 1 only (in a decode step's context its MoE
-        # 1.056 -> 1.030 of the TP-layout layer's; slower at M 2-8: kernels.md 3.2 A).
-        decode_w2h_pre=((1, True), (None, False)),
         stream_fused_shared=True,
         dp_stream_ag=((1600, None), (None, 1)),
-        # The stream tier's routed blocks in XCD chunks of 4 from M_r 65 (W * M_r > 256; L26 same window, skewed
-        # routing: Zipf 0.7 M_r 256 / 512 bench 0.979 / 0.981, back to back 0.975 / 0.973, energy 0.974 / 0.968;
-        # uniform M_r 128-512 bench 0.996-1.001, back to back 0.987-0.993; M_r 64 back to back 1.007: off).
-        dp_stream_xcd_chunk=((256, 0), (None, 4)),
-        # The stream tier up to R 70 (M_r 1120): against the prefill H-split the faster one at M_r 1024 (uniform / Zipf
-        # 0.7) and 1152 (Zipf 0.7), the slower one at 1088 / 1152 (uniform) (kernels.md 1.4).
-        dp_stream_hsplit_max_rows=70,
-    )),
+        dp_stream_xcd_chunk=((256, 0), (None, 4)),  # from M_r 65
+        dp_stream_hsplit_max_rows=70,  # M_r 1120
+    ), ar=Table((
+        (1, Decode("fused_h", pre=True)),
+        (2, Decode("fused_h")),
+        (8, Decode("fused_h", tasks=2)),
+        (16, Decode("fused_h")),
+    ), graph_hi=9), ag_rs=Table((
+        (2, Decode("fused_h", entry=True, tasks=2)),
+        (4, Decode("fused_h", entry=True)),
+    ))),
     # Its MTP layer (fitted on MI308X): stream_max_rows 32 sends M >= 1366 (4096 routes) to the prefill tier.
     ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), serving={}, tune=LayerTune(
-        decode_max_m=6,
         prefill=_down_fields(5, 32, 16, 4, GX=8, GY=4, CW=(3, 3, 2, 1, 1)),
         stream=_down_fields(5, 16, 8, 8, NXT=128, NYT=64),
         dp_prefill={"XS": 1, "NSPLIT": 4, "CW": (4, 3, 2, 1)},
         mid_max_m=1024,
         stream_max_rows=32,
-    )),
+    ), ar=Table(((6, Decode()),)), ag_rs=Table(((1, Decode()),))),
     # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
     # takes equal widths).
     ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), serving={}, tune=LayerTune(
-        decode_max_m=22,
         prefill=(
             (8192, _down_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8)),
             (None, _down_fields(14, 48, 24, 4, GX=8, GY=4)),
@@ -321,10 +300,9 @@ MODELS = (
         dp_shared_local=True,
         dp_shared_preq=((16384, True), (None, False)),
         dp_entry_wgs=16,
-        dp_decode_ag=True,
         shared_in_downtp_min_m=8192,
         stream_fused_shared=((256, True), (832, False), (None, True)),
-    )),
+    ), ar=Table(((22, Decode()),)), ag_rs=Table(((2, Decode(entry=True)),))),
 )
 
 
@@ -940,7 +918,9 @@ class MegaMoeTPGfx942:
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
-        self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (tune.decode_max_m_graph)
+        self._graph_tier = False  # prepare(): run ar batches on their CUDA graph capture tier (the table's graph_hi)
+        self._plans = {}  # plan.plan by (M, graph)
+        self._window = plan.graph_window(self._model, cfg.comm_mode)
         if weights_from is not None:
             self._borrow(weights_from)
         else:
@@ -1129,8 +1109,8 @@ class MegaMoeTPGfx942:
     def _stream_hsplits(self):
         # Whether some batch of this layer runs the ag_rs stream tier's H-split (a w2h layer's batches past its decode
         # tier): set_weights builds its shared rows only then.
-        cfg, t = self.cfg, self._tune()
-        return self._w2h_only and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > t.decode_max_m
+        cfg, end = self.cfg, plan.decode_end(self._model, self.cfg.comm_mode)
+        return self._w2h_only and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > end
 
     def _midag_rows(self):
         # The prefill H-split landing's rows a slot (its block counters' too): the sorted rows of max_local_tokens.
@@ -1236,7 +1216,7 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
-        ar inside CUDA graph capture: batches past ``LayerTune.decode_max_m_graph`` (DeepSeek-V4.1: M 10-16) take the
+        ar inside CUDA graph capture: batches past their table's ``graph_hi`` (DeepSeek-V4.1: M 10-16) take the
         stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise.
 
         Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
@@ -1254,34 +1234,46 @@ class MegaMoeTPGfx942:
         self._xag = False
         ids = topk_ids.to(torch.int32).contiguous()
         tw = topk_weights.to(torch.float32).contiguous()
+        M = m if cfg.comm_mode == "ar" else cfg.world_size * m
+        # The batch's plan (plan.py): the decode tier's steps, or "legacy", the tiers past it (_run).
+        c = plan.Cursor(self._plan(M))
         if cfg.comm_mode == "ar":
             part = torch.empty_like(x_local) if out is None else out
             # The kernels store the output in 4-byte words: an output off a 4-byte boundary takes one more copy.
             dst = part if part.data_ptr() % 4 == 0 else torch.empty_like(part)
-            self._run(x_local, tw, ids, dst)
+            if c.next == "legacy":
+                c.take("legacy")
+                self._run(x_local, tw, ids, dst)
+            else:
+                self._decode(c, M, x_local, tw, ids, dst)
+            assert c.done(), c.plan
             if dst is not part:
                 part.copy_(dst)
                 self._path.append("output_copy")
             self._seen.add(m)
             self.last_path = tuple(self._path)
             return part
-        M = cfg.world_size * m
         home = torch.empty_like(x_local) if out is None else out
+        if c.next != "legacy":
+            part = self._decode(c, M, x_local, tw, ids, home=home)
+            assert c.done(), c.plan
+            self._seen.add(M)
+            self.last_path = tuple(self._path)
+            # The decode Down stores this rank's tokens' sums into their rows of part.
+            mine = part[cfg.rank * m : (cfg.rank + 1) * m]
+            return mine if out is None else out.copy_(mine)
+        c.take("legacy")
         t, local = self._tune(), None
         # The prefill tier: the whole shared expert of this rank's rows on the side stream, from here on.
-        prefill = M > t.decode_max_m and not self._streams(M, True)
+        prefill = not self._streams(M, True)
         if self._shared_full is not None and t.dp_shared_local and prefill:
             local = _SharedLocal(self, x_local, ids, tw)
-        # The decode tier's entry fused into its Gate/Up (a w2h layer's: into its whole-layer kernel, always): it takes
-        # this rank's rows and gathers every rank's.
-        entry = M <= t.decode_max_m and (self._w2h_only or bool(_by_batch(t.dp_decode_ag, M)))
         # The stream tier's row all-gather fused into its Gate/Up (the fused shared expert only: nothing else reads x)
         # but for the rows' first head chunks.
         head = _by_batch(t.dp_stream_ag, M)
         ag = (
             head is not None
             and (_by_batch(t.dp_entry_wgs, M) or 0) > 0
-            and M > t.decode_max_m
             and self._streams(M, True)
             and self._fused_shared(M)
         )
@@ -1289,30 +1281,16 @@ class MegaMoeTPGfx942:
         # stream H-split's batches its deterministic sort (DET + CSTART).
         sort_in = (
             (_by_batch(t.dp_entry_wgs, M) or 0) > 0
-            and M > t.decode_max_m
             and self._streams(M, True)
             and self._fused_shared(M)
             and bool(_by_batch(t.dp_entry_sort, M))
         )
-        pending = None
-        if entry:
-            x, xs = x_local, None
-        else:
-            x, xs, ids, tw, pending = self._quant_gather(
-                M, x_local, ids, tw, local, head if ag else None, sort_in
-            )
+        x, xs, ids, tw, pending = self._quant_gather(M, x_local, ids, tw, local, head if ag else None, sort_in)
         part = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
-        if entry:
-            self._decode(x, tw, ids, part, home, xs, entry=True)
-        else:
-            self._run(x, tw, ids, part, home, xs, local, (m, head) if ag else None, pending)
+        self._run(x, tw, ids, part, home, xs, local, (m, head) if ag else None, pending)
         self._seen.add(M)
         self.last_path = tuple(self._path)
-        if M > self._tune().decode_max_m:
-            return home
-        # The decode Down stores this rank's tokens' sums into their rows of part.
-        mine = part[cfg.rank * m : (cfg.rank + 1) * m]
-        return mine if out is None else out.copy_(mine)
+        return home
 
     __call__ = forward
 
@@ -1395,15 +1373,12 @@ class MegaMoeTPGfx942:
         self._path.append(name)
 
     def _run(self, x, tw, ids, out, home=None, xs=None, local=None, ag=None, entry=None):
-        # This rank's MoE of x (FP8 rows with their scales xs: ag_rs) into out, with the ranks' sum fused into the
-        # last kernels (ag_rs: this rank's tokens' sums into home, but on the decode tier). local: a
-        # _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded. ag: (rows per rank,
-        # chunks quant_ag HEAD sent) of a stream-tier batch whose Gate/Up sends the rest of this rank's rows. entry:
-        # the quant_ag of _quant_gather(sort=True), launched with the stream tier's sort (_prep).
+        # This rank's MoE of a batch past the decode tier (plan's "legacy" step), x (FP8 rows with their scales xs:
+        # ag_rs) into out, with the ranks' sum fused into the last kernels (ag_rs: this rank's tokens' sums into home).
+        # local: a _SharedLocal (the prefill tier's shared expert, whole on this rank's rows), else folded. ag: (rows
+        # per rank, chunks quant_ag HEAD sent) of a stream-tier batch whose Gate/Up sends the rest of this rank's rows.
+        # entry: the quant_ag of _quant_gather(sort=True), launched with the stream tier's sort (_prep).
         M = x.shape[0]
-        if self._decodes(M):
-            self._decode(x, tw, ids, out, home, xs)
-            return True
         if self._w2h_only and self.cfg.comm_mode == "ar":
             return self._stream_ar(x, tw, ids, out)
         stream = self._streams(M, home is not None)
@@ -1437,19 +1412,16 @@ class MegaMoeTPGfx942:
         # Whether an M-row stream-tier batch runs the shared expert fused into the routed kernels (tune).
         return bool(_by_batch(self._tune().stream_fused_shared, M))
 
-    def _graph_max_m(self):
-        # The ar decode tier's last M inside CUDA graph capture (tune.decode_max_m_graph), None: no other bound.
-        return self._tune().decode_max_m_graph
-
-    def _decodes(self, M):
-        # Whether an M-row batch runs the decode tier (tune.decode_max_m; ar inside CUDA graph capture or
-        # prepare()'s warm-up of it, _graph_max_m).
-        t, bound = self._tune(), self._graph_max_m()
-        if M > t.decode_max_m:
-            return False
-        if bound is None or M <= bound or self.cfg.comm_mode != "ar":
-            return True
-        return not (self._graph_tier or torch.cuda.is_current_stream_capturing())
+    def _plan(self, M):
+        # An M-row batch's plan.plan, kept by (M, graph); graph: ar inside CUDA graph capture or prepare()'s warm-up of
+        # it, asked only in the table's graph window.
+        lo, hi = self._window
+        graph = lo < M <= hi and (self._graph_tier or torch.cuda.is_current_stream_capturing())
+        p = self._plans.get((M, graph))
+        if p is None:
+            mlt = self.cfg.max_local_tokens
+            p = self._plans[M, graph] = plan.plan(self._model, self.cfg.comm_mode, M, graph=graph, mlt=mlt)
+        return p
 
     def _streams(self, M, dp):
         # Whether an M-row batch past the decode tier runs the stream tier (else prefill); dp: ag_rs.
@@ -1480,20 +1452,25 @@ class MegaMoeTPGfx942:
         self._launch("a8w4_row_quant_fp8", kernel, x, q, s, rows)
         return q, s
 
-    def _decode(self, x, tw, ids, out, home, xs, entry=False):
-        # entry: x, tw, ids are this rank's rows; the Gate/Up gathers every rank's (quant_ag fused in).
+    def _decode(self, c, M, x, tw, ids, out=None, home=None):
+        # The decode tier's steps of c (plan.Decode) -> out [M, H] (ag_rs, home given: allocated here, each token's
+        # sum in its home rank's rows). x, tw, ids: this rank's rows where the Gate/Up takes the entry (ag_rs), else
+        # the batch's (ag_rs: gathered by the plan's quant_ag first).
         cfg, w, ws, t = self.cfg, self._weights, self._ws, self._tune()
-        M, H = x.shape
-        m, M = M, M * cfg.world_size if entry else M
+        xs = None
+        if c.next == "quant_ag":
+            x, xs, ids, tw, _ = self._quant_gather(M, x, ids, tw, step=c.take("quant_ag"))
+        if out is None:
+            out = torch.empty((M, cfg.model_dim), dtype=torch.bfloat16, device=self.device)
+        m, H = x.shape
         cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
         dest = "ar" if home is None else "dp"
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
-        if self._w2h_only:
+        gu_aux, down_aux = t.decode_w_aux
+        if c.next == "decode_fused_h":
             # ag_rs (home): the entry fused in (x, ids, tw are this rank's rows); each token's sum on its home rank
-            assert (home is None) != entry and xs is None, "w2h: the decode tier's rows"
-            gu_aux, down_aux = t.decode_w_aux
-            dp = {} if home is None else {"DEST": "dp", "AG": cfg.world_size}
-            pre = home is None and bool(_by_batch(t.decode_w2h_pre, M))
+            st, dp = c.take("decode_fused_h"), {} if home is None else {"DEST": "dp", "AG": cfg.world_size}
+            kw = dict(st.kw)
             launch = _kernel(
                 decode.compile_decode_fused_h,
                 dev,
@@ -1504,36 +1481,35 @@ class MegaMoeTPGfx942:
                 E=w.experts,
                 WORLD=cfg.world_size,
                 SWIGLU_LIMIT=self._limit,
-                GUW=int(_by_batch(t.decode_w2h, M)),
+                GUW=kw["GUW"],
                 GU_W_AUX=gu_aux,
                 DOWN_W_AUX=down_aux,
                 **dp,
-                **({"PRE": True} if pre else {}),
+                **({"PRE": True} if kw["PRE"] else {}),
             )
             sw1, err, dh = (w.shared_w1, w.shared_w1_scale), (self._err, cfg.rank, self._limit_of(M)), self._dh
             state = (dh.land, dh.ltab, dh.xtab, *err, dh.gpar, dh.dpar)
-            if entry:
+            if home is not None:
                 state += (ws.dhetab, ws.dhecnt, ws.dhpcnt, m)
-            name = decode.fused_h_name(dest, entry)
-            self._launch(name, launch, x, ids, tw, *w1, *sw1, *self._w2h_g, *self._sw2h, out, M, *state)
-            self._path.append("shared_mixed")
-            return
+            self._launch(st.label, launch, x, ids, tw, *w1, *sw1, *self._w2h_g, *self._sw2h, out, M, *state)
+            self._path.append(c.take("mark").label)
+            return out
+        st = c.take("gateup_decode")
+        kw = dict(st.kw)  # PREQUANT (quant_ag's rows), AG (the entry fused in)
+        assert kw["PREQUANT"] == (xs is not None), kw
+        entry = "AG" in kw
         tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
-        size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
-        if entry:
-            size["EPOCH"] = True
-        gu_aux, down_aux = t.decode_w_aux
         # The shared expert (the last column) runs as one more route in both kernels.
         sw1, kp = (w.shared_w1, w.shared_w1_scale), w.shared_w2.shape[1]
         sw2 = (w.shared_w2, w.shared_w2_scale)
-        gateup = {"E": w.experts, "PREQUANT": xs is not None}
+        gateup = {"E": w.experts, "PREQUANT": kw["PREQUANT"]}
         if gu_aux:
             gateup["W_AUX"] = gu_aux
         if w.w1_w16:
             gateup["W16"] = True
         if entry:
-            gateup["AG"] = cfg.world_size
+            gateup["AG"] = kw["AG"]
         launch = _kernel(
             decode.compile_a8w4_gateup_decode_mixed,
             dev,
@@ -1548,19 +1524,22 @@ class MegaMoeTPGfx942:
             two = torch.empty((M, cols), dtype=torch.float32, device=self.device)
             sync = (ws.qtab, ws.parity, self._err, m, cfg.rank, self._limit_of(M))
             args = (x, ids, *w1, mid, *sw1, M, tw, ido, two, *sync)
-            self._launch(decode.GATEUP_AG_NAME, launch, *args)
+            self._launch(st.label, launch, *args)
             ids, tw = ido, two
         else:
             x_scale = () if xs is None else (xs,)  # PREQUANT only
-            self._launch("a8w4_gateup_decode", launch, x, ids, *w1, mid, *sw1, M, *x_scale)
+            self._launch(st.label, launch, x, ids, *w1, mid, *sw1, M, *x_scale)
+        st = c.take("down_decode")  # EPOCH: the entry's call count
         aux = {"W_AUX": down_aux} if down_aux else {}
         if w.w2_w16:
             aux["W16"] = True
+        size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest, **dict(st.kw)}
         launch = decode.compile_down_decode_mixed_tp(
             KP=kp, E=w.experts, **size, **aux
         )
-        self._launch(decode.down_name(dest), launch, mid, ids, tw, *w2, *sw2, *tail)
-        self._path.append("shared_mixed")
+        self._launch(st.label, launch, mid, ids, tw, *w2, *sw2, *tail)
+        self._path.append(c.take("mark").label)
+        return out
 
     def _prep(self, x, tw, ids, block_m, out, xs, loc_ids=None, fused=False, det=False, cstart=False, entry=None):
         # Sort the routes into blocks of block_m rows and quantize x (xs given: x is FP8 already); the shared
@@ -2182,15 +2161,16 @@ class MegaMoeTPGfx942:
         grid = -(-items // per_wg)
         self._launch(spec.gather_name(), gather, out, ws.tab2, *sync, grid)
 
-    def _quant_gather(self, M, x_local, ids, tw, local=None, head=None, sort=False):
+    def _quant_gather(self, M, x_local, ids, tw, local=None, head=None, sort=False, step=None):
         # quant_ag: every rank's rows quantized as the tiers quantize x, with their routing, on every rank (the tune's
         # dp_entry_wgs past the decode tier: written by every rank straight into this rank's inbox on that many WGs;
         # dp_shared_preq with a _SharedLocal: this rank's rows quantized into its slot first, for the shared chain too;
         # head: only the rows' first head 1024-byte chunks sent, the stream Gate/Up sends the rest; with a _SharedLocal
-        # on a w2h layer, the prefill H-split's batch: the rows sent by SDMA, quant_ag sends no chunk).
+        # on a w2h layer, the prefill H-split's batch: the rows sent by SDMA, quant_ag sends no chunk). step: the
+        # decode tier's (plan's quant_ag step).
         cfg, ws, dev, t = self.cfg, self._ws, self.device, self._tune()
         m, width = x_local.shape[0], ids.shape[1]
-        wgs = (_by_batch(t.dp_entry_wgs, M) or 0) if M > t.decode_max_m else 0
+        wgs = 0 if step is not None else (_by_batch(t.dp_entry_wgs, M) or 0)
         xag = bool(wgs) and local is not None and self._w2h_only
         preq = bool(wgs and local is not None and (xag or _by_batch(t.dp_shared_preq, M)))
         assert wgs or head is None
@@ -2238,7 +2218,8 @@ class MegaMoeTPGfx942:
             **({"HEAD": head} if head is not None else {}),
         )
         args = (x_local, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, self._err, m)
-        self._launch(cross_rank.ag_name(preq, head is not None), launch, *args, *sync)
+        name = cross_rank.ag_name(preq, head is not None) if step is None else step.label
+        self._launch(name, launch, *args, *sync)
         return xq, xs, ido, two, None
 
     def _balanced_batch(self, start, m):
@@ -2263,7 +2244,7 @@ class MegaMoeTPGfx942:
     ) -> None:
         """Collective, before serving or CUDA graph capture: compile and run once every kernel of the batches of
         these local token counts (ar: every M with ceil(M / world_size) in ``local_tokens``, on both tiers where
-        capture changes it -- ``LayerTune.decode_max_m_graph``; ag_rs: every M_r in it), building the workspace buffers
+        capture changes it -- its table's ``graph_hi``; ag_rs: every M_r in it), building the workspace buffers
         their tiers take on a first batch (the H-splits'), then check every rank's watchdog, ``reset()`` and retry
         once on a timeout. Raises ValueError for a fused tail and RuntimeError when the warm-up launches time out
         twice.
@@ -2272,7 +2253,7 @@ class MegaMoeTPGfx942:
             raise ValueError("MegaMoeTPGfx942: no fused tail (gfx950 ag_rs only)")
         if not warmup:
             return
-        cfg, tune = self.cfg, self._tune()
+        cfg = self.cfg
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
         tp = cfg.world_size
         if cfg.comm_mode == "ag_rs":
@@ -2281,8 +2262,8 @@ class MegaMoeTPGfx942:
             ms = {m for t in ts for m in range((t - 1) * tp + 1, t * tp + 1) if m > 0}
             batches = [(0, m) for m in sorted(ms)]
         # ar: the batches that leave the decode tier inside CUDA graph capture, once more on the stream tier
-        lo = self._graph_max_m() if cfg.comm_mode == "ar" else None
-        graph = [(s, m) for s, m in batches if lo is not None and lo < m <= tune.decode_max_m]
+        lo, hi = self._window
+        graph = [(s, m) for s, m in batches if lo < m <= hi]
         for _ in range(2):
             for start, m in batches:
                 self.forward(*self._balanced_batch(start, m))
