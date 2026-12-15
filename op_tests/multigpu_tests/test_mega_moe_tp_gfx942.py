@@ -606,7 +606,8 @@ def _rows(results, shape):
 # Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1, the padding token 0,
 # out returned; W2H_ONLY and AR_SMALL rows: the output bitwise their shape's layer's too (DeepSeek-V4.1-Flash holds w2
 # only as w2h whatever w2h_only says), a borrowed layer's weight tensors all its lender's; every DeepSeek-V4.1-Flash
-# layer's: holding no TP-layout w2 (routed or shared) nor the TP stream tier's shared w2 (what w2h saves).
+# layer's: holding no TP-layout w2 (routed or shared) nor the TP stream tier's shared w2 (what w2h saves); AR_SMALL
+# rows': their workspace (only DeepSeek-V4.1-Flash layers on it) without the buffers only the TP-layout w2's tiers read.
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "AGL": "a8w4_row_quant_fp8>a8w4_quant_ag_pq>shared_local_fork>shared_local_gemm_gateup>shared_local_mid>"
@@ -758,6 +759,8 @@ def _job_basic(state, shape, M):
     if _base(shape) in W2H_ONLY.values():  # holding none of the arrays only the TP tiers read
         tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w2_s")
         row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
+        if shape in AR_SMALL:  # max_local_tokens AR_TOKENS: no MTP / Pro layer shares its workspace
+            row["held"] += ["workspace TP tiers' buffers"] * (layer._ws.heap is not None)
     if AR_SMALL.get(shape):  # weights_from: no weight tensor of its own
         row["base"] = row["base"] and _lent(_layer(state, AR_SMALL[shape])[0], layer)
     ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
@@ -793,9 +796,18 @@ def test_basic(pool, shape, M, path):
 # the sort, route rows and FP8 x from the allocator) re-run on the same batch once every rank is idle and their
 # persistent buffers (the entry inbox: FP8 NaN, the mid landings -- prefill and stream --, the push landing, the route
 # sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in the caching allocator hold garbage:
-# output bitwise the first call's (no byte read that the call did not write), no wait gave up.
+# output bitwise the first call's (no byte read that the call did not write), no wait gave up. The re-run's routing
+# ends at a 4 KiB page, its start off 16-byte alignment (ds 17: stream_prep's 16-byte pieces would run onto the next).
 GARBAGE = (("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
 GARBAGE += (("ds_layer_tp4", 17), ("ds_dp4", 4), ("ds_dp4", 5))
+
+
+def _page_end(t):
+    """t's copy ending at a 4 KiB page boundary (its start off 16-byte alignment where its size is)."""
+    n = t.numel() * t.element_size()
+    buf = torch.empty(n + 8192, dtype=torch.uint8, device=t.device)
+    off = -(buf.data_ptr() + n) % 4096
+    return buf[off : off + n].view(t.dtype).view(t.shape).copy_(t)
 
 
 def _job_garbage(state, shape, M):
@@ -816,7 +828,7 @@ def _job_garbage(state, shape, M):
     del junk
     torch.cuda.synchronize(state.device)
     dist.barrier(group=cpu)
-    y2 = layer.forward(x, tw, ids)
+    y2 = layer.forward(x, *(_page_end(t) for t in (tw, ids)))
     return {"same": torch.equal(y1, y2), "err": layer.poll_errors(), "path": ">".join(layer.last_path)}
 
 
@@ -1089,6 +1101,8 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 # from the entry; ds_dp4 5: the same with blocks of 16. An ag_rs shape's late call follows one of its ar layer (ds_dp4:
 # on their workspace, the other mode between two decode calls of this one: with the late rank's rows missing the others'
 # Down polls this call's routing, not the warm call's -- host.Workspace.add_dhsplit keeps a decode state per mode).
+# ds_borrow_tp4 17: ds 17's on sglang's ar instance, whose workspace no TP-layout layer shares: reset() without the
+# buffers of those tiers.
 PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2)}
 PEER |= {("ds_dp4", 1): (10, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
@@ -1096,6 +1110,7 @@ PEER |= {("pro_layer_tp8", 3585): (1, 1), ("pro_dp8", 1): (8, 10)}
 PEER |= {("pro_dp8", 10): (8, 9)}
 PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8)}
 PEER |= {("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8)}
+PEER |= {("ds_borrow_tp4", 17): (12, 12)}
 
 
 def _job_peer(state, shape, M):

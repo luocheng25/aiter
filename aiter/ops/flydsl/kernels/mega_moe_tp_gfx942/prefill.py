@@ -53,7 +53,6 @@ from .common import (
 
 PT_AHEAD = 2  # K tiles a load is issued ahead (about 32 loads in flight per CU)
 PT_CHUNK = 4  # sorted blocks per XCD chunk (a power of 2)
-CS_AHEAD_8B = 3  # the 8-byte C_s: K steps its FP8 weight loads run ahead (flat over blocks)
 
 
 def _stage_end():
@@ -1755,7 +1754,7 @@ def compile_a8w4_gemm2(
     sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32 [M, TOPK], loc int32 [M, TP.TOPK] (the sorted row
     of each valid route; other entries kept), M, out, ctr, tab, epoch, err, rank, tpq, limit, task_num,
     stream. XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w / w_delta in the 16-byte layout
-    (K % 128 == 0, K <= A_TWO_PASS_MIN_K). SHARED_C (kernels.md 3.6): each column block's compute workgroups past
+    (K % 128 == 0, K <= A_TWO_PASS_MIN_K). SHARED_C (W16; kernels.md 3.6): each column block's compute workgroups past
     pad(task_num) are C_s tasks, ceil(M / BM) of them (padded likewise): shared block j computes token rows j * BM ..
     of the folded shared Down from x rows M * TOPK + t (FP8, K zero-padded) with x_scale[M * TOPK + t] (the shared
     weight included) and B = w_scale's rows past E (row E: the column factors, then the FP8 weight in
@@ -1764,9 +1763,9 @@ def compile_a8w4_gemm2(
     BM, NSPLIT = BLOCK_TILE_SIZE_M, TP.NSPLIT
     # Compute workgroups per stage: whole XCD chunks (the stage bases stay multiples of the XCD count).
     per = XCDS * max(XCD_CHUNK, 1)
-    assert not SHARED_C or not TP.XS, (SHARED_C, TP.XS)
-    # C_s: 16-byte FP8 weight loads per lane and K step (W16: 128 K, else 64 K).
-    CS_LOADS = 2 if W16 else 1
+    assert not SHARED_C or (W16 and not TP.XS), (SHARED_C, W16, TP.XS)
+    # C_s: two 16-byte FP8 weight loads per lane and 128-K step.
+    CS_LOADS = 2
     LOC_TOPK = TP.TOPK
     assert LOC_TOPK >= TOPK
     assert (N // 64) % (
@@ -1900,7 +1899,6 @@ def compile_a8w4_gemm2(
         def c_task(cs):
             # cs: a C_s task (shared block sj); IR objects are not shared between the two tasks' regions.
             flyobj.clear_all()
-            la = min(CS_AHEAD_8B, NK - 1) if cs and not W16 else 0
             if const_expr(cs):
                 arg_p_input = fxh.view_as_torch_tensor(
                     fxh._as_ptr(p_input, fp8)
@@ -2244,22 +2242,6 @@ def compile_a8w4_gemm2(
                         if const_expr(share > 0):
                             rocdl.sched_group_barrier(0x002, share, 0)  # VALU
 
-                def cs_loads(k, slot, load_n):
-                    # The 8-byte C_s: CS_AHEAD_8B steps ahead, this block's, then the next one's first steps (its
-                    # double-buffered block-ahead prefetch would hold twice the FP4 path's weights).
-                    count = 0
-                    if const_expr(k + la < NK):
-                        cur = nBN - 1 if load_n is None else load_n - 1
-                        load_g2r(cur, slot, [("w", k + la)])
-                        count += 1
-                    if const_expr(load_n is not None and k >= NK - la):
-                        nxt = [("w", k - (NK - la))]
-                        if const_expr(k == NK - la):
-                            nxt.append(("s", 0))
-                        load_g2r(load_n, 1 - slot, nxt)
-                        count += len(nxt)
-                    return count
-
                 def compute_block(slot, load_n=None, prev=LATE_EPILOGUE):
                     acc = fragC[slot]
                     rocdl.sched_barrier(0)
@@ -2279,9 +2261,7 @@ def compile_a8w4_gemm2(
                                 epilogue_tile(fragC[1 - slot], epi_at[k][i])
                             num_valu += EPILOGUE_TILE_VALU * len(epi_at[k])
                         num_vmem = 0
-                        if const_expr(la):
-                            num_vmem = cs_loads(k, slot, load_n)
-                        elif const_expr(load_n is not None):
+                        if const_expr(load_n is not None):
                             load_g2r(load_n, 1 - slot, LOAD_AT[k])
                             num_vmem = len(LOAD_AT[k])
                             if const_expr(cs):
@@ -2320,10 +2300,7 @@ def compile_a8w4_gemm2(
                         epilogue(slot)
                         fx.gpu.barrier()
 
-                if const_expr(la):
-                    load_g2r(0, 0, [("w", j) for j in range(la)] + [("s", 0)])
-                else:
-                    load_g2r(0, 0, LOAD_ORDER)
+                load_g2r(0, 0, LOAD_ORDER)
                 compute_block(0, 1, prev=False)
                 if const_expr(not LATE_EPILOGUE):
                     epilogue(0)

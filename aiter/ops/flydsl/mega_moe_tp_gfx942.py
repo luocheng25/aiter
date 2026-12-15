@@ -122,6 +122,8 @@ def _g128_order(world, iq):
 
 # The kernels address activations, the intermediate and its quantization with 32-bit byte offsets.
 _MAX_BYTES = 1 << 31
+# The GPU's smallest page: bytes on the page of a tensor's last byte are mapped.
+_PAGE = 4096
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,7 +174,7 @@ class LayerTune:
     # A w2h ar layer's decode tier, by the batch's rows: that kernel's Down decodes its w2h before its mid rows arrive
     # (compile_decode_fused_h PRE).
     decode_w2h_pre: object = False
-    shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as Down_tp's C_s
+    shared_in_downtp_min_m: int = 0  # ar prefill from this M (0: never): the folded shared Down as C_s (w2_w16)
     # The stream tier's shared expert as blocks of the routed kernels, by the batch's rows (ag_rs: W * M_r, as ar:
     # the ranks' rows stay bitwise the ar layer's).
     stream_fused_shared: object = False
@@ -474,6 +476,18 @@ def _stream_block_m(tokens, topk, experts, bounds):
     if rows <= bounds[0]:
         return 16
     return 32 if rows <= bounds[1] else 64
+
+
+def _prep_routes(t):
+    # A routing tensor stream_prep reads in 16-byte pieces from its start (its bounds rounded up to 16 bytes): t, or
+    # where the last piece runs onto the next page (t off 16-byte alignment, e.g. a caller's row slice ending at its
+    # allocation's end; that page may be unmapped), a copy with the slack.
+    n = t.numel() * t.element_size()
+    end, pad = t.data_ptr() + n, -n % 16
+    if (end - 1) // _PAGE == (end + pad - 1) // _PAGE:
+        return t
+    buf = t.new_empty(t.numel() + pad // t.element_size())
+    return buf[: t.numel()].view(t.shape).copy_(t)
 
 
 @functools.cache
@@ -950,6 +964,8 @@ class MegaMoeTPGfx942:
                 self._ws_key,
                 lambda: host.Workspace(self._comm, rank, world, H, m_max, mid_m=mid_m),
             )
+            if not self._w2h_only:
+                self._ws.add_tp()  # the buffers of the TP-layout w2's tiers, which a w2h layer's never read
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
             if self._w2h_only:
@@ -1472,7 +1488,6 @@ class MegaMoeTPGfx942:
         cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
         dest = "ar" if home is None else "dp"
         w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
-        tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         if self._w2h_only:
             # ag_rs (home): the entry fused in (x, ids, tw are this rank's rows); each token's sum on its home rank
             assert (home is None) != entry and xs is None, "w2h: the decode tier's rows"
@@ -1503,6 +1518,7 @@ class MegaMoeTPGfx942:
             self._launch(name, launch, x, ids, tw, *w1, *sw1, *self._w2h_g, *self._sw2h, out, M, *state)
             self._path.append("shared_mixed")
             return
+        tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
         mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
         size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size, "DEST": dest}
         if entry:
@@ -1554,6 +1570,8 @@ class MegaMoeTPGfx942:
         w = self._weights
         M, H = x.shape
         cols, E, dev = ids.shape[1], w.experts, self.device
+        if self.cfg.comm_mode == "ar":  # the caller's routing (an ag_rs layer's: its own gathered buffers)
+            ids, tw = _prep_routes(ids), _prep_routes(tw)
         n_sort = stream.stream_prep_sizes(M, cols, E, block_m)[0]
         _, rows, blocks = stream.stream_prep_sizes(M, cols - 1, E, block_m)
         if fused:
@@ -1852,12 +1870,7 @@ class MegaMoeTPGfx942:
         step, limit = -(-M // chunks), self._limit_of(M)
         for r in range(0, M, step):
             part = slice(r, min(M, r + step))
-            w, i = tw[part], ids[part]
-            if chunks > 1 and r + step >= M:
-                # stream_prep reads the routing in 16-byte pieces: the last chunk's copied, its last piece not past
-                # the batch's tensors
-                w, i = w.clone(), i.clone()
-            self._stream_ar_batch(x[part], w, i, out[part], limit)
+            self._stream_ar_batch(x[part], tw[part], ids[part], out[part], limit)
         return True
 
     def _stream_ar_batch(self, x, tw, ids, out, limit):

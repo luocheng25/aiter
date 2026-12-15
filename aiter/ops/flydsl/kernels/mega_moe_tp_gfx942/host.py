@@ -72,7 +72,7 @@ def _table(heap, *bufs):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
-    mid_m rows), the decode tier's whole-layer kernel (add_dhsplit, add_dhsplit_entry), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
+    mid_m rows; add_tp: the TP-layout w2's tiers), the decode tier's whole-layer kernel (add_dhsplit, add_dhsplit_entry), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
     add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max. Creation, the
     add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on first use is
     never built inside CUDA graph capture (_heap raises)."""
@@ -87,18 +87,28 @@ class Workspace:
         self.dh = {}  # DEST ("ar" / "dp") -> DecodeH (add_dhsplit)
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
+        self.heap = self.landing = self.inbox = self.flags = self.flags2 = self.tab = self.tab2 = None  # add_tp
+        self.epoch = self.epoch2 = self.ctr = self.dinbox = self.dtab = self.parity = None
+        self.minbox = self.mland = self.mtab = self.mparity = None
 
         # reduce_flag's tiles (a token each) and inbox rows per source rank; down_tp owners keep their own partials.
         self.slots = world * -(-m_max // world)
-        rps = -(-m_max // world)
         local = -(-m_max // world)
         self.tpq = world * -(-local // min(down_tp.TILE_TOKENS))
         self.slots2 = down_tp.NSPLIT_MAX * self.tpq
+        self.munits = max(1, mid_m * (H // 512))
+
+    def add_tp(self):
+        """Collective: the TP-layout w2's tiers' buffers (reduce_flag, Down_tp, the decode Down, moesum_lamport), once;
+        a no-op when they exist. The w2h layers' tiers read none of them."""
+        if self.heap is not None:
+            return
+        world, H, m_max = self.world, self.H, self.m_max
+        rps = -(-m_max // world)
         rps2 = max(
             (-(-m_max // tt) + world - 1) // world * tt for tt in down_tp.TILE_TOKENS
         )
-        self.munits = max(1, mid_m * (H // 512))
-        i32, bf16, dev = torch.int32, torch.bfloat16, comm.device
+        i32, bf16, dev = torch.int32, torch.bfloat16, self.comm.device
         self.heap, bufs = self._heap(
             ((m_max, H), bf16, None),
             ((max((world - 1) * rps, world * rps2), H), bf16, None),
@@ -342,16 +352,17 @@ class Workspace:
         that no kernel of any rank runs meanwhile."""
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
-        self.flags.zero_()
-        self.epoch.zero_()
-        self.flags2.zero_()
-        self.epoch2.zero_()
-        self.ctr.zero_()
-        self.dinbox.fill_(decode.SENTINEL)
-        self.parity.zero_()
-        self.minbox.fill_(cross_rank.SENTINEL)
-        self.mland.fill_(cross_rank.SENTINEL)
-        self.mparity.zero_()
+        if self.heap is not None:
+            self.flags.zero_()
+            self.epoch.zero_()
+            self.flags2.zero_()
+            self.epoch2.zero_()
+            self.ctr.zero_()
+            self.dinbox.fill_(decode.SENTINEL)
+            self.parity.zero_()
+            self.minbox.fill_(cross_rank.SENTINEL)
+            self.mland.fill_(cross_rank.SENTINEL)
+            self.mparity.zero_()
         for dh in self.dh.values():
             dh.land.fill_(decode.SENTINEL)
             dh.exit.fill_(decode.SENTINEL)
@@ -379,7 +390,8 @@ class Workspace:
 
     def close(self):
         """Collective."""
-        self.heap.close()
+        if self.heap is not None:
+            self.heap.close()
         for dh in self.dh.values():
             dh.heap.close()
         self.dh = {}
@@ -412,7 +424,7 @@ class Workspace:
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
-        self.landing = self.inbox = self.flags = self.tab = self.epoch = None
+        self.heap = self.landing = self.inbox = self.flags = self.tab = self.epoch = None
         self.flags2 = self.tab2 = self.epoch2 = self.ctr = None
         self.dinbox = self.dtab = self.parity = None
         self.minbox = self.mland = self.mtab = self.mparity = None
