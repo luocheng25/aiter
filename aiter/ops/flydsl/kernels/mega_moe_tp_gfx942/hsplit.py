@@ -20,6 +20,7 @@ from .common import (
     ERR_ENTRY,
     ERR_SUM,
     SYS,
+    WORLDS,
     _address,
     _ballot_any,
     _bf16_pair,
@@ -179,7 +180,7 @@ def _route_rsrcs(p_r, p_loc, p_tw, M, COLS):
 
 
 @functools.cache
-def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, TW=True):
+def compile_route_sum(*, N, TOPK, COLS, WGS, WORLD, PITCH=0, COL0=0, TW=True):
     """Launcher (routes, loc, tw, out, M, rank, stream): the H-split's X for columns COL0 .. COL0 + N - 1 of
     routes (BF16 [rows, PITCH or N] by sorted row, down_lm's: scaled already; loc int32 [M, COLS], < 0: none) and the
     other ranks' tokens (t // (M / WORLD) != rank): token t's sum over the routed slots s < TOPK of routes[loc[t, s]] x
@@ -214,16 +215,16 @@ def compile_route_sum(*, N, TOPK, COLS, WGS=1216, WORLD=4, PITCH=0, COL0=0, TW=T
 
 
 @functools.cache
-def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS=1216, TW=True, SH=True):
+def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
     """Launcher (land, shared, home, flags, epoch, err, routes, loc, tw, M, rank, limit, stream): the H-split's
     home output of rank's tokens (home, shared BF16 [M / WORLD, WORLD NP]; f32 adds rounded to nearest even), one
     launch after the last push, WGS workgroups of 256 threads: first rank's own NP columns, home[t, rank NP + c] =
     the route sum of global token rank M / WORLD + t (compile_route_sum's, PITCH NP, from column 0) + shared[t, the
     same]; then per column group of GROUPS ((COL0, COLS, OFF, AT) each, in order) wave 0 of every workgroup waits
-    until every other rank's flags[AT + src] is this call's epoch (compile_ag_wait's, at most limit, then ERR_ENTRY in
-    err) and the workgroup adds what they pushed (compile_push's landing: rank q's block [M / WORLD, COLS] BF16 at
-    land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c]. TW: as
-    compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
+    until every other rank's flags[AT + src] (AT: midag.push_flag's) is this call's epoch (at most limit, then
+    ERR_ENTRY in err) and the workgroup adds what they pushed (compile_push's landing: rank q's block [M / WORLD,
+    COLS] BF16 at land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c].
+    TW: as compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
     assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _, _ in GROUPS), (WORLD, GROUPS)
     CHO = NP // 8
 
@@ -249,7 +250,7 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS=1216, TW=True, SH=Tr
             _store(home, _add_bf16(words, _load(sh, hoff, 0, 4)) if SH else words, hoff)
 
         _loop(g, m * CHO, WGS * 256, own)
-        flags = _rsrc(_address(p_flags), midag.FLAG_WORDS * 4)
+        flags = _rsrc(_address(p_flags), midag.flag_words(WORLD) * 4)
         want = midag._epoch(p_epoch)
         peer = (lane < WORLD) & (lane != rank)
         for col0, cols, off, at in GROUPS:
@@ -294,7 +295,7 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
     unit's parity flipped. The workgroup arriving last at lpar[1] flips lpar[0] and zeroes lpar[1]. tab int64 [WORLD]
     (as int32): every rank's inbox (cat_inbox_words, all ones when allocated); parity int32 [UNITS], lpar int32 [2]
     (zero when allocated); M NP / CAT_UNIT_COLS <= UNITS."""
-    assert WORLD in (2, 4, 8) and NP % CAT_UNIT_COLS == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
+    assert WORLD in WORLDS and NP % CAT_UNIT_COLS == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
     CU = NP // CAT_UNIT_COLS
     INBOX = cat_inbox_words(UNITS, WORLD) * 4
     ROW = WORLD * NP * 2

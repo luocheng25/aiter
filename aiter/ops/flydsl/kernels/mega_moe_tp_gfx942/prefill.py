@@ -18,6 +18,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import make_gemm_helpers
 from .common import (
+    ACTS,
     D_BLOCK_BYTES,
     SYS,
     W16_BLOCK_BYTES,
@@ -28,7 +29,6 @@ from .common import (
     _buffer_rsrc,
     _buffer_view,
     _perm,
-    _silu_mul,
     _swap_halves,
     _uniform,
     _vstore,
@@ -46,8 +46,6 @@ from .common import (
     load_dwordx4,
     sorted_blocks,
     store_vector,
-    swiglu_clamp,
-    swiglu_kernel_name,
     weight_bytes,
 )
 
@@ -153,19 +151,24 @@ def compile_a8w4_gemm1(
     TOPK,
     E,
     SWIGLU_LIMIT=0.0,
+    ACT="swiglu",
     XCD_CHUNK=0,
     PERSIST=0,
     XCDS=XCDS,
     W16=False,
 ):
-    """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = SiLU(gate) * up per route
-    (torch's RNE bits; SWIGLU_LIMIT > 0 clamps gate, up). N = 2I (gate rows first, I % 64 == 0), K = H (% 256),
-    64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (A8W4 layout), out (M * TOPK * I * 2 <
-    2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids, w_scale f32 [E, N], x_scale f32
-    [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the XCDs; PERSIST: the persistent
-    ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on XCD L % XCDS). W16: w /
-    w_delta in the 16-byte layout of common.py."""
+    """Prefill Gate/Up launcher (BM 64 x BN 128, TILE_K 128): out BF16 [M, TOPK, I] = the common.ACTS[ACT] mid
+    (SwiGLU: SiLU(gate) * up, SWIGLU_LIMIT > 0 clamps gate, up) per route (torch's RNE bits). N = 2I (gate rows
+    first, I % 64 == 0), K = H (% 256), 64-row sorted blocks. Launch arguments: x FP8 [M, K], w / w_delta (A8W4
+    layout), out (M * TOPK * I * 2 < 2**31), sorted_ids, sorted_weights (unused), sorted_expert_ids, num_valid_ids,
+    w_scale f32 [E, N], x_scale f32 [M], M, task_num, stream. XCD_CHUNK > 0: chunks of sorted blocks dealt to the
+    XCDs; PERSIST: the persistent ping-pong (K % 512 == 0, K >= 2560); XCDS: the device's XCDs (workgroup L runs on
+    XCD L % XCDS). W16: w / w_delta in the 16-byte layout of common.py."""
     BM, BN, TILE_K = 64, 128, 128
+    act = ACTS[ACT]
+    act_clamp, act_fn = act.clamp, act.act
+    # PERSIST's epilogue VALU units: deq 4 v_mul and the clamp, out the act, 4 of RNE and 1 a pair (v_perm)
+    deq_valu, out_valu = 4 + act.clamp_valu * (SWIGLU_LIMIT > 0), act.act_valu + 4
     assert (N // 2) % (BN // 2) == 0, f"I={N // 2} must be a multiple of {BN // 2}"
     assert K % (2 * TILE_K) == 0, f"K={K} needs an even number of {TILE_K}-wide tiles"
     a_lds_size = BM * TILE_K
@@ -227,7 +230,7 @@ def compile_a8w4_gemm1(
             for m in range_constexpr(m_reps):
                 gate = gate_frag[None, m, n].load()
                 up = up_frag[None, m, n].load()
-                acc = [_silu_mul(gate[j], up[j]) for j in range_constexpr(gate.numel)]
+                acc = [act_fn(gate[j], up[j]) for j in range_constexpr(gate.numel)]
                 offset = row_bytes + (channel + m * 64) * 2
                 # Padding rows carry token id >= M: redirect them past the buffer end.
                 offset = (token < M).select(offset, oob)
@@ -660,7 +663,7 @@ def compile_a8w4_gemm1(
                 cg_items = []
                 cu_items = []
                 for v in range_constexpr(4):
-                    g, u = swiglu_clamp(
+                    g, u = act_clamp(
                         cg[v] * sg_v[v] * a_sc, cu[v] * su_v[v] * a_sc, SWIGLU_LIMIT
                     )
                     cg_items.append(g)
@@ -1120,26 +1123,24 @@ def compile_a8w4_gemm1(
                             u0 = c_prev[1][None, 0, n].load()[ch]
                         else:
                             g0, u0 = ep[("g0", n, ch)], ep[("u0", n, ch)]
-                        ep[("g", n, ch)], ep[("u", n, ch)] = swiglu_clamp(
+                        ep[("g", n, ch)], ep[("u", n, ch)] = act_clamp(
                             g0 * sg[ch] * ep["a_sc"][n],
                             u0 * su[ch] * ep["a_sc"][n],
                             SWIGLU_LIMIT,
                         )
 
-                    # 4 v_mul (+ v_min, v_med3 with the SwiGLU limit)
-                    units.append((deq, 6 if SWIGLU_LIMIT > 0 else 4))
+                    units.append((deq, deq_valu))
                 else:
 
                     def silu(n=n, ch=ch):
-                        ep[("o", n, ch)] = _silu_mul(ep[("g", n, ch)], ep[("u", n, ch)])
+                        ep[("o", n, ch)] = act_fn(ep[("g", n, ch)], ep[("u", n, ch)])
                         ep[("b", n, ch)] = _bf16_rne_bits(ep[("o", n, ch)])
                         if const_expr(ch % 2 == 1):
                             ep[("w", n, ch // 2)] = _bf16_pair(
                                 ep[("b", n, ch)], ep[("b", n, ch - 1)]
                             )
 
-                    # 2 of them TRANS (v_exp, v_rcp), + 4 (RNE) + 1 a pair (v_perm)
-                    units.append((silu, 6 + 4 + ch % 2))
+                    units.append((silu, out_valu + ch % 2))
             return units
 
         def epi_store(ep, out_buf, n_tile, n):
@@ -1521,7 +1522,7 @@ def compile_a8w4_gemm1(
         sorted_lds: fx.Array[fx.Int32, 2 * BM, 16]
         gemm: PTBuffers
 
-    @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill_pt", SWIGLU_LIMIT))
+    @flyc.kernel(name=act.kernel_name("a8w4_gateup_prefill_pt", SWIGLU_LIMIT))
     def a8w4_gateup_prefill_pt(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,
@@ -1583,7 +1584,7 @@ def compile_a8w4_gemm1(
                 p_sorted_expert_ids,
             )
 
-    @flyc.kernel(name=swiglu_kernel_name("a8w4_gateup_prefill", SWIGLU_LIMIT))
+    @flyc.kernel(name=act.kernel_name("a8w4_gateup_prefill", SWIGLU_LIMIT))
     def a8w4_gateup_prefill(
         p_input: fx.Pointer,
         p_weight: fx.Pointer,

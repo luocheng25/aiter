@@ -8,7 +8,18 @@ state."""
 import dataclasses
 import functools
 
-from . import common, cross_rank, decode, down_tp, gateup_lm, hsplit, midag, stream
+from . import (
+    common,
+    cross_rank,
+    decode,
+    down_lm,
+    down_tp,
+    gateup_lm,
+    hsplit,
+    midag,
+    sdma,
+    stream,
+)
 
 # The fused shared expert's weight loads non-temporal (SHARED_AUX 2) up to this many shared blocks, else cached.
 SHARED_NT_MAX_BLOCKS = 8
@@ -17,6 +28,8 @@ SHARED_NT_MAX_BLOCKS = 8
 # GATEUP_FEW_WAVES_MIN_ROUTES routes of GATEUP_FEW_WAVES_MIN_E experts (H a multiple of 512).
 GATEUP_XCD_CHUNK_H5120, DOWN_XCD_CHUNK_H5120, XCD_MIN_ROUTES_H5120 = 1, 4, 16384
 GATEUP_FEW_WAVES_MIN_E, GATEUP_FEW_WAVES_MIN_ROUTES = 256, 98304
+# The prefill H-split's x all-gathered by SDMA in chunks of that many rows (compile_x_send CROWS; kernels.md 3.1 A).
+HSPLIT_XAG_ROWS = 768
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,10 +61,10 @@ class Stream:
     (its GEMM chain on the side stream, one more route of the exit's sum: _SharedFold). down, the Down and the exit:
     "lamport" (moesum_lamport), "flag" (ag_rs: reduce_flag), "tp" (ar: the streamed Down_tp of the DownTP fields tp,
     then its gather), "h" (ag_rs, ModelLayer.w2h: the stream H-split, kernels.md 3.5 E2), "h_ar" (ar, w2h: the ar
-    stream H-split, its Down H's (waves, column blocks a wave, loads in flight) down_h, 3.5 E3). rxcd (H-splits):
-    the routed blocks in XCD chunks of that many sorted blocks. The ag_rs entry: wgs, quant_ag DIRECT on that many
-    workgroups (0: not DIRECT); head, it sends only the rows' first head 1024-byte chunks, the Gate/Up the rest;
-    sort_in, it runs as the sort's first workgroups (stream_prep ENTRY)."""
+    stream H-split, 3.5 E3); down_h (the H-splits): their Down H's (waves, column blocks a wave, loads in flight).
+    rxcd (H-splits): the routed blocks in XCD chunks of that many sorted blocks. The ag_rs entry: wgs, quant_ag DIRECT
+    on that many workgroups (0: not DIRECT); head, it sends only the rows' first head 1024-byte chunks, the Gate/Up
+    the rest; sort_in, it runs as the sort's first workgroups (stream_prep ENTRY)."""
 
     block: int
     shared: str = "fused"
@@ -294,7 +307,8 @@ def _stream_steps(model, mode, M, row):
         steps = (quant_ag, Step("prep", "a8w4_stream_sort" + "_det" * h, prep))
     if h:
         send = Step("hsplit_send", f"{midag.SEND_NAME}_bm{B}_cs")
-        return (*steps, send, gate, Step("down_stream_h", f"a8w4_down_stream_h_bm{B}_sh_g128"), *_HSS)
+        down = Step("down_stream_h", f"a8w4_down_stream_h_bm{B}_sh_g128", (("down_h", row.down_h),))
+        return (*steps, send, gate, down, *_HSS)
     fork, join = ((), ()) if fused else (_FORK, (_JOIN,))
     steps = (*steps, gate, *fork, Step("row_quant", "a8w4_row_quant_fp8"))
     if row.down == "tp":  # the fold's rows before the Down_tp that reads them
@@ -367,7 +381,7 @@ def _hsplit_steps(row):
         whole = (("EXTRA", cb0 + ncb),) if gi == len(groups) - 2 else (("TRIM", True),) if gi == len(groups) - 1 else ()
         kw = (("CB0", cb0), ("NCB", ncb), *opts, *whole)
         steps += [Step("down_lm", f"a8w4_down_lm{64 * P}_h_c{cb0}{ncb}", kw)]
-        steps += [Step("route_sum", f"{hsplit.ROUTE_SUM_NAME}_wt_rs_c{256 * cb0}")]
+        steps += [Step("route_sum", f"{hsplit.ROUTE_SUM_NAME}_wt_rs_c{down_lm.BN * cb0}")]
         steps += [Step("push", midag.PUSH_NAME + f"_g{gi}" * (gi > 0))]
         cb0 += ncb
     return (*steps, _LOCAL_JOIN, Step("y", hsplit.Y_NAME), Step("mark", "hsplit_y"))
@@ -376,11 +390,13 @@ def _hsplit_steps(row):
 def _stream_rules(model, mode, row):
     h, ag_rs = row.down in ("h", "h_ar"), mode == "ag_rs"
     downs = ("lamport", "flag", "h") if ag_rs else ("lamport", "tp", "h_ar")
+    waves, blocks, _ = row.down_h or (1, 1, 1)
     return (
         (row.block in (16, 32, 64) and row.shared in ("fused", "fold"), "block 16 / 32 / 64, shared fused / fold"),
         (row.down in downs, f"down one of {downs}"),
         (h == model.w2h and (not h or row.shared == "fused"), "h / h_ar (fused) on w2h layers, TP downs else"),
-        (bool(row.tp) == (row.down == "tp") and len(row.down_h) == 3 * (row.down == "h_ar"), "tp (tp), down_h (h_ar)"),
+        (bool(row.tp) == (row.down == "tp") and len(row.down_h) == 3 * h, "tp (tp), down_h (h_ar) and h"),
+        (model.hidden // model.world % (16 * blocks * waves) == 0, "down_h: H / world in 16 R W-column blocks"),
         (not row.rxcd or h, "rxcd on the H-splits"),
         (ag_rs or not (row.wgs or row.head is not None or row.sort_in), "the entry (wgs, head, sort_in) on ag_rs"),
         (row.head is None and not row.sort_in or row.wgs > 0 and row.shared == "fused", "head / sort_in: wgs, fused"),
@@ -390,7 +406,8 @@ def _stream_rules(model, mode, row):
 def _prefill_rules(model, mode, row):
     h, ag_rs, local = row.down == "h", mode == "ag_rs", row.shared == "local"
     _, groups, _ = row.lm if len(row.lm) == 3 else (0, (0,), ())
-    hn, lm_ok = model.hidden // model.world, row.preq and model.w1_w16 and model.experts <= gateup_lm.E_MAX
+    hn, bn = model.hidden // model.world, down_lm.BN
+    lm_ok = row.preq and model.w1_w16 and model.experts <= gateup_lm.E_MAX
     return (
         (row.down in ("tp", "h") and h == model.w2h and (ag_rs or not h), "down h (ag_rs) on w2h layers, tp else"),
         (bool(row.tp) != h and len(row.lm) == 3 * h, "tp (tp), lm (h)"),
@@ -399,13 +416,46 @@ def _prefill_rules(model, mode, row):
         (ag_rs or not (row.wgs or row.preq), "the entry (wgs, preq) on ag_rs"),
         (not row.preq or local and row.wgs > 0, "preq: local, wgs"),
         (not h or lm_ok, "h: preq, w1_w16, at most gateup_lm.E_MAX experts"),
-        (not h or 256 * sum(groups) == hn and 1 < len(groups) <= midag.PUSH_GROUPS and groups[-1] == 1,
-         "lm's column groups: H / world in 256-column blocks, 2 .. midag.PUSH_GROUPS, the last one block"),
+        (not h or bn * sum(groups) == hn and 1 < len(groups) <= midag.PUSH_GROUPS and groups[-1] == 1,
+         f"lm's column groups: H / world in {bn}-column blocks, 2 .. midag.PUSH_GROUPS, the last one block"),
+    )
+
+
+def _premises(model):
+    # The premises of the kernels the tables' rows take, (ok, premise) pairs (the kernels assert them too); check()
+    # lists the unmet ones once the tables keep their contracts.
+    rows = [row for mode in model.modes for _, row in getattr(model, mode).rows]
+    used = {row.kernel if isinstance(row, Decode) else row.down for row in rows}
+    prefill_h = any(isinstance(row, Prefill) and row.down == "h" for row in rows)
+    W, H, I, ag_rs = model.world, model.hidden, model.inter, "ag_rs" in model.modes
+    cols = model.topk + 1  # the routing columns: topk, then the shared expert's
+    return (
+        (model.act in common.ACTS, f"act one of common.ACTS {tuple(common.ACTS)}"),
+        (W in common.WORLDS, f"world one of common.WORLDS {common.WORLDS}"),
+        (H % stream.PREP_CHUNK == 0, f"H a multiple of stream.PREP_CHUNK ({stream.PREP_CHUNK})"),
+        (not ag_rs or cols <= cross_rank.AG_WIDTH_MAX,
+         f"ag_rs: at most cross_rank.AG_WIDTH_MAX ({cross_rank.AG_WIDTH_MAX}) routing columns"),
+        (not ag_rs or H % cross_rank.AG_CHUNK == 0,
+         f"ag_rs: H a multiple of cross_rank.AG_CHUNK ({cross_rank.AG_CHUNK})"),
+        ("two" not in used or cols <= decode.MIXED_COLS_MAX,
+         f"two: at most decode.MIXED_COLS_MAX ({decode.MIXED_COLS_MAX}) routing columns"),
+        ("tp" not in used or W in down_tp.WORLDS, f"tp: world one of down_tp.WORLDS {down_tp.WORLDS}"),
+        ("fused_h" not in used or (W, cols) == (decode.FUSED_H_WORLD, decode.FUSED_H_COLS) and I % 512 == 64,
+         f"fused_h: world decode.FUSED_H_WORLD ({decode.FUSED_H_WORLD}), decode.FUSED_H_COLS ({decode.FUSED_H_COLS})"
+         + " routing columns, I = 512 k + 64"),
+        (not used & {"fused_h", "h", "h_ar"} or model.w1_w16 and I % 128 == 64, "the H-splits: w1_w16, I = 128 k + 64"),
+        ("h" not in used or W in midag.WORLDS, f"h: world one of midag.WORLDS {midag.WORLDS}"),
+        ("h_ar" not in used or H // W % hsplit.CAT_UNIT_COLS == 0,
+         f"h_ar: H / world a multiple of hsplit.CAT_UNIT_COLS ({hsplit.CAT_UNIT_COLS})"),
+        (not prefill_h or model.experts <= midag.E_MAX, f"prefill h: at most midag.E_MAX ({midag.E_MAX}) experts"),
+        (not prefill_h or HSPLIT_XAG_ROWS * H <= sdma.CHUNK,
+         f"prefill h: HSPLIT_XAG_ROWS ({HSPLIT_XAG_ROWS}) rows of H bytes within sdma.CHUNK ({sdma.CHUNK})"),
     )
 
 
 def check(model):
-    """Raise ValueError where a model layer's tables break their contracts (ModelLayer, so on building MODELS)."""
+    """Raise ValueError where a model layer's tables break their contracts, else where its shape breaks premises of the
+    kernels its tables take (listing them; ModelLayer, so on building MODELS)."""
     for mode in ("ar", "ag_rs"):
         t = getattr(model, mode)
         if (t is None) == (mode in model.modes):
@@ -438,3 +488,6 @@ def check(model):
             raise ValueError(f"{model.name} {mode}: chunks past an ar table's last row, an h_ar one")
         if t.chunks == (b is None):
             raise ValueError(f"{model.name} {mode}: past the last row chunks, else the last row's bound None")
+    unmet = [premise for ok, premise in _premises(model) if not ok]
+    if unmet:
+        raise ValueError(f"{model.name} {model.shape}: the kernels of its tables need {'; '.join(unmet)}")

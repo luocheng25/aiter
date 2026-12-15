@@ -16,6 +16,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from ..communication_ops_utils import _to_ptr_global, atomic_add_global_at, atomic_or_global_at
 from .common import (
+    ACTS,
     ERR_ENTRY,
     SYS,
     _DROP,
@@ -36,7 +37,6 @@ from .common import (
     _pack_fp8x4,
     _recip,
     _rsrc,
-    _silu_mul,
     _spin,
     _uniform,
     _when,
@@ -44,10 +44,9 @@ from .common import (
     delta_dwords_w16,
     fp8_lut,
     launcher,
-    swiglu_clamp,
     weight_bytes,
 )
-from .midag import XAG, x_tag
+from .midag import x_tag, xag_flag
 from .prefill import _bf16_rne_bits, _pin
 from .stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
 
@@ -65,12 +64,18 @@ E_MAX = 512  # experts of the tile map (one a thread)
 TW_MAX = 1024  # unused words past the tile map (they keep XR_AT and the LDS size)
 T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4  # tile map: experts' first / last block, tiles before them; wave totals; words
 TICK_Q = 16  # words from one XCD queue's ticket counter to the next (64 B apart)
-TICK_WORDS = TICK_Q * 9  # the 8 queues' ticket counters, then the count of workgroups done taking (zero between
-# launches: the last workgroup done resets them)
+XCDS_MAX = 8  # XCD queues
+TICK_WORDS = TICK_Q * (XCDS_MAX + 1)  # the queues' ticket counters, then the count of workgroups done taking (zero
+# between launches: the last workgroup done resets them)
 # Stages of an item (its K block s // P, packet s % P; counted back from its end S) of the next item's ticket:
 # taken, resolved (thread 0; a queue out of tickets: the others' in turn), read by every wave with the tile search (two
 # ballots), the tile's expert and sorted ids, its x offsets and W descriptors (before the next item's first loads)
 TK_END = (12, 9, 8, 7, 6)
+
+
+def land_row_bytes(I):
+    """Bytes a landing row takes (QOUT): I FP8, then its ceil(I / 128) f32 scales of the 1 x 128 groups."""
+    return I + 4 * -(-I // 128)
 
 
 def kernel_name(P=2):
@@ -156,8 +161,8 @@ def _decode16(raw4, delta, j):
     return _decode_words(raw4[0:2], lut) + _decode_words(raw4[2:4], lut)
 
 
-def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_CH=40, XCDS=8, CUS=304, PF=2, WPF=None,
-                           SKIP=2, IL=None, PK=0, TKS=None, WORLD=4):
+def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, ACT="swiglu", CHB=64, XCD_CH=40, XCDS, CUS, PF=2,
+                           WPF=None, SKIP=2, IL=None, PK=0, TKS=None, WORLD):
     """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, xrow,
     xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_gateup_lm<64 P>_g128 on CUS persistent workgroups of 512
     threads (M8: x arrives while it runs).
@@ -171,9 +176,9 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     XCDS's in order, then of the others' (tick int32 [TICK_WORDS]: zero at the launch, zero again at its end).
 
     land uint8 [blocks, 64, QOUT] (QOUT = I + 4 NT; the rows of a tile's blocks, every one of them): a block's 64 x I
-    FP8 by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32): mid = BF16 of SiLU(gate) * up (acc *
-    w_scale * x_scale, clamped by SWIGLU_LIMIT), scale = amax / 240 of the row's group (0: 1), FP8 = RN(x * min(1 /
-    scale, G128_CLAMP)).
+    FP8 by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32): mid = BF16 of the common.ACTS[ACT] mid
+    (SwiGLU: SiLU(gate) * up, clamped by SWIGLU_LIMIT) of acc * w_scale * x_scale, scale = amax / 240 of the row's group
+    (0: 1), FP8 = RN(x * min(1 / scale, G128_CLAMP)).
     cnt int32 [chunks]: chunk c of CHB blocks gets 1 per item and block of the item in c (NT x its blocks in all), each
     once the item's stores are complete (ag_send NB = NT).
 
@@ -186,21 +191,22 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     phases a packet in the next item's first stages. The next item's ticket in the stages TKS (default S - TK_END,
     S = 2 NBLK: in the peeled end).
 
-    x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs, flags[XAG
-    + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of expert e is taken once
-    every other rank's count reaches xneed int32 [WORLD, E][s][e] (wave 0 waits, at most limit, then ERR_ENTRY in err;
-    loaded into LDS at the start)."""
+    x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs,
+    flags[midag.xag_flag(WORLD) + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of
+    expert e is taken once every other rank's count reaches xneed int32 [WORLD, E][s][e] (wave 0 waits, at most limit,
+    then ERR_ENTRY in err; loaded into LDS at the start)."""
     if IL is None:
         IL = int(P == 2 and SKIP == 2 and WPF in (None, 2))
     WPF = WPF or (2 if IL else 1)
     assert P in (2, 4) and SKIP in (2, 3) and WPF in (1, 2) and E <= E_MAX and CUS % XCDS == 0, (P, SKIP, WPF, E, CUS)
     assert E_MAX == 64 * 8  # search_wave: 8 experts a lane
+    assert XCDS <= XCDS_MAX and XCDS & (XCDS - 1) == 0, XCDS  # its queues: (home + i) & (XCDS - 1)
     assert not IL or (P == 2 and SKIP == 2 and WPF == 2), (IL, P, SKIP, WPF)
     I = N // 2
     assert I % 64 == 0 and K % 512 == 0, (N, K)
     I16 = I // 16
     NT = -(-I16 // BNC)
-    QOUT = I + 4 * NT
+    QOUT = land_row_bytes(I)
     GBLK = 64 * QOUT
     NBLK = K // 128
     KD = delta_dwords_w16(K)
@@ -228,6 +234,8 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
     XR_AT = TM + T_LDS  # xneed [WORLD][E], then the seen counts [WORLD]
+    act_clamp, act_fn, lm_valu = ACTS[ACT].clamp, ACTS[ACT].act, ACTS[ACT].lm_valu
+    XAG_AT = xag_flag(WORLD)  # flags' x_send words, a source rank each
 
     def body(tid, lane, wave, L, lds, ptrs, M, xr):
         p_x, p_w, p_d, p_land, p_cnt, p_ids, p_se, p_nv, p_ws, p_xs, p_tk = ptrs
@@ -339,10 +347,10 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                 def spin():
                     err = _rsrc(_address(p_err), 4)
                     failed = fx.Int32(_load(err, 0, 0, 1, aux=SYS)[0]) != 0
-                    flags = _rsrc(_address(p_flags), (XAG + WORLD) * 4)
+                    flags = _rsrc(_address(p_flags), (XAG_AT + WORLD) * 4)
 
                     def poll():
-                        got = fx.Int32(_load(flags, live.select(lane * 4, fx.Int32(_DROP)), XAG * 4, 1, aux=SYS)[0])
+                        got = fx.Int32(_load(flags, live.select(lane * 4, fx.Int32(_DROP)), XAG_AT * 4, 1, aux=SYS)[0])
                         return _ballot_any(live & (got - base < need)), [got - base]
 
                     late, (got,) = _spin(poll, failed.select(fx.Int32(0), limit), carry=1)
@@ -499,8 +507,8 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
             def one(v):
                 def fn():
                     xs = xsv[r]
-                    gg, uu = swiglu_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
-                    vals[v] = _silu_mul(gg, uu)
+                    gg, uu = act_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
+                    vals[v] = act_fn(gg, uu)
                 return fn
 
             def fin():
@@ -510,7 +518,7 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                     m = fx.maxnumf(m, abs(x))
                 d["xb"], d["m"] = xb, m
 
-            return [(one(v), 13) for v in range(4)] + [(fin, 24)]
+            return [(one(v), lm_valu) for v in range(4)] + [(fin, 24)]
 
         def ep_x(p, r, m):
             # IL, memory part: the row's |max| over this wave's 4 lane groups -> LDS
@@ -567,8 +575,8 @@ def compile_a8w4_gateup_lm(*, N, K, TOPK, E, P=2, SWIGLU_LIMIT=0.0, CHB=64, XCD_
                 xs = xsv[r]
                 vals = []
                 for v in range(4):
-                    gg, uu = swiglu_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
-                    vals.append(_silu_mul(gg, uu))
+                    gg, uu = act_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
+                    vals.append(act_fn(gg, uu))
                 out.append(vals)
             return out
 

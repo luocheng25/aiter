@@ -3,11 +3,11 @@
 
 """The mid all-gather of the H-split Down (kernels.md 3.5 E): every rank's mid quarter, by sorted row (the sorted
 blocks are the same on every rank), to the other ranks by SDMA while the Gate/Up quantizes it (gateup_lm, the stream
-Gate/Up's QLAND: each block's stores counted in its chunk of CHB sorted blocks). ag_send (before the Gate/Up) has one SDMA queue per peer POLL each
-chunk's count, COPY its rows into the peer's landing slot of this rank and FENCE the peer's chunk flag, then its done
-flag; push sends the route sums to their home ranks on the same queues, ag_wait waits for the peers' push flags.
-x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes (x_order: in the order of their
-least routed expert, with the tables gateup_lm takes them by).
+Gate/Up's QLAND: each block's stores counted in its chunk of CHB sorted blocks). ag_send (before the Gate/Up) has one
+SDMA queue per peer POLL each chunk's count, COPY its rows into the peer's landing slot of this rank and FENCE the
+peer's chunk flag, then its done flag; push sends the route sums to their home ranks on the same queues (hsplit's Y
+waits for their flags). x_send ahead of them sends this rank's quantized x rows into the peers' entry inboxes
+(x_order: in the order of their least routed expert, with the tables gateup_lm takes them by).
 Landing: Workspace.add_midag (land [WORLD, rows, ROWB] bytes, this rank's slot its own rows); the queues and flags:
 Workspace.add_xag."""
 
@@ -24,7 +24,6 @@ from .common import (
     ERR_ENTRY,
     SYS,
     _address,
-    _ballot_any,
     _bpermute,
     _entry,
     _load,
@@ -42,18 +41,40 @@ from .stream import _lds_base, _lds_inc, _lds_put, _lds_word
 
 ROWS = 64  # rows of a sorted block
 CH_MAX = 1024  # chunk counters / flags per source rank
-DONE = 4 * CH_MAX  # flags: [src * CH_MAX + c] chunk c of rank src landed, DONE + src: all of src's
-PUSHED = DONE + 4  # PUSHED + 4 g + src: rank src's route sums of column group g of this rank's tokens landed
 PUSH_GROUPS = 8  # column groups with a flag each (compile_push GROUP)
-XAG = PUSHED + 4 * PUSH_GROUPS  # XAG + src: x_tag(epoch, rows of rank src's x landed here so far), compile_x_send
-FLAG_WORDS = XAG + 4
 PER = 3  # ring slots per chunk: POLL, COPY, FENCE
 SEND_NAME = "a8w4_midag_send"
-WAIT_NAME = "a8w4_midag_wait"
 PUSH_NAME = "a8w4_hsplit_push"
 XSEND_NAME = "a8w4_xag_send"
 XORDER_NAME = "a8w4_xag_order"
 XO_WAVES, XO_KEYS = 16, 512  # compile_x_order: waves, counters (least expert 0 .. E)
+E_MAX = XO_KEYS - 2  # experts compile_x_order takes
+WORLDS = (4,)  # the ranks the SDMA kernels (x_send, ag_send, push) take
+
+
+# A rank's flags (Workspace.add_xag's gflags, int32 [flag_words(WORLD)]) by source rank src: [src CH_MAX + c] chunk c of
+# src's mid landed (ag_send), done_flag(WORLD) + src all of it; push_flag(WORLD, g) + src src's route sums of column
+# group g of this rank's tokens (push); xag_flag(WORLD) + src x_tag(epoch, rows of src's x landed here so far) (x_send).
+def done_flag(WORLD):
+    return WORLD * CH_MAX
+
+
+def push_flag(WORLD, g):
+    return done_flag(WORLD) + WORLD * (1 + g)
+
+
+def xag_flag(WORLD):
+    return push_flag(WORLD, PUSH_GROUPS)
+
+
+def flag_words(WORLD):
+    return xag_flag(WORLD) + WORLD
+
+
+def _peers(WORLD):
+    # The send / push kernels' peers rank + 1 + k (& (WORLD - 1)), a wave of their 256 threads and an SDMA queue each.
+    assert WORLD & (WORLD - 1) == 0 and 0 < WORLD - 1 <= 256 // 64 and WORLD in WORLDS, WORLD
+    return WORLD - 1
 
 
 def chunks_max(rows, chb):
@@ -72,7 +93,7 @@ def _epoch(p_epoch):
 
 
 def x_tag(epoch, rows):
-    """An XAG flag value: rows (< 2**20) of an epoch's x landed; read as the wrapping difference to x_tag(epoch, 0)."""
+    """An xag_flag value: rows (< 2**20) of an epoch's x landed; read as the wrapping difference to x_tag(epoch, 0)."""
     return (epoch << 20) + rows
 
 
@@ -90,11 +111,11 @@ def compile_x_send(*, WORLD, H, CROWS):
     rank's m rows of x are quantized in src (FP8 [m, H], SDMA-readable: uncached; this rank's slot of the entry inbox,
     or the rows in compile_x_order's order): wave k of queue k of desc (to rank + 1 + k, idle, else waits up to limit)
     submits per chunk c of CROWS rows COPY them -> this rank's slot of the peer's inbox (qtab int64 [2, WORLD] as
-    int32: row 0 every rank's inbox, xq [WORLD m, H] first), FENCE the peer's flags[XAG + rank] = x_tag(e, its rows so
-    far) (e = epoch[0] + 1: this call's, ag_send's later; tab: ag_send's, only its row 1 read: every rank's flags); then
-    the ring's done. compile_ag_send(IDLE=False) appends after these packets."""
-    assert WORLD == 4 and 0 < CROWS * H <= sdma.CHUNK, (WORLD, CROWS, H)
-    PEERS = WORLD - 1
+    int32: row 0 every rank's inbox, xq [WORLD m, H] first), FENCE the peer's flags[xag_flag(WORLD) + rank] = x_tag(e,
+    its rows so far) (e = epoch[0] + 1: this call's, ag_send's later; tab: ag_send's, only its row 1 read: every rank's
+    flags); then the ring's done. compile_ag_send(IDLE=False) appends after these packets."""
+    assert 0 < CROWS * H <= sdma.CHUNK, (CROWS, H)
+    PEERS = _peers(WORLD)
 
     def body(p_desc, p_src, p_qtab, p_tab, p_epoch, p_err, rank, m, limit):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -114,7 +135,7 @@ def compile_x_send(*, WORLD, H, CROWS):
             peer = (rank + 1 + k) & (WORLD - 1)
             src = _address(p_src)
             dst = _entry(qtab, WORLD, 0, peer) + fx.Int64(rank) * fx.Int64(m) * H
-            flag = _entry(tab, WORLD, 1, peer) + fx.Int64(XAG * 4) + fx.Int64(rank * 4)
+            flag = _entry(tab, WORLD, 1, peer) + fx.Int64(xag_flag(WORLD) * 4) + fx.Int64(rank * 4)
             used = (2 * n_chunks + 1) * sdma.SLOT
             nbytes = (used + 63) & ~63
             offset, pad, new = ring.place(wptr, nbytes)
@@ -163,7 +184,7 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
     = rank m + (t's row in the order) on the others, rank m + t here; xneed[rank][e] = this rank's tokens of least
     expert <= e on the others. The entry's quant_ag (after it) publishes them with its flags. U tokens a thread a
     round."""
-    assert E < XO_KEYS - 1 and TOPK < COLS, (E, TOPK, COLS)
+    assert E <= E_MAX and TOPK < COLS, (E, TOPK, COLS)
     NT = 64 * XO_WAVES
 
     def body(p_ids, p_perm, p_tab, rank, m):
@@ -235,16 +256,16 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
 def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False):
     """Launcher (desc, num_valid, cnt, tab, epoch, err, rank, rows, limit, stream), one workgroup of 256 threads before
     the Gate/Up (it adds NB to a chunk's counter per sorted block): epoch[0] += 1 (e); the chunk counters cnt int32
-    [chunks] zeroed (BM 64: cnt[CH_MAX + b] per block too, read by nothing); wave k of queue k of desc (sdma.SdmaQueues to rank + 1 +
-    k, idle, else waits up to limit) submits per chunk c of CHB sorted blocks (blocks: ceil(num_valid / 64)): POLL
-    cnt[c] == NB x its blocks (every IV x 16 engine clocks), COPY its rows (ROWB bytes each) of this rank's slot -> the
-    peer's slot of this rank, FENCE the peer's flags[rank * CH_MAX + c] = e; then the peer's flags[DONE + rank] = e and
-    the ring's done. tab int64 [2, WORLD] (as int32): every rank's land and flags; rows: the slots' row capacity. BM:
-    rows of a sorted block (the stream tier's H-split: 32 or 64). CS (the stream tier's H-split): one more launch
-    argument cs after limit (stream.compile_stream_prep CSTART's): chunk c copies the compact rows cs[c CHB] ..
-    cs[min((c + 1) CHB, blocks)] - 1 (the blocks' valid rows) instead of the blocks' rows."""
-    assert WORLD == 4, WORLD
-    PEERS = WORLD - 1
+    [chunks] zeroed (BM 64: cnt[CH_MAX + b] per block too, read by nothing); wave k of queue k of desc
+    (sdma.SdmaQueues to rank + 1 + k, idle, else waits up to limit) submits per chunk c of CHB sorted blocks (blocks:
+    ceil(num_valid / 64)): POLL cnt[c] == NB x its blocks (every IV x 16 engine clocks), COPY its rows (ROWB bytes
+    each) of this rank's slot -> the peer's slot of this rank, FENCE the peer's flags[rank * CH_MAX + c] = e; then the
+    peer's flags[done_flag(WORLD) + rank] = e and the ring's done. tab int64 [2, WORLD] (as int32): every rank's land
+    and flags; rows: the slots' row capacity. BM: rows of a sorted block (the stream tier's H-split: 32 or 64). CS (the
+    stream tier's H-split): one more launch argument cs after limit (stream.compile_stream_prep CSTART's): chunk c
+    copies the compact rows cs[c CHB] .. cs[min((c + 1) CHB, blocks)] - 1 (the blocks' valid rows) instead of the
+    blocks' rows."""
+    PEERS = _peers(WORLD)
     CH_BYTES = CHB * BM * ROWB
     assert 0 < CH_BYTES <= sdma.CHUNK, CH_BYTES
 
@@ -308,7 +329,7 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False)
                 ring.store(at + 2 * sdma.SLOT, flag)
 
             _loop(lane, n_chunks, 64, chunk)
-            tail = sdma.fence(flags + fx.Int64((DONE + rank) * 4), want) + sdma.nops(4)
+            tail = sdma.fence(flags + fx.Int64((done_flag(WORLD) + rank) * 4), want) + sdma.nops(4)
             tail += sdma.fence(ring.done_address, fx.Int32(new)) + sdma.nops(4)
             ring.store(offset + total * sdma.SLOT, tail, first)
             ring.store(offset + used, sdma.nops(8), first & (nbytes != used))
@@ -338,45 +359,15 @@ def compile_ag_send(*, WORLD, ROWB, CHB, NB, IV=4, IDLE=True, BM=ROWS, CS=False)
 
 
 @functools.cache
-def compile_ag_wait(*, WORLD, AT=DONE):
-    """Launcher (flags, epoch, err, rank, limit, stream), one wave: until every other rank's done flag
-    flags[AT + src] (AT: DONE, PUSHED) is this call's epoch (ag_send's), at most limit (then ERR_ENTRY in err)."""
-
-    name = WAIT_NAME + ("" if AT == DONE else "_push") + (f"_g{(AT - PUSHED) // 4}" if AT >= PUSHED + 4 else "")
-
-    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
-    def kernel(
-        p_flags: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        limit: fx.Int32,
-    ):
-        lane = fx.Int32(gpu.thread_id("x")) & 63
-        want = _epoch(p_epoch)
-        flags = _rsrc(_address(p_flags), FLAG_WORDS * 4)
-        peer = (lane < WORLD) & (lane != rank)
-
-        def pending():
-            seen = fx.Int32(_load_if(flags, peer, (AT + lane) * 4, 1, aux=SYS)[0])
-            return _ballot_any(peer & (((seen - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)))
-
-        late = _spin(pending, limit)
-        _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
-
-    return launcher(kernel, lambda a: (1, 1, 1), (64, 1, 1))
-
-
-@functools.cache
 def compile_push(*, WORLD, BYTES, STRIDE, OFF=0, GROUP=0):
     """Launcher (desc, src, tab, epoch, rank, stream), one workgroup of 256 threads after the H-split's route sums
     (src: [WORLD, BYTES] bytes, block h the sums of rank h's tokens, written through): wave k appends to queue k of
     desc (to rank + 1 + k, after the all-gather's packets) COPY src block p -> rank p's landing block of this rank
     (STRIDE bytes apart; tab int64 [3, WORLD] as int32: row 1 every rank's landing, row 2 its flags), FENCE p's
-    flags[PUSHED + 4 GROUP + rank] = epoch[0] (this call's, ag_send's), the ring's done. compile_ag_wait(AT=PUSHED +
-    4 GROUP) waits for them. OFF: the blocks land OFF bytes into rank's block (the H-split's column group GROUP)."""
-    assert 0 <= GROUP < PUSH_GROUPS and WORLD <= 4, (GROUP, WORLD)
-    PEERS = WORLD - 1
+    flags[push_flag(WORLD, GROUP) + rank] = epoch[0] (this call's, ag_send's), the ring's done (hsplit.compile_y waits
+    for them). OFF: the blocks land OFF bytes into rank's block (the H-split's column group GROUP)."""
+    assert 0 <= GROUP < PUSH_GROUPS, GROUP
+    PEERS = _peers(WORLD)
     NCP = -(-BYTES // sdma.CHUNK)  # COPY packets of a block
 
     def body(p_desc, p_src, p_tab, p_epoch, rank):
@@ -405,7 +396,7 @@ def compile_push(*, WORLD, BYTES, STRIDE, OFF=0, GROUP=0):
                 off = fx.Int64(i * sdma.CHUNK)
                 ring.store(offset + i * sdma.SLOT, sdma.copy_linear(src + off, dst + off, fx.Int32(n)) + sdma.nops(1),
                            first)
-            at = flags + fx.Int64((PUSHED + 4 * GROUP + rank) * 4)
+            at = flags + fx.Int64((push_flag(WORLD, GROUP) + rank) * 4)
             tail = sdma.fence(at, want) + sdma.nops(4)
             tail += sdma.fence(ring.done_address, fx.Int32(new)) + sdma.nops(4)
             ring.store(offset + NCP * sdma.SLOT, tail, first)

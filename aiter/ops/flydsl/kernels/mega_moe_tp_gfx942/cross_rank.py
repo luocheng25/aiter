@@ -21,6 +21,7 @@ from .common import (
     OWN_HOME,
     POISON,
     SYS,
+    WORLDS,
     _abs_bits_max,
     _address,
     _ag_pending,
@@ -104,7 +105,7 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
     H % 512 == 0; out BF16 [M, H] ("dp": this rank's [M / WORLD, H]); tab int64 [2, WORLD] (as int32) inbox / landing
     addresses; parity int32 [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048).
     Each rank owns a unit per call (ar: M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
-    assert WORLD in (2, 4, 8), WORLD
+    assert WORLD in WORLDS, WORLD
     assert H % 512 == 0, H
     assert 0 < TOPK <= 64, TOPK
     assert DEST in DESTS, DEST
@@ -247,7 +248,7 @@ def compile_reduce_flag(*, WORLD, H, TOPK):
     loc int32 [M, TOPK], < 0: none), rounded once; a tile is a token, summed by its home rank (OWN_HOME, no
     broadcast). H % 512 == 0; tab int64 [3, WORLD] (as int32) landing / inbox / flags; epoch int32 [slots], slots >=
     tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads."""
-    assert WORLD in (2, 4, 8), WORLD
+    assert WORLD in WORLDS, WORLD
     assert H % 512 == 0, H
     assert 0 < TOPK <= 64, TOPK
     TT = 1  # tokens per tile
@@ -433,7 +434,8 @@ def ag_push(x_rsrc, ids_rsrc, tw_rsrc, inbox, m, rank, lane, wave, H, WIDTH):
 AG_NAME = "a8w4_quant_ag"
 AG_NWG_MAX = 256
 AG_META = 128  # inbox row: the FP8 row, then the scale, ids and weights (a word each)
-AG_WIDTH_MAX = (AG_META // 4 - 1) // 2
+AG_WIDTH_MAX = (AG_META // 4 - 1) // 2  # routing columns of a row: 1 + 2 WIDTH words
+AG_CHUNK = 1024  # the rows go out in chunks of 64 lanes x 16 bytes
 
 
 def ag_inbox_bytes(H, rows):
@@ -515,8 +517,8 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
     (this one too: the same kernel's sorting workgroups wait for them, ag_sort_arrive); the epoch stored back only
     once those workgroups arrived (AG_SORT_GEN on the count at AG_SDONE of epoch [AG_EPOCH_WORDS]), so that they read
     every push workgroup's epoch of this call."""
-    assert WORLD in (2, 4, 8), WORLD
-    assert H % 1024 == 0, H
+    assert WORLD in WORLDS, WORLD
+    assert H % AG_CHUNK == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
     assert DIRECT or not PREQ
     assert DIRECT or HEAD is None

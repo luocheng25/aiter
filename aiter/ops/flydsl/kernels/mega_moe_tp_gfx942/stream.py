@@ -16,6 +16,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 from ..communication_ops_utils import atomic_add_global_at
 from .common import XCDS as COMMON_XCDS
 from .common import (
+    ACTS,
     _DROP,
     _EPOCH_BITS,
     _SMALL_SCALE,
@@ -26,6 +27,7 @@ from .common import (
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
+    WORLDS,
     XCDS,
     _abs_bits_max,
     _address,
@@ -58,7 +60,6 @@ from .common import (
     _row_scale,
     _rsrc,
     _s_load,
-    _silu_mul,
     _spin,
     _store,
     _store_if,
@@ -75,11 +76,10 @@ from .common import (
     fp8_lut,
     launcher,
     sorted_blocks,
-    swiglu_clamp,
-    swiglu_kernel_name,
     weight_bytes,
 )
 from .cross_rank import (
+    AG_CHUNK,
     AG_STREAM_WORDS,
     ag_name,
     ag_sort_arrive,
@@ -258,6 +258,7 @@ def compile_a8w4_gateup_stream(
     ACT_STEPS,
     W_AUX=0,
     SWIGLU_LIMIT=0.0,
+    ACT="swiglu",
     LUT_LDS=True,
     W16=False,
     SHARED=False,
@@ -274,15 +275,15 @@ def compile_a8w4_gateup_stream(
     QPUSH=None,
 ):
     """Streaming Gate/Up launcher (x, w, w_delta, out, sorted_ids, sorted_expert_ids, num_valid_ids, w_scale,
-    x_scale, M, [shared_w, shared_scale,] task_num, stream): out f32 [M, TOPK, I] = SiLU(gate) * up per route
-    (SWIGLU_LIMIT > 0 clamps gate, up) of x FP8 [M, K], K = H (% 64), N = 2I (gate rows first, I % (16 W) == 0),
-    BLOCK_M (16 / 32 / 64)-row sorted blocks, w / w_delta in the A8W4 layout, w_scale f32 [E, N], x_scale f32 [M];
-    the W waves of a workgroup share the block's activations through an LDS ring of 2 * ACT_STEPS 64-K steps, loaded
-    ACT_STEPS (a power of 2 > 1 dividing K / 64) at a time. W16: w / w_delta in the 16-byte layout of common.py
-    (K % 128 == 0). SHARED: blocks of expert E are the shared FP8 expert's, shared_w in weights.shared_stream_w1's
-    order of this layout, shared_scale f32 [N]. WAVES_PER_EU: the occupancy the registers must allow. SHARED_AUX: the
-    shared weight loads' cache policy bits. XCDS (SHARED): the shared blocks' launch ids taken XCD by XCD over that
-    many XCDs (_xcd_shared).
+    x_scale, M, [shared_w, shared_scale,] task_num, stream): out f32 [M, TOPK, I] = the common.ACTS[ACT] mid (SwiGLU:
+    SiLU(gate) * up, SWIGLU_LIMIT > 0 clamps gate, up) per route of x FP8 [M, K], K = H (% 64), N = 2I (gate rows
+    first, I % (16 W) == 0), BLOCK_M (16 / 32 / 64)-row sorted blocks, w / w_delta in the A8W4 layout, w_scale f32
+    [E, N], x_scale f32 [M]; the W waves of a workgroup share the block's activations through an LDS ring of 2 *
+    ACT_STEPS 64-K steps, loaded ACT_STEPS (a power of 2 > 1 dividing K / 64) at a time. W16: w / w_delta in the
+    16-byte layout of common.py (K % 128 == 0). SHARED: blocks of expert E are the shared FP8 expert's, shared_w in
+    weights.shared_stream_w1's order of this layout, shared_scale f32 [N]. WAVES_PER_EU: the occupancy the registers
+    must allow. SHARED_AUX: the shared weight loads' cache policy bits. XCDS (SHARED): the shared blocks' launch ids
+    taken XCD by XCD over that many XCDs (_xcd_shared).
     AG = WORLD (ag_rs, K % 1024 == 0; kernels.md 3.2 B): the entry's row all-gather fused in, launcher
     args (..., [shared_w, shared_scale,] tab, epoch, err, m, rank, limit, task_num, stream): x is this rank's
     quant_ag inbox (Workspace.entry_views, tab = Workspace.qtab) after quant_ag HEAD = AG_FROM, which wrote this
@@ -312,6 +313,7 @@ def compile_a8w4_gateup_stream(
     qscale unread."""
     I = N // 2
     QNF = I // 128
+    act_clamp, act_fn = ACTS[ACT].clamp, ACTS[ACT].act
     assert QLAND is None or (QOUT and I % 128 == 64 and QLAND[0] >= I + 4 * (QNF + 1)), (I, QLAND)
     NB = I // 16
     X_DEV = XCDS or COMMON_XCDS  # RXCD: the device's XCDs
@@ -351,11 +353,11 @@ def compile_a8w4_gateup_stream(
         assert W16 and W == 4 and G == 2 * QNF + 1, (W16, W, G, QNF)  # 64 channels a workgroup: a 128 group is two
     if QPUSH:
         ROWB, PEERS = QPUSH[0], QPUSH[1] - 1
-        assert QOUT and not QLAND and W16 and W == 4 and QPUSH[1] in (2, 4, 8), (QOUT, QLAND, W16, W, QPUSH)
+        assert QOUT and not QLAND and W16 and W == 4 and QPUSH[1] in WORLDS, (QOUT, QLAND, W16, W, QPUSH)
         assert I % 16 == 0 and ROWB == I + 16, (ROWB, I)  # the row's last 16 bytes: its scale, then zeros
         assert ACT_LDS >= BLOCK_M * (W * 4 + 64), (ACT_LDS, BLOCK_M)  # the rows' peaks, then the 64-byte runs
     if AG:
-        assert AG in (2, 4, 8) and K % 1024 == 0, (AG, K)
+        assert AG in WORLDS and K % AG_CHUNK == 0, (AG, K)
         NP = min(AG_PUSHERS, 64 // AG)
         assert NP >= 1, NP
         PROWS = -(-NP // G)  # grid rows of pushers
@@ -815,8 +817,8 @@ def compile_a8w4_gateup_stream(
             for v in range(4):
                 g = gates[s][v] * gate_scale[v] * x_scale[s]
                 u = ups[s][v] * up_scale[v] * x_scale[s]
-                g, u = swiglu_clamp(g, u, SWIGLU_LIMIT)
-                row.append(fx.Float32(_silu_mul(g, u)))
+                g, u = act_clamp(g, u, SWIGLU_LIMIT)
+                row.append(fx.Float32(act_fn(g, u)))
             values.append(row)
         if QOUT:
             q_rows(S, values, block, channel, lane, wave, group, M, act_lds, qargs, qs)
@@ -843,7 +845,7 @@ def compile_a8w4_gateup_stream(
 
     @flyc.kernel(
         known_block_size=[64 * W, 1, 1],
-        name=swiglu_kernel_name(NAME, SWIGLU_LIMIT),
+        name=ACTS[ACT].kernel_name(NAME, SWIGLU_LIMIT),
     )
     def a8w4_gateup_stream(
         p_x: fx.Pointer,
@@ -991,6 +993,7 @@ def compile_a8w4_gateup_stream(
 _PREP_PIECE = 256
 _PREP_ROUND = 4096
 _PREP_SORT_WGS = 64
+PREP_CHUNK = 512  # columns of a row of x a wave of the sort quantizes at a time (64 lanes x 8)
 
 
 def stream_prep_sizes(M, TOPK, E, BM):
@@ -1057,7 +1060,7 @@ def compile_stream_prep(
     CSTART (DET, FUSED, SPLIT 0; the stream tier's H-split): one more launch argument cs int32 [blocks + 1] after the
     others: cs[b] = the rows with a token < M (valid) before sorted block b, cs[blocks] = all of them
     (a block's valid rows are its first ones: they are the compact rows cs[b] .. cs[b + 1] - 1)."""
-    assert H % 512 == 0, f"H={H} must be a multiple of 512"
+    assert H % PREP_CHUNK == 0, f"H={H} must be a multiple of {PREP_CHUNK}"
     assert not CSTART or (DET and FUSED and SPLIT == 0), (CSTART, DET, FUSED, SPLIT)
     assert BM & (BM - 1) == 0, f"BM={BM} must be a power of two"
     assert SHARED or not LOCAL_SHARED
@@ -1069,7 +1072,7 @@ def compile_stream_prep(
     assert SPLIT == 0 or (DET and not QUANT and not FUSED), (SPLIT, DET, QUANT, FUSED)
     assert ENTRY is None or (FUSED and not QUANT and SPLIT == 0), (ENTRY, FUSED, QUANT, SPLIT)
     RAUX = SYS if ENTRY else 0  # the routes: written by other workgroups of this launch (ENTRY)
-    chunks = H // 512
+    chunks = H // PREP_CHUNK
     LOG_BM = BM.bit_length() - 1
     EPT = -(-E // 256)  # consecutive experts per thread in the scan
     ES = 256 * EPT

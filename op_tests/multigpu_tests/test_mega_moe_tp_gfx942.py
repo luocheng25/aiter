@@ -1020,9 +1020,10 @@ def test_rejected_arguments(pool):
         test_basic(pool, shape, M, PATH_OF[shape, M][0])
 
 
-# Tier tables (CPU): a MODELS row whose table breaks one of plan.check's rules raises ValueError naming the rule when it
-# is built (MODELS holds valid tables only: no shape reaches these). One break a rule of the Decode, Stream and Prefill
-# rows, the row order and the table's end (each way a Stream row's w2h rule breaks), on a w2h and a TP-layout layer.
+# Tier tables (CPU): a MODELS row whose table breaks one of plan.check's rules, or whose shape breaks a premise of the
+# kernels its table takes, raises ValueError naming it when it is built (MODELS holds valid tables only: no shape
+# reaches these). One break a rule of the Decode, Stream and Prefill rows, the row order and the table's end (each way
+# a Stream row's w2h rule breaks), on a w2h and a TP-layout layer; one break a kernel premise.
 def test_tables_checked():
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import Decode, Prefill, Stream, Table
@@ -1034,6 +1035,40 @@ def test_tables_checked():
 
     def tp_ar(row, **table):  # the TP-layout layer's ar table: its decode row, then row (M 64)
         return Table((two, (64, row)), **table)
+
+    # Kernel premises (plan._premises, past the tables' contracts): a layer whose shape breaks a premise of a kernel
+    # its tables take raises ValueError listing it -- the w2h layer with 512 experts, on 8 GPUs (H / world as on 4:
+    # its whole-layer kernel's and its ag_rs H-split's world), with I 640 (no 64-channel tail group), H 6144 (768 rows
+    # of x past an SDMA COPY; column groups 5 / 1), ar only with H 4608 (H / world 1152 not in the ar exit's 256-column
+    # units; Down H workgroups of 128 columns), topk 7 or 15 (8 / 16 routing columns), the TP-layout one with H 3584
+    # (ag_rs), topk 16 (two), on 2 GPUs (Down_tp) or 16, with H 5376, an activation no Gate/Up kernel has; and a
+    # down_h row of the H-splits not dividing H / world (a Stream rule).
+    lm6 = Prefill("h", shared="local", wgs=64, preq=True, lm=(2, (5, 1), ()))
+    premises = (
+        (tp, {"act": "geglu"}, "act one of common.ACTS ('swiglu',)"),
+        (w2h, {"experts": 512}, "prefill h: at most midag.E_MAX (510) experts"),
+        (w2h, {"world": 8, "hidden": 10240}, "fused_h: world decode.FUSED_H_WORLD (4)"),
+        (w2h, {"world": 8, "hidden": 10240}, "h: world one of midag.WORLDS (4,)"),
+        (w2h, {"inter": 640}, "the H-splits: w1_w16, I = 128 k + 64"),
+        (w2h, {"hidden": 6144, "ag_rs": Table(((4, entry), (None, lm6)))},
+         "prefill h: HSPLIT_XAG_ROWS (768) rows of H bytes within sdma.CHUNK (4194304)"),
+        (w2h, {"hidden": 4608, "modes": ("ar",), "ag_rs": None,
+               "ar": Table(((16, fused), (64, Stream(16, down="h_ar", down_h=(4, 2, 4)))), chunks=True)},
+         "h_ar: H / world a multiple of hsplit.CAT_UNIT_COLS (256)"),
+        (w2h, {"topk": 7}, "decode.FUSED_H_COLS (7) routing columns"),
+        (w2h, {"topk": 15}, "ag_rs: at most cross_rank.AG_WIDTH_MAX (15) routing columns"),
+        (tp, {"hidden": 3584}, "ag_rs: H a multiple of cross_rank.AG_CHUNK (1024)"),
+        (tp, {"topk": 16, "modes": ("ar",), "ag_rs": None, "ar": Table(tp.ar.rows[:1] + tp.ar.rows[-1:])},
+         "two: at most decode.MIXED_COLS_MAX (16) routing columns"),
+        (tp, {"world": 2}, "tp: world one of down_tp.WORLDS (4, 8)"),
+        (tp, {"world": 16}, "world one of common.WORLDS (2, 4, 8)"),
+        (tp, {"hidden": 5376}, "H a multiple of stream.PREP_CHUNK (512)"),
+        (w2h, {"ar": Table(((16, fused), (64, Stream(16, down="h_ar", down_h=(8, 4, 8)))), chunks=True)},
+         "down_h: H / world in 16 R W-column blocks"),
+    )
+    for model, change, premise in premises:
+        with pytest.raises(ValueError, match=re.escape(premise)):
+            dataclasses.replace(model, **change)
 
     broken = (
         (tp, "ag_rs", None, "a table for each of the comm modes"),
@@ -1054,6 +1089,7 @@ def test_tables_checked():
         (w2h, "ag_rs", Table(((4, entry), (16, Stream(16, shared="fold", down="h")))), on_w2h),
         (tp, "ar", tp_ar(Stream(16, down="tp")), "tp (tp), down_h (h_ar)"),
         (w2h, "ar", Table(((16, fused), (64, Stream(16, down="h_ar")))), "tp (tp), down_h (h_ar)"),
+        (w2h, "ag_rs", Table(((4, entry), (16, Stream(16, down="h")))), "down_h (h_ar) and h"),
         (tp, "ar", tp_ar(Stream(16, rxcd=4)), "rxcd on the H-splits"),
         (tp, "ar", tp_ar(Stream(16, wgs=16)), "the entry (wgs, head, sort_in) on ag_rs"),
         (tp, "ag_rs", Table(((1, Decode()), (25, Stream(16, sort_in=True)))), "head / sort_in: wgs, fused"),

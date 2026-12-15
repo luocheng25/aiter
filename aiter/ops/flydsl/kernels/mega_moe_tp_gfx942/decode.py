@@ -26,6 +26,7 @@ from .common import (
     _DROP,
     _EPOCH_BITS,
     _LIMIT_SHIFT,
+    ACTS,
     D_BLOCK_BYTES,
     DESTS,
     ERR_DECODE,
@@ -36,6 +37,7 @@ from .common import (
     W16_BLOCK_BYTES,
     W16_D_BLOCK_BYTES,
     W_BLOCK_BYTES,
+    WORLDS,
     _abs_max,
     _address,
     _ballot_any,
@@ -59,7 +61,6 @@ from .common import (
     _row_scale,
     _rsrc,
     _s_load,
-    _silu_mul,
     _spin,
     _store_if,
     _wave0_wait,
@@ -74,12 +75,17 @@ from .common import (
     load_dword,
     load_dwordx2,
     load_dwordx4,
-    swiglu_clamp,
-    swiglu_kernel_name,
     tp_name,
     weight_bytes,
 )
-from .cross_rank import AG_META, ag_decode_flag0, ag_flag_words, ag_push
+from .cross_rank import (
+    AG_CHUNK,
+    AG_META,
+    AG_WIDTH_MAX,
+    ag_decode_flag0,
+    ag_flag_words,
+    ag_push,
+)
 
 _LUT_BYTES = 8 * (MAX_DELTA + 1)
 GATEUP_AG_NAME = "a8w4_gateup_decode_ag"
@@ -261,10 +267,13 @@ def _wave_fence():
     )
 
 
+MIXED_COLS_MAX = 16  # routing columns of the mixed decode Down: a wave each, 1024 threads a workgroup
+
+
 def down_decode_mixed_fits(K, TOPK):
     return (
         K % 64 == 0
-        and 2 <= TOPK <= 16
+        and 2 <= TOPK <= MIXED_COLS_MAX
         and TOPK * (K + 32 * 4 + _LUT_BYTES) <= LDS_BYTES
     )
 
@@ -274,7 +283,7 @@ def _hook(hooks, name, *args):
     return getattr(hooks, name)(*args)
 
 
-def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_AUX=0, W16=False, AG=0):
+def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, ACT="swiglu", PREQUANT=False, W_AUX=0, W16=False, AG=0):
     # compile_a8w4_gateup_decode_mixed's (SharedStorage, body, grid x, grid rows per token, threads): body(kernel
     # arguments, hooks=None) is its kernel's work. hooks (compile_decode_fused_h; W16): tid, j, y and
     # lds (xq, part, red, lut bases) given; begin(token, s, j) after the table, put(row, channel, value) for the mid's
@@ -294,12 +303,13 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
     NJ = I // 16
     assert not AG or (
         not PREQUANT
-        and AG in (2, 4, 8)
-        and K % 1024 == 0
+        and AG in WORLDS
+        and K % AG_CHUNK == 0
         and NJ >= AG
-        and 1 + 2 * TOPK <= AG_META // 4
+        and TOPK <= AG_WIDTH_MAX
     ), f"unsupported fused-entry Gate/Up decode AG={AG} K={K} I={I} TOPK={TOPK}"
     STAGED = PREQUANT or AG  # x arrives as FP8 rows and scales
+    act_clamp, act_fn = ACTS[ACT].clamp, ACTS[ACT].act
     THREADS = 256
     X_PAIRS = K // 2  # bf16 pairs of a token row
     X_DWORDS = (
@@ -731,7 +741,7 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
                 up = _tree_sum(
                     [_get_f32(part_base, w * 16 + 8 + tid) for w in range_constexpr(4)]
                 )
-                gate, up = swiglu_clamp(
+                gate, up = act_clamp(
                     gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
                 )
                 if const_expr(hooks is None):
@@ -739,9 +749,9 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
                         fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + R) * I,
                         fx.make_layout(I, 1),
                     )
-                    out[j * 16 + half * 8 + tid] = _silu_mul(gate, up)
+                    out[j * 16 + half * 8 + tid] = act_fn(gate, up)
                 else:
-                    _hook(hooks, "put", row + R, j * 16 + half * 8 + tid, _silu_mul(gate, up))
+                    _hook(hooks, "put", row + R, j * 16 + half * 8 + tid, act_fn(gate, up))
         elif const_expr(W16):
             if tid < 16:
                 gate = _tree_sum(
@@ -750,7 +760,7 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
                 up = _tree_sum(
                     [_get_f32(part_base, w * 32 + 16 + tid) for w in range_constexpr(4)]
                 )
-                gate, up = swiglu_clamp(
+                gate, up = act_clamp(
                     gate * ws_gate * scale, up * ws_up * scale, SWIGLU_LIMIT
                 )
                 if const_expr(hooks is None):
@@ -758,9 +768,9 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
                         fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
                         fx.make_layout(I, 1),
                     )
-                    out[j * 16 + tid] = _silu_mul(gate, up)
+                    out[j * 16 + tid] = act_fn(gate, up)
                 else:
-                    _hook(hooks, "put", row + s, j * 16 + tid, _silu_mul(gate, up))
+                    _hook(hooks, "put", row + s, j * 16 + tid, act_fn(gate, up))
         else:
             if tid < 16:
                 pcol = (tid & 1) * 16 + tid // 2
@@ -771,12 +781,12 @@ def _gateup_decode_parts(*, N, K, TOPK, E, SWIGLU_LIMIT=0.0, PREQUANT=False, W_A
                 ]
                 gate = (parts[0] + parts[2]) * ws_gate * scale
                 up = (parts[1] + parts[3]) * ws_up * scale
-                gate, up = swiglu_clamp(gate, up, SWIGLU_LIMIT)
+                gate, up = act_clamp(gate, up, SWIGLU_LIMIT)
                 out = fx.make_view(
                     fxh._as_ptr(p_out, fx.Float32) + fx.Int64(row + s) * I,
                     fx.make_layout(I, 1),
                 )
-                out[j * 16 + tid] = _silu_mul(gate, up)
+                out[j * 16 + tid] = act_fn(gate, up)
         if const_expr(hooks is not None):
             hooks.end()
 
@@ -790,13 +800,15 @@ def compile_a8w4_gateup_decode_mixed(
     TOPK,
     E,
     SWIGLU_LIMIT=0.0,
+    ACT="swiglu",
     PREQUANT=False,
     W_AUX=0,
     W16=False,
     AG=0,
 ):
     """Decode Gate/Up launcher (x, topk_ids, w, w_delta, w_scale, out, aux0, aux1, M, [x_scale,] stream): out f32
-    [M, TOPK, I] = SiLU(gate) * up per route (SWIGLU_LIMIT > 0 clamps gate, up), grid (I / 16, M * SLOTS).
+    [M, TOPK, I] = the common.ACTS[ACT] mid (SwiGLU: SiLU(gate) * up, SWIGLU_LIMIT > 0 clamps gate, up) per route,
+    grid (I / 16, M * SLOTS).
     N = 2I (gate rows first, I % 16 == 0), K = H (% 512); x BF16 [M, K] quantized in the kernel; w / w_delta in the
     A8W4 layout, w_scale f32 [E, N]; topk_ids int32 [M, TOPK] (-1: masked, out row 0); the shared FP8 expert (id E;
     live where the last id is E and the first is not -1) in the last column, aux0 = shared_w FP8 [N, K] as
@@ -817,6 +829,7 @@ def compile_a8w4_gateup_decode_mixed(
         TOPK=TOPK,
         E=E,
         SWIGLU_LIMIT=SWIGLU_LIMIT,
+        ACT=ACT,
         PREQUANT=PREQUANT,
         W_AUX=W_AUX,
         W16=W16,
@@ -827,7 +840,7 @@ def compile_a8w4_gateup_decode_mixed(
     X_SCALE = fx.Pointer if PREQUANT else fx.Constexpr
     AGP = fx.Pointer if AG else fx.Constexpr
     AGI = fx.Int32 if AG else fx.Constexpr
-    name = swiglu_kernel_name(GATEUP_AG_NAME if AG else "a8w4_gateup_decode", SWIGLU_LIMIT)
+    name = ACTS[ACT].kernel_name(GATEUP_AG_NAME if AG else "a8w4_gateup_decode", SWIGLU_LIMIT)
     if AG:
         name = name or GATEUP_AG_NAME
 
@@ -1413,7 +1426,7 @@ def compile_down_decode_mixed_tp(
     token's home rank writes its row); parity int32 [MAX_M * N / 16] (EPOCH, "dp" only: one more word, epoch_index(N),
     counting the calls for the fused entry's Gate/Up); W_AUX: the weight loads' cache policy bits (2: non-temporal);
     W16: w / w_delta in the 16-byte layout."""
-    assert WORLD in (2, 4, 8), WORLD
+    assert WORLD in WORLDS, WORLD
     assert DEST in DESTS, DEST
     assert not EPOCH or DEST == "dp", DEST
     assert (
@@ -1459,6 +1472,9 @@ def fused_parity_words(TOPK, I, H):
 
 
 FUSED_H_NAME = "a8w4_decode_fused_h_ar"
+# compile_decode_fused_h's shape: its exit's lane 16 g + c sends to rank g (4 x 16 lanes); its Down workgroup's 8 waves
+# (512 threads) take the 7 routing columns, the shared one on two (SPLIT, _down_mixed_waves).
+FUSED_H_WORLD, FUSED_H_COLS = 4, 7
 
 
 def fused_h_name(DEST, AG=0):
@@ -1791,7 +1807,8 @@ def _exit_home(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, lim
 
 @functools.cache
 def compile_decode_fused_h(
-    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", AG=0, PRE=False,
+    *, H, I, KP, TOPK, E, WORLD, SWIGLU_LIMIT=0.0, ACT="swiglu", GUW=1, GU_W_AUX=0, DOWN_W_AUX=0, DEST="ar", AG=0,
+    PRE=False,
 ):
     """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2h, w2h_delta,
     w2h_scale, shared_w2h, shared_w2h_scale, out, M, land, ltab, xtab, err, rank, limit, gpar, dpar, stream): the ar
@@ -1827,12 +1844,12 @@ def compile_decode_fused_h(
     assert not PRE or DEST == "ar", (PRE, DEST)
     LROWS = MAX_M * TOPK
     _, gu_body, NJ, SLOTS, THREADS = _gateup_decode_parts(
-        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, W_AUX=GU_W_AUX, W16=True, AG=AG
+        N=2 * I, K=H, TOPK=TOPK, E=E, SWIGLU_LIMIT=SWIGLU_LIMIT, ACT=ACT, W_AUX=GU_W_AUX, W16=True, AG=AG
     )
     SPLIT, WAVES = _down_mixed_waves(I, TOPK)
     N = H // WORLD
-    assert THREADS == 256 and SPLIT and WAVES == 8, (I, TOPK)
-    assert WORLD == 4 and I % 512 == 64 and N % 32 == 0 and KP % 64 == 0 and KP >= I, (WORLD, I, H, KP)
+    assert THREADS == 256 and SPLIT and TOPK == FUSED_H_COLS, (I, TOPK)
+    assert WORLD == FUSED_H_WORLD and I % 512 == 64 and N % 32 == 0 and KP % 64 == 0 and KP >= I, (WORLD, I, H, KP)
     assert GUW in (1, 2) and (NJ * SLOTS) % GUW == 0, GUW
     DStorage = down_decode_mixed_storage(I, TOPK)
     MIX = (N, I, KP, TOPK, E, DStorage)

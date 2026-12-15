@@ -4,6 +4,7 @@
 """Helpers of all kernels (MXFP4 layout and decode, buffer / LDS access, FP8 row quantization, cross-rank sync) and
 mid kernels row_quant_fp8, a8w4_shared_mid. Design: kernels.md 2.1, 2.3, 2.4, 3.6."""
 
+import dataclasses
 import inspect
 
 import flydsl.compiler as flyc
@@ -155,10 +156,6 @@ def swiglu_clamp(gate, up, limit):
         return gate, up
     top = fx.Float32(limit)
     return fx.minnumf(gate, top), fx.minnumf(fx.maxnumf(up, fx.Float32(-limit)), top)
-
-
-def swiglu_kernel_name(base, limit):
-    return f"{base}_swiglu" if limit > 0 else None
 
 
 def lane_offsets(tid, K):
@@ -429,6 +426,29 @@ def _silu_mul(gate, up):
     return (gate * rocdl.rcp(T.f32, 1.0 + tmp)) * up
 
 
+@dataclasses.dataclass(frozen=True)
+class Act:
+    """A Gate/Up activation, ACTS[ACT] of the Gate/Up generators' ACT: a channel's mid = act(*clamp(gate, up, limit)) in
+    f32 (limit 0: clamp passes them on), with a limit the kernels named base + suffix (kernel_name). The VALU counts
+    the hand-scheduled epilogues weigh their units by: clamp_valu (with a limit), act_valu, and lm_valu, gateup_lm IL's
+    unit of one mid value (its scale products, clamp and act)."""
+
+    clamp: object
+    act: object
+    suffix: str
+    clamp_valu: int
+    act_valu: int
+    lm_valu: int
+
+    def kernel_name(self, base, limit):
+        """The symbol of kernel base with this activation (None: the kernel function's name)."""
+        return base + self.suffix if limit > 0 else None
+
+
+# SwiGLU: SiLU(min(gate, L)) * clamp(up, -L, L) (v_min, v_med3; v_exp and v_rcp of 6)
+ACTS = {"swiglu": Act(swiglu_clamp, _silu_mul, "_swiglu", 2, 6, 13)}
+
+
 def _div_fixup(q, den, num):
     # v_div_fixup_f32: q, or the IEEE quotient's special case of num / den (NaN, inf, zero operands)
     return fx.Float32(llvm.call_intrinsic(T.f32, "llvm.amdgcn.div.fixup.f32", [_raw(q), _raw(den), _raw(num)], [], []))
@@ -573,6 +593,7 @@ _LIMIT_SHIFT = 10  # limit unit: 1024 ticks of the 100 MHz timer
 LIMIT_TICKS = 1 << _LIMIT_SHIFT
 OWN_TILE, OWN_HOME = 0, 1
 DESTS = ("ar", "dp")  # result on every rank / on the token's home rank only
+WORLDS = (2, 4, 8)  # the ranks the cross-rank kernels take (powers of 2: peer (rank + k) & (WORLD - 1))
 
 
 def tp_name(base, dest, tail=""):
@@ -1029,12 +1050,12 @@ def _row_fp8_words(values, amax, scale):
     return _uniform_if(redo, ieee, fast)
 
 
-def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
+def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, ACT="swiglu"):
     """Launcher (gate_up, topk_ids, topk_weight, q, scale, loc, rows, base, stream): gate_up BF16 [rows, 2I] (gate, then
-    up) -> q FP8 [rows, KP] (columns [I, KP) zero) and scale f32 [rows] of h = SiLU(g) * u, with SWIGLU_LIMIT L > 0
-    g = min(g, L) and u clamped to [-L, L], quantized as row_quant_fp8 and scaled by the shared weight
-    topk_weight[t, -1]; q = scale = 0 for a token without the shared expert (topk_ids[t, 0] < 0 or topk_ids[t, -1] !=
-    E). Column -1 of loc int32 [rows, COLS]: base + t where live, else -1. LANES lanes per row.
+    up) -> q FP8 [rows, KP] (columns [I, KP) zero) and scale f32 [rows] of h = ACTS[ACT]'s mid (SwiGLU: SiLU(g) * u,
+    with SWIGLU_LIMIT L > 0 g = min(g, L) and u clamped to [-L, L]), quantized as row_quant_fp8 and scaled by the
+    shared weight topk_weight[t, -1]; q = scale = 0 for a token without the shared expert (topk_ids[t, 0] < 0 or
+    topk_ids[t, -1] != E). Column -1 of loc int32 [rows, COLS]: base + t where live, else -1. LANES lanes per row.
     """
     assert I % 8 == 0 and KP % 8 == 0 and KP >= I, f"unsupported I={I} KP={KP}"
     assert COLS >= 2
@@ -1047,8 +1068,9 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
     WAVES = 4
     ROWS = WAVES * (64 // G)  # rows per workgroup
     HALF = I // 2  # Uint32 words of the gate half of a row
+    act_clamp, act_fn = ACTS[ACT].clamp, ACTS[ACT].act
 
-    @flyc.kernel(name=swiglu_kernel_name("a8w4_shared_mid", SWIGLU_LIMIT))
+    @flyc.kernel(name=ACTS[ACT].kernel_name("a8w4_shared_mid", SWIGLU_LIMIT))
     def a8w4_shared_mid(
         p_in: fx.Pointer,
         p_ids: fx.Pointer,
@@ -1087,12 +1109,12 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0):
                         (gw & fx.Uint32(0xFFFF0000), uw & fx.Uint32(0xFFFF0000)),
                     )
                     for g_bits, u_bits in halves:
-                        gate, up = swiglu_clamp(
+                        gate, up = act_clamp(
                             g_bits.bitcast(fx.Float32),
                             u_bits.bitcast(fx.Float32),
                             SWIGLU_LIMIT,
                         )
-                        h = _silu_mul(gate, up)
+                        h = act_fn(gate, up)
                         values.append(live.select(h, fx.Float32(0.0)))
             amax = _row_max(_abs_max(values), G)
             scale = _row_scale(amax)

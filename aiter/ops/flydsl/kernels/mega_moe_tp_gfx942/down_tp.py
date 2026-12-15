@@ -46,6 +46,7 @@ from .common import (
 ROLE_COMPUTE, ROLE_REDUCE, ROLE_OWNER = 0, 1, 2
 NSPLIT_MAX = 16  # fixed: calls with another NSPLIT find the same flag / epoch slots
 TILE_TOKENS = (4, 8)  # the workspace sizes its slots and inbox rows for all of them
+WORLDS = (4, 8)  # the ranks Down_tp takes
 
 
 def _wait(p_err, limit, poll):
@@ -83,7 +84,7 @@ class DownTP:
     AY: int = 6
 
     def __post_init__(self):
-        assert self.WORLD in (4, 8), self.WORLD
+        assert self.WORLD in WORLDS, self.WORLD
         assert 0 <= self.AX <= self.AY <= 8, (self.AX, self.AY)
         if self.CW:
             assert (

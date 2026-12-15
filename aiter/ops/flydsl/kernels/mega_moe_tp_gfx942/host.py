@@ -245,13 +245,13 @@ class Workspace:
         self.arheap, self.arland, self.arbox = heap, land.view(torch.uint8).view(2, self.world, slot), box
 
     def add_xag(self):
-        """Collective: the SDMA queues and flags of the H-splits (midag.py), once: gflags (midag.FLAG_WORDS), gepoch,
+        """Collective: the SDMA queues and flags of the H-splits (midag.py), once: gflags (midag.flag_words), gepoch,
         gtab int64 [2, world] as int32 (row 1: every rank's gflags; row 0: add_midag's gland, 0 until then) and gsdma:
         an SDMA queue to each other rank (rank + 1 + k); a no-op when they exist."""
         if self.gheap is not None:
             return
         i32, dev = torch.int32, self.comm.device
-        heap, (flags,) = self._heap(((midag.FLAG_WORDS,), i32, 0))
+        heap, (flags,) = self._heap(((midag.flag_words(self.world),), i32, 0))
         ftab = heap.p2p_table(flags)
         self.gheap, self.gflags = heap, flags
         self.gtab = torch.stack([torch.zeros_like(ftab), ftab]).view(i32)
