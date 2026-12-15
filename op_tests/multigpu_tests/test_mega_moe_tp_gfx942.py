@@ -663,6 +663,7 @@ mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_
 ds_dp4         401   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
 ds_layer_tp4   65    row   {HAR32}
 ds_borrow_tp4  136   row   {HAR32}
+ds_layer_tp4   137   row   {HAR32}
 mtp_layer_tp4  513   row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_ar_lamport
 mtp_layer_tp4  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm32>{FOLD}>shared_join>a8w4_down_stream_bm32_ar>a8w4_down_ar_gather
 mtp_layer_tp4  1195  row   a8w4_stream_prep>a8w4_gateup_stream_bm64>{FOLD}>shared_join>a8w4_down_stream_bm64_ar>a8w4_down_ar_gather
@@ -840,23 +841,43 @@ def test_workspace_garbage(pool, shape, M):
         assert r["err"] == 0 and r["same"], r
 
 
-# Planned paths (basic, CPU): every PATHS row and GRAPH case (inside capture) on the decode tier -- its path ends at
-# shared_mixed -- is the planner's (plan.plan on its model layer's table), every other one past the decode tier.
-@pytest.mark.basic
-def test_paths_planned():
+def _plan_of(shape, M, graph=False):
+    """(plan.plan of PATHS row (shape, M) on its model layer's tables, the model layer of MODELS); CPU."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import plan
 
-    cases = [(s, m, False, p) for s, m, p, _ in BASIC if m]
-    cases += [(s, m, True, GRAPH_PATH.get((s, m)) or PATH_OF[s, m][0]) for s, m in GRAPH]
-    for shape, M, graph, path in cases:
-        s = SHAPES[_base(shape)]
-        model = next(x for x in L.MODELS if x.shape == (s.world, s.H, s.E, s.topk, s.I, s.ds))
-        mlt = AR_TOKENS if shape in AR_SMALL else MAX_TOKENS // s.world
-        p = plan.plan(model, s.mode, M * (s.world if s.mode == "ag_rs" else 1), graph=graph, mlt=mlt)
-        decode = path.endswith("shared_mixed")
-        assert (p.tier == "decode") == decode, (shape, M, graph, p.tier, path)
-        assert not decode or ">".join(p.path) == path, (shape, M, graph, p.path, path)
+    s = SHAPES[_base(shape)]
+    model = next(x for x in L.MODELS if x.shape == (s.world, s.H, s.E, s.topk, s.I, s.ds))
+    mlt = AR_TOKENS if shape in AR_SMALL else MAX_TOKENS // s.world
+    return plan.plan(model, s.mode, M * (s.world if s.mode == "ag_rs" else 1), graph=graph, mlt=mlt), model
+
+
+# Planned paths (basic, CPU): every PATHS row and GRAPH case (inside capture) is its plan's (plan.plan on its model
+# layer's tables): the path of the decode and stream tiers' rows, the prefill tier's (a BF16 mid) past the tables.
+@pytest.mark.basic
+def test_paths_planned():
+    cases = [(s, m, False, p, q) for s, m, p, q in BASIC if m]
+    cases += [(s, m, True, GRAPH_PATH.get((s, m)) or PATH_OF[s, m][0], PATH_OF[s, m][1]) for s, m in GRAPH]
+    for shape, M, graph, path, q in cases:
+        p = _plan_of(shape, M, graph)[0]
+        assert (p.tier == "legacy") == (q == "bf16"), (shape, M, graph, p.tier, path)
+        assert q == "bf16" or ">".join(p.path) == path, (shape, M, graph, p.path, path)
+
+
+# Tables covered (basic, CPU): every row of the model layers' tables (plan.Table) that their shapes' batches reach
+# (world x max_local_tokens rows) is the plan row of a PATHS row or GRAPH case.
+@pytest.mark.basic
+def test_tables_covered():
+    from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import plan
+
+    hit = {id(_plan_of(s, m)[0].row) for s, m, _, _ in BASIC if m} | {id(_plan_of(s, m, True)[0].row) for s, m in GRAPH}
+    for model in L.MODELS:
+        for mode in model.modes:
+            last, top = 0, MAX_TOKENS // (model.world if mode == "ag_rs" else 1)
+            for b, row in getattr(model, mode).rows:
+                assert last >= top or id(row) in hit, (model.name, mode, b, row)
+                last = plan.bound(b, model, mode)
 
 
 # ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
@@ -870,7 +891,8 @@ def test_paths_planned():
 # decode kernel (table rows: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, ds_w2h 8 / ds 9 the
 # last of two / one again, 16 the decode tier's last; 9 / 10 / 16 eagerly decode: GRAPH captures 10 / 16 on the
 # stream tier; M_r 2 / 3 with the entry, two / one Gate/Up tasks a workgroup, 4 the last), its ar stream H-split (ds 65
-# / 833 blocks of 32 / 64, ds_w2h 64 / 832 their ends' other sides, 136 sglang's largest decode batch, 512, 1024, 2816
+# / 833 blocks of 32 / 64, ds_w2h 64 / 832 their ends' other sides, 136 sglang's largest decode batch (ds 137: from
+# there 32 Down H columns a wave), 512, 1024, 2816
 # the stream tier's last, one chunk, 2817 / 8192 two / three chunks; ds_borrow 13 / 17 / 136 / 1024 on the ag_rs
 # layer's weights and shared w2 rows), its ag_rs stream H-split (M_r 16 / 17 blocks of 16 / 32, 65 its routed blocks
 # in XCD chunks, 864 and ds_w2h_dp4 1120, its last, of 64 with the entry's head) and prefill H-split (ds_w2h_dp4 1121
@@ -997,14 +1019,20 @@ def test_rejected_arguments(pool):
 
 
 # Tier tables (CPU): a MODELS row whose table breaks one of plan.check's rules raises ValueError naming the rule when it
-# is built (MODELS holds valid tables only: no shape reaches these). One break a rule, on a w2h and a TP-layout layer.
+# is built (MODELS holds valid tables only: no shape reaches these). One break a rule (each way a Stream row's w2h rule
+# breaks), on a w2h and a TP-layout layer.
 def test_tables_checked():
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
-    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import Decode, Table
+    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import Decode, Stream, Table
 
     w2h = next(m for m in L.MODELS if m.tune.w2h)
     tp = next(m for m in L.MODELS if not m.tune.w2h)
     fused, entry = Decode("fused_h"), Decode("fused_h", entry=True)
+    on_w2h, two = "h / h_ar (fused) on w2h layers, TP downs else", (6, Decode())
+
+    def tp_ar(row, **table):  # the TP-layout layer's ar table: its decode row, then row (M 64)
+        return Table((two, (64, row)), **table)
+
     broken = (
         (tp, "ag_rs", None, "a table for each of the comm modes"),
         (tp, "ar", Table(((6, Decode()), (6, Decode()))), "Decode rows by increasing bound"),
@@ -1016,6 +1044,18 @@ def test_tables_checked():
         (tp, "ar", Table(((6, Decode(tasks=2)),)), "tasks 1 / 2 (fused_h)"),
         (w2h, "ag_rs", Table(((4, Decode("fused_h", entry=True, pre=True)),)), "pre on fused_h ar only"),
         (w2h, "ar", Table(((16, fused),), graph_hi=16), "within an ar table's decode rows"),
+        (tp, "ar", Table((two, (64, Stream(16)), (128, Decode()))), "then Stream rows"),
+        (tp, "ar", tp_ar(Stream(8)), "block 16 / 32 / 64, shared fused / fold"),
+        (tp, "ar", tp_ar(Stream(16, down="flag")), "down one of"),
+        (tp, "ar", tp_ar(Stream(16, down="h_ar", down_h=(4, 2, 4))), on_w2h),
+        (w2h, "ar", Table(((16, fused), (64, Stream(16)))), on_w2h),
+        (w2h, "ag_rs", Table(((4, entry), (16, Stream(16, shared="fold", down="h")))), on_w2h),
+        (tp, "ar", tp_ar(Stream(16, down="tp")), "tp (tp), down_h (h_ar)"),
+        (w2h, "ar", Table(((16, fused), (64, Stream(16, down="h_ar")))), "tp (tp), down_h (h_ar)"),
+        (tp, "ar", tp_ar(Stream(16, rxcd=4)), "rxcd on the H-splits"),
+        (tp, "ar", tp_ar(Stream(16, wgs=16)), "the entry (wgs, head, sort_in) on ag_rs"),
+        (tp, "ag_rs", Table(((1, Decode()), (25, Stream(16, sort_in=True)))), "head / sort_in: wgs, fused"),
+        (tp, "ar", tp_ar(Stream(16), chunks=True), "chunks past an ar table's last row, an h_ar one"),
     )
     for model, mode, table, rule in broken:
         with pytest.raises(ValueError, match=re.escape(rule)):
