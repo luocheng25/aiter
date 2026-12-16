@@ -277,9 +277,11 @@ def lamport_end(model):
     return max(_end(model, mode, lambda row: isinstance(row, Stream) and row.down == "lamport") for mode in model.modes)
 
 
-def has_fused(model):
-    """Whether a model layer's tables have stream rows with the fused shared expert (set_weights' shared_stream)."""
-    rows = [row for mode in model.modes for _, row in getattr(model, mode).rows]
+def has_fused(model, mode=None):
+    """Whether a model layer's tables (mode given: that comm mode's) have stream rows with the fused shared expert
+    (set_weights' shared_stream: its instance of that mode's)."""
+    modes = model.modes if mode is None else (mode,)
+    rows = [row for m in modes for _, row in getattr(model, m).rows]
     return any(isinstance(row, STREAMS) and row.shared == "fused" for row in rows)
 
 

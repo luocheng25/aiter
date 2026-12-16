@@ -9,7 +9,7 @@ import importlib
 
 import torch
 
-from .. import cross_rank, hsplit, midag, stream
+from .. import cross_rank, hsplit, midag, plan, stream
 from ..plan import HDecode
 from . import decode, down_lm, down_s, gateup_lm, gateup_s, xfer
 from . import entry as w2h_entry
@@ -31,16 +31,16 @@ class Executor:
         self._spec = None
         rows = getattr(layer._model, layer.cfg.comm_mode).rows
         self.decodes = any(isinstance(row, HDecode) for _, row in rows)  # its table's decode tier is the family's
-        self._dh = None
+        self._dh = self._de = None
 
     def workspace(self):
         """Collective, once the layer has its workspace (after Workspace.add_entry): the buffers its tiers keep from
-        the start -- the decode tier's state (Workspace.add_dhsplit "w2h", add_dhsplit_entry)."""
+        the start -- the decode tier's state (Workspace.add_w2h_decode)."""
         L = self.layer
         if self.decodes:
-            # a state of its own: its Down workgroups' parity words are not decode.compile_decode_fused_h's
-            self._dh = L._ws.add_dhsplit(L._width(), L._weights.inter_padded, "w2h")
-            L._ws.add_dhsplit_entry(L._width(), L._weights.inter_padded)
+            # a state of its own: its Down workgroups' parity words are not decode.compile_decode_fused_h's, and the
+            # decode kernels of the workspace's other layers count their Gate/Up tasks by their own topk
+            self._dh, self._de = L._ws.add_w2h_decode(L._width(), L._weights.inter_padded)
 
     @property
     def spec(self):
@@ -67,11 +67,20 @@ class Executor:
     def _kernel(self, compile_fn, *args, **kw):
         return self.lm._kernel(compile_fn, self.layer.device.index, *args, **kw)
 
+    def _land_bytes(self):
+        # The stream landing's bytes a slot (Workspace.add_hland, built by the first of the workspace's ag_rs layers to
+        # need it: the largest of theirs, layer._ws_mates): every route and shared row of each one's largest stream
+        # batch; a layer's slot stride is its own.
+        L = self.layer
+        rows = L.cfg.max_local_tokens * L.cfg.world_size
+        return max(min(rows, plan.stream_end(m, "ag_rs")) * (m.topk + 1)
+                   * Spec(W=m.world, H=m.hidden, I=m.inter, E=m.experts, TOPK=m.topk).SROWB for m in L._ws_mates())
+
     def _decode(self, c, x, tw, ids, home):
         # plan.HDecode (kernels.md 3.2 A): the whole layer in one launch, the entry fused in (decode.compile_decode):
         # this rank's rows in, their outputs into home.
         L, sp = self.layer, self.spec
-        cfg, w, ws, dh = L.cfg, L._weights, L._ws, self._dh
+        cfg, w, dh, e = L.cfg, L._weights, self._dh, self._de
         m = x.shape[0]
         M = sp.W * m
         assert L._sw2h[0].shape[2] == decode.shared_kp(sp.I), (L._sw2h[0].shape, sp.I)
@@ -79,7 +88,7 @@ class Executor:
         kernel = self._kernel(decode.compile_decode, sp)
         w1 = (w.w1, w.w1_delta, w.w1_scale, w.shared_w1, w.shared_w1_scale)
         sync = (dh.land, dh.ltab, dh.xtab, L._err, cfg.rank, L._limit_of(M), dh.gpar, dh.dpar)
-        entry = (ws.dhetab, ws.dhecnt, ws.dhpcnt, m)
+        entry = (e.etab, e.ecnt, e.pcnt, m)
         L._launch(st.label, kernel, x, ids, tw, *w1, *L._w2h_g, *L._sw2h, home, M, *sync, *entry)
         L._path.append(c.take("mark").label)
         return home
@@ -115,7 +124,7 @@ class Executor:
         ws.add_xag()
         ws.add_gcnt(midag.CH_MAX + L._midag_rows() // midag.ROWS)
         cap = min(cfg.max_local_tokens * world, L._stream_end) * cols  # the landing's rows a slot
-        ws.add_hland(cap * sp.SROWB)
+        ws.add_hland(self._land_bytes())
         chunks = -(-blocks // CHB_S)
         assert M * cols <= cap and chunks <= midag.CH_MAX, (M, cap, chunks)
         grid = cross_rank.ag_grid(m, kw["WGS"])
@@ -169,7 +178,7 @@ class Executor:
         own = slice(rank * m, (rank + 1) * m)
         local.quantized(*L._quantize(x, m, H, "bf16", c.take("own_quant").label, (xq[own], xs[own])))
         L._midag_ws()  # the landing, queues and flags (collective, the first batch)
-        ws.add_xorder(sp.E)
+        ws.add_xorder(max(m.experts for m in L._ws_mates()))  # its x_order's [W, E] rows within the workspace's
         perm, limit = ws.xperm[:m], L._limit_of(M)
         order = self._kernel(midag.compile_x_order, WORLD=sp.W, TOPK=sp.TOPK, COLS=width, E=sp.E)
         L._launch(c.take("x_order").label, order, ids, perm, ws.xtab, rank, m)
@@ -233,7 +242,11 @@ class Executor:
         if getattr(L, "_hs_stage", None) is None or L._hs_stage.numel() < need:
             L._hs_stage = torch.empty((need,), dtype=torch.bfloat16, device=dev)
         landed, off, cus = [], 0, sp.CUS
-        last = sum(s.role == "down_lm" for s in c.plan.steps) - 1
+        groups = c.plan.row.groups
+        # A group's route sums and push before the last on the side stream, beside the next group's Down (its columns
+        # of cout disjoint), where the last group is a round of its own (its CB unlike the one before's); with whole
+        # rounds the last Down is a trimmed round, too short to hide them: each group's on the current stream.
+        beside, last = groups[-2][0] != groups[-1][0], len(groups) - 1
         while c.next == "down_lm":
             st = c.take("down_lm")
             kw = dict(st.kw)  # CB, CB0, NCB, WHOLE
@@ -246,16 +259,15 @@ class Executor:
                               WORLD=world, PITCH=hn, COL0=col0)
             nb = m * cols * 2
             push = self._kernel(xfer.compile_push, sp, GROUP=gi)
-            # A group's route sums and push before the last on the side stream, beside the next group's Down (its
-            # columns of cout disjoint); the current stream waits for them before the last push: one SDMA submitter
-            # at a time.
-            if gi < last:
+            # beside: the current stream waits for the side one's before the last push (one SDMA submitter at a time)
+            side = beside and gi < last
+            if side:
                 done = torch.cuda.Event()
                 done.record(local.current)
                 local.side.wait_event(done)
-            else:
+            elif beside:
                 local.current.wait_stream(local.side)
-            with torch.cuda.stream(local.side if gi < last else local.current):
+            with torch.cuda.stream(local.side if side else local.current):
                 L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
                 L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride,
                           off)

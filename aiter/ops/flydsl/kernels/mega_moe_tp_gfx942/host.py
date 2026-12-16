@@ -16,6 +16,9 @@ _AR_SENTINEL_I32 = stream.AR_SENTINEL - (1 << 32)  # as an int32 fill value
 # decode.compile_decode_fused_h's state of one DEST (Workspace.add_dhsplit): its heap, mid landing and exit slots, their
 # tables (every rank's address, int64 [world] as int32) and the Gate/Up and Down parity words.
 DecodeH = collections.namedtuple("DecodeH", "heap land exit ltab xtab gpar dpar")
+# The w2h family decode kernel's entry state of one (topk, inter) (Workspace.add_w2h_decode): its heap, entry flags,
+# etab (every rank's quant_ag inbox and flags, int64 [2, world] as int32) and call counters ecnt / pcnt.
+DecodeEntry = collections.namedtuple("DecodeEntry", "heap flags etab ecnt pcnt")
 
 
 class Comm:
@@ -72,7 +75,9 @@ def _table(heap, *bufs):
 
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
-    mid_m rows; add_tp: the TP-layout w2's tiers), the decode tier's whole-layer kernel (add_dhsplit, add_dhsplit_entry), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt, add_midag,
+    mid_m rows; add_tp: the TP-layout w2's tiers), the decode tier's whole-layer kernel (add_dhsplit,
+    add_dhsplit_entry; the w2h family's: add_w2h_decode), quant_ag (add_entry), the SDMA x all-gather (add_xag) and
+    the H-splits' (add_gcnt, add_midag,
     add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max. Creation, the
     add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on first use is
     never built inside CUDA graph capture (_heap raises)."""
@@ -85,6 +90,7 @@ class Workspace:
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
         self.gpheap = self.gpush = self.gptab = None
         self.dh = {}  # DEST ("ar" / "dp") -> DecodeH (add_dhsplit)
+        self.dentry = {}  # (topk, inter) -> DecodeEntry (add_w2h_decode)
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
         self.heap = self.landing = self.inbox = self.flags = self.flags2 = self.tab = self.tab2 = None  # add_tp
@@ -219,6 +225,22 @@ class Workspace:
             torch.zeros(n, dtype=torch.int32, device=dev) for n in decode.fused_entry_words(topk, inter, self.world)
         )
         self.dheheap, self.dheflags = heap, flags
+
+    def add_w2h_decode(self, topk, inter):
+        """Collective (after add_entry): the state of the w2h family's decode kernel (w2h/decode.compile_decode) of
+        topk routing columns and inter, once per (topk, inter): add_dhsplit's of DEST ("w2h", topk, inter) (the "dp"
+        layout) and, on a heap of its own, the entry flags and call counters as add_dhsplit_entry's -- not those: the
+        decode kernels of the workspace's other layers (DeepSeek-V4.1-Flash's and its MTP layer's) number their Gate/Up
+        tasks' counters by their own topk -> (DecodeH, DecodeEntry); the existing ones for the same topk and inter."""
+        key = (topk, inter)
+        dh = self.add_dhsplit(topk, inter, ("w2h", *key))
+        if key not in self.dentry:
+            heap, (flags,) = self._heap(((decode.FUSED_FLAG_BYTES // 4,), torch.int32, 0))
+            etab = torch.stack([self.qtab.view(torch.int64)[0], heap.p2p_table(flags)]).view(torch.int32)
+            dev, words = self.comm.device, decode.fused_entry_words(topk, inter, self.world)
+            cnt = (torch.zeros(n, dtype=torch.int32, device=dev) for n in words)
+            self.dentry[key] = DecodeEntry(heap, flags, etab, *cnt)
+        return dh, self.dentry[key]
 
     def add_har(self, rows, rowb, units):
         """Collective: the ar stream H-split's state (stream.compile_a8w4_gateup_stream QPUSH, hsplit.compile_cat_lamport),
@@ -374,6 +396,10 @@ class Workspace:
             self.dheflags.zero_()
             self.dhecnt.zero_()
             self.dhpcnt.zero_()
+        for e in self.dentry.values():
+            e.flags.zero_()
+            e.ecnt.zero_()
+            e.pcnt.zero_()
         if self.arland is not None:
             self.arland.view(torch.int32).fill_(_AR_SENTINEL_I32)
             self.arbox.fill_(-1)
@@ -400,6 +426,9 @@ class Workspace:
         if self.dheheap is not None:
             self.dheheap.close()
             self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
+        for e in self.dentry.values():
+            e.heap.close()
+        self.dentry = {}
         if self.arheap is not None:
             self.arheap.close()
             self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None

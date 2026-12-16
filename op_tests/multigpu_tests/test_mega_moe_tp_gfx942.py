@@ -478,16 +478,16 @@ def _base(shape):
 
 def _layer(state, shape):
     """This rank's (layer, routed weights, shared weights) of a shape, built once (collective). ON_DEFAULT_GROUPS:
-    see there; mtp_layer_tp4, pro_dp8 and W2H_ONLY: built on other weights, then set_weights (W2H_ONLY and pro_dp8,
-    the w2h family's: every rank's w2 rows and the decode kernels' shared w2 rows exchanged again). W2H_ONLY: its
-    shape's weights, w2h_only (a constructor keyword, with them); AR_SMALL: see there (a lender's weights are its
-    shape's)."""
+    see there; mtp_layer_tp4, mtp_dp4, pro_dp8 and W2H_ONLY: built on other weights, then set_weights (W2H_ONLY,
+    mtp_dp4 and pro_dp8, the w2h family's: every rank's w2 rows and the decode kernels' shared w2 rows exchanged
+    again). W2H_ONLY: its shape's weights, w2h_only (a constructor keyword, with them); AR_SMALL: see there (a lender's
+    weights are its shape's)."""
     if shape in AR_SMALL and AR_SMALL[shape] and shape not in state.layers:
         lender, raw, shared = _layer(state, AR_SMALL[shape])
         kw = {"weights_from": lender, "w2h_only": lender._w2h_only}
         state.layers[shape] = (new_layer(state, _base(shape), kw, max_local_tokens=AR_TOKENS), raw, shared)
     if shape not in state.layers:
-        later = shape in ("mtp_layer_tp4", "pro_dp8") or shape in W2H_ONLY
+        later = shape in ("mtp_layer_tp4", "mtp_dp4", "pro_dp8") or shape in W2H_ONLY
         default = shape in ON_DEFAULT_GROUPS and SHAPES[shape].world == state.world
         raw, shared = state.weights(_base(shape), variant=int(later))
         weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
@@ -601,32 +601,27 @@ def _rows(results, shape):
 # decode kernel on w2h, one Gate/Up task a workgroup), the TP8 shapes' apart, and the first row of each AR_SMALL layer
 # (sglang's ar instance: its own weights, borrowed from the ag_rs layer, w2h_only borrowed from the ar and the ag_rs
 # w2h_only layer). Rows alternate between shapes (tier jumps; an ar and an ag_rs layer share a group; a borrowed layer's
-# calls between its lender's). A row
+# calls between its lender's; mtp_dp4 5 / 961 before ds_dp4 16 / 1536: in a -m "not basic" session the MTP layer
+# builds the workspace's stream / prefill H-split buffers that ds_dp4 then takes -- sized for the largest of its
+# layers, MegaMoeTPGfx942._ws_mates --, in a basic one ds_dp4 does). A row
 # runs twice on masked routing: plain, then int64 ids and BF16 weights as column views into a NaN-filled out (ar: 2
 # bytes off).
 # Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1, the padding token 0,
 # out returned; W2H_ONLY and AR_SMALL rows: the output bitwise their shape's layer's too (DeepSeek-V4.1-Flash holds w2
 # only as w2h whatever w2h_only says), a borrowed layer's weight tensors all its lender's; every DeepSeek-V4.1-Flash
-# layer's and pro_dp8's (the w2h family's, every row of its table the family's): holding no TP-layout w2 (routed or
-# shared) nor the TP stream tier's shared w2 (what w2h saves); AR_SMALL rows': their workspace (only
-# DeepSeek-V4.1-Flash layers on it) without the buffers only the TP-layout w2's tiers read.
+# layer's, pro_dp8's and mtp_dp4's (the w2h family's, every row of their tables the family's): holding no TP-layout w2
+# (routed or shared) nor the TP stream tier's shared w2 (what w2h saves); mtp_layer_tp4's (its ar table folds the
+# shared expert: plan.has_fused of its mode) no stream copies of the shared weights; AR_SMALL rows': their workspace
+# (only DeepSeek-V4.1-Flash layers on it) without the buffers only the TP-layout w2's tiers read.
 PARTS = {
-    "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
     "FOLD": "shared_fork>shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down>a8w4_row_quant_fp8",
     "PF": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar",
-    "PF_RS": "a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_rs",
-    "HSX": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_send>a8w4_quant_ag_pq_head>shared_local_fork>"
-    "shared_local_gemm_gateup>shared_local_mid",
-    "HS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_send>a8w4_gateup_lm128_g128>a8w4_lm_tiles>"
-    "shared_local_after>shared_local_gemm_down",
-    "HSS": "a8w4_route_sum_h_s>a8w4_hsplit_push>a8w4_hsplit_y_s",
-    "HS16": "a8w4_midag_send_bm16_cs>a8w4_gateup_stream_bm16_sh_q_h>a8w4_down_stream_h_bm16_sh_g128>"
-    "a8w4_route_sum_h_s>a8w4_hsplit_push>a8w4_hsplit_y_s",
     "HAR16": "a8w4_stream_prep>a8w4_gateup_stream_bm16_sh_q_h_ar>a8w4_down_stream_h_bm16_sh_ar>a8w4_hsplit_cat_lamport",
     "HAR32": "a8w4_stream_prep>a8w4_gateup_stream_bm32_sh_q_h_ar>a8w4_down_stream_h_bm32_sh_ar>a8w4_hsplit_cat_lamport",
     "HAR64": "a8w4_stream_prep>a8w4_gateup_stream_bm64_sh_q_h_ar>a8w4_down_stream_h_bm64_sh_ar>a8w4_hsplit_cat_lamport",
-    # the w2h family's stream tier (Pro DP: blocks of 16 / 32 / 64 rows, the last with the entry's head)
+    # the w2h family's stream tier (Pro and DeepSeek-V4.1-Flash DP: blocks of 16 / 32 / 64 rows, the last with the
+    # entry's head)
     "WS16": "a8w4_w2h_quant_ag_sort_det>a8w4_w2h_gateup_bm16_sh_q>"
     "a8w4_down_stream_h_w2h_bm16_sh_g128>a8w4_route_sum_h_s>a8w4_w2h_push>a8w4_hsplit_y_s",
     "WS32": "a8w4_w2h_quant_ag_sort_det>a8w4_w2h_gateup_bm32_sh_q>"
@@ -643,15 +638,21 @@ PARTS = {
     # past M_r 1152: Down row tiles of 256 rows (P 4)
     "WPD4": "a8w4_down_lm256_w2h_bn256_c03>a8w4_route_sum_h_wt_rs_c0>a8w4_w2h_push>a8w4_down_lm256_w2h_bn128_c61>"
     "a8w4_route_sum_h_wt_rs_c768>a8w4_w2h_push_g1>shared_join>a8w4_hsplit_y>hsplit_y",
+    # the w2h family's prefill Down on H / world 1280 (DeepSeek-V4.1-Flash DP and its MTP layer's: column groups of
+    # 4 blocks of 256, 1 of 256): Down row tiles of 128 rows (P 2), of 256 (P 4: Flash past M_r 4096, MTP past 1536)
+    "WFD": "a8w4_down_lm128_w2h_bn256_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_w2h_push>a8w4_down_lm128_w2h_bn256_c41>"
+    "a8w4_route_sum_h_wt_rs_c1024>a8w4_w2h_push_g1>shared_join>a8w4_hsplit_y>hsplit_y",
+    "WFD4": "a8w4_down_lm256_w2h_bn256_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_w2h_push>a8w4_down_lm256_w2h_bn256_c41>"
+    "a8w4_route_sum_h_wt_rs_c1024>a8w4_w2h_push_g1>shared_join>a8w4_hsplit_y>hsplit_y",
 }
 PATHS = """
 ds_layer_tp4   1     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   2     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_borrow_tp4  2     row   a8w4_decode_fused_h_ar>shared_mixed
 mtp_layer_tp4  6     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
-ds_dp4         1     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_dp4         1     row   a8w4_w2h_decode_ag_rs>shared_mixed
 ds_w2h_borrow_dp_tp4 4 row  a8w4_decode_fused_h_ar>shared_mixed
-mtp_dp4        1     row   a8w4_quant_ag>a8w4_gateup_decode>a8w4_down_decode_mixed_rs>shared_mixed
+mtp_dp4        1     row   a8w4_w2h_decode_ag_rs>shared_mixed
 ds_layer_tp4   3     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   4     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_layer_tp4   9     row   a8w4_decode_fused_h_ar>shared_mixed
@@ -662,22 +663,21 @@ ds_borrow_tp4  13    row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_tp4     8     row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_borrow_tp4 4  row   a8w4_decode_fused_h_ar>shared_mixed
 ds_w2h_borrow_tp4 16 row   a8w4_decode_fused_h_ar>shared_mixed
-ds_dp4         2     row   a8w4_decode_fused_h_ag_rs>shared_mixed
-ds_dp4         3     row   a8w4_decode_fused_h_ag_rs>shared_mixed
-ds_dp4         4     row   a8w4_decode_fused_h_ag_rs>shared_mixed
+ds_dp4         2     row   a8w4_w2h_decode_ag_rs>shared_mixed
+ds_dp4         3     row   a8w4_w2h_decode_ag_rs>shared_mixed
+ds_dp4         4     row   a8w4_w2h_decode_ag_rs>shared_mixed
 ds_layer_tp4   17    row   {HAR16}
 ds_borrow_tp4  17    row   {HAR16}
 mtp_layer_tp4  7     row   a8w4_stream_prep>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_ar_lamport
-ds_dp4         5     row   a8w4_quant_ag_sort_det>{HS16}
-ds_dp4         256   row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-mtp_dp4        2     row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_lamport
-ds_dp4         16    row   a8w4_quant_ag_sort_det>{HS16}
-ds_dp4         17    row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-mtp_dp4        26    row   {AG}>a8w4_gateup_stream_bm16>{FOLD}>a8w4_down_stream_bm16>shared_join>a8w4_moesum_rs_flag
-ds_dp4         65    row   a8w4_quant_ag_sort_det>a8w4_midag_send_bm32_cs>a8w4_gateup_stream_bm32_sh_q_h>a8w4_down_stream_h_bm32_sh_g128>{HSS}
-mtp_dp4        129   row   {AG}>a8w4_gateup_stream_bm32>{FOLD}>a8w4_down_stream_bm32>shared_join>a8w4_moesum_rs_flag
-mtp_dp4        299   row   {AG}>a8w4_gateup_stream_bm64>{FOLD}>a8w4_down_stream_bm64>shared_join>a8w4_moesum_rs_flag
-ds_dp4         401   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
+ds_dp4         5     row   {WS16}
+ds_dp4         256   row   {WS32}
+mtp_dp4        5     row   {WS16}
+ds_dp4         16    row   {WS16}
+ds_dp4         17    row   {WS32}
+mtp_dp4        43    row   {WS32}
+ds_dp4         65    row   {WS32}
+mtp_dp4        214   row   {WS64}
+ds_dp4         401   row   {WS64}
 ds_layer_tp4   65    row   {HAR32}
 ds_borrow_tp4  136   row   {HAR32}
 ds_layer_tp4   137   row   {HAR32}
@@ -694,22 +694,34 @@ ds_w2h_tp4     136   row   {HAR32}
 ds_w2h_tp4     512   row   {HAR32}
 ds_w2h_tp4     832   row   {HAR32}
 ds_w2h_tp4     1024  row   {HAR64}
-ds_dp4         864   row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_w2h_dp4     1120  row   a8w4_quant_ag_head_sort_det>a8w4_midag_send_bm64_cs>a8w4_gateup_stream_bm64_sh_ag_q_h>a8w4_down_stream_h_bm64_sh_g128>{HSS}
-ds_dp4         1409  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         1536  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         2049  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         4097  bf16  {HSX}>{HS}>a8w4_down_lm256_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm256_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         4096  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         2048  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_dp4         1535  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-ds_w2h_dp4     1121  bf16  {HSX}>{HS}>a8w4_down_lm128_h_c04>a8w4_route_sum_h_wt_rs_c0>a8w4_hsplit_push>a8w4_down_lm128_h_c41>a8w4_route_sum_h_wt_rs_c1024>a8w4_hsplit_push_g1>shared_join>a8w4_hsplit_y>hsplit_y
-mtp_dp4        342   bf16  {AG}>{SG}>{PF_RS}>a8w4_down_rs_wait
+ds_dp4         864   row   {WS64}
+ds_w2h_dp4     1120  row   {WS64}
+ds_dp4         1409  bf16  {WPX}>{WPS}>{WFD}
+mtp_dp4        961   bf16  {WPX}>{WPS}>{WFD}
+ds_dp4         1536  bf16  {WPX}>{WPS}>{WFD}
+ds_dp4         2049  bf16  {WPX}>{WPS}>{WFD}
+ds_dp4         4097  bf16  {WPX}>{WPS}>{WFD4}
+ds_dp4         4096  bf16  {WPX}>{WPS}>{WFD}
+ds_dp4         2048  bf16  {WPX}>{WPS}>{WFD}
+ds_dp4         1535  bf16  {WPX}>{WPS}>{WFD}
+ds_w2h_dp4     1121  bf16  {WPX}>{WPS}>{WFD}
 ds_layer_tp4   2817  row   {HAR64}>{HAR64}
 mtp_layer_tp4  1366  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
 ds_layer_tp4   8192  row   {HAR64}>{HAR64}>{HAR64}
 ds_layer_tp4   0     row   -
 ds_dp4         0     row   -
+mtp_dp4        1537  bf16  {WPX}>{WPS}>{WFD4}
+mtp_dp4        2     row   a8w4_w2h_decode_ag_rs>shared_mixed
+mtp_dp4        4     row   a8w4_w2h_decode_ag_rs>shared_mixed
+mtp_dp4        26    row   {WS16}
+mtp_dp4        42    row   {WS16}
+mtp_dp4        64    row   {WS32}
+mtp_dp4        129   row   {WS32}
+mtp_dp4        213   row   {WS32}
+mtp_dp4        299   row   {WS64}
+mtp_dp4        342   row   {WS64}
+mtp_dp4        960   row   {WS64}
+mtp_dp4        1536  bf16  {WPX}>{WPS}>{WFD}
 pro_layer_tp8  1     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
 pro_dp8        1     row   a8w4_w2h_decode_ag_rs>shared_mixed
 pro_layer_tp8  5     row   a8w4_gateup_decode>a8w4_down_decode_mixed_ar>shared_mixed
@@ -779,11 +791,13 @@ def _job_basic(state, shape, M):
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
     if shape in W2H_ONLY or shape in AR_SMALL:  # bitwise its shape's layer (its own weights)
         row["base"] = torch.equal(y, _layer(state, _base(shape))[0].forward(x, tw, ids))
-    if _base(shape) in (*W2H_ONLY.values(), "pro_dp8"):  # holding none of the arrays only the TP tiers read
+    if _base(shape) in (*W2H_ONLY.values(), "pro_dp8", "mtp_dp4"):  # holding none of the arrays only the TP tiers read
         tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w2_s")
         row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
         if shape in AR_SMALL:  # max_local_tokens AR_TOKENS: no MTP / Pro layer shares its workspace
             row["held"] += ["workspace TP tiers' buffers"] * (layer._ws.heap is not None)
+    if _base(shape) == "mtp_layer_tp4":  # no fused stream rows in its ar table: no stream copies of the shared weights
+        row["held"] = [a for a in ("shared_w1_s", "shared_w2_s") if getattr(layer._weights, a) is not None]
     if AR_SMALL.get(shape):  # weights_from: no weight tensor of its own
         row["base"] = row["base"] and _lent(_layer(state, AR_SMALL[shape])[0], layer)
     ids2, tw2 = torch.cat([ids, ids], 1).long(), torch.cat([tw, tw], 1).bfloat16()
@@ -824,8 +838,12 @@ def test_basic(pool, shape, M, path):
 # sums' stage, Down_tp's landing and inbox: 0xFF) and a freed 1 GiB of 0xFF in the caching allocator hold garbage:
 # output bitwise the first call's (no byte read that the call did not write), no wait gave up. The re-run's routing
 # ends at a 4 KiB page, its start off 16-byte alignment (ds 17: stream_prep's 16-byte pieces would run onto the next).
+# mtp_dp4 4 / 214 / 961: the w2h family's decode, stream and prefill tiers on the MTP layer (its decode kernel's Down
+# workgroups of 64 columns with the tail group; 128 experts, 4 XCDs; the workspace's buffers, built by the largest of
+# its layers, DeepSeek-V4.1-Flash's).
 GARBAGE = (("ds_dp4", 1536), ("ds_dp4", 4097), ("ds_dp4", 401), ("ds_layer_tp4", 4))
 GARBAGE += (("ds_layer_tp4", 17), ("ds_dp4", 4), ("ds_dp4", 5), ("pro_dp8", 577), ("pro_dp8", 201), ("pro_dp8", 2))
+GARBAGE += (("mtp_dp4", 4), ("mtp_dp4", 214), ("mtp_dp4", 961))
 
 
 def _page_end(t):
@@ -945,7 +963,11 @@ def test_path_budget():
 
 # ==== Region 2: other tests (-m "not basic"): the other rows of PATHS (above) and what no shape covers ================
 # The other PATHS rows, checked as above (basic takes a path's first row; the bench checks no path, call 2, padding):
-# the MTP layer's, mtp 6 (the mixed decode's last),
+# the MTP layer's, mtp 6 (the mixed decode's last), mtp_dp4's -- the w2h family's (ModelLayer.w2h_modes) since its
+# decode (1-4) and stream tiers (blocks of 16 up to R 4, of 32, in XCD chunks past 64, of 64 with the entry's head past
+# R 20 up to R 90) and prefill (Down row tiles of 128 rows up to 1536, then 256) took the TP-layout ones' place: the
+# last batch of each range, 4 / 42 / 64 / 213 / 960 (its landing full) / 1536, and 2 / 26 / 129 / 299 / 342 (the
+# TP-layout tiers' firsts once),
 # the last batch of each Pro range (the bounds are inclusive: the decode's M 22 and mixed Down work, R 0.75 / 13 / 25,
 # the stream caps R 56 / 44): pro_layer_tp8 22 / 48 / 832 / 3584, pro_dp8 2 / 6 / 200 / 352; the shared expert's
 # fused / folded bounds (the Stream rows' shared; Pro folds 257-832): pro_layer_tp8 256; Pro DP's stream tier, the w2h
@@ -959,12 +981,13 @@ def test_path_budget():
 # ds_w2h / ds_w2h_dp4: built w2h_only, the same layer): its
 # decode kernel (table rows: M 2 / 3 the last of one Gate/Up task a workgroup / the first of two, ds_w2h 8 / ds 9 the
 # last of two / one again, 16 the decode tier's last; 9 / 10 / 16 eagerly decode: GRAPH captures 10 / 16 on the
-# stream tier; M_r 2 / 3 with the entry, two / one Gate/Up tasks a workgroup, 4 the last), its ar stream H-split (ds 65
+# stream tier; M_r 2 / 3 / 4 with the entry, the w2h family's, 4 the last), its ar stream H-split (ds 65
 # / 833 blocks of 32 / 64, ds_w2h 64 / 832 their ends' other sides, 136 sglang's largest decode batch (ds 137: from
 # there 32 Down H columns a wave), 512, 1024, 2816
 # the stream tier's last, one chunk, 2817 / 8192 two / three chunks; ds_borrow 13 / 17 / 136 / 1024 on the ag_rs
-# layer's weights and shared w2 rows), its ag_rs stream H-split (M_r 16 / 17 blocks of 16 / 32, 65 its routed blocks
-# in XCD chunks, 864 and ds_w2h_dp4 1120, its last, of 64 with the entry's head) and prefill H-split (ds_w2h_dp4 1121
+# layer's weights and shared w2 rows), its ag_rs stream tier, the w2h family's (ModelLayer.w2h_modes; M_r 16 / 17
+# blocks of 16 / 32, 65 its routed blocks in XCD chunks, 864 and ds_w2h_dp4 1120, its last, of 64 with the entry's
+# head) and prefill, the w2h family's (ds_w2h_dp4 1121
 # its first; past its basic one, 1409: ds_dp4 1536, 2048 (sglang pads its batches to multiples of 256 rows) and 2049
 # (the H-split batch of GRAPH, PEER, DP_RULE and the 1 x 128 guard), the last batch of BM 128: 4096 (lm's P 2), and
 # 1535 (with 1536: the sides of its bound before M16)).
@@ -977,14 +1000,14 @@ def _job_errors(state):
     from aiter import ActivationType
     from aiter.ops.flydsl.mega_moe_tp_gfx942 import MegaMoeTPGfx942
 
-    names = ("ds_layer_tp4", "ds_dp4", "mtp_layer_tp4")
+    names = ("ds_layer_tp4", "ds_dp4", "mtp_layer_tp4", "mtp_dp4")
     # an 8-GPU pool: the TP8 ag_rs layer too (the shared Down rows of w2_scale: the ar Pro layer's only)
     pro = _layer(state, "pro_dp8")[0] if state.world >= SHAPES["pro_dp8"].world else None
     # every rank of the pool (new_group: all processes enter it, in one order): a group of rank 0 and 2 only
     other = dist.new_group([0, 2], backend="gloo")
     if not state.member(names[0]):
         return []
-    (D, dr, shared), (P, _, _), (_, mr, msh) = (_layer(state, s) for s in names)
+    (D, dr, shared), (P, _, _), (_, mr, msh), (MD, _, _) = (_layer(state, s) for s in names)
     if state.rank != 0:
         return []
     wd, wm = to_megamoe_layout(dr), {**to_megamoe_layout(mr), **shared_kwargs(msh)}
@@ -1066,6 +1089,9 @@ def _job_errors(state):
         (V, "another process group", lambda: elsewhere(D)),
         (V, "weights_from is on", lambda: borrow(D, device=torch.device("cuda", 1))),
         (V, "holds no _shared_full", lambda: borrow(D, {"comm_mode": "ag_rs"})),
+        # the w2h family's ag_rs MTP layer (every row of its table the family's) holds no TP-layout w2: its ar layer
+        # cannot borrow it
+        (V, "holds no TP-layout w2", lambda: borrow(MD, {"comm_mode": "ar"})),
     ]
     if pro is not None:  # an ar layer whose largest batch (8 x 1024 rows) just reaches its table's c_s rows (8192)
         cases.append((V, "shared Down rows", lambda: borrow(pro, {"comm_mode": "ar", "max_local_tokens": 1024})))
@@ -1082,6 +1108,12 @@ def _job_errors(state):
         except Exception as e:  # noqa: BLE001
             if not isinstance(e, exc) or text not in str(e):
                 failures.append(f"case {i} ({text}): {e!r}")
+    # w2h_only: no effect on the w2h family's modes (ModelLayer.w2h_modes: the MTP layer's ag_rs; ValueError on its ar
+    # layer, above): an instance of it on MD's weights (no collective: no buffer of its own) takes it
+    try:
+        borrow(MD, w2h_only=True).close()
+    except Exception as e:  # noqa: BLE001
+        failures.append(f"w2h_only on the MTP layer's ag_rs: {e!r}")
     return failures
 
 
@@ -1095,7 +1127,8 @@ def test_rejected_arguments(pool):
 # Tier tables (CPU): a MODELS row whose table breaks one of plan.check's rules, or whose shape breaks a premise of the
 # kernels its table takes, raises ValueError naming it when it is built (MODELS holds valid tables only: no shape
 # reaches these). One break a rule of the Decode, Stream and Prefill rows, the row order and the table's end (each way
-# a Stream row's w2h rule breaks), on a w2h and a TP-layout layer; one break a kernel premise.
+# a Stream row's w2h rule breaks), on a w2h and a TP-layout layer (the MTP layer with the TP-layout ag_rs table it had
+# before the w2h family took that mode); one break a kernel premise.
 def test_tables_checked():
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import (
@@ -1104,12 +1137,22 @@ def test_tables_checked():
         HPrefill,
         HStream,
         Prefill,
+        R,
         Stream,
         Table,
     )
 
     w2h = next(m for m in L.MODELS if m.w2h)
-    tp = next(m for m in L.MODELS if not m.w2h)
+    mtp = next(m for m in L.MODELS if m.name == "DeepSeek-V4.1-Flash MTP TP4")
+    tp_ag_rs = Table((
+        (1, Decode()),
+        (25, Stream(16, shared="fold")),
+        (R(12), Stream(16, shared="fold", down="flag")),
+        (R(28), Stream(32, shared="fold", down="flag")),
+        (R(32), Stream(64, shared="fold", down="flag")),
+        (None, Prefill(tp=L._tp_fields(4, 32, 16, 4, GX=8, GY=4, CW=(4, 3, 2, 1), XS=1))),
+    ))
+    tp = dataclasses.replace(mtp, w2h_modes=(), ag_rs=tp_ag_rs)
     fused, entry = Decode("fused_h"), Decode("fused_h", entry=True)
     on_w2h, two = "h / h_ar (fused) on w2h layers, TP downs else", (6, Decode())
 
@@ -1117,22 +1160,23 @@ def test_tables_checked():
         return Table((two, (64, row)), **table)
 
     # Kernel premises (plan._premises, past the tables' contracts): a layer whose shape breaks a premise of a kernel
-    # its tables take raises ValueError listing it -- the w2h layer with 512 experts, on 8 GPUs (H / world as on 4:
-    # its whole-layer kernel's and its ag_rs H-split's world), with I 640 (no 64-channel tail group), H 6144 (768 rows
-    # of x past an SDMA COPY; column groups 5 / 1), ar only with H 4608 (H / world 1152 not in the ar exit's 256-column
+    # its tables take raises ValueError listing it -- the w2h layer with 512 experts (its ag_rs prefill, the w2h
+    # family's), on 8 GPUs (H / world as on 4: its whole-layer ar kernel's world) or 2 (the w2h family's world), with
+    # I 640 (no 64-channel tail group), H 6144 (on the prefill H-split: 768 rows of x past an SDMA COPY; column groups
+    # 5 / 1), ar only with H 4608 (H / world 1152 not in the ar exit's 256-column
     # units; Down H workgroups of 128 columns), topk 7 or 15 (8 / 16 routing columns), the TP-layout one with H 3584
     # (ag_rs), topk 16 (two), on 2 GPUs (Down_tp) or 16, with H 5376, an activation no Gate/Up kernel has; and a
     # down_h row of the H-splits not dividing H / world (a Stream rule).
     lm6 = Prefill("h", shared="local", wgs=64, preq=True, lm=(2, (5, 1), ()))
     premises = (
         (tp, {"act": "geglu"}, "act one of common.ACTS ('swiglu',)"),
-        (w2h, {"experts": 512}, "prefill h: at most midag.E_MAX (510) experts"),
+        (w2h, {"experts": 512}, "w2h prefill: at most midag.E_MAX (510) experts"),
         (w2h, {"world": 8, "hidden": 10240}, "fused_h: world decode.FUSED_H_WORLD (4)"),
-        (w2h, {"world": 8, "hidden": 10240}, "h: world one of midag.WORLDS (4,)"),
+        (w2h, {"world": 2, "hidden": 2560}, "w2h: world one of (4, 8)"),
         (w2h, {"inter": 640}, "the H-splits: w1_w16, I = 128 k + 64"),
         (w2h, {"hidden": 6144, "ag_rs": Table(((4, entry), (None, lm6)))},
          "prefill h: HSPLIT_XAG_ROWS (768) rows of H bytes within sdma.CHUNK (4194304)"),
-        (w2h, {"hidden": 4608, "modes": ("ar",), "ag_rs": None,
+        (w2h, {"hidden": 4608, "modes": ("ar",), "w2h_modes": (), "ag_rs": None,
                "ar": Table(((16, fused), (64, Stream(16, down="h_ar", down_h=(4, 2, 4)))), chunks=True)},
          "h_ar: H / world a multiple of hsplit.CAT_UNIT_COLS (256)"),
         (w2h, {"topk": 7}, "decode.FUSED_H_COLS (7) routing columns"),
@@ -1206,7 +1250,7 @@ def test_tables_checked():
     # I 1024 past LDS at blocks of 64, I 1088 on blocks of 16 / 32 only: past the stream Gate/Up's 16 workgroups a
     # block, w1 not in the 16-byte layout, 2 GPUs: an ag_rs table of a decode row and an HPrefill row of H / world
     # 3584; I 64: 4 pushers for 8 ranks; I 9216 with no HStream row: the decode kernel's mid rows past LDS).
-    pro, hp = next(m for m in L.MODELS if m.w2h_modes), HPrefill(2, ((128, 6), (128, 1)))
+    pro, hp = next(m for m in L.MODELS if m.name == "DeepSeek-V4-Pro TP8"), HPrefill(2, ((128, 6), (128, 1)))
     rows, hs = pro.ag_rs.rows[:-1], HStream(32, (4, 2, 4))
     two_gpus = Table(((1, Decode(entry=True)), (None, rep(hp, groups=((256, 13), (256, 1))))))
 
@@ -1250,13 +1294,15 @@ def test_tables_checked():
 # (the mid stores into every rank's landing of the call's parity, the exit's inbox parities carried; blocks of 16 /
 # 64), ds 2817 in two chunks; ds 9 / 10 / 16: the last decode and the first stream batches inside capture
 # (its ar table's graph_hi 9; eagerly all decode, PATHS: GRAPH_PATH holds the captured path where it is not the row's of
-# PATHS); ds_dp4 1 / 3: the ag_rs decode kernel with the entry, two / one Gate/Up tasks a workgroup (the entry's
-# per-row flags and per-task counters carried); ds_dp4 5 / 256: the stream tier's H-split with blocks of 16 / 32,
+# PATHS); ds_dp4 1 / 3: the ag_rs decode kernel with the entry, the w2h family's (the entry's per-row flags and
+# per-task counters carried); ds_dp4 5 / 256: the stream tier, the w2h family's, with blocks of 16 / 32,
 # sorted in the entry's launch; ds_dp4 401 / 864: of 64, the stream Gate/Up pushes the rows past their head and waits
-# on flags of an epoch read on the device; ds_dp4 2049: the prefill H-split, the SDMA all-gathers and pushes, their
+# on flags of an epoch read on the device; ds_dp4 2049: the w2h family's prefill, the SDMA all-gathers and pushes, their
 # packets written and doorbells rung by kernels, the shared expert local on the side stream (pro_dp8 577: the w2h
 # family's prefill, seven queues a rank; pro_dp8 353: its stream tier, blocks of 64 with the entry's head; pro_dp8 1:
-# its decode kernel on 8 ranks, its landing, exit slots and parities its own, built with the layer). ds_borrow 2
+# its decode kernel on 8 ranks, its landing, exit slots and parities its own, built with the layer; mtp_dp4 1 / 214 /
+# 961: the w2h family's decode, stream (blocks of 64 with the entry's head) and prefill tiers on the MTP layer, its
+# decode state its own a topk on the workspace it shares with DeepSeek-V4.1-Flash's layers). ds_borrow 2
 # / 13:
 # sglang's ar instance on the ag_rs layer's weights (weights_from), the decode kernel and the stream tier (its
 # workspace's landing of 1024 rows).
@@ -1267,7 +1313,7 @@ GRAPH += [("ds_layer_tp4", 9), ("ds_layer_tp4", 10), ("ds_layer_tp4", 16), ("ds_
 GRAPH += [("ds_dp4", 3), ("ds_dp4", 5)]
 GRAPH += [("ds_borrow_tp4", 2), ("ds_borrow_tp4", 13)]
 GRAPH += [("ds_layer_tp4", 833), ("ds_layer_tp4", 2817), ("ds_dp4", 1)]
-GRAPH += [("mtp_dp4", 1)]
+GRAPH += [("mtp_dp4", 1), ("mtp_dp4", 214), ("mtp_dp4", 961)]
 GRAPH += [("pro_layer_tp8", m) for m in (1, 5, 23, 1025, 3585)]
 GRAPH += [("pro_dp8", 1), ("pro_dp8", 353), ("pro_dp8", 577)]
 GRAPH += [("ds_dp4", 401), ("ds_dp4", 864), ("ds_dp4", 2049)]
@@ -1372,7 +1418,8 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 # Down polls this call's routing, not the warm call's -- host.Workspace.add_dhsplit keeps a decode state per mode).
 # ds_borrow_tp4 17: ds 17's on sglang's ar instance, whose workspace no TP-layout layer shares: reset() without the
 # buffers of those tiers. pro_dp8 2049 / 10 / 1: the w2h family's prefill / stream / decode tier on 8 ranks (seven SDMA
-# queues a rank), as ds_dp4 2049 / 256 / 1.
+# queues a rank), as ds_dp4 2049 / 256 / 1; mtp_dp4 1: its decode tier on the MTP layer (its entry flags and counters
+# apart from those of the workspace's other decode kernels: ds_dp4's).
 PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2)}
 PEER |= {("ds_dp4", 1): (10, 10)}
 PEER |= {("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 23): (4, 4)}
@@ -1381,6 +1428,7 @@ PEER |= {("pro_dp8", 10): (8, 8)}
 PEER |= {("ds_dp4", 401): (8, 9), ("ds_dp4", 2049): (8, 8)}
 PEER |= {("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8)}
 PEER |= {("ds_borrow_tp4", 17): (12, 12), ("pro_dp8", 2049): (8, 8)}
+PEER |= {("mtp_dp4", 1): (8, 10)}
 
 
 def _job_peer(state, shape, M):
@@ -1518,14 +1566,16 @@ def test_hsplit_g128_precision_guard(pool, shape):
             assert r["near_f32g"] * G128_NEAR <= r["near_row"], r
 
 
-# --- 2.4d the w2h family on DeepSeek-V4.1-Flash's DP shape (Flash shadow): its MODELS row with HDecode decode rows,
-# HStream stream rows and HPrefill prefill rows (the blocks, Down H, XCD chunks and head of its stream H-split's rows;
-# the P and column groups of its prefill H-split's) builds a second ds_dp4 layer on the same weights: its w2h the same
-# bytes, its output on masked routing bitwise the current layer's at M_r 1 / 2 (the current decode kernel with two
-# Gate/Up tasks a workgroup), 3 / 4 (one; the two layers' calls alternating on one workspace: the entry inbox, flags
-# and counters shared, each decode kernel's landing and exit slots its own), 5 / 16 (blocks of 16), 17 / 64 (of 32),
-# 65 / 256 / 400 (in XCD chunks), 401 / 1120 (of 64, the entry's head), 1121 / 1409 / 2048 (row tiles of 128) and 4097
-# (of 256). No shape reaches both families of one layer.
+# --- 2.4d the w2h family against the H-split kernels it replaced on DeepSeek-V4.1-Flash's DP shape (Flash shadow): its
+# MODELS row with the ag_rs table it had before the w2h family (w2h_modes (): the whole-layer decode kernel with the
+# entry, two / one Gate/Up tasks a workgroup up to M_r 2 / 4, the stream H-split's rows of the blocks, Down H, XCD chunks
+# and head of its HStream rows, the prefill H-split's of the P and column groups of its HPrefill rows) builds a second
+# ds_dp4 layer on the same weights: its w2h the same bytes, the layer's output (the w2h family's) on masked routing
+# bitwise the twin's at M_r 1 / 2 (the twin's decode kernel with two Gate/Up tasks a workgroup), 3 / 4 (one; the two
+# layers' calls alternating on one workspace: the entry inbox, flags and counters shared, each decode kernel's landing
+# and exit slots its own), 5 / 16 (blocks of 16), 17 / 64 (of 32), 65 / 256 / 400 (in XCD chunks), 401 / 1120 (of 64,
+# the entry's head), 1121 / 1409 / 2048 (row tiles of 128) and 4097 (of 256). No shape reaches both families of one
+# layer.
 SHADOW_M = (1, 2, 3, 4, 5, 16, 17, 64, 65, 256, 400, 401, 1120, 1121, 1409, 2048, 4097)
 
 
@@ -1546,17 +1596,20 @@ def _job_shadow(state, shape):
     layer, raw, shared = _layer(state, shape)
     ds = layer._model
 
-    def twin_row(row):
-        if isinstance(row, Decode):
-            return HDecode()
-        if isinstance(row, Stream) and row.down == "h":
-            return HStream(row.block, row.down_h, rxcd=row.rxcd, head=row.head, wgs=row.wgs)
-        if not (isinstance(row, Prefill) and row.down == "h"):
-            return row
-        return HPrefill(row.lm[0], tuple((256, n) for n in row.lm[1]), wgs=row.wgs)
+    def twin_rows(b, row):  # the H-split kernels' rows of a w2h family row
+        if isinstance(row, HDecode):
+            return ((2, Decode("fused_h", entry=True, tasks=2)), (b, Decode("fused_h", entry=True)))
+        if isinstance(row, HStream):
+            h = {"rxcd": row.rxcd, "head": row.head, "wgs": row.wgs}
+            return ((b, Stream(row.block, down="h", down_h=row.down_h, sort_in=True, **h)),)
+        if not isinstance(row, HPrefill):
+            return ((b, row),)
+        opts = (("PF", 1), ("EPI_NEXT", 0)) if row.P == 4 else ()
+        lm = (row.P, tuple(n for _, n in row.groups), opts)
+        return ((b, Prefill("h", shared="local", wgs=row.wgs, preq=True, lm=lm)),)
 
-    rows = tuple((b, twin_row(r)) for b, r in ds.ag_rs.rows)
-    shadow = dataclasses.replace(ds, w2h_modes=("ag_rs",), ag_rs=Table(rows))
+    rows = tuple(r for b, row in ds.ag_rs.rows for r in twin_rows(b, row))
+    shadow = dataclasses.replace(ds, w2h_modes=(), ag_rs=Table(rows))
     models, L.MODELS = L.MODELS, tuple(shadow if m is ds else m for m in L.MODELS)
     try:
         twin = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)})
@@ -1566,8 +1619,8 @@ def _job_shadow(state, shape):
         out = [{"w2h": all(torch.equal(a, b) for a, b in zip(layer._w2h_g, twin._w2h_g))}]
         for M in SHADOW_M:
             args = _batch(state, shape, M, 1, masked=True)[1]
-            want = layer.forward(*args).clone()
-            same = torch.equal(twin.forward(*args), want)
+            want = twin.forward(*args).clone()
+            same = torch.equal(layer.forward(*args), want)
             err = layer.poll_errors() | twin.poll_errors()
             out.append({"M": M, "same": same, "path": ">".join(twin.last_path), "err": err})
         return out
@@ -1580,8 +1633,8 @@ def test_w2h_flash_shadow(pool):
     for r in _rows(pool.run("shadow", shape="ds_dp4"), "ds_dp4"):
         assert r.get("w2h", True) and r.get("err", 0) == 0 and r.get("same", True), r
         path = r.get("path", "")
-        family = any(k in path for k in ("a8w4_w2h_decode", "a8w4_down_stream_h_w2h", "a8w4_down_lm"))
-        assert "M" not in r or family and "_w2h_" in path and ("a8w4_down_lm" in path) == (r["M"] > 1120), r
+        family = any(k in path for k in ("a8w4_decode_fused_h", "a8w4_down_stream_h_bm", "a8w4_down_lm"))
+        assert "M" not in r or family and "_w2h_" not in path and ("a8w4_down_lm" in path) == (r["M"] > 1120), r
 
 
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
@@ -1595,10 +1648,10 @@ def test_w2h_flash_shadow(pool):
 # rows) and its prefill row's home rank (577, the w2h family's: its w2 exchanged by every set_weights; ds_dp4's too:
 # their local
 # prefill rows) adds the whole shared expert of its own rows (kernels.md 3.6), so the row and the sum of its
-# live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: its moesum_lamport
-# and reduce_flag stream rows (M_r 4, 32: the TP-layout DP stream, its shared expert folded on both layers; the pro_dp8
-# rows that checked it are the w2h family's now) and its prefill row (its layer folds the shared expert: the rank-order
-# sum, bitwise). The decode tier at M_r 1 only: on _hard_rows
+# live-rank parts pass the acceptance against the FP32 reference instead (DP_LOCAL_SHARED). mtp_dp4: the w2h family's
+# too, its decode (1), stream (342: blocks of 64, the entry's head) and prefill (961) tiers checked as the prefill rows:
+# its 16-byte w1 and w2h take K into the MFMAs otherwise than the ar layer's 8-byte TP-layout w2 (not bitwise, user
+# 12-16). The decode tier at M_r 1 only: on _hard_rows
 # its all-+-inf row comes out finite on both layers but not bitwise the same (quant_ag or the fused entry alike).
 # ds_dp4 (w2 only as w2h): the decode kernel with the entry against the ar one; 401: the block-64 stream's H-split
 # (head 1: its Gate/Up pushes the rows past their first 1 KiB; another sum order and mid quantization than the
@@ -1606,10 +1659,10 @@ def test_w2h_flash_shadow(pool):
 # every set_weights (each rank's H quarter over all I).
 DP_RULE = {  # shape: ({M_r: the PATHS row (M) of its path}, the prefill rows' M_r)
     "ds_dp4": ({1: 1}, (401, 2049)),
-    "mtp_dp4": ({4: 2, 32: 26}, (342,)),
+    "mtp_dp4": ({}, (1, 342, 961)),
     "pro_dp8": ({1: 1}, (353, 577)),
 }
-DP_LOCAL_SHARED = {"pro_dp8", "ds_dp4"}
+DP_LOCAL_SHARED = {"pro_dp8", "ds_dp4", "mtp_dp4"}
 
 
 def _hard_rows(x):

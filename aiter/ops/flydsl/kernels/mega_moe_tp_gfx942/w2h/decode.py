@@ -393,9 +393,10 @@ def compile_decode(spec):
     (weights.w2h_k_order, 16-byte layout: [E, ...], w2h_scale f32 [E, HN]); shared_w2h FP8 [W, HN, shared_kp(I)] /
     shared_w2h_scale f32 [W, HN]: slice z = rank z's shared w2 rows of this rank's HN. gpar / dpar int32
     [decode.fused_parity_words] (0 at first): a parity word per Gate/Up task and per Down workgroup, flipped by its work
-    in every call. Its own workspace state (host.Workspace.add_dhsplit "w2h": the layout of
-    decode.compile_decode_fused_h's "dp" state, slots and words alike, apart from it as its Down workgroups number their
-    parity words otherwise; add_dhsplit_entry's entry flags and counters shared). Outputs bitwise those of the two
+    in every call. Its own workspace state (host.Workspace.add_w2h_decode, one per COLS and I: add_dhsplit's in the
+    layout of decode.compile_decode_fused_h's "dp" state, slots and words alike, apart from it as its Down workgroups
+    number their parity words otherwise; entry flags and counters as add_dhsplit_entry's, apart from those as the
+    counters' layout is by COLS). Outputs bitwise those of the two
     TP-layout decode kernels (compile_a8w4_gateup_decode_mixed W16 AG,
     compile_down_decode_mixed_tp "dp") on the same weights where every 32-K group's E8M0 code is within
     common.MAX_DELTA of its w2h row's largest; deadlock-free by launch order: a Gate/Up task waits on the pushers (the
