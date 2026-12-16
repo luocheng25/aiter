@@ -607,8 +607,9 @@ def _rows(results, shape):
 # Checks: path, no wait gave up, the reference, ar ranks bitwise equal, call 2 bitwise call 1, the padding token 0,
 # out returned; W2H_ONLY and AR_SMALL rows: the output bitwise their shape's layer's too (DeepSeek-V4.1-Flash holds w2
 # only as w2h whatever w2h_only says), a borrowed layer's weight tensors all its lender's; every DeepSeek-V4.1-Flash
-# layer's: holding no TP-layout w2 (routed or shared) nor the TP stream tier's shared w2 (what w2h saves); AR_SMALL
-# rows': their workspace (only DeepSeek-V4.1-Flash layers on it) without the buffers only the TP-layout w2's tiers read.
+# layer's and pro_dp8's (the w2h family's, every row of its table the family's): holding no TP-layout w2 (routed or
+# shared) nor the TP stream tier's shared w2 (what w2h saves); AR_SMALL rows': their workspace (only
+# DeepSeek-V4.1-Flash layers on it) without the buffers only the TP-layout w2's tiers read.
 PARTS = {
     "AG": "a8w4_quant_ag>a8w4_stream_sort",
     "SG": "shared_fold_gemm_gateup>shared_fold_mid>shared_fold_gemm_down",
@@ -638,6 +639,9 @@ PARTS = {
     "WPS": "a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_w2h_send>a8w4_w2h_gateup_lm128_g128>a8w4_lm_tiles>"
     "shared_local_after>shared_local_gemm_down",
     "WPD": "a8w4_down_lm128_w2h_bn256_c03>a8w4_route_sum_h_wt_rs_c0>a8w4_w2h_push>a8w4_down_lm128_w2h_bn128_c61>"
+    "a8w4_route_sum_h_wt_rs_c768>a8w4_w2h_push_g1>shared_join>a8w4_hsplit_y>hsplit_y",
+    # past M_r 1152: Down row tiles of 256 rows (P 4)
+    "WPD4": "a8w4_down_lm256_w2h_bn256_c03>a8w4_route_sum_h_wt_rs_c0>a8w4_w2h_push>a8w4_down_lm256_w2h_bn128_c61>"
     "a8w4_route_sum_h_wt_rs_c768>a8w4_w2h_push_g1>shared_join>a8w4_hsplit_y>hsplit_y",
 }
 PATHS = """
@@ -721,6 +725,7 @@ pro_dp8        201   row   {WS64}
 pro_layer_tp8  1025  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
 pro_dp8        353   row   {WS64}
 pro_dp8        577   bf16  {WPX}>{WPS}>{WPD}
+pro_dp8        1153  bf16  {WPX}>{WPS}>{WPD4}
 pro_layer_tp8  1793  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
 pro_layer_tp8  3585  bf16  a8w4_stream_prep>{SG}>{PF}>a8w4_down_ar_gather
 pro_dp8        2     row   a8w4_w2h_decode_ag_rs>shared_mixed
@@ -736,8 +741,9 @@ pro_dp8        105   row   {WS32}
 pro_dp8        352   row   {WS64}
 pro_layer_tp8  3584  row   a8w4_stream_prep>a8w4_gateup_stream_bm64_sh>a8w4_row_quant_fp8>a8w4_down_stream_bm64_ar_sh>a8w4_down_ar_gather
 pro_dp8        576   row   {WS64}
-pro_dp8        2049  bf16  {WPX}>{WPS}>{WPD}
-pro_dp8        4096  bf16  {WPX}>{WPS}>{WPD}
+pro_dp8        1152  bf16  {WPX}>{WPS}>{WPD}
+pro_dp8        2049  bf16  {WPX}>{WPS}>{WPD4}
+pro_dp8        4096  bf16  {WPX}>{WPS}>{WPD4}
 pro_layer_tp8  8192  bf16  a8w4_stream_prep>shared_fold_gemm_gateup>shared_fold_mid>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar_sc>a8w4_down_ar_gather
 pro_layer_tp8  16384 bf16  a8w4_stream_prep>shared_fold_gemm_gateup>shared_fold_mid>a8w4_gateup_prefill_bm64_bn128_tk128>a8w4_row_quant_fp8>a8w4_down_prefill_bm64_ar_sc>a8w4_down_ar_gather
 """
@@ -773,7 +779,7 @@ def _job_basic(state, shape, M):
     path, n, w = ">".join(layer.last_path), x.shape[0], ids.shape[1]
     if shape in W2H_ONLY or shape in AR_SMALL:  # bitwise its shape's layer (its own weights)
         row["base"] = torch.equal(y, _layer(state, _base(shape))[0].forward(x, tw, ids))
-    if _base(shape) in W2H_ONLY.values():  # holding none of the arrays only the TP tiers read
+    if _base(shape) in (*W2H_ONLY.values(), "pro_dp8"):  # holding none of the arrays only the TP tiers read
         tp_only = ("w2", "w2_delta", "w2_scale", "shared_w2", "shared_w2_scale", "shared_w2_s")
         row["held"] = [a for a in tp_only if getattr(layer._weights, a) is not None]
         if shape in AR_SMALL:  # max_local_tokens AR_TOKENS: no MTP / Pro layer shares its workspace
@@ -1065,6 +1071,9 @@ def _job_errors(state):
         cases.append((V, "shared Down rows", lambda: borrow(pro, {"comm_mode": "ar", "max_local_tokens": 1024})))
         # w2h_only: no effect on the w2h family's mode (ModelLayer.w2h_modes: Pro ag_rs), ValueError on Pro's ar
         cases.append((V, "w2h_only is for", lambda: borrow(pro, {"comm_mode": "ar"}, w2h_only=True)))
+        # the w2h family's ag_rs layer (every row of its table the family's) holds no TP-layout w2: Pro's ar layer (no
+        # c_s row within its 8 x 256 rows) cannot borrow it
+        cases.append((V, "holds no TP-layout w2", lambda: borrow(pro, {"comm_mode": "ar", "max_local_tokens": 256})))
     failures = []
     for i, (exc, text, call) in enumerate(cases):
         try:

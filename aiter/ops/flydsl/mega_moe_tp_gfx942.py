@@ -142,8 +142,8 @@ class ModelLayer:
     # shared expert.
     w2h: bool = False
     # The comm modes whose tables' w2h rows (plan.HDecode / HStream / HPrefill) run the w2h family
-    # (kernels/mega_moe_tp_gfx942/w2h, kernels.md 1.7) on w2 as w2h (as w2h does; besides the TP-layout w2 of the other
-    # rows): Pro ("ag_rs",).
+    # (kernels/mega_moe_tp_gfx942/w2h, kernels.md 1.7) on w2 as w2h (as w2h does; a TP-layout w2 too only for the
+    # other rows of such a table: MegaMoeTPGfx942._tp_w2): Pro ("ag_rs",), every row of its table the family's.
     w2h_modes: tuple = ()
     # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD: the prefill tier's, the
     # streamed Down_tp and the stream tier's with the fused shared expert (gateup_lm: a power of two, at most
@@ -233,12 +233,14 @@ MODELS = (
     )), ag_rs=Table((
         # the w2h family (w2h_modes; kernels.md 3.2 A, 3.5 E2, E): its whole-layer decode kernel, its stream tier
         # (H / world = 896 Down H columns in workgroups of 128; past M_r 32 the routed blocks in XCD chunks), past
-        # M_r 576 its prefill (896 columns in groups of 3 blocks of 256 and 1 of 128)
+        # M_r 576 its prefill (896 columns in groups of 3 blocks of 256 and 1 of 128; Down row tiles of 128 rows, past
+        # M_r 1152 of 256)
         (2, HDecode()),
         (32, HStream(16, (4, 2, 4))),
         (R(25), HStream(32, (4, 2, 4), rxcd=4)),
         (576, HStream(64, (4, 2, 4), rxcd=4, head=1)),
-        (None, HPrefill(2, ((256, 3), (128, 1)))),
+        (1152, HPrefill(2, ((256, 3), (128, 1)))),
+        (None, HPrefill(4, ((256, 3), (128, 1)))),
     ))),
 )
 
@@ -742,10 +744,10 @@ class MegaMoeTPGfx942:
         decode tier's whole-layer kernel, past it the stream tier's H-split; an ar layer's batches past its stream tier
         in chunks of it, an ag_rs layer's on the prefill H-split); their ``set_weights`` is collective and an ar
         layer's workspace holds its stream H-split's landing and exit inbox. An instance whose comm mode its
-        ``ModelLayer.w2h_modes`` holds (DeepSeek-V4-Pro TP8 ag_rs) keeps ``w2`` as w2h too, for its tables' w2h family
-        rows (kernels.md 1.7; besides the TP-layout copy of its other rows), exchanged by its ``set_weights``
-        (collective). ``w2h_only``: no effect on these two (kept for the callers that pass it), ValueError on the other
-        layers.
+        ``ModelLayer.w2h_modes`` holds (DeepSeek-V4-Pro TP8 ag_rs) keeps ``w2`` as w2h, for its table's w2h family
+        rows (kernels.md 1.7), exchanged by its ``set_weights`` (collective); a TP-layout copy, and the workspace
+        buffers of the TP-layout tiers, only for rows of its table that are not the family's (Pro ag_rs: none).
+        ``w2h_only``: no effect on these two (kept for the callers that pass it), ValueError on the other layers.
 
         ``weights_from`` (no weights given then): another open instance of the same layer -- the same ``world_size``,
         ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group`` and ``device`` -- whose
@@ -762,8 +764,9 @@ class MegaMoeTPGfx942:
         102300 for DeepSeek-V4.1-Flash TP4 and its MTP layer, 36792 for DeepSeek-V4-Pro TP8); and as ``set_weights``.
         With ``weights_from``: ValueError for weights given too, a closed instance or another layer, group or device,
         and for converted weights it does not hold that this layer's batches read (an ag_rs layer's whole shared
-        expert from an ar one, an ar layer's shared rows of ``w2_scale`` -- batches of its table's c_s prefill rows
-        (Pro: from 8192 rows) -- from an ag_rs one); TypeError for no weights and no ``weights_from``.
+        expert from an ar one, an ar layer's TP-layout ``w2`` from a w2h family one -- Pro's ar layer from its ag_rs
+        one -- and its shared rows of ``w2_scale`` -- batches of its table's c_s prefill rows (Pro: from 8192 rows)
+        -- from an ag_rs one); TypeError for no weights and no ``weights_from``.
         """
         if not mega_moe_tp_gfx942_supported():
             raise ValueError("MegaMoeTPGfx942: needs gfx942")
@@ -850,8 +853,8 @@ class MegaMoeTPGfx942:
                 self._ws_key,
                 lambda: host.Workspace(self._comm, rank, world, H, m_max, mid_m=mid_m),
             )
-            if not self._w2h_only:
-                self._ws.add_tp()  # the buffers of the TP-layout w2's tiers, which a w2h layer's never read
+            if self._tp_w2():
+                self._ws.add_tp()  # the buffers of the TP-layout w2's tiers, which the w2h tiers never read
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
             if self._w2h_exec is not None:
@@ -903,7 +906,10 @@ class MegaMoeTPGfx942:
         a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
         right after. An ag_rs layer with local prefill rows (Pro, DeepSeek-V4.1) also gathers every rank's shared slice
         into the whole shared expert, a layer with ``ModelLayer.w2h`` (DeepSeek-V4.1) exchanges ``w2``'s rows and the
-        shared expert's w2 rows with every rank, one of ``ModelLayer.w2h_modes`` (Pro ag_rs) ``w2``'s rows: collective.
+        shared expert's w2 rows with every rank, one of ``ModelLayer.w2h_modes`` (Pro ag_rs) ``w2``'s rows and, for
+        its table's w2h decode rows, the shared expert's w2 rows too: collective. ``w2`` and the shared expert's ``w2``
+        stay in the TP layout only on layers some of whose table rows read it (not the w2h layers, nor Pro ag_rs, every
+        row of whose table is the w2h family's).
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -934,7 +940,7 @@ class MegaMoeTPGfx942:
             self._weights = self._shared_full = self._shared_rows = None
             self._w2h = self._w2h_g = self._hsplit_rows = None
             self._sw2s = self._sw2h = None
-            tp = not self._w2h_only  # the TP-layout w2 and what only its tiers read
+            tp = self._tp_w2()  # the TP-layout w2 and what only its tiers read
             self._weights = prepare_moe_a8w4_ptpc_weight(
                 w1,
                 w1_scale,
@@ -963,6 +969,13 @@ class MegaMoeTPGfx942:
         # whose batches (M <= world x max_local_tokens) reach its table's c_s rows.
         cfg, low = self.cfg, plan.first(self._model, self.cfg.comm_mode, "c_s")
         return low is not None and low <= cfg.world_size * cfg.max_local_tokens
+
+    def _tp_w2(self):
+        # Whether some batch of this layer reads the TP-layout w2 (set_weights converts it, the workspace holds its
+        # tiers' buffers: add_tp): a row of its table that is not the w2h family's (plan.HDecode / HStream / HPrefill),
+        # on a layer without ModelLayer.w2h (whose tiers all read w2h).
+        rows = getattr(self._model, self.cfg.comm_mode).rows
+        return not self._w2h_only and not all(isinstance(row, (HDecode, HStream, HPrefill)) for _, row in rows)
 
     def _holds(self):
         # The converted arrays besides _weights the layer's batches read, on set_weights' conditions (_gather_shared:
@@ -996,7 +1009,9 @@ class MegaMoeTPGfx942:
         self._shared = other._shared
         w, holds = other._weights, self._holds()
         lacks = [name for name, on in holds.items() if on and getattr(other, name) is None]
-        if self._shared_tail() and w.w2_scale.shape[0] == w.experts:
+        if self._tp_w2() and w.w2 is None:
+            lacks.append("TP-layout w2")
+        if self._shared_tail() and (w.w2_scale is None or w.w2_scale.shape[0] == w.experts):
             lacks.append("w2_scale's shared Down rows")
         if lacks:
             raise ValueError(
@@ -1044,7 +1059,8 @@ class MegaMoeTPGfx942:
         # prefill H-split's down_lm, the stream tier's Down H and the decode kernel alike. Exchanged and
         # converted a chunk of experts at a time (convert_experts: each chunk's all-to-alls, the same chunks on every
         # rank). Also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h: the decode kernels'), in
-        # place of its TP-layout ones (a w2h layer) or besides them (the w2h family's decode tier).
+        # place of its TP-layout ones (a layer reading no TP-layout w2: a w2h layer, the w2h family's Pro ag_rs) or
+        # besides them.
         (w2, s2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H, E, k2 = cfg.world_size, cfg.model_dim, cfg.experts, cfg.inter_dim // 2
@@ -1070,7 +1086,7 @@ class MegaMoeTPGfx942:
                         rows[1].reshape(-1).float().contiguous(),
                     )
                     del plain
-                if self._w2h_only:
+                if not self._tp_w2():
                     self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None, shared_w2_s=None)
                 del w, rows
             order = torch.tensor(w2h_k_order(world, cfg.inter_dim), device=self.device)

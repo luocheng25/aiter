@@ -128,9 +128,9 @@ class Executor:
         land = ws.hland.view(-1)[rank * cap * sp.SROWB :]
         st = c.take("gateup_s")
         gu = self._kernel(gateup_s.compile_gateup_s, sp, BM=block_m, **dict(st.kw))  # HEAD, RXCD, AUX
-        qsync = L._q_sync(task_num * sp.NF, "_qsyncs_g")
         args = (xq, w.w1, w.w1_delta, land, sort[0], sort[2], sort[3], w.w1_scale, xs, M, w.shared_w1_s,
                 w.shared_w1_scale)
+        qsync = L._q_sync(task_num * sp.NF, "_qsyncs_g")  # the group pairs' words of blocks of 16 / 32 rows
         ag = () if head is None else (ws.qtab, ws.qepoch, L._err, m, rank, limit)
         send = (ws.gsdma.desc, ws.htab, ws.gepoch, rank, cap)
         L._launch(st.label, gu, *args, *ag, ws.gcnt, qsync, L._err, limit, cs, *send, task_num)
@@ -233,6 +233,7 @@ class Executor:
         if getattr(L, "_hs_stage", None) is None or L._hs_stage.numel() < need:
             L._hs_stage = torch.empty((need,), dtype=torch.bfloat16, device=dev)
         landed, off, cus = [], 0, sp.CUS
+        last = sum(s.role == "down_lm" for s in c.plan.steps) - 1
         while c.next == "down_lm":
             st = c.take("down_lm")
             kw = dict(st.kw)  # CB, CB0, NCB, WHOLE
@@ -243,10 +244,21 @@ class Executor:
             stage = L._hs_stage[M * col0 : M * (col0 + cols)].view(M, cols)
             rs = self._kernel(hsplit.compile_route_sum, N=cols, TOPK=sp.TOPK, COLS=loc.shape[1], WGS=4 * cus,
                               WORLD=world, PITCH=hn, COL0=col0)
-            L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
             nb = m * cols * 2
             push = self._kernel(xfer.compile_push, sp, GROUP=gi)
-            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride, off)
+            # A group's route sums and push before the last on the side stream, beside the next group's Down (its
+            # columns of cout disjoint); the current stream waits for them before the last push: one SDMA submitter
+            # at a time.
+            if gi < last:
+                done = torch.cuda.Event()
+                done.record(local.current)
+                local.side.wait_event(done)
+            else:
+                local.current.wait_stream(local.side)
+            with torch.cuda.stream(local.side if gi < last else local.current):
+                L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
+                L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride,
+                          off)
             landed.append((gi, off, col0, cols))
             off += nb
         groups = tuple((col0, cols, off, midag.push_flag(world, gi)) for gi, off, col0, cols in landed)

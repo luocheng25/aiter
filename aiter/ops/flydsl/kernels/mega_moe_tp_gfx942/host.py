@@ -183,12 +183,14 @@ class Workspace:
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
     def add_dhsplit(self, topk, inter, dest):
-        """Collective: decode.compile_decode_fused_h's state of DEST dest ("ar" / "dp"), once, on a heap of its own
+        """Collective: decode.compile_decode_fused_h's state of DEST dest ("ar" / "dp"; "w2h": the w2h family's decode
+        kernel's, w2h/decode.compile_decode, in the "dp" layout), once, on a heap of its own
         (uncached; peers write into both) -> dh[dest]: land int32 [decode.fused_h_landing_words] and exit int32
         [decode.fused_h_exit_words] (SENTINEL), ltab / xtab and the parity words gpar / dpar (0); the existing one for
         the same topk and inter. One per DEST: both kernels flip the parity words of the tokens they reach, but only
         "dp" writes (and resets) the routing words after the landing -- on one state an "ar" call between two "dp"
-        ones would leave the second's routing words of its parity holding the first's, read before its own land."""
+        ones would leave the second's routing words of its parity holding the first's, read before its own land; "w2h"
+        apart from "dp" as its Down workgroups number their parity words otherwise."""
         words = decode.fused_h_landing_words(topk, inter, self.world)
         if dest in self.dh:
             assert self.dh[dest].land.numel() == words, (self.dh[dest].land.numel(), words)

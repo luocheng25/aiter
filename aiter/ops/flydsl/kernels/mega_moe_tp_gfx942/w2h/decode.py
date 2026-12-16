@@ -382,17 +382,21 @@ def compile_decode(spec):
     decode.FUSED_FLAG_BYTES; ecnt / pcnt int32 [decode.fused_entry_words], 0 at first), each task waits for its token's
     row and puts the f32 mid of this rank's I slice into every rank's landing (int32 [decode.fused_h_landing_words],
     SENTINEL at first; land this rank's, ltab int64 [W] every rank's, as int32), a token's lead task its routing after
-    this rank's landing; workgroup M TASKS + (t HN / 32 + j) W + z the Down of token t, columns 32 j .. of this rank's
-    HN, K slice z (rank z's I): its weight loads first, then each column's mid row of rank z (quantized per row, as the
-    TP-layout decode Down does); the 32 partials go to the token's home rank t // m (xtab: int64 [W] every rank's int32
-    [decode.fused_h_exit_words] exit slots, SENTINEL at first), which sums the W slices of each of its columns in slice
-    order. w1 / w1_delta / w1_scale: the 16-byte layout (w1_w16); shared_w1 FP8 [2I, H] (shuffle_weight's layout),
-    shared_w1_scale f32 [2I]; w2h: this rank's HN rows over every rank's I (weights.w2h_k_order, 16-byte layout: [E,
-    ...], w2h_scale f32 [E, HN]); shared_w2h FP8 [W, HN, shared_kp(I)] / shared_w2h_scale f32 [W, HN]: slice z = rank
-    z's shared w2 rows of this rank's HN. gpar / dpar int32 [decode.fused_parity_words] (0 at first): a parity word per
-    Gate/Up task and per Down workgroup, flipped by its work in every call. The workspace state of
-    decode.compile_decode_fused_h "dp" (host.Workspace.add_dhsplit "dp", add_dhsplit_entry; one protocol, its slots and
-    words alike). Outputs bitwise those of the two TP-layout decode kernels (compile_a8w4_gateup_decode_mixed W16 AG,
+    this rank's landing; workgroup M TASKS + (t NJD + j) W + z the Down of token t, columns 16 JB j .. 16 JB (j + 1) - 1
+    of this rank's HN (NJD = HN / (16 JB); JB 16-column blocks of w2h a workgroup: 4 -- 64 columns, Pro -- where they
+    divide HN and a routed wave's weight registers stay within DOWN_LOAD_VGPRS, else 2 -- 32 columns, DS with its tail
+    group: _down_blocks), K slice z (rank z's I): its weight loads first, then each column's mid row of rank z
+    (quantized per row, as the TP-layout decode Down does); the 16 JB partials go to the token's home rank t // m (xtab:
+    int64 [W] every rank's int32 [decode.fused_h_exit_words] exit slots, SENTINEL at first), which sums the W slices of
+    each of its columns in slice order. w1 / w1_delta / w1_scale: the 16-byte layout (w1_w16); shared_w1 FP8 [2I, H]
+    (shuffle_weight's layout), shared_w1_scale f32 [2I]; w2h: this rank's HN rows over every rank's I
+    (weights.w2h_k_order, 16-byte layout: [E, ...], w2h_scale f32 [E, HN]); shared_w2h FP8 [W, HN, shared_kp(I)] /
+    shared_w2h_scale f32 [W, HN]: slice z = rank z's shared w2 rows of this rank's HN. gpar / dpar int32
+    [decode.fused_parity_words] (0 at first): a parity word per Gate/Up task and per Down workgroup, flipped by its work
+    in every call. Its own workspace state (host.Workspace.add_dhsplit "w2h": the layout of
+    decode.compile_decode_fused_h's "dp" state, slots and words alike, apart from it as its Down workgroups number their
+    parity words otherwise; add_dhsplit_entry's entry flags and counters shared). Outputs bitwise those of the two
+    TP-layout decode kernels (compile_a8w4_gateup_decode_mixed W16 AG,
     compile_down_decode_mixed_tp "dp") on the same weights where every 32-K group's E8M0 code is within
     common.MAX_DELTA of its w2h row's largest; deadlock-free by launch order: a Gate/Up task waits on the pushers (the
     first tasks) only, a Down on Gate/Up tasks (lower ids) and, on the home rank, on the slices of its (t, j) (adjacent

@@ -108,7 +108,7 @@ def stream_premises(W, H, I, w1_w16):  # noqa: E741
     """(ok, premise) pairs of the family's stream kernels (gateup_s, down_s) on a layer of this shape."""
     return (
         (w1_w16, "w2h stream: w1_w16"),
-        (I <= 1024, "w2h stream: I at most 1024 (at most 16 workgroups of 64 channels a block)"),
+        (I <= 1024, "w2h stream: I at most 1024 (at most 8 workgroups of a 1 x 128 group a block)"),
     )
 
 

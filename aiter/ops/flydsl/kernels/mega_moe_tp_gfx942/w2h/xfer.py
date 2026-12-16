@@ -103,10 +103,12 @@ def compile_x_send(spec):
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
 
 
-def _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM=64, p_cs=None):
-    # Queue k's packets of the mid all-gather (compile_send; send_stream: blocks of BM rows, compact rows by p_cs).
+def _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM=64, p_cs=None,
+                  NB=None):
+    # Queue k's packets of the mid all-gather (compile_send; send_stream: blocks of BM rows, compact rows by p_cs, NB
+    # counts a block).
     WORLD, CS = spec.W, p_cs is not None
-    CB, ROWB, NB = (CHB_S, spec.SROWB, spec.I // 64) if CS else (CHB, spec.ROWB, spec.NG)
+    (CB, ROWB), NB = ((CHB_S, spec.SROWB) if CS else (CHB, spec.ROWB)), NB or spec.NG
     CH_BYTES = CB * BM * ROWB
     assert BM in (16, 32, 64) and (CS or BM == 64) and 0 < CH_BYTES <= sdma.CHUNK, (BM, CS, CH_BYTES)
     peer = (rank + 1 + k) & (WORLD - 1)
@@ -191,15 +193,16 @@ def compile_send(spec):
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
 
 
-def send_stream(spec, BM, waves, p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs):
+def send_stream(spec, BM, waves, per_block, p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs):
     """The stream tier's mid all-gather inside a kernel (gateup_s's send workgroup of `waves` waves, after
     entry.compile_entry_sort, which zeroed the chunk counters cnt): epoch[0] += 1 (e); wave w writes the packets of
     queues w, w + waves, .. < W - 1 (to rank + 1 + k; each idle first: the previous call's packets done, else it waits
     up to limit, then ERR_ENTRY in err): per chunk c of CHB_S sorted blocks of BM rows (ceil(num_valid / BM) blocks)
-    POLL cnt[c] == I / 64 x its blocks (every POLL_IV_EARLY but the last chunk's), COPY its compact rows cs[c CHB_S] ..
-    cs[min((c + 1) CHB_S, blocks)] - 1 (spec.SROWB bytes each) of this rank's slot -> the peer's slot of this rank, FENCE
-    the peer's flags[rank * midag.CH_MAX + c] = e; then the peer's flags[midag.done_flag(W) + rank] = e and the ring's
-    done. tab int64 [2, W] as int32: every rank's landing [W slots of rows x SROWB] and flags."""
+    POLL cnt[c] == per_block (the Gate/Up's workgroups a block) x its blocks (every POLL_IV_EARLY but the last
+    chunk's), COPY its compact rows cs[c CHB_S] .. cs[min((c + 1) CHB_S, blocks)] - 1 (spec.SROWB bytes each) of this
+    rank's slot -> the peer's slot of this rank, FENCE the peer's flags[rank * midag.CH_MAX + c] = e; then the peer's
+    flags[midag.done_flag(W) + rank] = e and the ring's done. tab int64 [2, W] as int32: every rank's landing [W slots
+    of rows x SROWB] and flags."""
     WORLD = spec.W
     tid = fx.Int32(gpu.thread_id("x"))
     lane = tid & 63
@@ -219,7 +222,7 @@ def send_stream(spec, BM, waves, p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, ran
         _when(
             sending & (busy == 0),
             lambda k=k, ring=ring, wptr=wptr: _send_packets(
-                spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM, p_cs
+                spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM, p_cs, per_block
             ),
         )
     gpu.barrier()  # every wave read the epoch before it moves on
