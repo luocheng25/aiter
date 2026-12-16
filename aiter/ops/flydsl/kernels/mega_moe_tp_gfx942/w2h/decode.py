@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The w2h family's decode tier (kernels.md 1.7, 3.2 A): compile_decode, the whole ag_rs layer in one launch on w2h,
-the entry fused in."""
+"""The w2h family's decode tier (kernels.md 1.7, 3.2 A): compile_decode, the whole layer in one launch on w2h (ag_rs:
+the entry fused in; ar)."""
 
 import functools
 
@@ -76,6 +76,7 @@ from ..decode import (
 )
 
 NAME = "a8w4_w2h_decode_ag_rs"
+NAME_AR = "a8w4_w2h_decode_ar"
 W_AUX = 2  # the weight loads non-temporal: every weight byte is read once a call
 THREADS = 256  # a workgroup: a Gate/Up task (decode._gateup_decode_parts' 4 waves) or a Down slice
 ROUTED_WAVES = THREADS // 64 - 1  # the Down's waves of the routed columns; the last one: the shared expert's
@@ -147,12 +148,49 @@ class _SliceLand(_DownLand):
         return [(word(c) - 1, word(COLS + c).bitcast(fx.Float32), word(0) - 1) for c in cols]
 
 
+class _SliceAr(_SliceLand):
+    # _SliceLand of the ar mode: routes(cols, lane) reads the caller's topk_ids / topk_weight (COLS a token); mids_of
+    # polls the rows' first words, then loads the rows (as decode._DownLand.mids: less traffic beside the Gate/Up
+    # tasks' weight loads), after the weight loads (mid_loads issues none), a row at a time (rows_apart).
+    rows_apart = True
+
+    def __init__(self, tid, j, token, lds, rows, K, limit, p_err, z, p_ids, p_tw, COLS):
+        super().__init__(tid, j, token, lds, rows, K, limit, p_err, z=z)
+        self._ids, self._tw, self._cols = p_ids, p_tw, COLS
+
+    def mid_loads(self, rows, lane):
+        return None
+
+    def mids_of(self, rows, lane, words):
+        rsrcs = [_rsrc(self._rows + fx.Int64(r) * (self._k * 4), self._k * 4) for r in rows]
+
+        def firsts():
+            return [fx.Int32(_load(rsrc, lane * 4, 0, 1, aux=SYS)[0]) for rsrc in rsrcs]
+
+        def loads():
+            return _SliceLand.mid_loads(self, rows, lane)
+
+        _spin_from(firsts(), firsts, self._limit, sleep=4)
+        words, late = _spin_from(loads(), loads, self._limit)
+        _report_timeout(late & (lane == 0), self._err, ERR_DECODE)
+        n, vals = self._k // 64, [fx.Uint32(w).bitcast(fx.Float32) for w in words]
+        return [vals[i * n : (i + 1) * n] for i in range(len(rows))]
+
+    def routes(self, cols, lane):
+        ids = fx.recast_iter(fx.Int32, fxh._as_ptr(self._ids))
+        tws = fx.recast_iter(fx.Float32, fxh._as_ptr(self._tw))
+        row = self.token * self._cols
+        return [(ids[row + c], tws[row + c], ids[row]) for c in cols]
+
+
 @flyc.jit
-def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p_shared, p_shared_scale, hooks):
+def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p_shared, p_shared_scale, hooks,
+                   PRE=False):
     # Slice hooks.z of K (rank z's I) of token hooks.token's Down, the JB 16-row blocks of w2h (columns) JB hooks.j ..
     # of this rank's HN: routed column c on wave c % ROUTED_WAVES (the weight loads of all its columns first), the
     # shared expert's on the last wave; each column's mid row quantized per row into LDS, its 16 JB partials at
-    # part[16 JB c ..].
+    # part[16 JB c ..]. PRE: the routed waves decode their weights before the mid rows arrive and quantize all their
+    # rows before the MFMA chains; else hooks.rows_apart: each row polled right before its work (same outputs).
     KB, KBP, NF, T = I // 64, KP // 64, I // 128, I % 128
     R = COLS - 1  # routed columns
     NU = -(-R // ROUTED_WAVES)  # routed columns a wave
@@ -254,6 +292,14 @@ def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p
             units.append((col, expert, weight, raws, dws, tails, dtail, factors))
         rocdl.sched_barrier(0)
 
+        def aligned(dws):
+            if const_expr(NF % 4 != 0):
+                dws = [
+                    [_perm(dws[b][q + 1], dws[b][q], sel) for q in range_constexpr(NDW - 1)]
+                    for b in range_constexpr(JB)
+                ]
+            return dws
+
         def decoded(raws, dws, tails, dtail, b, k):
             # Block b's MFMA operands of the slice's 128-K block k (k == NF: its tail's half).
             if const_expr(k < NF):
@@ -265,22 +311,41 @@ def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p
                 ops = _decode_pair([tails[b][0], tails[b][1]], lut)
             return ops
 
-        mids_all = _hook(hooks, "mids_of", mid_rows, lane, early)
-        for u in range_constexpr(NU):
-            col, expert, weight, raws, dws, tails, dtail, factors = units[u]
-            base = (wave + ROUTED_WAVES * u) * I
+        if const_expr(PRE):
+            # The LUT reads follow the other lanes' LUT stores (a fence); the asm keeps the decode ahead of mids_of.
+            _wave_fence()
+            pre = [[[decoded(un[3], aligned(un[4]), un[5], un[6], b, k) for k in range_constexpr(NF + (T > 0))]
+                    for b in range_constexpr(JB)] for un in units]
+            _keep([op for pu in pre for pb in pu for ops in pb for op in ops], "v")
+            rocdl.sched_barrier(0)
+        apart = getattr(hooks, "rows_apart", False) and not PRE
+        if const_expr(not apart):
+            mids_all = _hook(hooks, "mids_of", mid_rows, lane, early)
+        scales = []
+        for u in range_constexpr(NU if PRE else 0):
             mids = mids_all[u]
             amax, row_scale = _row_amax_scale(mids)
             if _fast_div_ok(amax):
-                _stage_row(mq_base, base, lane, mids, _quantizer(row_scale, 2))
+                _stage_row(mq_base, (wave + ROUTED_WAVES * u) * I, lane, mids, _quantizer(row_scale, 2))
             else:
-                _stage_row(mq_base, base, lane, mids, _quantizer(row_scale))
+                _stage_row(mq_base, (wave + ROUTED_WAVES * u) * I, lane, mids, _quantizer(row_scale))
+            scales.append(row_scale)
+        if const_expr(PRE):
             _wave_fence()
-            if const_expr(NF % 4 != 0):
-                dws = [
-                    [_perm(dws[b][q + 1], dws[b][q], sel) for q in range_constexpr(NDW - 1)]
-                    for b in range_constexpr(JB)
-                ]
+        for u in range_constexpr(NU):
+            col, expert, weight, raws, dws, tails, dtail, factors = units[u]
+            base = (wave + ROUTED_WAVES * u) * I
+            if const_expr(PRE):
+                row_scale = scales[u]
+            else:
+                mids = _hook(hooks, "mids_of", [mid_rows[u]], lane, None)[0] if apart else mids_all[u]
+                amax, row_scale = _row_amax_scale(mids)
+                if _fast_div_ok(amax):
+                    _stage_row(mq_base, base, lane, mids, _quantizer(row_scale, 2))
+                else:
+                    _stage_row(mq_base, base, lane, mids, _quantizer(row_scale))
+                _wave_fence()
+                dws = aligned(dws)
             x16 = base + g * 32
             accs = [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(JB)]
             for k in range_constexpr(NF + (T > 0)):
@@ -291,7 +356,7 @@ def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p
                     xt = _lds_load(mq_base, base + NF * 128 + g * 16, fx.Int64, 2, 16)
                     xop = [xt[0], xt[1]]
                 for b in range_constexpr(JB):
-                    ops = decoded(raws, dws, tails, dtail, b, k)
+                    ops = pre[u][b][k] if PRE else decoded(raws, dws, tails, dtail, b, k)
                     for c in range_constexpr(len(xop)):
                         accs[b] = _mfma(xop[c], ops[c], accs[b])
             # A masked route adds nothing, whatever its routing weight (it read no weights above).
@@ -309,12 +374,13 @@ def _down_partials(W, HN, I, KP, COLS, E, JB, p_w2h, p_w2h_delta, p_w2h_scale, p
                     _put_f32(part_base, (col * JB + b) * 16 + lane, totals[b])
 
 
-def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M, m, HN, W):
+def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M, m, HN, W, ar=False):
     # Down workgroup (token, jj // 2, slice z): lane group home % 4 stores y = partial() (columns jj 16 + c of this
     # rank's HN, slice z) into the token's home rank's slot [par, rank, token, jj, z, c] (none where both are this
     # rank); on the home rank only, lane group g takes slices g + 4 k (k < W / 4) of rank z's column from its own slots
     # [par, z, token, jj, g + 4 k, c] (this workgroup's y where the slice and z are this rank), resets them, sums the W
     # slices in order (the TP exchange's rank order) and (g 0) stores BF16 out[token - rank m, z HN + jj 16 + c].
+    # ar (decode._exit_quarters' slots and order): lane group g sends y to ranks g + 4 k, every rank takes (out[token]).
     NB, R = HN // 16, W // 4
     words = [_s_load(p_err, 0)]
     for q in range(0, 2 * W, 4):
@@ -325,7 +391,8 @@ def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M
     err = words[0]
     bases = [_pack64(fx.Uint32(words[1 + 2 * d]), fx.Uint32(words[2 + 2 * d])) for d in range(W)]
     g, c = lane // 16, lane % 16
-    home = _home(token, M, W)
+    if not ar:
+        home = _home(token, M, W)
 
     def slot(src, q):
         return fx.Int64(((((par * W + src) * MAX_M + token) * NB + jj) * W + q) * 16 + c) * 4
@@ -333,8 +400,13 @@ def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M
     bits = y.bitcast(fx.Int32)
     # A computed sentinel is sent as 0x7FFFFFFF (also NaN): the data is its own flag.
     bits = (bits == fx.Int32(SENTINEL)).select(fx.Int32(0x7FFFFFFF), bits)
-    send = (g == (home & 3)) & ((home != rank) | (z != rank))
-    _when(send, lambda: store_i32_global_system_monotonic(_pick(bases, home) + slot(rank, z), bits))
+    if ar:
+        for q in (g + 4 * k for k in range(R)):
+            send = (q != rank) | (z != rank)
+            _when(send, lambda q=q: store_i32_global_system_monotonic(_pick(bases, q) + slot(rank, z), bits))
+    else:
+        send = (g == (home & 3)) & ((home != rank) | (z != rank))
+        _when(send, lambda: store_i32_global_system_monotonic(_pick(bases, home) + slot(rank, z), bits))
 
     def take():
         mine = _pick(bases, rank)
@@ -360,18 +432,21 @@ def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M
             total = v if total is None else total + v
 
         def store_out():
-            out = fx.make_view(fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token - rank * m) * (W * HN),
+            out = fx.make_view(fxh._as_ptr(p_out, fx.BFloat16) + fx.Int64(token if ar else token - rank * m) * (W * HN),
                                fx.make_layout(W * HN, 1))
             out[z * HN + jj * 16 + c] = fxh._f32_to_bf16(total)
 
         _when(g == 0, store_out)
         _report_timeout(late & (lane == 0), p_err, ERR_DECODE)
 
-    _when(home == rank, take)
+    if ar:
+        take()
+    else:
+        _when(home == rank, take)
 
 
 @functools.cache
-def compile_decode(spec):
+def compile_decode(spec, MODE="ag_rs", PRE=False):
     """Launcher (x, topk_ids, topk_weight, w1, w1_delta, w1_scale, shared_w1, shared_w1_scale, w2h, w2h_delta,
     w2h_scale, shared_w2h, shared_w2h_scale, out, M, land, ltab, xtab, err, rank, limit, gpar, dpar, etab, ecnt, pcnt,
     m, stream) of the ag_rs decode tier of a layer of Spec spec: x BF16 [m, H], topk_ids int32 / topk_weight f32
@@ -401,12 +476,21 @@ def compile_decode(spec):
     compile_down_decode_mixed_tp "dp") on the same weights where every 32-K group's E8M0 code is within
     common.MAX_DELTA of its w2h row's largest; deadlock-free by launch order: a Gate/Up task waits on the pushers (the
     first tasks) only, a Down on Gate/Up tasks (lower ids) and, on the home rank, on the slices of its (t, j) (adjacent
-    ids)."""
+    ids).
+    MODE "ar" (NAME_AR; no etab, ecnt, pcnt, m): x, topk_ids, topk_weight the batch's M rows, the same on every rank ->
+    out BF16 [M, H] on every rank: the Gate/Up tasks (no entry) never wait, the Down reads the caller's routing, every
+    rank's exit takes the W slices of rank z's columns (decode._exit_quarters' slots and sum order); its own state a
+    (COLS, I) (host.Workspace.add_dhsplit DEST ("w2h_ar", COLS, I)). Outputs bitwise decode.compile_decode_fused_h
+    "ar"'s. PRE (ar): the Down's routed waves decode w2h before the mid rows arrive and quantize all their rows before
+    the MFMAs (same outputs, more VGPRs)."""
+    assert MODE in ("ag_rs", "ar") and (MODE == "ar" or not PRE), (MODE, PRE)
+    AR = MODE == "ar"
     W, H, I, COLS, HN = spec.W, spec.H, spec.I, spec.COLS, spec.HN
     assert all(ok for ok, _ in premises(W, H, I, COLS, True)), spec
     LROWS = MAX_M * COLS
     _, gu_body, NJ, SLOTS, GU_THREADS = _gateup_decode_parts(
-        N=2 * I, K=H, TOPK=COLS, E=spec.E, SWIGLU_LIMIT=spec.LIMIT, ACT=spec.ACT, W_AUX=W_AUX, W16=True, AG=W
+        N=2 * I, K=H, TOPK=COLS, E=spec.E, SWIGLU_LIMIT=spec.LIMIT, ACT=spec.ACT, W_AUX=W_AUX, W16=True,
+        AG=0 if AR else W
     )
     assert GU_THREADS == THREADS, GU_THREADS
     JB, KP = _down_blocks(HN, I, COLS), shared_kp(I)
@@ -414,12 +498,13 @@ def compile_decode(spec):
     TASKS = NJ * SLOTS
     (GU_OFF, GU_BYTES), (DN_OFF, DN_BYTES) = (_fused_regions(r) for r in _lds_bytes(H, I, COLS, JB))
     DOWN = (W, HN, I, KP, COLS, spec.E, JB)
+    EP, EI = (fx.Constexpr, fx.Constexpr) if AR else (fx.Pointer, fx.Int32)  # the entry's arguments (ag_rs)
 
     @fx.struct
     class Storage:
         buf: fx.Array[fx.Uint8, max(GU_BYTES, DN_BYTES), 16]
 
-    @flyc.kernel(name=NAME)
+    @flyc.kernel(name=NAME_AR if AR else NAME)
     def kernel(
         p_x: fx.Pointer,
         p_ids: fx.Pointer,
@@ -444,10 +529,10 @@ def compile_decode(spec):
         limit: fx.Int32,
         p_gpar: fx.Pointer,
         p_dpar: fx.Pointer,
-        p_etab: fx.Pointer,
-        p_ecnt: fx.Pointer,
-        p_pcnt: fx.Pointer,
-        m: fx.Int32,
+        p_etab: EP = None,
+        p_ecnt: EP = None,
+        p_pcnt: EP = None,
+        m: EI = None,
     ):
         b = fx.Int32(gpu.block_idx.x)
         tid = fx.Int32(gpu.thread_idx.x)
@@ -459,27 +544,34 @@ def compile_decode(spec):
             return fx.add_offset(buf, fx.make_int_tuple(off))
 
         def gateup():
-            entry = (p_ecnt, p_pcnt, m, rank, W)
+            entry = None if AR else (p_ecnt, p_pcnt, m, rank, W)
             lds_gu = [at(o) for o in GU_OFF]
             hooks = _GateUpPush(tid, b % NJ, b // NJ, lds_gu, land, p_ltab, p_gpar, NJ, SLOTS, LROWS, I, W, rank, entry)
             head = (p_x, p_ids, p_w1, p_w1_delta, p_w1_scale, p_land, p_shared_w1, p_shared_w1_scale, M)
-            gu_body(*head, None, p_tw, None, None, p_etab, None, p_err, m, rank, limit, hooks=hooks)
+            if const_expr(AR):
+                gu_body(*head, hooks=hooks)
+            else:
+                gu_body(*head, None, p_tw, None, None, p_etab, None, p_err, m, rank, limit, hooks=hooks)
 
         def down():
-            # The slices of a column block are adjacent workgroups: the home's wait in their exit is on resident ones.
+            # The slices of a column block are adjacent workgroups: the waits in their exit are on resident ones.
             d = b - M * TASKS
             z = d % W
             rest = d // W
             par = fx.Int32(_s_load(p_dpar, d))
             rows = land + fx.Int64((par * W + z) * (LROWS * I)) * 4
-            route = (land + fx.Int64(2 * W * LROWS * I + (par * MAX_M + rest // NJD) * 2 * COLS) * 4, COLS)
+            if const_expr(not AR):
+                route = (land + fx.Int64(2 * W * LROWS * I + (par * MAX_M + rest // NJD) * 2 * COLS) * 4, COLS)
             lds_down = [at(o) for o in DN_OFF]
-            hooks = _SliceLand(tid, rest % NJD, rest // NJD, lds_down, rows, I, limit, p_err, z=z, route=route)
+            if const_expr(AR):
+                hooks = _SliceAr(tid, rest % NJD, rest // NJD, lds_down, rows, I, limit, p_err, z, p_ids, p_tw, COLS)
+            else:
+                hooks = _SliceLand(tid, rest % NJD, rest // NJD, lds_down, rows, I, limit, p_err, z=z, route=route)
             shared = (
                 _to_ptr_global(_address(p_shared_w2h) + fx.Int64(z) * (HN * KP), fx.Uint8, 16),
                 _to_ptr_global(_address(p_shared_w2h_scale) + fx.Int64(z) * (HN * 4), fx.Uint8, 16),
             )
-            _down_partials(*DOWN, p_w2h, p_w2h_delta, p_w2h_scale, *shared, hooks)
+            _down_partials(*DOWN, p_w2h, p_w2h_delta, p_w2h_scale, *shared, hooks, PRE=PRE)
             gpu.barrier()
 
             def wave():
@@ -491,7 +583,7 @@ def compile_decode(spec):
                     return _tree_sum([_get_f32(lds_down[1], (w * JB + sub) * 16 + lane % 16) for w in range(COLS)])
 
                 tail = (lane, JB * hooks.j + sub, hooks.token, z, par, p_out, p_xtab, p_err, rank, limit, M, m, HN, W)
-                _exit(partial, *tail)
+                _exit(partial, *tail, ar=AR)
 
             _when(tid < 64 * JB, wave)
             _when(tid == 0, lambda: _flip(p_dpar, d, par))

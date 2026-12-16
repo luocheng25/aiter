@@ -19,6 +19,9 @@ DecodeH = collections.namedtuple("DecodeH", "heap land exit ltab xtab gpar dpar"
 # The w2h family decode kernel's entry state of one (topk, inter) (Workspace.add_w2h_decode): its heap, entry flags,
 # etab (every rank's quant_ag inbox and flags, int64 [2, world] as int32) and call counters ecnt / pcnt.
 DecodeEntry = collections.namedtuple("DecodeEntry", "heap flags etab ecnt pcnt")
+# The w2h family's ar stream state of one (topk, inter) (Workspace.add_w2h_ar): add_har's, its heap, landing, exit
+# inbox, ptab, xtab and parities.
+StreamAR = collections.namedtuple("StreamAR", "heap land box ptab xtab lpar upar")
 
 
 class Comm:
@@ -76,7 +79,8 @@ def _table(heap, *bufs):
 class Workspace:
     """Symmetric (hipIpc, uncached) buffers of reduce_flag, Down_tp, the decode Down, moesum_lamport (batches of up to
     mid_m rows; add_tp: the TP-layout w2's tiers), the decode tier's whole-layer kernel (add_dhsplit,
-    add_dhsplit_entry; the w2h family's: add_w2h_decode), quant_ag (add_entry), the SDMA x all-gather (add_xag) and
+    add_dhsplit_entry; the w2h family's: add_w2h_decode), the ar stream H-split (add_har; the w2h family's:
+    add_w2h_ar), quant_ag (add_entry), the SDMA x all-gather (add_xag) and
     the H-splits' (add_gcnt, add_midag,
     add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max. Creation, the
     add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on first use is
@@ -91,6 +95,7 @@ class Workspace:
         self.gpheap = self.gpush = self.gptab = None
         self.dh = {}  # DEST ("ar" / "dp") -> DecodeH (add_dhsplit)
         self.dentry = {}  # (topk, inter) -> DecodeEntry (add_w2h_decode)
+        self.har = {}  # (topk, inter) -> StreamAR (add_w2h_ar)
         self.dheheap = self.dheflags = self.dhetab = self.dhecnt = self.dhpcnt = None
         self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
         self.heap = self.landing = self.inbox = self.flags = self.flags2 = self.tab = self.tab2 = None  # add_tp
@@ -190,7 +195,8 @@ class Workspace:
 
     def add_dhsplit(self, topk, inter, dest):
         """Collective: decode.compile_decode_fused_h's state of DEST dest ("ar" / "dp"; "w2h": the w2h family's decode
-        kernel's, w2h/decode.compile_decode, in the "dp" layout), once, on a heap of its own
+        kernel's, w2h/decode.compile_decode, in the "dp" layout; ("w2h_ar", topk, inter): its ar mode's), once, on a
+        heap of its own
         (uncached; peers write into both) -> dh[dest]: land int32 [decode.fused_h_landing_words] and exit int32
         [decode.fused_h_exit_words] (SENTINEL), ltab / xtab and the parity words gpar / dpar (0); the existing one for
         the same topk and inter. One per DEST: both kernels flip the parity words of the tokens they reach, but only
@@ -267,6 +273,33 @@ class Workspace:
         self.arlpar = torch.zeros(2, dtype=torch.int32, device=dev)
         self.arupar = torch.zeros(units, dtype=torch.int32, device=dev)
         self.arheap, self.arland, self.arbox = heap, land.view(torch.uint8).view(2, self.world, slot), box
+
+    def add_w2h_ar(self, topk, inter, rows, rowb, units):
+        """Collective: the w2h family's ar stream state (w2h/gateup_s and down_s MODE "ar", hsplit.compile_cat_lamport)
+        of topk routing columns and inter, once per (topk, inter) -- the workspace's other ar layers
+        (DeepSeek-V4.1-Flash's and its MTP layer's) land their rows by their own topk --, as add_har's (rows of rowb
+        bytes a slot, units exit units) on a heap of its own -> StreamAR; the existing one for the same topk and inter
+        (for the same sizes)."""
+        key = (topk, inter)
+        if key in self.har:
+            har = self.har[key]
+            assert har.land.shape == (2, self.world, rows * rowb), (har.land.shape, rows, rowb)
+            assert har.upar.numel() == units, (har.upar.numel(), units)
+            return har
+        heap, (land, box) = self._heap(
+            ((2 * self.world * rows * rowb // 4,), torch.int32, _AR_SENTINEL_I32),
+            ((hsplit.cat_inbox_words(units, self.world),), torch.int32, -1),
+        )
+        dev, slot = self.comm.device, rows * rowb
+        bases = heap.p2p_table(land)
+        ptab = torch.zeros(stream.ar_ptab_words(self.world) // 2, dtype=torch.int64, device=dev)
+        for k in range(self.world - 1):
+            ptab[k] = bases[(self.rank + 1 + k) % self.world] + self.rank * slot
+        xtab = heap.p2p_table(box).view(torch.int32)
+        lpar, upar = torch.zeros(2, dtype=torch.int32, device=dev), torch.zeros(units, dtype=torch.int32, device=dev)
+        land = land.view(torch.uint8).view(2, self.world, slot)
+        self.har[key] = StreamAR(heap, land, box, ptab.view(torch.int32), xtab, lpar, upar)
+        return self.har[key]
 
     def add_xag(self):
         """Collective: the SDMA queues and flags of the H-splits (midag.py), once: gflags (midag.flag_words), gepoch,
@@ -405,6 +438,11 @@ class Workspace:
             self.arbox.fill_(-1)
             self.arlpar.zero_()
             self.arupar.zero_()
+        for har in self.har.values():
+            har.land.view(torch.int32).fill_(_AR_SENTINEL_I32)
+            har.box.fill_(-1)
+            har.lpar.zero_()
+            har.upar.zero_()
         if self.qinbox is not None:
             self.qflags.zero_()
             self.qepoch.zero_()
@@ -432,6 +470,9 @@ class Workspace:
         if self.arheap is not None:
             self.arheap.close()
             self.arheap = self.arland = self.arbox = self.arptab = self.arxtab = self.arlpar = self.arupar = None
+        for har in self.har.values():
+            har.heap.close()
+        self.har = {}
         if self.qheap is not None:
             self.qheap.close()
         if self.gpheap is not None:

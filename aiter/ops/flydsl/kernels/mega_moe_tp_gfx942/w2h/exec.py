@@ -3,14 +3,14 @@
 
 """The w2h family's executor (kernels.md 1.7): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
 ModelLayer.w2h_modes holds its comm mode, launched through the layer (its _launch, workspace, weights, error bits and
-wait limits): the decode (plan.HDecode), stream (plan.HStream) and prefill (plan.HPrefill) tiers."""
+wait limits): the decode (plan.HDecode), stream (plan.HStream; ar: in chunks) and prefill (plan.HPrefill) tiers."""
 
 import importlib
 
 import torch
 
 from .. import cross_rank, hsplit, midag, plan, stream
-from ..plan import HDecode
+from ..plan import HDecode, HStream
 from . import decode, down_lm, down_s, gateup_lm, gateup_s, xfer
 from . import entry as w2h_entry
 from .spec import CHB, CHB_S, Spec, device_premises
@@ -31,16 +31,29 @@ class Executor:
         self._spec = None
         rows = getattr(layer._model, layer.cfg.comm_mode).rows
         self.decodes = any(isinstance(row, HDecode) for _, row in rows)  # its table's decode tier is the family's
-        self._dh = self._de = None
+        # its ar table's stream tier is the family's
+        self.ar_streams = layer.cfg.comm_mode == "ar" and any(isinstance(row, HStream) for _, row in rows)
+        self._dh = self._de = self._har = None
 
     def workspace(self):
         """Collective, once the layer has its workspace (after Workspace.add_entry): the buffers its tiers keep from
-        the start -- the decode tier's state (Workspace.add_w2h_decode)."""
+        the start -- the decode tier's state (ag_rs: Workspace.add_w2h_decode; ar: add_dhsplit's of DEST ("w2h_ar",
+        topk + 1, I), no entry), the ar stream tier's (Workspace.add_w2h_ar: no first-batch collective, so CUDA graph
+        capture needs no eager batch first)."""
         L = self.layer
-        if self.decodes:
+        if self.decodes and L.cfg.comm_mode == "ar":
+            key = (L._width(), L._weights.inter_padded)
+            self._dh = L._ws.add_dhsplit(*key, ("w2h_ar", *key))
+        elif self.decodes:
             # a state of its own: its Down workgroups' parity words are not decode.compile_decode_fused_h's, and the
             # decode kernels of the workspace's other layers count their Gate/Up tasks by their own topk
             self._dh, self._de = L._ws.add_w2h_decode(L._width(), L._weights.inter_padded)
+        if self.ar_streams:
+            # a chunk's rows (its table's last stream row): the landing's routes, the exit's units of 256 columns
+            sp = self.spec
+            tokens = min(L.cfg.max_local_tokens * sp.W, L._stream_end)
+            units = tokens * (sp.HN // hsplit.CAT_UNIT_COLS)
+            self._har = L._ws.add_w2h_ar(sp.COLS, sp.I, tokens * sp.COLS, sp.AROWB, units)
 
     @property
     def spec(self):
@@ -54,12 +67,12 @@ class Executor:
 
     def run(self, c, x, tw, ids, home):
         """The batch of plan cursor c: this rank's M_r rows x BF16 [M_r, H], routing tw f32 / ids int32 [M_r, topk + 1]
-        -> home BF16 [M_r, H] (their output)."""
+        -> home BF16 [M_r, H] (their output); ar: the batch's M rows, the same on every rank -> home [M, H]."""
         tier = c.plan.tier
         if tier == "decode_w2h":
             return self._decode(c, x, tw, ids, home)
         if tier == "stream_w2h":
-            return self._stream(c, x, tw, ids, home)
+            return (self._stream_ar if self.layer.cfg.comm_mode == "ar" else self._stream)(c, x, tw, ids, home)
         if tier == "prefill_w2h":
             return self._prefill(c, x, tw, ids, home)
         raise NotImplementedError(f"MegaMoeTPGfx942: the w2h family's {tier} tier")
@@ -77,18 +90,18 @@ class Executor:
                    * Spec(W=m.world, H=m.hidden, I=m.inter, E=m.experts, TOPK=m.topk).SROWB for m in L._ws_mates())
 
     def _decode(self, c, x, tw, ids, home):
-        # plan.HDecode (kernels.md 3.2 A): the whole layer in one launch, the entry fused in (decode.compile_decode):
-        # this rank's rows in, their outputs into home.
+        # plan.HDecode (kernels.md 3.2 A): the whole layer in one launch (decode.compile_decode): ag_rs this rank's
+        # rows in (the entry fused in), their outputs into home; ar the batch's rows, its output into home.
         L, sp = self.layer, self.spec
         cfg, w, dh, e = L.cfg, L._weights, self._dh, self._de
-        m = x.shape[0]
-        M = sp.W * m
+        m, ar = x.shape[0], cfg.comm_mode == "ar"
+        M = m if ar else sp.W * m
         assert L._sw2h[0].shape[2] == decode.shared_kp(sp.I), (L._sw2h[0].shape, sp.I)
         st = c.take("decode")
-        kernel = self._kernel(decode.compile_decode, sp)
+        kernel = self._kernel(decode.compile_decode, sp, **({"MODE": "ar", **dict(st.kw)} if ar else {}))  # PRE
         w1 = (w.w1, w.w1_delta, w.w1_scale, w.shared_w1, w.shared_w1_scale)
         sync = (dh.land, dh.ltab, dh.xtab, L._err, cfg.rank, L._limit_of(M), dh.gpar, dh.dpar)
-        entry = (e.etab, e.ecnt, e.pcnt, m)
+        entry = () if ar else (e.etab, e.ecnt, e.pcnt, m)
         L._launch(st.label, kernel, x, ids, tw, *w1, *L._w2h_g, *L._sw2h, home, M, *sync, *entry)
         L._path.append(c.take("mark").label)
         return home
@@ -165,6 +178,42 @@ class Executor:
         args = (ws.gpush, home, home, ws.gflags, ws.gepoch, L._err, routes, loc, routes, M, rank, limit)
         L._launch(c.take("y").label, y, *args)
         return home
+
+    def _stream_ar(self, c, x, tw, ids, out):
+        # plan.HStream on an ar table (kernels.md 3.5 E3): c's chunks of the batch's rows (past its table's last row,
+        # equal chunks of at most that many) -> out BF16 [M, H] on every rank. A chunk: stream_prep's sort (the shared
+        # expert's blocks first) quantizing x; gateup_s ar (each route's mid row quantized per row into every rank's
+        # landing slot of the call's parity, by route); down_s ar (every rank's rows by route as they land, this rank's
+        # H / W columns of w2h, the shared blocks on _sw2s); the exit (each token's route sum of this rank's columns
+        # to every rank, the landing's rows reset).
+        limit = self.layer._limit_of(x.shape[0])
+        while c.next == "chunk":
+            part = slice(*dict(c.take("chunk").kw)["rows"])
+            self._stream_ar_chunk(c, x[part], tw[part], ids[part], out[part], limit)
+        return out
+
+    def _stream_ar_chunk(self, c, x, tw, ids, out, limit):
+        L, sp, har = self.layer, self.spec, self._har
+        w, dev, rank = L._weights, L.device, L.cfg.rank
+        M = x.shape[0]
+        block_m, _, sort, loc, xq, xs = L._prep(c, x, tw, ids, out, None)
+        task_num, slot = sort[2].numel(), har.land.shape[2]
+        st = c.take("gateup_s")
+        gu = self._kernel(gateup_s.compile_gateup_s, sp, BM=block_m, MODE="ar", **dict(st.kw))  # RXCD, AUX
+        qsync = L._q_sync(task_num)  # the blocks' rows' words (stream.QSYNC_WORDS each, carried from call to call)
+        args = (xq, w.w1, w.w1_delta, har.land[0, rank], sort[0], sort[2], sort[3], w.w1_scale, xs, M, w.shared_w1_s,
+                w.shared_w1_scale)
+        L._launch(st.label, gu, *args, qsync, qsync, L._err, limit, har.ptab, har.lpar, sp.W * slot, task_num)
+        st = c.take("down_s")
+        down = self._kernel(down_s.compile_down_s, sp, BM=block_m, MODE="ar", **dict(st.kw))  # DOWN_H, RXCD, AUX
+        routes = torch.empty((task_num * block_m, sp.HN), dtype=torch.bfloat16, device=dev)
+        w2h, par = L._w2h_g, har.lpar
+        args = (har.land, w2h[0], w2h[1], routes, *sort, w2h[2], M, par, par, L._err, rank, slot, limit, sort[2])
+        L._launch(st.label, down, *args, *L._sw2s, task_num)
+        cat = self._kernel(hsplit.compile_cat_lamport, WORLD=sp.W, NP=sp.HN, COLS=sp.COLS, UNITS=har.upar.numel(),
+                           ROWB=sp.AROWB)
+        sync = (har.xtab, har.upar, L._err, M, rank, limit, har.land, par, slot)
+        L._launch(c.take("cat").label, cat, loc, routes, out, *sync)
 
     def _entry(self, c, x, tw, ids, local):
         # The prefill entry: this rank's rows quantized into its slot of the entry inbox (also the shared chain's),

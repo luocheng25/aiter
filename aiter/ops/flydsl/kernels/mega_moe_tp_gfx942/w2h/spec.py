@@ -6,7 +6,7 @@ family's premises (plan.check)."""
 
 import dataclasses
 
-from .. import midag, sdma
+from .. import hsplit, midag, sdma
 
 WORLDS = (4, 8)  # the ranks: an SDMA queue a peer, a wave each (xfer.py)
 CB_CHOICES = (128, 256)  # columns of a down_lm item
@@ -73,6 +73,12 @@ class Spec:
         return 16 * (pieces + 1 - pieces % 2)
 
     @property
+    def AROWB(self):
+        """Bytes of an ar stream landing row: I FP8, then 16 bytes of the row's f32 scale and zeros
+        (stream.ar_land_row_bytes; an odd multiple of 16, I / 16 being even)."""
+        return self.I + 16
+
+    @property
     def XROWS(self):
         """Rows of an x all-gather chunk: a COPY of at most sdma.CHUNK bytes, a multiple of 64."""
         return min(XROWS_MAX, sdma.CHUNK // self.H // 64 * 64)
@@ -110,6 +116,12 @@ def stream_premises(W, H, I, w1_w16):  # noqa: E741
         (w1_w16, "w2h stream: w1_w16"),
         (I <= 1024, "w2h stream: I at most 1024 (at most 8 workgroups of a 1 x 128 group a block)"),
     )
+
+
+def ar_premises(W, H):
+    """(ok, premise) pairs of the family's ar stream tier (gateup_s / down_s MODE "ar", hsplit.compile_cat_lamport)."""
+    unit = hsplit.CAT_UNIT_COLS
+    return ((H // W % unit == 0, f"w2h ar: H / world a multiple of hsplit.CAT_UNIT_COLS ({unit})"),)
 
 
 def device_premises(cus, xcds):

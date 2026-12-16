@@ -64,9 +64,11 @@ class Decode:
 
 @dataclasses.dataclass(frozen=True)
 class HDecode:
-    """A decode-tier row of the w2h family (ModelLayer.w2h_modes, ag_rs; kernels.md 1.7, 3.2 A): the whole layer in one
-    launch on w2h, the entry fused in (w2h/decode.compile_decode)."""
+    """A decode-tier row of the w2h family (ModelLayer.w2h_modes; kernels.md 1.7, 3.2 A): the whole layer in one
+    launch on w2h (w2h/decode.compile_decode; ag_rs: the entry fused in). pre (ar): its Down decodes w2h before its
+    mid rows arrive (PRE)."""
 
+    pre: bool = False
     down = "w2h"  # not a field (plan._premises' kernel set)
 
 
@@ -98,11 +100,13 @@ class Stream:
 
 @dataclasses.dataclass(frozen=True)
 class HStream:
-    """A stream-tier row of the w2h family (ModelLayer.w2h_modes, ag_rs; kernels.md 1.7, 3.5 E2): the entry (quant_ag
-    DIRECT on wgs workgroups) in the deterministic sort's launch, the routes in sorted blocks of `block` rows (16 / 32 /
-    64) with the shared expert's as blocks of expert E, the mid all-gathered by SDMA, the Down H on w2h; down_h: its
-    (waves, 16-column blocks a wave, loads in flight); rxcd: the routed blocks in XCD chunks of that many sorted blocks
-    (0: none); head: the entry sends only the rows' first head 1024-byte chunks, the Gate/Up the rest (None: all)."""
+    """A stream-tier row of the w2h family (ModelLayer.w2h_modes; kernels.md 1.7, 3.5 E2, E3): ag_rs, the entry
+    (quant_ag DIRECT on wgs workgroups) in the deterministic sort's launch, the routes in sorted blocks of `block` rows
+    (16 / 32 / 64) with the shared expert's as blocks of expert E, the mid all-gathered by SDMA, the Down H on w2h; ar,
+    stream_prep's sort, the Gate/Up's mid rows stored into every rank's landing, the Down H on w2h and the exit's
+    concatenation (hsplit.compile_cat_lamport); down_h: its (waves, 16-column blocks a wave, loads in flight); rxcd: the
+    routed blocks in XCD chunks of that many sorted blocks (0: none); head (ag_rs): the entry sends only the rows' first
+    head 1024-byte chunks, the Gate/Up the rest (None: all)."""
 
     block: int
     down_h: tuple
@@ -181,8 +185,9 @@ class Step:
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "prefill",
-    "prefill_h": plan.Prefill's tp and h; "decode_w2h", "stream_w2h", "prefill_w2h": plan.HDecode, plan.HStream,
-    plan.HPrefill, the w2h family's), its table row (chunks: the first chunk's) and its steps in launch order."""
+    "prefill_h": plan.Prefill's tp and h; "decode_w2h", "stream_w2h", "prefill_w2h": plan.HDecode, plan.HStream (ar: its
+    chunks too), plan.HPrefill, the w2h family's), its table row (chunks: the first chunk's) and its steps in launch
+    order."""
 
     tier: str
     row: object
@@ -311,9 +316,10 @@ def plan(model, mode, M, *, graph, mlt):
     if isinstance(row, Decode):
         return Plan("decode", row, _decode_steps(model, mode, row))
     if isinstance(row, HDecode):
-        return Plan("decode_w2h", row, (Step("decode", w2h_decode.NAME), _MIXED))
+        name, kw = w2h_decode.NAME_AR if mode == "ar" else w2h_decode.NAME, (("PRE", True),) if row.pre else ()
+        return Plan("decode_w2h", row, (Step("decode", name, kw), _MIXED))
     if isinstance(row, HStream):
-        return Plan("stream_w2h", row, _hstream_steps(M, row))
+        return Plan("stream_w2h", row, _hstream_ar_steps(row, 0, M) if mode == "ar" else _hstream_steps(M, row))
     if isinstance(row, HPrefill):
         return Plan("prefill_w2h", row, _hprefill_steps(row))
     if isinstance(row, Prefill):
@@ -324,7 +330,8 @@ def plan(model, mode, M, *, graph, mlt):
     size = -(-M // -(-M // cap))
     parts = [(lo, min(M, lo + size)) for lo in range(0, M, size)]
     rows = [_row(model, mode, hi - lo, False) for lo, hi in parts]
-    return Plan("stream_ar", rows[0], tuple(s for (lo, hi), r in zip(parts, rows) for s in _ar_steps(r, lo, hi)))
+    tier, steps = ("stream_w2h", _hstream_ar_steps) if isinstance(rows[0], HStream) else ("stream_ar", _ar_steps)
+    return Plan(tier, rows[0], tuple(s for (lo, hi), r in zip(parts, rows) for s in steps(r, lo, hi)))
 
 
 def _row(model, mode, n, graph):
@@ -400,6 +407,19 @@ def _hstream_steps(M, row):
         Step("route_sum", hsplit.ROUTE_SUM_NAME + "_s"),
         Step("push", xfer.PUSH_NAME),
         Step("y", hsplit.Y_NAME + "_s"),
+    )
+
+
+def _hstream_ar_steps(row, lo, hi):
+    # The w2h family's ar stream tier (Executor._stream_ar), a chunk: rows lo..hi of the batch; stream_prep's BM (the
+    # shared expert's blocks first), gateup_s's RXCD / AUX, down_s's DOWN_H / RXCD / AUX, the exit.
+    B, aux = row.block, _aux(hi - lo, row.block, True)
+    return (
+        Step("chunk", "", (("rows", (lo, hi)),)),
+        Step("prep", "a8w4_stream_prep", (("BM", B), ("FUSED", True), ("DET", False), ("CSTART", False))),
+        Step("gateup_s", w2h_gateup_s.kernel_name(B, MODE="ar"), (("RXCD", row.rxcd), ("AUX", aux))),
+        Step("down_s", w2h_down_s.kernel_name(B, "ar"), (("DOWN_H", row.down_h), ("RXCD", row.rxcd), ("AUX", aux))),
+        Step("cat", hsplit.CAT_NAME),
     )
 
 
@@ -505,19 +525,24 @@ def _hprefill_rules(model, mode, row):
 
 
 def _hdecode_rules(model, mode, row):
-    return ((mode == "ag_rs" and mode in model.w2h_modes, "HDecode on the ag_rs table of a ModelLayer.w2h_modes mode"),)
+    return (
+        (mode in model.w2h_modes, f"HDecode on the {mode} table of a ModelLayer.w2h_modes mode"),
+        (not row.pre or mode == "ar", "HDecode's pre on ar only"),
+    )
 
 
 def _hstream_rules(model, mode, row):
     waves, blocks, la = row.down_h if len(row.down_h) == 3 else (0, 0, 0)
     hn, chunks = model.hidden // model.world, model.hidden // cross_rank.AG_CHUNK
+    lds = w2h_down_s.lds_bytes(_spec(model), row.block, mode)
     return (
-        (mode == "ag_rs" and mode in model.w2h_modes, "HStream on the ag_rs table of a ModelLayer.w2h_modes mode"),
+        (mode in model.w2h_modes, "HStream on the ag_rs table of a ModelLayer.w2h_modes mode (or the ar one)"),
         (row.block in (16, 32, 64) and row.rxcd >= 0 and row.wgs > 0, "HStream: block 16 / 32 / 64, rxcd, wgs"),
         (waves in (4, 8) and blocks % 2 == 0 < blocks and la > 0 and hn % (16 * blocks * waves) == 0,
          "HStream's down_h: 4 / 8 waves of an even number of 16-column blocks dividing H / world, loads in flight"),
         (row.head is None or 0 <= row.head < chunks, "HStream's head: fewer 1024-byte chunks than H has"),
-        (w2h_down_s.lds_bytes(_spec(model), row.block) <= common.LDS_BYTES, "HStream: a block's landing rows in LDS"),
+        (row.head is None or mode == "ag_rs", "HStream's head on ag_rs (the entry's) only"),
+        (lds <= common.LDS_BYTES, "HStream: a block's landing rows in LDS"),
     )
 
 
@@ -569,6 +594,7 @@ def _premises(model):
     hpre = any(isinstance(row, HPrefill) for row in rows)
     hdec = any(isinstance(row, HDecode) for row in rows)
     hstream = any(isinstance(row, HStream) for row in rows)
+    hstream_ar = "ar" in model.modes and any(isinstance(row, HStream) for _, row in model.ar.rows)
     W, H, I, ag_rs = model.world, model.hidden, model.inter, "ag_rs" in model.modes
     cols = model.topk + 1  # the routing columns: topk, then the shared expert's
     return (
@@ -595,6 +621,7 @@ def _premises(model):
         *(w2h_spec.premises(W, H, I, model.experts, model.w1_w16, hpre) if model.w2h_modes else ()),
         *(w2h_decode.premises(W, H, I, cols, model.w1_w16) if hdec else ()),
         *(w2h_spec.stream_premises(W, H, I, model.w1_w16) if hstream else ()),
+        *(w2h_spec.ar_premises(W, H) if hstream_ar else ()),
     )
 
 
@@ -636,8 +663,9 @@ def check(model):
             last = hi
         if t.graph_hi is not None and not (mode == "ar" and 0 < t.graph_hi < decode_end(model, mode)):
             raise ValueError(f"{model.name} {mode}: graph_hi {t.graph_hi} within an ar table's decode rows")
-        if t.chunks and not (mode == "ar" and isinstance(row, Stream) and row.down == "h_ar"):
-            raise ValueError(f"{model.name} {mode}: chunks past an ar table's last row, an h_ar one")
+        h_ar = isinstance(row, Stream) and row.down == "h_ar" or isinstance(row, HStream)
+        if t.chunks and not (mode == "ar" and h_ar):
+            raise ValueError(f"{model.name} {mode}: chunks past an ar table's last row, an h_ar one (or HStream)")
         if t.chunks == (b is None):
             raise ValueError(f"{model.name} {mode}: past the last row chunks, else the last row's bound None")
     unmet = [premise for ok, premise in _premises(model) if not ok]

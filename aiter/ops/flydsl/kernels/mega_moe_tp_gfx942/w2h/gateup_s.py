@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_gateup_bm{B}_sh[_ag]_q: the w2h family's stream Gate/Up (kernels.md 3.2 B, 3.5 E2): sorted blocks of B
-rows streaming their expert's w1 (16-byte layout; the shared expert's blocks fused in), the mid quantized per 1 x 128
-group of this rank's I slice into its landing slot by compact row, counted per chunk for xfer.compile_send (CS)."""
+"""a8w4_w2h_gateup_bm{B}_sh[_ag]_q[_ar]: the w2h family's stream Gate/Up (kernels.md 3.2 B, 3.5 E2, E3): sorted blocks
+of B rows streaming their expert's w1 (16-byte layout; the shared expert's blocks fused in), the mid quantized per
+1 x 128 group of this rank's I slice into its landing slot by compact row, counted per chunk for xfer.compile_send (CS);
+ar: per row into every rank's landing by route."""
 
 import functools
 
@@ -75,6 +76,7 @@ from ..stream import (
     _xcd_routed,
     _xcd_shared,
     _zeros,
+    ar_ptab_words,
 )
 from . import xfer
 from .spec import CHB_S
@@ -89,13 +91,13 @@ AG_PUSHERS = 8  # the fused entry's pushing workgroups at most
 AG_PUSH_ROWS = 2  # rows a pushing wave has in flight
 
 
-def kernel_name(BM, HEAD=None):
+def kernel_name(BM, HEAD=None, MODE="ag_rs"):
     """Symbol and last_path label of compile_gateup_s."""
-    return f"a8w4_w2h_gateup_bm{BM}_sh" + "_ag" * (HEAD is not None) + "_q"
+    return f"a8w4_w2h_gateup_bm{BM}_sh" + "_ag" * (HEAD is not None) + "_q" + "_ar" * (MODE == "ar")
 
 
 @functools.cache
-def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
+def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
     """Launcher (x, w, w_delta, land, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, M, shared_w,
     shared_scale, [tab, epoch, err, m, rank, limit,] cnt, qsync, qerr, qlimit, cs, desc, stab, sepoch, srank, srows,
     task_num, stream) of the stream
@@ -118,7 +120,18 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
     HEAD, which wrote this rank's m rows at rank m, every rank's scales and the first HEAD 1024 K-bytes of every rank's
     rows; min(AG_PUSHERS, 64 / W) workgroups send the rest of this rank's rows to every peer and flag each chunk with
     epoch[0]; the blocks wait for a chunk's flags before loading it (limit, ERR_ENTRY in err). RXCD > 0: the routed
-    blocks in XCD chunks of RXCD sorted blocks (stream._xcd_routed)."""
+    blocks in XCD chunks of RXCD sorted blocks (stream._xcd_routed).
+    MODE "ar" (the ar stream tier, kernels.md 3.5 E3; no HEAD; compile_stream_prep FUSED's sort): launcher (x, ..., M,
+    shared_w, shared_scale, qs, qsync, qerr, qlimit, ptab, ppar, qpar, task_num, stream); a workgroup is 64 channels of
+    a block (I / 64 of them, PAIR_WAVES waves), the rows' abs-max taken over the block's workgroups through qsync int32
+    [task_num QSYNC_WORDS] (as above), each row quantized as row_quant_fp8 quantizes it into land, this rank's slot of
+    its own landing (spec.AROWB-byte rows: route (token, slot)'s at row token COLS + slot, I FP8 then the row's f32
+    scale and 12 zero bytes), and every peer's (ptab int64 [W - 1] as int32, stream.ar_ptab_words: each peer's address
+    of this rank's slot, rank + 1 + k's at k), all qpar x ppar[0] bytes past those addresses (the call's parity), with
+    system scope and no flag (the data is the flag: stream.AR_SENTINEL until written; a workgroup's 64 channels of a row
+    one 64-byte run); qs unread."""
+    AR = MODE == "ar"
+    assert MODE in ("ag_rs", "ar") and (HEAD is None or not AR), (MODE, HEAD)
     I, K, TOPK, E, NF, T = spec.I, spec.H, spec.COLS, spec.E, spec.NF, spec.T
     N, ROWB = 2 * I, spec.SROWB
     act_clamp, act_fn = ACTS[spec.ACT].clamp, ACTS[spec.ACT].act
@@ -131,8 +144,8 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
     SLOT = BM * 64
     wide = BM == 64  # 64-K steps two at a time, the LUT in registers
     # BM 64 with a tail group (T 64): 64 channels a workgroup too (a group of it computed twice: 11 % more waves)
-    W = GROUP_WAVES if wide and not T else PAIR_WAVES
-    PAIRED = W == PAIR_WAVES
+    W = GROUP_WAVES if wide and not T and not AR else PAIR_WAVES
+    PAIRED = W == PAIR_WAVES and not AR
     # the ring's steps are those of 4 waves (a loader thread's bytes halve with 8)
     ACT_STEPS = max(ACT_BYTES * PAIR_WAVES // BM, 2 if wide else 1)
     LUT_LDS = not wide
@@ -148,16 +161,20 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
     UP16 = UP * KC * W16_BLOCK_BYTES
     UPD16 = UP * KD * W16_D_BLOCK_BYTES
     # workgroups a block: a 1 x 128 group each (8 16-channel blocks, the tail group's 4 twice), or 64 channels each (a
-    # group pair's 2 k, 2 k + 1; T: the last one alone)
-    G = NB // W if PAIRED else spec.NG
-    assert BM // 16 <= W and NB == 8 * NF + T // 16 and G <= 16 and (not PAIRED or NB % W == 0), (BM, NB, NF, T)
+    # group pair's 2 k, 2 k + 1; T: the last one alone; ar: the row's)
+    G = NB // W if PAIRED or AR else spec.NG
+    assert BM // 16 <= W and NB == 8 * NF + T // 16 and G <= 16, (BM, NB, NF, T)
+    assert not (PAIRED or AR) or NB % W == 0, (NB, W)
+    if AR:
+        PEERS, AROWB = spec.W - 1, spec.AROWB
+        assert ACT_LDS >= BM * (W * 4 + 64), (ACT_LDS, BM)  # the rows' peaks, then the 64-byte runs
     AG = spec.W if HEAD is not None else 0
     NP = 0
     if AG:
         assert K % AG_CHUNK == 0, K
         NP = min(AG_PUSHERS, 64 // AG)
         assert NP >= 1, NP
-    PROWS = -(-(NP + 1) // G)  # grid rows of the pushers and the send workgroup (NP)
+    PROWS = 0 if AR else -(-(NP + 1) // G)  # grid rows of the pushers and the send workgroup (NP)
     if AG:
         CH = K // 1024
         AG_FROM = HEAD
@@ -353,9 +370,105 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
         cnt_at = _address(p_qs) + fx.Int64((blk // CHB_S) * 4)
         _when((wave == 0) & (lane == 0), lambda: atomic_add_global_at(cnt_at, 1))
 
+    def q_sync_ar(qargs, blk):
+        # ar: this block's arrival count, read before the main loop (it changes only within this call's generation).
+        sync = _rsrc(_address(qargs[2]), qargs[5] * (QSYNC_WORDS * 4))
+        return sync, _load(sync, blk * (QSYNC_WORDS * 4), 0, 1, aux=SYS)[0]
+
+    def q_rows_ar(S, values, block, channel, lane, wave, group, M, act_lds, qargs, qs):
+        # ar: the rows' abs-max over the block's G workgroups (_maxnum_word, atomic max into this generation's half of
+        # the block's words), one arrival each, then this workgroup's channels quantized as row_quant_fp8 quantizes the
+        # whole row. A generation adds 16 to the count (workgroup 0, the lead, tops up), so count & ~15 is its start
+        # and bit 4 its half; the lead zeroes the other half for the next one.
+        p_q, _, p_qsync, p_qerr, qlimit, _, blk, p_ptab, p_ppar, qpar = qargs
+        sync, seen0 = qs
+        t = lane & 15
+        count = fx.Uint32(_uniform(seen0))
+        base = count & fx.Uint32(0xFFFFFFF0)
+        half = fx.Int32((count >> 4) & fx.Uint32(1))
+        at = blk * QSYNC_WORDS
+        rows_at = at + 32 + half * 64
+        peaks = [_lanes_max(_maxnum_word(values[s]), (16, 32)) for s in range(S)]
+        # The activation ring is free once every wave is past this barrier.
+        _lds_barrier()
+        for s in range(S):
+            _lds_store(act_lds + ((s * 16 + t) * W + wave) * 4, [peaks[s]])
+        _lds_barrier()
+
+        def merge():
+            # Wave s < S: rows 16 s .. 16 s + 15; its atomics complete before the workgroup's arrival (by wave 0, after
+            # a barrier when S > 1).
+            parts = _lds_vec(act_lds + (wave * 16 + t) * (W * 4), W)
+            peak = parts[0]
+            for w in range(1, W):
+                peak = _umax(peak, parts[w])
+            row_at = _address(p_qsync) + fx.Int64((rows_at + wave * 16 + t) * 4)
+            live = (lane < 16) & (_pick(block.token, wave) < M)
+            _when(live, lambda: _atomic_umax(row_at, peak))
+            rocdl.s_waitcnt(vmcnt=0)
+
+        _when(wave < S, merge)
+        if S > 1:
+            gpu.barrier()
+        step = (group == 0).select(fx.Int32(17 - G), fx.Int32(1))
+        _when((wave == 0) & (lane == 0), lambda: atomic_add_global_at(_address(p_qsync) + fx.Int64(at * 4), step))
+
+        def pending():
+            seen = fx.Uint32(_uniform(fx.Int32(_load(sync, at * 4, 0, 1, aux=SYS)[0])))
+            return (seen - base) < fx.Uint32(16)
+
+        err = _rsrc(_address(p_qerr), 4)
+        _wave0_wait(pending, qlimit, err, p_qerr, lane, wave, ERR_ENTRY, gave_up=False)
+        amax = [_load(sync, (rows_at + 16 * s + t) * 4, 0, 1, aux=SYS)[0] for s in range(S)]
+        # this call's parity of this rank's slot in every landing: its own first, then the peers'
+        span = M * (TOPK * AROWB)
+        poff = fx.Int64(fx.Int32(_s_load(p_ppar, 0))) * fx.Int64(qpar)
+        tab = [w for q in range(0, ar_ptab_words(PEERS + 1), 4) for w in _s_load(p_ptab, q, count=4)]
+        lands = [_rsrc(_address(p_q) + poff, span)]
+        lands += [_rsrc(_pack64(fx.Uint32(tab[2 * k]), fx.Uint32(tab[2 * k + 1])) + poff, span) for k in range(PEERS)]
+        staged = []
+        for s in range(S):
+            scale = _row_scale(_maxnum_of_word(amax[s]))
+            fast = _markstein(scale)
+            small = scale < fx.Float32(_SMALL_SCALE)
+
+            def exact(s=s, scale=scale, fast=fast, small=small):
+                return [_pack_fp8x4([small.select(x / scale, fast(x)) for x in values[s]])]
+
+            word = _if_words(
+                _ballot_any(small), exact, lambda s=s, fast=fast: [_pack_fp8x4([fast(x) for x in values[s]])], 1
+            )[0]
+            # the row's last 16 bytes now (one lane a row: the scale, then zeros), the FP8 words below as 64-byte runs
+            token = block.token[s]
+            live = token < M
+            writer = (group == 0) & (wave == 0) & (lane < 16) & live
+            s_at = writer.select((token * TOPK + block.slot[s]) * AROWB + I, fx.Int32(_DROP))
+            for land in lands:
+                _store(land, [scale.bitcast(fx.Uint32)] + [fx.Uint32(0)] * 3, s_at, SYS)
+            staged.append(word)
+        _when((group == 0) & (wave == 0), lambda: _store(sync, [fx.Uint32(0)], (at + 96 - half * 64 + lane) * 4, SYS))
+        # The workgroup's 64 channels of each row through LDS (past the peaks): wave s % W stores sub-block s, 4 lanes
+        # a row of 16 bytes each, to every landing.
+        stage = act_lds + BM * (W * 4)
+        for s in range(S):
+            _lds_store(stage + (s * 16 + t) * 64 + (channel - group * 64), [staged[s]])
+        _lds_barrier()
+        r, piece = lane >> 2, lane & 3
+        for s in range(S):
+
+            def put(s=s):
+                words = _lds_vec(stage + (s * 16 + r) * 64 + piece * 16, 4)
+                token = _bpermute(r * 4, block.token[s])
+                at = (token * TOPK + _bpermute(r * 4, block.slot[s])) * AROWB + group * 64 + piece * 16
+                at = (token < M).select(at, fx.Int32(_DROP))
+                for land in lands:
+                    _store(land, [words[e] for e in range(4)], at, SYS)
+
+            _when(wave == s % W, put)
+
     def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None, qargs=None):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
-        qs = q_sync(qargs, qargs[6], group) if PAIRED else None
+        qs = q_sync(qargs, qargs[6], group) if PAIRED else q_sync_ar(qargs, qargs[6]) if AR else None
         expert = block.expert
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
         d_rsrc = _rsrc(_address(p_d) + fx.Int64(expert) * D_BYTES, D_BYTES)
@@ -550,15 +663,19 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
                 g, u = act_clamp(g, u, LIMIT)
                 row.append(fx.Float32(act_fn(g, u)))
             values.append(row)
-        if PAIRED:
+        if AR:
+            q_rows_ar(S, values, block, channel, lane, wave, group, M, act_lds, qargs, qs)
+        elif PAIRED:
             q_rows_pair(S, values, block, channel, lane, wave, group, M, act_lds, qargs, qs)
         else:
             q_rows_group(S, values, block, channel, lane, wave, group, M, act_lds, qargs)
 
     AGP = fx.Pointer if AG else fx.Constexpr
     AGI = fx.Int32 if AG else fx.Constexpr
+    DPP, DPI = (fx.Constexpr, fx.Constexpr) if AR else (fx.Pointer, fx.Int32)  # ag_rs: the send's, compact starts
+    ARP, ARI = (fx.Pointer, fx.Int32) if AR else (fx.Constexpr, fx.Constexpr)
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=kernel_name(BM, HEAD))
+    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=kernel_name(BM, HEAD, MODE))
     def a8w4_w2h_gateup(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
@@ -584,24 +701,28 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
         p_qsync: fx.Pointer = None,
         p_qerr: fx.Pointer = None,
         qlimit: fx.Int32 = None,
-        p_qcs: fx.Pointer = None,
-        p_desc: fx.Pointer = None,
-        p_stab: fx.Pointer = None,
-        p_sepoch: fx.Pointer = None,
-        srank: fx.Int32 = None,
-        srows: fx.Int32 = None,
+        p_qcs: DPP = None,
+        p_desc: DPP = None,
+        p_stab: DPP = None,
+        p_sepoch: DPP = None,
+        srank: DPI = None,
+        srows: DPI = None,
+        p_ptab: ARP = None,
+        p_ppar: ARP = None,
+        qpar: ARI = None,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
         wave = _uniform(tid >> 6)
         group = fx.Int32(gpu.block_id("x"))
         blk = fx.Int32(gpu.block_id("y"))
-        pusher = group + blk * G
-        _when(
-            (blk < PROWS) & (pusher == NP),
-            lambda: xfer.send_stream(spec, BM, W, G, p_desc, p_num_valid, p_qs, p_stab, p_sepoch, p_qerr, srank, srows,
-                                     qlimit, p_qcs),
-        )
+        if const_expr(PROWS):
+            pusher = group + blk * G
+            _when(
+                (blk < PROWS) & (pusher == NP),
+                lambda: xfer.send_stream(spec, BM, W, G, p_desc, p_num_valid, p_qs, p_stab, p_sepoch, p_qerr, srank,
+                                         srows, qlimit, p_qcs),
+            )
         ag = None
         if const_expr(AG):
             tab = _rsrc(_address(p_tab), 2 * AG * 8)
@@ -618,7 +739,8 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
                 p_err,
                 rank,
             )
-        blk = blk - PROWS
+        if const_expr(PROWS):
+            blk = blk - PROWS
         if const_expr(RXCD):
             group, blk = _xcd_routed(group, blk, M, BM, G, RXCD, XCDS, True)
         group, blk = _xcd_shared(group, blk, M, BM, G, XCDS)
@@ -628,9 +750,12 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
             _lut_table(lds, lane)
         act_lds = lds + lut_bytes
         live, block = _block_head(blk, BM, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows)
-        live = (fx.Int32(gpu.block_id("y")) < PROWS).select(fx.Int32(0), live)
+        if const_expr(PROWS):
+            live = (fx.Int32(gpu.block_id("y")) < PROWS).select(fx.Int32(0), live)
         ptrs = (p_x, p_w, p_d, p_out, p_w_scale, p_x_scale)
         qargs = (p_out, p_qs, p_qsync, p_qerr, qlimit, rows // BM, blk, p_qcs)
+        if const_expr(AR):
+            qargs = (*qargs[:7], p_ptab, p_ppar, qpar)
         ptrs_s = (p_x, p_sw, p_sw, p_out, p_ss, p_x_scale)
         routed = block.expert != E
         for subs in range_constexpr(1, BM // 16 + 1):
@@ -643,7 +768,7 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0):
         blocks = sorted_blocks(a["M"], a["task_num"], TOPK, E)
         if RXCD:
             blocks = _routed_rows(blocks, a["M"], BM, RXCD, XCDS, True)
-        return (G, blocks + PROWS, 1)
+        return (G, blocks + PROWS if PROWS else blocks, 1)
 
     return launcher(
         a8w4_w2h_gateup,
