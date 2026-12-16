@@ -28,7 +28,7 @@ from .kernels.mega_moe_tp_gfx942 import (
     plan,
     stream,
 )
-from .kernels.mega_moe_tp_gfx942.plan import Decode, HPrefill, HStream, Prefill, R, Stream, Table
+from .kernels.mega_moe_tp_gfx942.plan import Decode, HDecode, HPrefill, HStream, Prefill, R, Stream, Table
 from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
 from .kernels.mega_moe_tp_gfx942.w2h import exec as w2h_exec
 from .kernels.mega_moe_tp_gfx942.weights import (
@@ -141,8 +141,9 @@ class ModelLayer:
     # tables' h / h_ar rows: kernels.md 3.5 E2 / E3), ag_rs past it the prefill H-split (its h rows: M5) on the local
     # shared expert.
     w2h: bool = False
-    # The comm modes whose tables' w2h rows (plan.HPrefill) run the w2h family (kernels/mega_moe_tp_gfx942/w2h,
-    # kernels.md 1.7) on w2 as w2h (as w2h does; besides the TP-layout w2 of the other rows): Pro ("ag_rs",).
+    # The comm modes whose tables' w2h rows (plan.HDecode / HStream / HPrefill) run the w2h family
+    # (kernels/mega_moe_tp_gfx942/w2h, kernels.md 1.7) on w2 as w2h (as w2h does; besides the TP-layout w2 of the other
+    # rows): Pro ("ag_rs",).
     w2h_modes: tuple = ()
     # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD: the prefill tier's, the
     # streamed Down_tp and the stream tier's with the fused shared expert (gateup_lm: a power of two, at most
@@ -230,10 +231,10 @@ MODELS = (
         (8192, Prefill(shared="c_s", tp=_tp_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8))),
         (None, Prefill(shared="c_s", tp=_tp_fields(14, 48, 24, 4, GX=8, GY=4))),
     )), ag_rs=Table((
-        (2, Decode(entry=True)),
-        # the w2h family (w2h_modes; kernels.md 3.5 E2, E): its stream tier (H / world = 896 Down H columns in
-        # workgroups of 128; past M_r 32 the routed blocks in XCD chunks), past M_r 576 its prefill (896 columns in
-        # groups of 3 blocks of 256 and 1 of 128)
+        # the w2h family (w2h_modes; kernels.md 3.2 A, 3.5 E2, E): its whole-layer decode kernel, its stream tier
+        # (H / world = 896 Down H columns in workgroups of 128; past M_r 32 the routed blocks in XCD chunks), past
+        # M_r 576 its prefill (896 columns in groups of 3 blocks of 256 and 1 of 128)
+        (2, HDecode()),
         (32, HStream(16, (4, 2, 4))),
         (R(25), HStream(32, (4, 2, 4), rxcd=4)),
         (576, HStream(64, (4, 2, 4), rxcd=4, head=1)),
@@ -853,6 +854,8 @@ class MegaMoeTPGfx942:
                 self._ws.add_tp()  # the buffers of the TP-layout w2's tiers, which a w2h layer's never read
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
+            if self._w2h_exec is not None:
+                self._w2h_exec.workspace()
             if self._w2h_only:
                 # the decode tier's whole-layer kernel: the state of its DEST, shared by the workspace's layers of it
                 dest = "dp" if cfg.comm_mode == "ag_rs" else "ar"
@@ -969,7 +972,7 @@ class MegaMoeTPGfx942:
             "_shared_full": local,
             "_sw2s": (local and self._stream_hsplits()) or (self._w2h_only and self.cfg.comm_mode == "ar"),
             "_w2h_g": self._w2h_only or self._w2h_exec is not None,
-            "_sw2h": self._w2h_only,
+            "_sw2h": self._w2h_only or (self._w2h_exec is not None and self._w2h_exec.decodes),
         }
 
     def _check_lender(self, other, group):
@@ -1040,15 +1043,15 @@ class MegaMoeTPGfx942:
         # tails; reordered before the conversion, so a 128-K block of the layout is 128 K of that order), read by the
         # prefill H-split's down_lm, the stream tier's Down H and the decode kernel alike. Exchanged and
         # converted a chunk of experts at a time (convert_experts: each chunk's all-to-alls, the same chunks on every
-        # rank). Also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h), in place of its
-        # TP-layout ones.
+        # rank). Also the shared expert's w2 rows rank x H / world .. of every rank (_sw2h: the decode kernels'), in
+        # place of its TP-layout ones (a w2h layer) or besides them (the w2h family's decode tier).
         (w2, s2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H, E, k2 = cfg.world_size, cfg.model_dim, cfg.experts, cfg.inter_dim // 2
         hn = H // world
         with torch.no_grad():
             self._w2h_g = None
-            if self._w2h_only:
+            if self._holds()["_sw2h"]:
                 w, rows = self._weights, []
                 for t in (w.shared_w2.view(torch.uint8), w.shared_w2_scale):
                     send = t.reshape(H, -1).contiguous()
@@ -1057,7 +1060,7 @@ class MegaMoeTPGfx942:
                     rows.append(recv.view(world, hn, -1))
                     del send
                 self._sw2h = (rows[0].view(torch.float8_e4m3fnuz), rows[1].view(world, hn))
-                if cfg.comm_mode == "ar":
+                if self._w2h_only and cfg.comm_mode == "ar":
                     # the ar stream H-split's Down H: the same rows unshuffled, in the stream Down's shared layout (an
                     # ag_rs layer's: _gather_shared)
                     kp, ip = rows[0].shape[2], w.inter_padded
@@ -1067,7 +1070,8 @@ class MegaMoeTPGfx942:
                         rows[1].reshape(-1).float().contiguous(),
                     )
                     del plain
-                self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None, shared_w2_s=None)
+                if self._w2h_only:
+                    self._weights = dataclasses.replace(w, shared_w2=None, shared_w2_scale=None, shared_w2_s=None)
                 del w, rows
             order = torch.tensor(w2h_k_order(world, cfg.inter_dim), device=self.device)
 

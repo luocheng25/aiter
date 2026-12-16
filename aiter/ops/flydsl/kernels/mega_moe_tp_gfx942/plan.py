@@ -20,6 +20,7 @@ from . import (
     sdma,
     stream,
 )
+from .w2h import decode as w2h_decode
 from .w2h import down_lm as w2h_down_lm
 from .w2h import down_s as w2h_down_s
 from .w2h import entry as w2h_entry
@@ -59,6 +60,17 @@ class Decode:
     entry: bool = False
     tasks: int = 1
     pre: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class HDecode:
+    """A decode-tier row of the w2h family (ModelLayer.w2h_modes, ag_rs; kernels.md 1.7, 3.2 A): the whole layer in one
+    launch on w2h, the entry fused in (w2h/decode.compile_decode)."""
+
+    down = "w2h"  # not a field (plan._premises' kernel set)
+
+
+DECODES = (Decode, HDecode)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,9 +180,9 @@ class Step:
 
 @dataclasses.dataclass(frozen=True)
 class Plan:
-    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "stream_w2h":
-    plan.HStream, the w2h family's; "prefill", "prefill_h": plan.Prefill's tp and h; "prefill_w2h": plan.HPrefill, the
-    w2h family's), its table row (chunks: the first chunk's) and its steps in launch order."""
+    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "prefill",
+    "prefill_h": plan.Prefill's tp and h; "decode_w2h", "stream_w2h", "prefill_w2h": plan.HDecode, plan.HStream,
+    plan.HPrefill, the w2h family's), its table row (chunks: the first chunk's) and its steps in launch order."""
 
     tier: str
     row: object
@@ -252,7 +264,7 @@ def _end(model, mode, ok):
 
 def decode_end(model, mode):
     """The largest decode batch's M (ag_rs: world * M_r; 0: no decode tier)."""
-    return _end(model, mode, lambda row: isinstance(row, Decode))
+    return _end(model, mode, lambda row: isinstance(row, DECODES))
 
 
 def stream_end(model, mode):
@@ -296,6 +308,8 @@ def plan(model, mode, M, *, graph, mlt):
     row = _row(model, mode, M // model.world if mode == "ag_rs" else M, graph)
     if isinstance(row, Decode):
         return Plan("decode", row, _decode_steps(model, mode, row))
+    if isinstance(row, HDecode):
+        return Plan("decode_w2h", row, (Step("decode", w2h_decode.NAME), _MIXED))
     if isinstance(row, HStream):
         return Plan("stream_w2h", row, _hstream_steps(M, row))
     if isinstance(row, HPrefill):
@@ -316,7 +330,7 @@ def _row(model, mode, n, graph):
     t = getattr(model, mode)
     capture = graph and t.graph_hi is not None and n > t.graph_hi
     for b, row in t.rows:
-        if (b is None or n <= bound(b, model, mode)) and not (capture and isinstance(row, Decode)):
+        if (b is None or n <= bound(b, model, mode)) and not (capture and isinstance(row, DECODES)):
             return row
     return None
 
@@ -488,6 +502,10 @@ def _hprefill_rules(model, mode, row):
     )
 
 
+def _hdecode_rules(model, mode, row):
+    return ((mode == "ag_rs" and mode in model.w2h_modes, "HDecode on the ag_rs table of a ModelLayer.w2h_modes mode"),)
+
+
 def _hstream_rules(model, mode, row):
     waves, blocks, la = row.down_h if len(row.down_h) == 3 else (0, 0, 0)
     hn, chunks = model.hidden // model.world, model.hidden // cross_rank.AG_CHUNK
@@ -547,6 +565,7 @@ def _premises(model):
     used = {row.kernel if isinstance(row, Decode) else row.down for row in rows}
     prefill_h = any(isinstance(row, Prefill) and row.down == "h" for row in rows)
     hpre = any(isinstance(row, HPrefill) for row in rows)
+    hdec = any(isinstance(row, HDecode) for row in rows)
     hstream = any(isinstance(row, HStream) for row in rows)
     W, H, I, ag_rs = model.world, model.hidden, model.inter, "ag_rs" in model.modes
     cols = model.topk + 1  # the routing columns: topk, then the shared expert's
@@ -572,6 +591,7 @@ def _premises(model):
         (not prefill_h or HSPLIT_XAG_ROWS * H <= sdma.CHUNK,
          f"prefill h: HSPLIT_XAG_ROWS ({HSPLIT_XAG_ROWS}) rows of H bytes within sdma.CHUNK ({sdma.CHUNK})"),
         *(w2h_spec.premises(W, H, I, model.experts, model.w1_w16, hpre) if model.w2h_modes else ()),
+        *(w2h_decode.premises(W, H, I, cols, model.w1_w16) if hdec else ()),
         *(w2h_spec.stream_premises(W, H, I, model.w1_w16) if hstream else ()),
     )
 
@@ -587,25 +607,27 @@ def check(model):
             raise ValueError(f"{model.name}: a table for each of the comm modes {model.modes}, {mode}: {t}")
         if t is None:
             continue
-        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, STREAMS, PREFILLS)
+        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (DECODES, STREAMS, PREFILLS)
         for i, (b, row) in enumerate(t.rows):
             hi, kind = bound(b, model, mode), next((k for k in kinds if isinstance(row, k)), None)
             end = b is None and i == len(t.rows) - 1 and kind is PREFILLS
             if kind is None or not (isinstance(hi, int) and hi > last or end):
                 rule = "Decode rows by increasing bound, then Stream rows, then Prefill rows (the last bound: None)"
                 raise ValueError(f"{model.name} {mode}: row {(b, row)}: {rule}")
-            kinds, fused = kinds[kinds.index(kind) :], kind is Decode and row.kernel == "fused_h"
+            kinds, fused = kinds[kinds.index(kind) :], isinstance(row, Decode) and row.kernel == "fused_h"
             rule_of = _stream_rules if kind is STREAMS else _prefill_rules
             rule_of = _hprefill_rules if isinstance(row, HPrefill) else rule_of
             rule_of = _hstream_rules if isinstance(row, HStream) else rule_of
-            rules = rule_of(model, mode, row) if kind is not Decode else (
-                (unit * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"),
+            rule_of = _hdecode_rules if isinstance(row, HDecode) else rule_of
+            rules = rule_of(model, mode, row) if not isinstance(row, Decode) else (
                 (fused == model.w2h and (fused or row.kernel == "two"), "fused_h on w2h layers, two on others"),
                 (not row.entry or mode == "ag_rs", "entry on ag_rs only"),
                 (not fused or mode == "ar" or row.entry, "fused_h's ag_rs variant with the entry"),
                 (row.tasks in (1, 2) and (fused or row.tasks == 1), "tasks 1 / 2 (fused_h)"),
                 (not row.pre or (fused and mode == "ar"), "pre on fused_h ar only"),
             )
+            if kind is DECODES:
+                rules = ((unit * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"), *rules)
             for ok, rule in rules:
                 if not ok:
                     raise ValueError(f"{model.name} {mode}: row {(b, row)}: {rule}")

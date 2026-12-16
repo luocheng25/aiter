@@ -3,14 +3,15 @@
 
 """The w2h family's executor (kernels.md 1.7): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
 ModelLayer.w2h_modes holds its comm mode, launched through the layer (its _launch, workspace, weights, error bits and
-wait limits): the stream tier (plan.HStream) and the prefill tier (plan.HPrefill)."""
+wait limits): the decode (plan.HDecode), stream (plan.HStream) and prefill (plan.HPrefill) tiers."""
 
 import importlib
 
 import torch
 
 from .. import cross_rank, hsplit, midag, stream
-from . import down_lm, down_s, gateup_lm, gateup_s, xfer
+from ..plan import HDecode
+from . import decode, down_lm, down_s, gateup_lm, gateup_s, xfer
 from . import entry as w2h_entry
 from .spec import CHB, CHB_S, Spec, device_premises
 
@@ -28,6 +29,18 @@ class Executor:
         if unmet:
             raise ValueError(f"MegaMoeTPGfx942: {layer._model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
         self._spec = None
+        rows = getattr(layer._model, layer.cfg.comm_mode).rows
+        self.decodes = any(isinstance(row, HDecode) for _, row in rows)  # its table's decode tier is the family's
+        self._dh = None
+
+    def workspace(self):
+        """Collective, once the layer has its workspace (after Workspace.add_entry): the buffers its tiers keep from
+        the start -- the decode tier's state (Workspace.add_dhsplit "w2h", add_dhsplit_entry)."""
+        L = self.layer
+        if self.decodes:
+            # a state of its own: its Down workgroups' parity words are not decode.compile_decode_fused_h's
+            self._dh = L._ws.add_dhsplit(L._width(), L._weights.inter_padded, "w2h")
+            L._ws.add_dhsplit_entry(L._width(), L._weights.inter_padded)
 
     @property
     def spec(self):
@@ -43,6 +56,8 @@ class Executor:
         """The batch of plan cursor c: this rank's M_r rows x BF16 [M_r, H], routing tw f32 / ids int32 [M_r, topk + 1]
         -> home BF16 [M_r, H] (their output)."""
         tier = c.plan.tier
+        if tier == "decode_w2h":
+            return self._decode(c, x, tw, ids, home)
         if tier == "stream_w2h":
             return self._stream(c, x, tw, ids, home)
         if tier == "prefill_w2h":
@@ -51,6 +66,23 @@ class Executor:
 
     def _kernel(self, compile_fn, *args, **kw):
         return self.lm._kernel(compile_fn, self.layer.device.index, *args, **kw)
+
+    def _decode(self, c, x, tw, ids, home):
+        # plan.HDecode (kernels.md 3.2 A): the whole layer in one launch, the entry fused in (decode.compile_decode):
+        # this rank's rows in, their outputs into home.
+        L, sp = self.layer, self.spec
+        cfg, w, ws, dh = L.cfg, L._weights, L._ws, self._dh
+        m = x.shape[0]
+        M = sp.W * m
+        assert L._sw2h[0].shape[2] == decode.shared_kp(sp.I), (L._sw2h[0].shape, sp.I)
+        st = c.take("decode")
+        kernel = self._kernel(decode.compile_decode, sp)
+        w1 = (w.w1, w.w1_delta, w.w1_scale, w.shared_w1, w.shared_w1_scale)
+        sync = (dh.land, dh.ltab, dh.xtab, L._err, cfg.rank, L._limit_of(M), dh.gpar, dh.dpar)
+        entry = (ws.dhetab, ws.dhecnt, ws.dhpcnt, m)
+        L._launch(st.label, kernel, x, ids, tw, *w1, *L._w2h_g, *L._sw2h, home, M, *sync, *entry)
+        L._path.append(c.take("mark").label)
+        return home
 
     def _stream(self, c, x_local, tw, ids, home):
         # plan.HStream (kernels.md 3.5 E2): the entry (quant_ag DIRECT) in the launch of the deterministic sort with
