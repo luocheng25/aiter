@@ -3,15 +3,16 @@
 
 """The w2h family's executor (kernels.md 1.7): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
 ModelLayer.w2h_modes holds its comm mode, launched through the layer (its _launch, workspace, weights, error bits and
-wait limits). M1: the prefill tier (plan.HPrefill); the decode and stream tiers come with their kernels."""
+wait limits): the stream tier (plan.HStream) and the prefill tier (plan.HPrefill)."""
 
 import importlib
 
 import torch
 
-from .. import cross_rank, hsplit, midag
-from . import down_lm, gateup_lm, xfer
-from .spec import CHB, Spec, device_premises
+from .. import cross_rank, hsplit, midag, stream
+from . import down_lm, down_s, gateup_lm, gateup_s, xfer
+from . import entry as w2h_entry
+from .spec import CHB, CHB_S, Spec, device_premises
 
 _LAYER = "aiter.ops.flydsl.mega_moe_tp_gfx942"
 
@@ -42,12 +43,87 @@ class Executor:
         """The batch of plan cursor c: this rank's M_r rows x BF16 [M_r, H], routing tw f32 / ids int32 [M_r, topk + 1]
         -> home BF16 [M_r, H] (their output)."""
         tier = c.plan.tier
+        if tier == "stream_w2h":
+            return self._stream(c, x, tw, ids, home)
         if tier == "prefill_w2h":
             return self._prefill(c, x, tw, ids, home)
         raise NotImplementedError(f"MegaMoeTPGfx942: the w2h family's {tier} tier")
 
     def _kernel(self, compile_fn, *args, **kw):
         return self.lm._kernel(compile_fn, self.layer.device.index, *args, **kw)
+
+    def _stream(self, c, x_local, tw, ids, home):
+        # plan.HStream (kernels.md 3.5 E2): the entry (quant_ag DIRECT) in the launch of the deterministic sort with
+        # compact block starts (zeroing the chunk counters); gateup_s (the mid per 1 x 128 group into this rank's slot,
+        # counting the chunks; its first workgroup submits the send: an SDMA queue to each peer POLLs the chunk counts,
+        # COPYs this rank's compact rows of its landing slot to theirs, FENCEs their chunk flags); down_s (every rank's
+        # slot, this rank's H / W columns of w2h, the shared expert's blocks on _sw2s: a route of every token, its weight
+        # in the route rows);
+        # the route sums of the other ranks' tokens (route_sum), pushed by SDMA to their home ranks (push); Y: this
+        # rank's sums of its tokens, then every other rank's columns as they land. The workspace's landing, queues,
+        # flags and counters on the first batch.
+        L, sp = self.layer, self.spec
+        cfg, ws, w, dev = L.cfg, L._ws, L._weights, L.device
+        world, rank, hn, cols = sp.W, cfg.rank, sp.HN, sp.COLS
+        m = x_local.shape[0]
+        M = world * m
+        limit = L._limit_of(M)
+        st = c.take("entry_sort")
+        kw = dict(st.kw)  # WGS, HEAD, BM
+        block_m, head = kw["BM"], kw["HEAD"]
+        xq, xs, ido, two = ws.entry_views(M, cols)
+        n_sort = stream.stream_prep_sizes(M, cols, sp.E, block_m)[0]
+        _, rows, blocks = stream.stream_prep_sizes(M, cols - 1, sp.E, block_m)
+        rows, blocks = rows + -(-M // block_m) * block_m, blocks + -(-M // block_m)  # the shared expert's blocks first
+        i32 = torch.int32
+        sort = (torch.empty((rows,), dtype=i32, device=dev), torch.empty((rows,), dtype=torch.float32, device=dev),
+                torch.empty((blocks,), dtype=i32, device=dev), torch.empty((2,), dtype=i32, device=dev))
+        loc = torch.empty((M, cols), dtype=i32, device=dev)
+        cs = torch.empty((blocks + 1,), dtype=i32, device=dev)
+        ws.add_xag()
+        ws.add_gcnt(midag.CH_MAX + L._midag_rows() // midag.ROWS)
+        cap = min(cfg.max_local_tokens * world, L._stream_end) * cols  # the landing's rows a slot
+        ws.add_hland(cap * sp.SROWB)
+        chunks = -(-blocks // CHB_S)
+        assert M * cols <= cap and chunks <= midag.CH_MAX, (M, cap, chunks)
+        grid = cross_rank.ag_grid(m, kw["WGS"])
+        shared_wgs = -(-(-(-M // block_m) * block_m) // 256)
+        assert grid <= cross_rank.AG_SORT_NWG and n_sort + shared_wgs < cross_rank.AG_SORT_GEN, (grid, n_sort, M)
+        entry = self._kernel(w2h_entry.compile_entry_sort, sp, BM=block_m, HEAD=head)
+        args = (ido, two, xq, *sort, loc, xq, xs, home, M, n_sort, rows, x_local, ids, tw, ws.qtab, ws.qepoch, L._err)
+        L._launch(st.label, entry, *args, m, rank, limit, grid, cs, ws.gcnt, chunks)
+        task_num = blocks
+        land = ws.hland.view(-1)[rank * cap * sp.SROWB :]
+        st = c.take("gateup_s")
+        gu = self._kernel(gateup_s.compile_gateup_s, sp, BM=block_m, **dict(st.kw))  # HEAD, RXCD, AUX
+        qsync = L._q_sync(task_num * sp.NF, "_qsyncs_g")
+        args = (xq, w.w1, w.w1_delta, land, sort[0], sort[2], sort[3], w.w1_scale, xs, M, w.shared_w1_s,
+                w.shared_w1_scale)
+        ag = () if head is None else (ws.qtab, ws.qepoch, L._err, m, rank, limit)
+        send = (ws.gsdma.desc, ws.htab, ws.gepoch, rank, cap)
+        L._launch(st.label, gu, *args, *ag, ws.gcnt, qsync, L._err, limit, cs, *send, task_num)
+        st = c.take("down_s")
+        down = self._kernel(down_s.compile_down_s, sp, BM=block_m, **dict(st.kw))  # DOWN_H, RXCD, AUX
+        routes = torch.empty((task_num * block_m, hn), dtype=torch.bfloat16, device=dev)
+        w2h = L._w2h_g
+        args = (ws.hland, w2h[0], w2h[1], routes, *sort, w2h[2], M, ws.gflags, ws.gepoch, L._err, rank,
+                cap * sp.SROWB, limit, cs, *L._sw2s, task_num)
+        L._launch(st.label, down, *args)
+        ws.add_push(cfg.max_local_tokens * hn * 2)
+        need = cfg.max_local_tokens * world * hn
+        if getattr(L, "_hs_stage", None) is None or L._hs_stage.numel() < need:
+            L._hs_stage = torch.empty((need,), dtype=torch.bfloat16, device=dev)
+        stage, wgs, stride = L._hs_stage[: M * hn].view(M, hn), 4 * sp.CUS, ws.gpush.shape[1]
+        rs = self._kernel(hsplit.compile_route_sum, N=hn, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, TW=False)
+        L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
+        push = self._kernel(xfer.compile_push, sp, GROUP=0)
+        L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * hn * 2, stride, 0)
+        groups = ((0, hn, 0, midag.push_flag(world, 0)),)
+        y = self._kernel(hsplit.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=groups, TOPK=cols, COLS=cols,
+                         TW=False, SH=False, WGS=wgs)
+        args = (ws.gpush, home, home, ws.gflags, ws.gepoch, L._err, routes, loc, routes, M, rank, limit)
+        L._launch(c.take("y").label, y, *args)
+        return home
 
     def _entry(self, c, x, tw, ids, local):
         # The prefill entry: this rank's rows quantized into its slot of the entry inbox (also the shared chain's),

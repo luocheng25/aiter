@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""SDMA transfers of the w2h family (kernels.md 3.5 E): x_send (this rank's x rows into every peer's entry inbox), send
-(the mid all-gather: each chunk of sorted blocks once the Gate/Up counted it), push (route sums to their home ranks).
+"""SDMA transfers of the w2h family (kernels.md 3.5 E, E2): x_send (this rank's x rows into every peer's entry
+inbox), send (the mid all-gather: each chunk of sorted blocks once the Gate/Up counted it; the stream tier's,
+send_stream, inside its Gate/Up), push (route sums to their home ranks).
 One workgroup of Spec.THREADS threads: wave k < W - 1 writes the packets of the SDMA queue to rank + 1 + k
 (Workspace.add_xag); flags: midag.flag_words."""
 
@@ -16,13 +17,16 @@ from .. import sdma
 from ..common import _EPOCH_BITS, SYS, _address, _entry, _load, _loop, _rsrc, _store_if, _uniform, _when
 from ..common import _when_int, launcher
 from ..midag import CH_MAX, PUSH_GROUPS, _epoch, _idle_wait, _poll, done_flag, push_flag, x_tag, xag_flag
-from .spec import CHB, WORLDS
+from .spec import CHB, CHB_S, WORLDS
 
 XSEND_NAME = "a8w4_w2h_xsend"
 SEND_NAME = "a8w4_w2h_send"
 PUSH_NAME = "a8w4_w2h_push"
 PER = 3  # ring slots of a send chunk: POLL, COPY, FENCE
 POLL_IV = 4  # a POLL every 4 x 16 engine clocks
+# The stream send's chunks but its last: a POLL every 256 x 16 engine clocks (a queue's POLLs slow the Gate/Up's weight
+# loads while it runs; the last chunk lands as the Gate/Up ends).
+POLL_IV_EARLY = 256
 
 
 def _queue(spec, desc):
@@ -99,6 +103,48 @@ def compile_x_send(spec):
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
 
 
+def _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM=64, p_cs=None):
+    # Queue k's packets of the mid all-gather (compile_send; send_stream: blocks of BM rows, compact rows by p_cs).
+    WORLD, CS = spec.W, p_cs is not None
+    CB, ROWB, NB = (CHB_S, spec.SROWB, spec.I // 64) if CS else (CHB, spec.ROWB, spec.NG)
+    CH_BYTES = CB * BM * ROWB
+    assert BM in (16, 32, 64) and (CS or BM == 64) and 0 < CH_BYTES <= sdma.CHUNK, (BM, CS, CH_BYTES)
+    peer = (rank + 1 + k) & (WORLD - 1)
+    slot = fx.Int64(rank) * fx.Int64(rows) * ROWB
+    src = _entry(tab, WORLD, 0, rank) + slot
+    dst = _entry(tab, WORLD, 0, peer) + slot
+    flags = _entry(tab, WORLD, 1, peer)
+    total = n_chunks * PER
+    used = (total + 2) * sdma.SLOT
+    nbytes = (used + 63) & ~63
+    offset, pad, new = ring.place(wptr, nbytes)
+    ring.pad(wptr, pad)
+    cnt_at = _address(p_cnt)
+
+    def chunk(c):
+        nb = blocks - c * CB
+        nb = (nb < CB).select(nb, fx.Int32(CB))
+        at = offset + c * (PER * sdma.SLOT)
+        iv = (c == n_chunks - 1).select(fx.Int32(POLL_IV), fx.Int32(POLL_IV_EARLY)) if CS else POLL_IV
+        ring.store(at, _poll(cnt_at + fx.Int64(c * 4), nb * NB, iv) + sdma.nops(2))
+        off, size = fx.Int64(c) * CH_BYTES, nb * (BM * ROWB)
+        if CS:
+            cs = _rsrc(_address(p_cs), (blocks + 1) * 4)
+            r0 = fx.Int32(_load(cs, c * (CB * 4), 0, 1)[0])
+            r1 = fx.Int32(_load(cs, (c * CB + nb) * 4, 0, 1)[0])
+            off, size = fx.Int64(r0) * ROWB, (r1 - r0) * ROWB
+        ring.store(at + sdma.SLOT, sdma.copy_linear(src + off, dst + off, size) + sdma.nops(1))
+        flag = flags + fx.Int64((rank * CH_MAX + c) * 4)
+        ring.store(at + 2 * sdma.SLOT, sdma.fence(flag, want) + sdma.nops(4))
+
+    _loop(lane, n_chunks, 64, chunk)
+    tail = sdma.fence(flags + fx.Int64((done_flag(WORLD) + rank) * 4), want) + sdma.nops(4)
+    tail += sdma.fence(ring.done_address, fx.Int32(new)) + sdma.nops(4)
+    ring.store(offset + total * sdma.SLOT, tail, first)
+    ring.store(offset + used, sdma.nops(8), first & (nbytes != used))
+    ring.commit(new)
+
+
 @functools.cache
 def compile_send(spec):
     """Launcher (desc, num_valid, cnt, tab, epoch, err, rank, rows, limit, stream) of the prefill mid all-gather, one
@@ -108,9 +154,7 @@ def compile_send(spec):
     blocks, COPY their rows (spec.ROWB bytes each) of this rank's slot -> the peer's slot of this rank, FENCE the
     peer's flags[rank * midag.CH_MAX + c] = e; then the peer's flags[midag.done_flag(W) + rank] = e and the ring's
     done. tab int64 [2, W] as int32: every rank's landing [W slots of rows x ROWB] and flags. err, limit: not read."""
-    WORLD, ROWB, NB = spec.W, spec.ROWB, spec.NG
-    CH_BYTES = CHB * 64 * ROWB
-    assert 0 < CH_BYTES <= sdma.CHUNK, CH_BYTES
+    WORLD = spec.W
 
     def body(p_desc, p_nv, p_cnt, p_tab, p_epoch, rank, rows):
         tid, lane, first, sending, k, ring, wptr = _queue(spec, p_desc)
@@ -126,38 +170,8 @@ def compile_send(spec):
         _loop(tid, n_chunks, spec.THREADS, lambda c: _store_if(cnt, [fx.Uint32(0)], c >= 0, c * 4, SYS))
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
-
-        def submit():
-            peer = (rank + 1 + k) & (WORLD - 1)
-            slot = fx.Int64(rank) * fx.Int64(rows) * ROWB
-            src = _entry(tab, WORLD, 0, rank) + slot
-            dst = _entry(tab, WORLD, 0, peer) + slot
-            flags = _entry(tab, WORLD, 1, peer)
-            total = n_chunks * PER
-            used = (total + 2) * sdma.SLOT
-            nbytes = (used + 63) & ~63
-            offset, pad, new = ring.place(wptr, nbytes)
-            ring.pad(wptr, pad)
-            cnt_at = _address(p_cnt)
-
-            def chunk(c):
-                nb = blocks - c * CHB
-                nb = (nb < CHB).select(nb, fx.Int32(CHB))
-                at = offset + c * (PER * sdma.SLOT)
-                ring.store(at, _poll(cnt_at + fx.Int64(c * 4), nb * NB, POLL_IV) + sdma.nops(2))
-                off = fx.Int64(c) * CH_BYTES
-                ring.store(at + sdma.SLOT, sdma.copy_linear(src + off, dst + off, nb * (64 * ROWB)) + sdma.nops(1))
-                flag = flags + fx.Int64((rank * CH_MAX + c) * 4)
-                ring.store(at + 2 * sdma.SLOT, sdma.fence(flag, want) + sdma.nops(4))
-
-            _loop(lane, n_chunks, 64, chunk)
-            tail = sdma.fence(flags + fx.Int64((done_flag(WORLD) + rank) * 4), want) + sdma.nops(4)
-            tail += sdma.fence(ring.done_address, fx.Int32(new)) + sdma.nops(4)
-            ring.store(offset + total * sdma.SLOT, tail, first)
-            ring.store(offset + used, sdma.nops(8), first & (nbytes != used))
-            ring.commit(new)
-
-        _when(sending, submit)
+        _when(sending, lambda: _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks,
+                                             p_cnt))
         _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
     @flyc.kernel(name=SEND_NAME, known_block_size=[spec.THREADS, 1, 1])
@@ -175,6 +189,41 @@ def compile_send(spec):
         body(p_desc, p_nv, p_cnt, p_tab, p_epoch, rank, rows)
 
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
+
+
+def send_stream(spec, BM, waves, p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs):
+    """The stream tier's mid all-gather inside a kernel (gateup_s's send workgroup of `waves` waves, after
+    entry.compile_entry_sort, which zeroed the chunk counters cnt): epoch[0] += 1 (e); wave w writes the packets of
+    queues w, w + waves, .. < W - 1 (to rank + 1 + k; each idle first: the previous call's packets done, else it waits
+    up to limit, then ERR_ENTRY in err): per chunk c of CHB_S sorted blocks of BM rows (ceil(num_valid / BM) blocks)
+    POLL cnt[c] == I / 64 x its blocks (every POLL_IV_EARLY but the last chunk's), COPY its compact rows cs[c CHB_S] ..
+    cs[min((c + 1) CHB_S, blocks)] - 1 (spec.SROWB bytes each) of this rank's slot -> the peer's slot of this rank, FENCE
+    the peer's flags[rank * midag.CH_MAX + c] = e; then the peer's flags[midag.done_flag(W) + rank] = e and the ring's
+    done. tab int64 [2, W] as int32: every rank's landing [W slots of rows x SROWB] and flags."""
+    WORLD = spec.W
+    tid = fx.Int32(gpu.thread_id("x"))
+    lane = tid & 63
+    wave = _uniform(tid >> 6)
+    first = lane == 0
+    want = (_epoch(p_epoch) + 1) & _EPOCH_BITS
+    nv = _uniform(fx.Int32(_load(_rsrc(_address(p_nv), 4), 0, 0, 1)[0]))
+    blocks = (nv + (BM - 1)) // BM
+    n_chunks = (blocks + (CHB_S - 1)) // CHB_S
+    tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
+    for j in range(-(-(WORLD - 1) // waves)):
+        sending = wave + j * waves < WORLD - 1
+        k = sending.select(wave + j * waves, fx.Int32(0))
+        ring = sdma.Ring(_address(p_desc), k, lane, WORLD - 1)
+        wptr = ring.wptr()
+        busy = _when_int(sending, lambda ring=ring, wptr=wptr: _idle_wait(ring, wptr, p_err, first, limit))
+        _when(
+            sending & (busy == 0),
+            lambda k=k, ring=ring, wptr=wptr: _send_packets(
+                spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM, p_cs
+            ),
+        )
+    gpu.barrier()  # every wave read the epoch before it moves on
+    _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
 
 @functools.cache

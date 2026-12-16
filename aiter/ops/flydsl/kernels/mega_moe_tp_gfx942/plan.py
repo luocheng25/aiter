@@ -21,7 +21,10 @@ from . import (
     stream,
 )
 from .w2h import down_lm as w2h_down_lm
+from .w2h import down_s as w2h_down_s
+from .w2h import entry as w2h_entry
 from .w2h import gateup_lm as w2h_gateup_lm
+from .w2h import gateup_s as w2h_gateup_s
 from .w2h import spec as w2h_spec
 from .w2h import xfer
 
@@ -79,6 +82,26 @@ class Stream:
     wgs: int = 0
     head: int | None = None
     sort_in: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class HStream:
+    """A stream-tier row of the w2h family (ModelLayer.w2h_modes, ag_rs; kernels.md 1.7, 3.5 E2): the entry (quant_ag
+    DIRECT on wgs workgroups) in the deterministic sort's launch, the routes in sorted blocks of `block` rows (16 / 32 /
+    64) with the shared expert's as blocks of expert E, the mid all-gathered by SDMA, the Down H on w2h; down_h: its
+    (waves, 16-column blocks a wave, loads in flight); rxcd: the routed blocks in XCD chunks of that many sorted blocks
+    (0: none); head: the entry sends only the rows' first head 1024-byte chunks, the Gate/Up the rest (None: all)."""
+
+    block: int
+    down_h: tuple
+    rxcd: int = 0
+    head: int | None = None
+    wgs: int = 64
+    shared = "fused"  # not a field: always the fused shared expert (plan.has_fused)
+    down = "w2h"
+
+
+STREAMS = (Stream, HStream)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,9 +168,9 @@ class Step:
 
 @dataclasses.dataclass(frozen=True)
 class Plan:
-    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "prefill",
-    "prefill_h": plan.Prefill's tp and h; "prefill_w2h": plan.HPrefill, the w2h family's), its table row (chunks: the
-    first chunk's) and its steps in launch order."""
+    """A batch's tier ("decode"; "stream", "stream_h", "stream_ar": plan.Stream's TP, h and h_ar downs; "stream_w2h":
+    plan.HStream, the w2h family's; "prefill", "prefill_h": plan.Prefill's tp and h; "prefill_w2h": plan.HPrefill, the
+    w2h family's), its table row (chunks: the first chunk's) and its steps in launch order."""
 
     tier: str
     row: object
@@ -234,7 +257,7 @@ def decode_end(model, mode):
 
 def stream_end(model, mode):
     """The largest stream batch's M (ag_rs: world * M_r; 0: none); with the table's chunks, a chunk's at most."""
-    return _end(model, mode, lambda row: isinstance(row, Stream))
+    return _end(model, mode, lambda row: isinstance(row, STREAMS))
 
 
 def lamport_end(model):
@@ -245,7 +268,7 @@ def lamport_end(model):
 def has_fused(model):
     """Whether a model layer's tables have stream rows with the fused shared expert (set_weights' shared_stream)."""
     rows = [row for mode in model.modes for _, row in getattr(model, mode).rows]
-    return any(isinstance(row, Stream) and row.shared == "fused" for row in rows)
+    return any(isinstance(row, STREAMS) and row.shared == "fused" for row in rows)
 
 
 def first(model, mode, shared):
@@ -273,6 +296,8 @@ def plan(model, mode, M, *, graph, mlt):
     row = _row(model, mode, M // model.world if mode == "ag_rs" else M, graph)
     if isinstance(row, Decode):
         return Plan("decode", row, _decode_steps(model, mode, row))
+    if isinstance(row, HStream):
+        return Plan("stream_w2h", row, _hstream_steps(M, row))
     if isinstance(row, HPrefill):
         return Plan("prefill_w2h", row, _hprefill_steps(row))
     if isinstance(row, Prefill):
@@ -346,6 +371,20 @@ def _stream_steps(model, mode, M, row):
     else:
         out = Step("reduce_flag", cross_rank.REDUCE_FLAG_NAME)
     return (*steps, Step("down_stream", f"a8w4_down_stream_bm{B}{sh}"), *join, out)
+
+
+def _hstream_steps(M, row):
+    # The w2h family's stream tier (Executor._stream): the entry's WGS / HEAD with the deterministic sort's BM in one
+    # launch, gateup_s's HEAD / RXCD / AUX (the send inside), down_s's DOWN_H / RXCD / AUX, the route sums, push, Y.
+    B, head, aux = row.block, row.head, _aux(M, row.block, True)
+    return (
+        Step("entry_sort", w2h_entry.kernel_name(head), (("WGS", row.wgs), ("HEAD", head), ("BM", B))),
+        Step("gateup_s", w2h_gateup_s.kernel_name(B, head), (("HEAD", head), ("RXCD", row.rxcd), ("AUX", aux))),
+        Step("down_s", w2h_down_s.kernel_name(B), (("DOWN_H", row.down_h), ("RXCD", row.rxcd), ("AUX", aux))),
+        Step("route_sum", hsplit.ROUTE_SUM_NAME + "_s"),
+        Step("push", xfer.PUSH_NAME),
+        Step("y", hsplit.Y_NAME + "_s"),
+    )
 
 
 def _ar_steps(row, lo, hi):
@@ -449,6 +488,24 @@ def _hprefill_rules(model, mode, row):
     )
 
 
+def _hstream_rules(model, mode, row):
+    waves, blocks, la = row.down_h if len(row.down_h) == 3 else (0, 0, 0)
+    hn, chunks = model.hidden // model.world, model.hidden // cross_rank.AG_CHUNK
+    return (
+        (mode == "ag_rs" and mode in model.w2h_modes, "HStream on the ag_rs table of a ModelLayer.w2h_modes mode"),
+        (row.block in (16, 32, 64) and row.rxcd >= 0 and row.wgs > 0, "HStream: block 16 / 32 / 64, rxcd, wgs"),
+        (waves in (4, 8) and blocks % 2 == 0 < blocks and la > 0 and hn % (16 * blocks * waves) == 0,
+         "HStream's down_h: 4 / 8 waves of an even number of 16-column blocks dividing H / world, loads in flight"),
+        (row.head is None or 0 <= row.head < chunks, "HStream's head: fewer 1024-byte chunks than H has"),
+        (w2h_down_s.lds_bytes(_spec(model), row.block) <= common.LDS_BYTES, "HStream: a block's landing rows in LDS"),
+    )
+
+
+def _spec(model):
+    # The w2h family's Spec of a model layer's shape (its kernels' constants; no device fields).
+    return w2h_spec.Spec(W=model.world, H=model.hidden, I=model.inter, E=model.experts, TOPK=model.topk)
+
+
 def _stream_rules(model, mode, row):
     h, ag_rs = row.down in ("h", "h_ar"), mode == "ag_rs"
     downs = ("lamport", "flag", "h") if ag_rs else ("lamport", "tp", "h_ar")
@@ -490,6 +547,7 @@ def _premises(model):
     used = {row.kernel if isinstance(row, Decode) else row.down for row in rows}
     prefill_h = any(isinstance(row, Prefill) and row.down == "h" for row in rows)
     hpre = any(isinstance(row, HPrefill) for row in rows)
+    hstream = any(isinstance(row, HStream) for row in rows)
     W, H, I, ag_rs = model.world, model.hidden, model.inter, "ag_rs" in model.modes
     cols = model.topk + 1  # the routing columns: topk, then the shared expert's
     return (
@@ -514,6 +572,7 @@ def _premises(model):
         (not prefill_h or HSPLIT_XAG_ROWS * H <= sdma.CHUNK,
          f"prefill h: HSPLIT_XAG_ROWS ({HSPLIT_XAG_ROWS}) rows of H bytes within sdma.CHUNK ({sdma.CHUNK})"),
         *(w2h_spec.premises(W, H, I, model.experts, model.w1_w16, hpre) if model.w2h_modes else ()),
+        *(w2h_spec.stream_premises(W, H, I, model.w1_w16) if hstream else ()),
     )
 
 
@@ -528,7 +587,7 @@ def check(model):
             raise ValueError(f"{model.name}: a table for each of the comm modes {model.modes}, {mode}: {t}")
         if t is None:
             continue
-        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, Stream, PREFILLS)
+        unit, last, kinds = (model.world if mode == "ag_rs" else 1), 0, (Decode, STREAMS, PREFILLS)
         for i, (b, row) in enumerate(t.rows):
             hi, kind = bound(b, model, mode), next((k for k in kinds if isinstance(row, k)), None)
             end = b is None and i == len(t.rows) - 1 and kind is PREFILLS
@@ -536,8 +595,9 @@ def check(model):
                 rule = "Decode rows by increasing bound, then Stream rows, then Prefill rows (the last bound: None)"
                 raise ValueError(f"{model.name} {mode}: row {(b, row)}: {rule}")
             kinds, fused = kinds[kinds.index(kind) :], kind is Decode and row.kernel == "fused_h"
-            rule_of = _stream_rules if kind is Stream else _prefill_rules
+            rule_of = _stream_rules if kind is STREAMS else _prefill_rules
             rule_of = _hprefill_rules if isinstance(row, HPrefill) else rule_of
+            rule_of = _hstream_rules if isinstance(row, HStream) else rule_of
             rules = rule_of(model, mode, row) if kind is not Decode else (
                 (unit * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"),
                 (fused == model.w2h and (fused or row.kernel == "two"), "fused_h on w2h layers, two on others"),

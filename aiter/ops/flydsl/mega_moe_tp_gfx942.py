@@ -28,7 +28,7 @@ from .kernels.mega_moe_tp_gfx942 import (
     plan,
     stream,
 )
-from .kernels.mega_moe_tp_gfx942.plan import Decode, HPrefill, Prefill, R, Stream, Table
+from .kernels.mega_moe_tp_gfx942.plan import Decode, HPrefill, HStream, Prefill, R, Stream, Table
 from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
 from .kernels.mega_moe_tp_gfx942.w2h import exec as w2h_exec
 from .kernels.mega_moe_tp_gfx942.weights import (
@@ -231,15 +231,12 @@ MODELS = (
         (None, Prefill(shared="c_s", tp=_tp_fields(14, 48, 24, 4, GX=8, GY=4))),
     )), ag_rs=Table((
         (2, Decode(entry=True)),
-        (R(0.75), Stream(16, wgs=16)),
-        (9, Stream(32, wgs=16)),
-        (32, Stream(32, down="flag", wgs=16)),
-        (104, Stream(32, shared="fold", down="flag", wgs=16)),
-        (R(25), Stream(32, down="flag", wgs=16)),
-        (R(44), Stream(64, down="flag", wgs=16)),
-        # the whole shared expert of this rank's rows on the rows the entry quantized (preq); past M_r 576 the w2h
-        # family's prefill (w2h_modes): H / world = 896 columns in groups of 3 blocks of 256 and 1 of 128
-        (576, Prefill(shared="local", wgs=16, preq=True, tp=_tp_fields(7, 64, 32, 4, GX=8, GY=4, AX=4, AY=8, XS=1))),
+        # the w2h family (w2h_modes; kernels.md 3.5 E2, E): its stream tier (H / world = 896 Down H columns in
+        # workgroups of 128; past M_r 32 the routed blocks in XCD chunks), past M_r 576 its prefill (896 columns in
+        # groups of 3 blocks of 256 and 1 of 128)
+        (32, HStream(16, (4, 2, 4))),
+        (R(25), HStream(32, (4, 2, 4), rxcd=4)),
+        (576, HStream(64, (4, 2, 4), rxcd=4, head=1)),
         (None, HPrefill(2, ((256, 3), (128, 1)))),
     ))),
 )
@@ -1017,9 +1014,12 @@ class MegaMoeTPGfx942:
 
     def _stream_hsplits(self):
         # Whether some batch of this layer runs the ag_rs stream tier's H-split (a w2h layer's batches past its decode
-        # tier): set_weights builds its shared rows only then.
+        # tier; a w2h family layer's, ModelLayer.w2h_modes, on its table's plan.HStream rows): set_weights builds its
+        # shared rows only then.
         cfg, end = self.cfg, plan.decode_end(self._model, self.cfg.comm_mode)
-        return self._w2h_only and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > end
+        rows = getattr(self._model, cfg.comm_mode).rows
+        h = self._w2h_only or self._w2h_exec is not None and any(isinstance(r, plan.HStream) for _, r in rows)
+        return h and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > end
 
     def _midag_rows(self):
         # The prefill H-split landing's rows a slot (its block counters' too): the sorted rows of max_local_tokens.

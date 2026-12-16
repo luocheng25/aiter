@@ -11,6 +11,7 @@ from .. import midag, sdma
 WORLDS = (4, 8)  # the ranks: an SDMA queue a peer, a wave each (xfer.py)
 CB_CHOICES = (128, 256)  # columns of a down_lm item
 CHB = 64  # sorted blocks of a prefill mid all-gather chunk (xfer.compile_send, gateup_lm's counts)
+CHB_S = 32  # sorted blocks of a stream mid all-gather chunk (xfer.compile_send CS, gateup_s's counts)
 XROWS_MAX = 768  # rows of an x all-gather chunk at most (xfer.compile_x_send)
 
 
@@ -65,6 +66,13 @@ class Spec:
         return self.I + 4 * self.NG
 
     @property
+    def SROWB(self):
+        """Bytes of a stream landing row: I FP8, then NG f32 group scales, padded to an odd multiple of 16 (16-byte LDS
+        reads of 16 rows on distinct banks; stream.land_row_bytes for T 64)."""
+        pieces = -(-self.ROWB // 16)
+        return 16 * (pieces + 1 - pieces % 2)
+
+    @property
     def XROWS(self):
         """Rows of an x all-gather chunk: a COPY of at most sdma.CHUNK bytes, a multiple of 64."""
         return min(XROWS_MAX, sdma.CHUNK // self.H // 64 * 64)
@@ -93,6 +101,14 @@ def premises(W, H, I, E, w1_w16, prefill):  # noqa: E741
         (not prefill or w1_w16 and H % 512 == 0, "w2h prefill: w1_w16, H a multiple of 512"),
         (not prefill or E <= midag.E_MAX, f"w2h prefill: at most midag.E_MAX ({midag.E_MAX}) experts"),
         (not prefill or 64 * H <= sdma.CHUNK, "w2h prefill: 64 rows of H bytes within sdma.CHUNK"),
+    )
+
+
+def stream_premises(W, H, I, w1_w16):  # noqa: E741
+    """(ok, premise) pairs of the family's stream kernels (gateup_s, down_s) on a layer of this shape."""
+    return (
+        (w1_w16, "w2h stream: w1_w16"),
+        (I <= 1024, "w2h stream: I at most 1024 (at most 16 workgroups of 64 channels a block)"),
     )
 
 
