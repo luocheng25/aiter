@@ -1774,7 +1774,8 @@ def test_own_gloo_group_close(pool):
 # 120 by up to 2%); flops and bytes as the eager case of that M. The last replay's outputs pass the acceptance as the
 # eager ones (ar: bitwise the same on every rank), no error bits; INFO shows the captured paths (inside capture ds and
 # ds_w2h M 10-16 take the stream tier: TUNE's decode_max_m_graph, decode_w2h_max_m_graph). --kernels skips them. Added
-# after those, their order kept: ds_layer_tp4 M 10 / 12, then the w2h_only ar layer's.
+# after those, their order kept: ds_layer_tp4 M 10 / 12, then the w2h_only ar layer's, then pro_layer_tp8_g<M> (M 1 / 8
+# / 16 / 64 / 136, 8 GPUs, skipped on fewer: sglang's Pro decode ar instance under CUDA graph).
 # The w2h_only layers' cases (W2H_ONLY, last: sglang's instances built w2h_only hold no TP-layout w2): each on its
 # shape's weights and inputs, so with that shape's reference, a8w4_ptpc, flops and bytes; ds_w2h_tp4 under CUDA graph as
 # above, M 1 (its decode kernel, w2h decoded before the mid arrives: PRE), 8 (that kernel without PRE), 64 / 136 (the ar
@@ -1794,7 +1795,11 @@ CASES += ["mtp_layer_tp4_m1152", "mtp_layer_tp4_m1280", "mtp_dp4_m320"]
 CASES += [f"pro_layer_tp8_m{m}" for m in sorted({1 << i for i in range(16)} | {1280})]
 CASES += [f"pro_dp8_m{1 << i}" for i in range(13)]
 # the CUDA graph cases, after the others (ds_layer_tp4's M 10 / 12 after its first ones: their order kept)
-GRAPH_TOKENS = {"ds_layer_tp4": (1, 2, 4, 8, 13, 16, 32, 64, 136, 10, 12), "ds_w2h_tp4": (1, 8, 64, 136)}
+GRAPH_TOKENS = {
+    "ds_layer_tp4": (1, 2, 4, 8, 13, 16, 32, 64, 136, 10, 12),
+    "ds_w2h_tp4": (1, 8, 64, 136),
+    "pro_layer_tp8": (1, 8, 16, 64, 136),
+}
 CASES += [f"{s}_g{m}" for s, ms in GRAPH_TOKENS.items() for m in ms]
 CASES += [f"ds_w2h_dp4_m{m}" for m in (4, 64, 1024, 4096)]  # last: the w2h_only ag_rs layer's
 WARMUP, ITERS, GROUPS = 3, 30, 4
