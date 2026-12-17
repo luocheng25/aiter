@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Helpers of all kernels (MXFP4 layout and decode, buffer / LDS access, FP8 row quantization, cross-rank sync) and
-mid kernels row_quant_fp8, a8w4_shared_mid. Design: kernels.md 2.1, 2.2, 2.3, 3.3, 3.6."""
-
 import dataclasses
 import inspect
 
@@ -19,15 +16,12 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from ..communication_ops_utils import atomic_or_global_at, memrealtime
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
-from ..moe_gemm_2stage.gfx9_fp8.common import BufferTensor
 
-# The 16-byte layout per expert of N rows x K (prepare_moe_a8w4_ptpc_weight, K % 128 == 0): q uint8 [N/16, K/128, 4,
-# 16, 16], lane 16g + r reads K 32g..32g+31 of row r (one E8M0 group), dword c = K 8c..8c+7, byte i = k_i | k_(i+4) <<
-# 4; d uint8 [N/16, ceil(K/512), 4, 16, 4] = 8 * min(cmax - code, MAX_DELTA) of group g of 128-K block 4kd + b at
-# [kd, g, r, b]; s f32 [N] = 2**(cmax - 132).
+
 W16_BLOCK_BYTES = 1024
 W16_D_BLOCK_BYTES = 256
-W_BLOCK_BYTES = 512  # half a 16-row x 64-K FP8 block (the shared expert's in the decode kernels)
+W_BLOCK_BYTES = 512
+W_AUX = 2
 MAX_DELTA = 11
 
 
@@ -54,7 +48,7 @@ def fp8_lut(deltas, selector):
     return lo, hi
 
 
-XCDS = 4  # workgroup L of a launch runs on XCD L % XCDS
+XCDS = 4
 LDS_BYTES = 64 * 1024
 
 
@@ -66,7 +60,6 @@ def expert_bytes(p, expert, nbytes, masked=False):
             max_size=False,
             num_records_bytes=nbytes,
         )
-    # Zero-extend the id: sign-extending makes LLVM wait for this load before the loads issued ahead of the view.
     offset = fx.Int64(fx.Uint32(expert)) * nbytes
     records = (fx.Int32(expert) >= 0).select(fx.Int64(nbytes), fx.Int64(0))
     return fx.rocdl.make_buffer_tensor(
@@ -76,7 +69,7 @@ def expert_bytes(p, expert, nbytes, masked=False):
     )
 
 
-def _load_packet(buffer, dwords, voffset_bytes, soffset_bytes, aux):
+def load_dwords(buffer, dwords, voffset_bytes, soffset_bytes, aux):
     resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
     value = rocdl_dialect.RawPtrBufferLoadOp(
         ir.VectorType.get([dwords], fx.Uint32.ir_type),
@@ -86,24 +79,6 @@ def _load_packet(buffer, dwords, voffset_bytes, soffset_bytes, aux):
         aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     ).result
     return Vec(value).bitcast(fx.Uint32)
-
-
-def load_dwordx2(buffer, voffset_bytes, soffset_bytes, aux=0):
-    if aux:
-        return _load_packet(buffer, 2, voffset_bytes, soffset_bytes, aux)
-    packet = BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(8, 1)))
-    return packet.load(
-        voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
-    ).bitcast(fx.Uint32)
-
-
-def load_dwordx4(buffer, voffset_bytes, soffset_bytes, aux=0):
-    if aux:
-        return _load_packet(buffer, 4, voffset_bytes, soffset_bytes, aux)
-    packet = BufferTensor(fx.make_view(fx.get_iter(buffer), fx.make_layout(16, 1)))
-    return packet.load(
-        voffset_bytes=voffset_bytes, soffset_bytes=soffset_bytes
-    ).bitcast(fx.Uint32)
 
 
 def load_dword(buffer, voffset_bytes, soffset_bytes, aux=0):
@@ -125,7 +100,7 @@ def swiglu_clamp(gate, up, limit):
     return fx.minnumf(gate, top), fx.minnumf(fx.maxnumf(up, fx.Float32(-limit)), top)
 
 
-_DROP = 0x7FFFFF00  # past every buffer: loads return 0, stores are dropped
+_DROP = 0x7FFFFF00
 
 
 def _address(p):
@@ -133,7 +108,6 @@ def _address(p):
 
 
 def _rsrc(address, nbytes):
-    # Raw descriptor of a 64-bit address (flags 0x27000 as fx.rocdl.make_buffer_ptr's on CDNA).
     pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr"), fx.Int64(address).ir_value())
     return rocdl.make_buffer_rsrc(
         ir.Type.parse("!llvm.ptr<8>"),
@@ -165,24 +139,19 @@ def _load(rsrc, voffset, soffset, dwords, aux=0):
     return [vec[i] for i in range(dwords)]
 
 
-def _store(rsrc, words, voffset, aux=0):
+def _store(rsrc, words, voffset, aux=0, soffset=0):
     words = list(words)
-    value = (
-        fx.Int32(words[0])
-        if len(words) == 1
-        else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
-    )
+    value = (fx.Int32(words[0]) if len(words) == 1 else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32))
     rocdl.raw_ptr_buffer_store(
         value.ir_value(),
         rsrc,
         fx.Int32(voffset).ir_value(),
-        fx.Int32(0).ir_value(),
+        fx.Int32(soffset).ir_value(),
         aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     )
 
 
 def _load_if(rsrc, ok, voffset, dwords, aux=0):
-    # Masked-off lanes read 0 (offset _DROP); the mask is an argument before the offset to keep the op order.
     return _load(rsrc, ok.select(voffset, fx.Int32(_DROP)), 0, dwords, aux=aux)
 
 
@@ -192,6 +161,11 @@ def _store_if(rsrc, words, ok, voffset, aux=0):
 
 def _uniform(value):
     return fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(value).ir_value()))
+
+
+def _tid_lane_wave():
+    tid = fx.Int32(gpu.thread_id("x"))
+    return tid, tid & 63, _uniform(tid >> 6)
 
 
 def _bpermute(address, value):
@@ -219,7 +193,6 @@ def _decode_pair(raw, lut):
 
 
 def _nibbles(raw):
-    # 2 dwords -> per dword (raw, raw << 4, raw >> 4): one 64-bit shift each way (_decode_word masks off the crossing bits)
     wide = Vec.from_elements(list(raw), fx.Uint32).bitcast(fx.Uint64)[0]
     right = Vec.from_elements([wide >> 4], fx.Uint64).bitcast(fx.Uint32)
     left = Vec.from_elements([wide << 4], fx.Uint64).bitcast(fx.Uint32)
@@ -227,7 +200,6 @@ def _nibbles(raw):
 
 
 def _decode_word(nib, lut):
-    # one dword of _nibbles -> its 8 FP8 bytes in K order (even, odd words)
     r, left, right = nib
     lo, hi = lut
     sign = fx.Uint32(0x80808080)
@@ -236,7 +208,6 @@ def _decode_word(nib, lut):
 
 
 def _decode_words(raw, lut):
-    # 2 dwords of the MXFP4 layouts (K 16 c .. 16 c + 15 of a row) -> 16 FP8 bytes in K order (_decode_pair's bits).
     return [w for nib in _nibbles(raw) for w in _decode_word(nib, lut)]
 
 
@@ -246,9 +217,7 @@ def _mfma(a, b, acc):
 
 def _fp8_raw(q):
     q = q.maximumf(fx.Float32(-240.0)).minimumf(fx.Float32(240.0))
-    return fx.Uint32(
-        rocdl.cvt_pk_fp8_f32(T.i32, q, fx.Float32(0.0), fx.Int32(0), False)
-    ) & fx.Uint32(0xFF)
+    return fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q, fx.Float32(0.0), fx.Int32(0), False)) & fx.Uint32(0xFF)
 
 
 def _fp8_byte(q):
@@ -257,19 +226,10 @@ def _fp8_byte(q):
 
 
 def _uniform_if(cond, then_fn, else_words):
-    loc = ir.Location.unknown()
-    if_op = scf.IfOp(_raw(cond), [T.i32] * len(else_words), has_else=True, loc=loc)
-    with ir.InsertionPoint(if_op.regions[0].blocks[0]):
-        scf.YieldOp([fx.Uint32(w).ir_value() for w in then_fn()], loc=loc)
-    if len(if_op.regions[1].blocks) == 0:
-        if_op.regions[1].blocks.append(*[])
-    with ir.InsertionPoint(if_op.regions[1].blocks[0]):
-        scf.YieldOp([fx.Uint32(w).ir_value() for w in else_words], loc=loc)
-    return [fx.Uint32(r) for r in if_op.results]
+    return _if_words(cond, then_fn, lambda: else_words, len(else_words))
 
 
 def _if_words(cond, then_fn, else_fn, n):
-    # scf.if yielding n i32 words, each side traced only in its region (_uniform_if computes its else words before).
     loc = ir.Location.unknown()
     if_op = scf.IfOp(_raw(cond), [T.i32] * n, has_else=True, loc=loc)
     with ir.InsertionPoint(if_op.regions[0].blocks[0]):
@@ -282,8 +242,6 @@ def _if_words(cond, then_fn, else_fn, n):
 
 
 def _atomic_umax(address, value):
-    # Device-scope atomic max of an unsigned word (no cache bits; device atomics are performed past the XCDs' L2s, one
-    # value for all of them); system scope would expand to a compare-and-swap loop (host memory has no native max).
     pointer = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), fx.Int64(address).ir_value())
     llvm.AtomicRMWOp(
         llvm.AtomicBinOp.umax,
@@ -307,7 +265,6 @@ def _umax(a, b):
 
 
 def _abs_bits_max(values):
-    # |v| bits order as unsigned integers; NaN beats Inf, so a NaN propagates.
     peak = values[0].bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF)
     for v in values[1:]:
         peak = _umax(peak, v.bitcast(fx.Uint32) & fx.Uint32(0x7FFFFFFF))
@@ -315,8 +272,6 @@ def _abs_bits_max(values):
 
 
 def _maxnum_word(values):
-    # row_quant_fp8's abs-max (maxnum: a NaN loses to any number) as a word that combines by unsigned max (lanes,
-    # atomics; 0 is the identity): 0 if every value is NaN, else the bits of max |v| plus one.
     peak = abs(values[0])
     for v in values[1:]:
         peak = fx.maxnumf(peak, abs(v))
@@ -325,17 +280,12 @@ def _maxnum_word(values):
 
 
 def _maxnum_of_word(word):
-    # The abs-max of combined _maxnum_words; all NaN: the default quiet NaN (row_quant_fp8's of such a row).
     return (word == fx.Uint32(0)).select(fx.Uint32(0x7FC00000), word - fx.Uint32(1)).bitcast(fx.Float32)
 
 
 def _lanes_max(peak, steps):
     for step in steps:
-        other = (
-            fx.Float32(peak.bitcast(fx.Float32))
-            .shuffle_xor(step, 64)
-            .bitcast(fx.Uint32)
-        )
+        other = (fx.Float32(peak.bitcast(fx.Float32)) .shuffle_xor(step, 64) .bitcast(fx.Uint32))
         peak = _umax(peak, other)
     return peak
 
@@ -359,35 +309,23 @@ def _silu_mul(gate, up):
 
 @dataclasses.dataclass(frozen=True)
 class Act:
-    """A Gate/Up activation, ACTS[ACT] of the Gate/Up generators' ACT: a channel's mid = act(*clamp(gate, up, limit)) in
-    f32 (limit 0: clamp passes them on), with a limit the kernels named base + suffix (kernel_name). The VALU counts
-    the hand-scheduled epilogues weigh their units by: clamp_valu (with a limit), act_valu, and lm_valu, gateup_lm IL's
-    unit of one mid value (its scale products, clamp and act)."""
-
     clamp: object
     act: object
     suffix: str
-    clamp_valu: int
-    act_valu: int
     lm_valu: int
 
     def kernel_name(self, base, limit):
-        """The symbol of kernel base with this activation (None: the kernel function's name)."""
         return base + self.suffix if limit > 0 else None
 
 
-# SwiGLU: SiLU(min(gate, L)) * clamp(up, -L, L) (v_min, v_med3; v_exp and v_rcp of 6)
-ACTS = {"swiglu": Act(swiglu_clamp, _silu_mul, "_swiglu", 2, 6, 13)}
+ACTS = {"swiglu": Act(swiglu_clamp, _silu_mul, "_swiglu", 13)}
 
 
 def _div_fixup(q, den, num):
-    # v_div_fixup_f32: q, or the IEEE quotient's special case of num / den (NaN, inf, zero operands)
     return fx.Float32(llvm.call_intrinsic(T.f32, "llvm.amdgcn.div.fixup.f32", [_raw(q), _raw(den), _raw(num)], [], []))
 
 
 def _div_240(a):
-    # Bitwise a / 240.0 (IEEE) for every a of BF16 precision (tools/l29_divcheck.py, l29_divgpu.py): the product by
-    # RN(1 / 240), one FMA correction, div_fixup -- 4 VALU, not the 10 of the IEEE sequence.
     r = fx.Float32(1.0 / 240.0)
     q0 = a * r
     q1 = fx.math.fma(fx.math.fma(-q0, fx.Float32(240.0), a), r, q0)
@@ -395,32 +333,22 @@ def _div_240(a):
 
 
 def _recip(s):
-    # Bitwise 1.0 / s (IEEE) below 2**126, for s = a / 240 of BF16 a or 1 (l29_divcheck.py, l29_divgpu.py): v_rcp_f32
-    # and one Newton step, div_fixup.
     y0 = fx.Float32(rocdl.rcp(T.f32, _raw(s)))
     y1 = fx.math.fma(fx.math.fma(-s, y0, fx.Float32(1.0)), y0, y0)
     return _div_fixup(y1, s, fx.Float32(1.0))
 
 
 def _global_ptr(p, elem, align):
-    return fx.recast_iter(
-        fx.PointerType.get(elem.ir_type, fx.AddressSpace.Global, align), fxh._as_ptr(p)
-    )
+    return fx.recast_iter(fx.PointerType.get(elem.ir_type, fx.AddressSpace.Global, align), fxh._as_ptr(p))
 
 
 def _wave_max(value):
-    # DPP controls: quad_perm xor 1, quad_perm xor 2, row_ror 4, row_ror 8.
     for ctrl in (0xB1, 0x4E, 0x124, 0x128):
         bits = value.bitcast(fx.Int32)
-        moved = fx.rocdl.update_dpp(
-            fx.Int32.ir_type, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False
-        )
+        moved = fx.rocdl.update_dpp(fx.Int32.ir_type, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False)
         value = fx.maxnumf(value, fx.Int32(moved).bitcast(fx.Float32))
     bits = value.bitcast(fx.Int32)
-    rows = [
-        fx.Int32(rocdl.readlane(T.i32, _raw(bits), 16 * r)).bitcast(fx.Float32)
-        for r in range_constexpr(4)
-    ]
+    rows = [fx.Int32(rocdl.readlane(T.i32, _raw(bits), 16 * r)).bitcast(fx.Float32) for r in range_constexpr(4)]
     return fx.maxnumf(fx.maxnumf(rows[0], rows[1]), fx.maxnumf(rows[2], rows[3]))
 
 
@@ -437,9 +365,7 @@ def _row_scale(amax):
 
 
 def _quant(value, scale):
-    return fx.minnumf(
-        fx.maxnumf(value / scale, fx.Float32(-FP8_MAX)), fx.Float32(FP8_MAX)
-    )
+    return fx.minnumf(fx.maxnumf(value / scale, fx.Float32(-FP8_MAX)), fx.Float32(FP8_MAX))
 
 
 def _fp8_pair_q(q0, q1):
@@ -464,7 +390,6 @@ def _fp8_words(values, scale):
     )
 
 
-# From this row abs-max up every quotient that reaches the FP8 grid has a normal residual: the fast path is exact.
 _FAST_DIV_MIN = 2.0**-60
 _FAST_DIV_MAX = 2.0**127
 
@@ -481,7 +406,6 @@ def _quant_fast(value, scale, inv, steps):
 
 
 def _quantizer(scale, steps=None):
-    # Per-value FP8 quotient: IEEE division, or the reciprocal with steps FMA corrections (rows of _fast_div_ok).
     if steps is None:
         return lambda v: _quant(v, scale)
     inv = fx.Float32(1.0) / scale
@@ -492,33 +416,19 @@ def _fp8_word_q(q0, q1, q2, q3):
     lo = rocdl.cvt_pk_fp8_f32(T.i32, q0, q1, fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q2, q3, lo, True))
     mag = packed & fx.Uint32(0x7F7F7F7F)
-    # -0 -> +0 (0x80 is NaN in FNUZ): one fix for the four bytes, as magnitude + 0x7F stays below 0x100.
     keep = (mag + fx.Uint32(0x7F7F7F7F)) & fx.Uint32(0x80808080)
     return mag | (packed & keep)
 
 
-def _fp8_words_fast(values, quant):
-    q = [quant(v) for v in values]
-    return Vec.from_elements(
-        [
-            _fp8_word_q(q[4 * w], q[4 * w + 1], q[4 * w + 2], q[4 * w + 3])
-            for w in range_constexpr(len(values) // 4)
-        ],
-        fx.Uint32,
-    )
-
-
-SYS = 17  # sc0 | sc1 (system scope): stores write through, loads bypass the caches
-ERR_DECODE, ERR_SUM, ERR_ENTRY = 2, 4, 8  # err bit per kernel family
-POISON = 1 << 30  # AG flag bit: the owner gave up waiting; the low bits hold the epoch
-_EPOCH_BITS = POISON - 1
-_LIMIT_SHIFT = 10  # limit unit: 1024 ticks of the 100 MHz timer
+SYS = 17
+ERR_DECODE, ERR_SUM, ERR_ENTRY = 2, 4, 8
+_EPOCH_BITS = (1 << 30) - 1
+_LIMIT_SHIFT = 10
 LIMIT_TICKS = 1 << _LIMIT_SHIFT
-WORLDS = (2, 4, 8)  # the ranks the cross-rank kernels take (powers of 2: peer (rank + k) & (WORLD - 1))
+WORLDS = (2, 4, 8)
 
 
 def _when(cond, fn, else_fn=None):
-    # Raw scf.if: FlyDSL's AST rewriter does not convert control flow in closures outside the kernel function.
     loc = ir.Location.unknown()
     if_op = scf.IfOp(_raw(cond), [], has_else=else_fn is not None, loc=loc)
     with ir.InsertionPoint(if_op.regions[0].blocks[0]):
@@ -542,12 +452,7 @@ def _when_int(cond, fn):
 
 def _loop(lb, ub, step, fn):
     loc = ir.Location.unknown()
-    for_op = scf.ForOp(
-        fx.Int32(lb).ir_value(),
-        fx.Int32(ub).ir_value(),
-        fx.Int32(step).ir_value(),
-        loc=loc,
-    )
+    for_op = scf.ForOp(fx.Int32(lb).ir_value(), fx.Int32(ub).ir_value(), fx.Int32(step).ir_value(), loc=loc)
     with ir.InsertionPoint(for_op.body):
         fn(fx.Int32(for_op.induction_variable))
         scf.YieldOp([], loc=loc)
@@ -606,21 +511,19 @@ def _report_timeout(cond, p_err, bit):
     _when(cond, lambda: atomic_or_global_at(_address(p_err), bit))
 
 
-def _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, bit, gave_up=True):
+def _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, bit):
     def wave0():
         failed = fx.Int32(_load(err_rsrc, 0, 0, 1, aux=SYS)[0]) != 0
         late = _spin(poll, failed.select(fx.Int32(0), limit))
         _report_timeout(late & (lane == 0), p_err, bit)
-        return late.select(fx.Int32(1), fx.Int32(0)) if gave_up else fx.Int32(0)
+        return fx.Int32(0)
 
-    # Only wave 0 gets the gave-up result; every wave passes the barrier after the wait.
     result = _when_int(wave == 0, wave0)
     gpu.barrier()
     return result
 
 
 def _flag_peers(flags, words, at):
-    # Release: the payload's stores complete (vmcnt 0) and the workgroup meets before words() and any flag.
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     words = words()
@@ -632,9 +535,7 @@ def _peers_pending(own_flags, slot, want, lane, rank, WORLD):
     peer = (lane < WORLD) & (lane != rank)
 
     def pending():
-        seen = fx.Int32(
-            _load_if(own_flags, peer, (slot * WORLD + lane) * 4, 1, aux=SYS)[0]
-        )
+        seen = fx.Int32(_load_if(own_flags, peer, (slot * WORLD + lane) * 4, 1, aux=SYS)[0])
         return _ballot_any(peer & (seen != want))
 
     return pending
@@ -663,12 +564,8 @@ def _s_load(p, offset, count=1):
 
 
 def _keep(values, reg="s"):
-    # Empty asm reading the values (reg: their register class, "s" / "v") pins what computes them here: LLVM would
-    # sink it to their first uses (latencies add up).
     operands = [v.ir_value() for v in values]
-    llvm.inline_asm(
-        None, operands, "", ",".join([reg] * len(operands)), has_side_effects=True
-    )
+    llvm.inline_asm(None, operands, "", ",".join([reg] * len(operands)), has_side_effects=True)
 
 
 def _pick(values, idx):
@@ -686,7 +583,6 @@ def _home(token, M, WORLD):
     return home
 
 
-_ESIZE = {"bf16": 2, "f32": 4}
 _SMALL_SCALE = 2.0**-64
 
 
@@ -697,18 +593,12 @@ def _lanes_per_row(chunks):
     return lanes
 
 
-def _buffer_view(p, elem, nbytes=None, size=1):
-    view = fx.make_view(fx.recast_iter(elem, fxh._as_ptr(p)), fx.make_layout(size, 1))
-    return fx.rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)
-
-
 def _buffer_rsrc(ptr, nbytes):
-    return fx.rocdl.get_buffer_rsrc(fx.get_iter(_buffer_view(ptr, fx.Uint8, nbytes)))
+    view = fx.make_view(fx.recast_iter(fx.Uint8, fxh._as_ptr(ptr)), fx.make_layout(1, 1))
+    return fx.rocdl.get_buffer_rsrc(fx.get_iter(fx.rocdl.make_buffer_tensor(view, max_size=False, num_records_bytes=nbytes)))
 
 
 def _markstein(scale):
-    # Quotient x / scale by the reciprocal and two corrections: row_quant_fp8's from _SMALL_SCALE up (IEEE division
-    # below); every kernel that must match its bits takes it from here.
     y = 1.0 / scale
 
     def quotient(x):
@@ -733,20 +623,10 @@ def _pack_fp8x4(q):
     packed = rocdl.cvt_pk_fp8_f32(T.i32, q[0], q[1], fx.Int32(0), False)
     packed = fx.Uint32(rocdl.cvt_pk_fp8_f32(T.i32, q[2], q[3], packed, True))
     low = packed & fx.Uint32(0x7F7F7F7F)
-    # 0x80 (-0, NaN in FNUZ) -> 0: bit 7 of low + 0x7F is set iff the byte's low 7 bits are not all zero.
     return ((low + fx.Uint32(0x7F7F7F7F)) & packed) | low
 
 
 def launcher(kernel, grid, block, extra=(), derived=None, attrs=None, packed_fp32=True):
-    """The @flyc.jit launcher of a @flyc.kernel. Its parameters: the kernel's runtime ones (Constexpr ones keep their
-    defaults) in the kernel's order less those in `derived`, then the Int32 ones named in `extra`, then stream.
-    grid(a) and derived {name: f(a)} (evaluated in order) read the arguments by name; attrs: the kernel's value_attrs;
-    packed_fp32=False: no packed FP32 VALU (v_pk_* never issues beside an MFMA), as attribute plus compile hint.
-    Relies on FlyDSL 0.5.3 internals: the private KernelFunction._sig; @flyc.jit taking the launcher's parameters from
-    inspect.signature (honors __signature__) and keeping its attributes through the AST rewrite (replaces __code__ in
-    place, else functools.update_wrapper); the trace calling the launcher by keyword. On a FlyDSL upgrade check that
-    every kernel still gets the same arguments, grid and block and compiles to the same ISA as on 0.5.3.
-    """
     P, sig, derived = inspect.Parameter, kernel._sig.parameters, derived or {}
     names = [n for n, p in sig.items() if p.annotation is not fx.Constexpr]
     assert set(derived) <= set(names), (derived, names)
@@ -757,9 +637,7 @@ def launcher(kernel, grid, block, extra=(), derived=None, attrs=None, packed_fp3
     def value_attrs():
         va = dict(attrs or {})
         if not packed_fp32:
-            va["llvm.target_features"] = ir.Attribute.parse(
-                '#llvm.target_features<["-packed-fp32-ops"]>'
-            )
+            va["llvm.target_features"] = ir.Attribute.parse('#llvm.target_features<["-packed-fp32-ops"]>')
         return va or None
 
     def launch(**a):
@@ -778,19 +656,14 @@ def launcher(kernel, grid, block, extra=(), derived=None, attrs=None, packed_fp3
 
 @flyc.jit
 def sorted_blocks(M, task_num, TOPK, E):
-    # Blocks to launch: at most one non-empty sorted block per route when M * TOPK <= E.
     if M * TOPK <= E:
         task_num = M * TOPK
     return task_num
 
 
-def compile_row_quant_fp8(cols, in_dtype):
-    """Launcher (x, q, scale, rows, stream): x in_dtype ("bf16" or "f32") [rows, cols], finite -> q FP8 E4M3FNUZ
-    [rows, cols] and scale f32 [rows] = amax / 240 (1 for an all-zero row), q bitwise torch's RNE(x / scale);
-    cols % 64 == 0."""
-    assert cols % 64 == 0, f"cols={cols} must be a multiple of 64"
-    esize = _ESIZE[in_dtype]
-    per_chunk = 16 // esize
+def compile_row_quant_fp8(cols, in_dtype="bf16"):
+    assert cols % 64 == 0 and in_dtype == "bf16", (cols, in_dtype)
+    esize, per_chunk = 2, 8
     chunks = cols // per_chunk
     lanes = _lanes_per_row(chunks)
     steps = chunks // lanes
@@ -798,12 +671,7 @@ def compile_row_quant_fp8(cols, in_dtype):
     shuffles = [lanes >> (i + 1) for i in range(lanes.bit_length() - 1)]
 
     @flyc.kernel
-    def row_quant_fp8(
-        p_in: fx.Pointer,
-        p_out: fx.Pointer,
-        p_scale: fx.Pointer,
-        rows: fx.Int32,
-    ):
+    def row_quant_fp8(p_in: fx.Pointer, p_out: fx.Pointer, p_scale: fx.Pointer, rows: fx.Int32):
         tid = fx.Int32(gpu.thread_idx.x)
         sub = tid % lanes
         row = fx.Int32(gpu.block_idx.x) * rows_per_block + tid // lanes
@@ -824,11 +692,8 @@ def compile_row_quant_fp8(cols, in_dtype):
             ).bitcast(fx.Uint32)
             for j in range_constexpr(4):
                 word = raw[j]
-                if const_expr(in_dtype == "bf16"):
-                    values.append((word << 16).bitcast(fx.Float32))
-                    values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
-                else:
-                    values.append(word.bitcast(fx.Float32))
+                values.append((word << 16).bitcast(fx.Float32))
+                values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
         amax = abs(values[0])
         for j in range_constexpr(1, steps * per_chunk):
             amax = fx.maxnumf(amax, abs(values[j]))
@@ -847,86 +712,32 @@ def compile_row_quant_fp8(cols, in_dtype):
                     q = [quotient(values[first + i]) for i in range_constexpr(4)]
                     dwords.append(_pack_fp8x4(q))
                 offset = out_base + c * (lanes * per_chunk)
-                if const_expr(per_chunk == 8):
-                    _vstore(out_rsrc, Vec.from_elements(dwords, fx.Uint32), offset)
-                else:
-                    _vstore(out_rsrc, dwords[0], offset)
+                _vstore(out_rsrc, Vec.from_elements(dwords, fx.Uint32), offset)
 
         if scale >= fx.Float32(_SMALL_SCALE):
             emit(_markstein(scale))
         else:
             emit(lambda x: x / scale)
 
-    return launcher(
-        row_quant_fp8,
-        lambda a: ((a["rows"] + rows_per_block - 1) // rows_per_block, 1, 1),
-        (256, 1, 1),
-    )
+    return launcher(row_quant_fp8, lambda a: ((a["rows"] + rows_per_block - 1) // rows_per_block, 1, 1), (256, 1, 1))
 
 
-# DPP controls: quad_perm [1, 0, 3, 2], quad_perm [2, 3, 0, 1], row_half_mirror, row_mirror.
-_ROW_DPP = (0xB1, 0x4E, 0x141, 0x140)
-
-
-def _row_max(value, lanes):
-    if lanes == 64:
-        return _wave_max(value)
-    for ctrl in _ROW_DPP[: 3 if lanes == 8 else 4]:
-        bits = value.bitcast(fx.Int32)
-        moved = fx.rocdl.update_dpp(
-            fx.Int32.ir_type, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False
-        )
-        value = fx.maxnumf(value, fx.Int32(moved).bitcast(fx.Float32))
-    return value
-
-
-def _row_fp8_words(values, amax, scale):
-    fast = _fp8_words_fast(values, _quantizer(scale, 2))
-    n = len(values) // 4
-    fast = [fx.Uint32(fast[i]) for i in range(n)]
-    off = (amax >= fx.Float32(_FAST_DIV_MAX)) | (
-        (amax < fx.Float32(_FAST_DIV_MIN)) & (amax != 0.0)
-    )
-    redo = fx.Int64(rocdl.ballot(T.i64, _raw(off))) != fx.Int64(0)
-
-    def ieee():
-        words = _fp8_words(values, scale)
-        return [fx.Uint32(words[i]) for i in range(n)]
-
-    return _uniform_if(redo, ieee, fast)
-
-
-def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, ACT="swiglu"):
-    """Launcher (gate_up, topk_ids, topk_weight, q, scale, loc, rows, base, stream): gate_up BF16 [rows, 2I] (gate, then
-    up) -> q FP8 [rows, KP] (columns [I, KP) zero) and scale f32 [rows] of h = ACTS[ACT]'s mid (SwiGLU: SiLU(g) * u,
-    with SWIGLU_LIMIT L > 0 g = min(g, L) and u clamped to [-L, L]), quantized as row_quant_fp8 and scaled by the
-    shared weight topk_weight[t, -1]; q = scale = 0 for a token without the shared expert (topk_ids[t, 0] < 0 or
-    topk_ids[t, -1] != E). Column -1 of loc int32 [rows, COLS]: base + t where live, else -1. LANES lanes per row.
-    """
+def compile_shared_mid(*, I, KP, COLS, E, SWIGLU_LIMIT=0.0, ACT="swiglu", LANES=64):
     assert I % 8 == 0 and KP % 8 == 0 and KP >= I, f"unsupported I={I} KP={KP}"
-    assert COLS >= 2
+    assert COLS >= 2 and LANES == 64, (COLS, LANES)
     PIECES = I // 8
-    G = LANES
-    assert G in (8, 16, 64), f"unsupported LANES={LANES}"
+    G = 64
     PER_LANE = (PIECES + G - 1) // G
-    PAD = (KP - I) // 8  # zero pieces of 8 bytes past the row's I columns
+    PAD = (KP - I) // 8
     PAD_PER_LANE = (PAD + G - 1) // G
     WAVES = 4
-    ROWS = WAVES * (64 // G)  # rows per workgroup
-    HALF = I // 2  # Uint32 words of the gate half of a row
+    ROWS = WAVES * (64 // G)
+    HALF = I // 2
     act_clamp, act_fn = ACTS[ACT].clamp, ACTS[ACT].act
 
     @flyc.kernel(name=ACTS[ACT].kernel_name("a8w4_shared_mid", SWIGLU_LIMIT))
-    def a8w4_shared_mid(
-        p_in: fx.Pointer,
-        p_ids: fx.Pointer,
-        p_weight: fx.Pointer,
-        p_q: fx.Pointer,
-        p_scale: fx.Pointer,
-        p_loc: fx.Pointer,
-        rows: fx.Int32,
-        base: fx.Int32,
-    ):
+    def a8w4_shared_mid(p_in: fx.Pointer, p_ids: fx.Pointer, p_weight: fx.Pointer, p_q: fx.Pointer, p_scale: fx.Pointer,
+                        p_loc: fx.Pointer, rows: fx.Int32, base: fx.Int32):
         tid = gpu.thread_idx.x
         lane_r = tid % G
         row = gpu.block_idx.x * ROWS + tid // G
@@ -942,32 +753,17 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, ACT="swiglu")
                 if const_expr(G * (k + 1) > PIECES):
                     piece = (piece < PIECES).select(piece, fx.Int32(PIECES - 1))
                 pieces.append(piece)
-                gate_words = fx.ptr_load(
-                    src + piece * 4, result_type=Vec.make_type(4, fx.Uint32)
-                )
-                up_words = fx.ptr_load(
-                    src + (HALF + piece * 4), result_type=Vec.make_type(4, fx.Uint32)
-                )
+                gate_words = fx.ptr_load(src + piece * 4, result_type=Vec.make_type(4, fx.Uint32))
+                up_words = fx.ptr_load(src + (HALF + piece * 4), result_type=Vec.make_type(4, fx.Uint32))
                 for w in range_constexpr(4):
                     gw, uw = fx.Uint32(gate_words[w]), fx.Uint32(up_words[w])
-                    halves = (
-                        ((gw << 16), (uw << 16)),
-                        (gw & fx.Uint32(0xFFFF0000), uw & fx.Uint32(0xFFFF0000)),
-                    )
+                    halves = (((gw << 16), (uw << 16)), (gw & fx.Uint32(0xFFFF0000), uw & fx.Uint32(0xFFFF0000)))
                     for g_bits, u_bits in halves:
-                        gate, up = act_clamp(
-                            g_bits.bitcast(fx.Float32),
-                            u_bits.bitcast(fx.Float32),
-                            SWIGLU_LIMIT,
-                        )
+                        gate, up = act_clamp(g_bits.bitcast(fx.Float32), u_bits.bitcast(fx.Float32), SWIGLU_LIMIT)
                         h = act_fn(gate, up)
                         values.append(live.select(h, fx.Float32(0.0)))
-            amax = _row_max(_abs_max(values), G)
-            scale = _row_scale(amax)
-            if const_expr(G == 64):
-                words = _fp8_words(values, scale)
-            else:
-                words = _row_fp8_words(values, amax, scale)
+            scale = _row_scale(_wave_max(_abs_max(values)))
+            words = _fp8_words(values, scale)
             dst = _global_ptr(p_q, fx.Uint32, 8) + fx.Int64(row) * (KP // 4)
             for k in range_constexpr(PER_LANE):
                 stored = Vec.from_elements([words[2 * k], words[2 * k + 1]], fx.Uint32)
@@ -983,10 +779,7 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, ACT="swiglu")
                         dst + (PIECES + lane_r + G * k) * 2,
                     )
             if lane_r == 0:
-                scale_out = fx.make_view(
-                    fxh._as_ptr(p_scale, fx.Float32) + fx.Int64(row),
-                    fx.make_layout(1, 1),
-                )
+                scale_out = fx.make_view(fxh._as_ptr(p_scale, fx.Float32) + fx.Int64(row), fx.make_layout(1, 1))
                 scale_out[0] = scale * weight
                 loc_out = fx.make_view(
                     fxh._as_ptr(p_loc, fx.Int32) + fx.Int64(row * COLS + (COLS - 1)),
@@ -994,8 +787,139 @@ def compile_shared_mid(*, I, KP, COLS, E, LANES, SWIGLU_LIMIT=0.0, ACT="swiglu")
                 )
                 loc_out[0] = live.select(base + row, fx.Int32(-1))
 
-    return launcher(
-        a8w4_shared_mid,
-        lambda a: ((a["rows"] + ROWS - 1) // ROWS, 1, 1),
-        (64 * WAVES, 1, 1),
+    return launcher(a8w4_shared_mid, lambda a: ((a["rows"] + ROWS - 1) // ROWS, 1, 1), (64 * WAVES, 1, 1))
+SDMA_CHUNK_SHIFT = 22
+SDMA_CHUNK = 1 << SDMA_CHUNK_SHIFT
+
+
+def _lds(address):
+    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.Int32(address).ir_value())
+
+
+def _lds_base(nbytes):
+    storage = fx.SharedAllocator().allocate(fx.Array[fx.Int8, nbytes, 16]).peek()
+    return fx.Int32(fx.ptrtoint(fx.get_iter(storage.view(fx.make_layout(nbytes, 1)))))
+
+
+def _lds_store(address, words):
+    words = list(words)
+    value = (fx.Int32(words[0]) if len(words) == 1 else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32))
+    llvm.store(value.ir_value(), _lds(address), alignment=4 * len(words))
+
+
+def _lds_vec(address, n, elem=fx.Uint32):
+    raw = fx.Float32 if elem is fx.Float32 else fx.Int32
+    vec = Vec(llvm.load(ir.VectorType.get([n], raw.ir_type), _lds(address), alignment=4 * n))
+    return vec if elem is raw else vec.bitcast(elem)
+
+
+def _lds_word(address):
+    return fx.Int32(llvm.load(fx.Int32.ir_type, _lds(address), alignment=4))
+
+
+def _lds_put(address, value):
+    llvm.store(fx.Int32(value).ir_value(), _lds(address), alignment=4)
+
+
+def _lds_inc(address):
+    return fx.Int32(
+        llvm.AtomicRMWOp(
+            llvm.AtomicBinOp.add,
+            _lds(address),
+            fx.Int32(1).ir_value(),
+            llvm.AtomicOrdering.monotonic,
+            syncscope="workgroup",
+            alignment=4,
+        ).result
     )
+
+
+SDMA_WORLDS = (4, 8)
+CB_CHOICES = (128, 256)
+CHB = 64
+CHB_S = 32
+XROWS_MAX = 768
+AR_SENTINEL = 0x80808080
+
+
+def ar_ptab_words(WORLD):
+    return 4 * -(-2 * (WORLD - 1) // 4)
+
+
+@dataclasses.dataclass(frozen=True)
+class Spec:
+    W: int
+    H: int
+    I: int  # noqa: E741
+    E: int
+    TOPK: int
+    ACT: str = "swiglu"
+    LIMIT: float = 0.0
+    CUS: int = 304
+    XCDS: int = 8
+
+    @property
+    def COLS(self):
+        return self.TOPK + 1
+
+    @property
+    def HN(self):
+        return self.H // self.W
+
+    @property
+    def NF(self):
+        return self.I // 128
+
+    @property
+    def T(self):
+        return self.I % 128
+
+    @property
+    def NG(self):
+        return self.NF + (self.T > 0)
+
+    @property
+    def KBLK(self):
+        return self.W * self.NF + (self.W // 2 if self.T else 0)
+
+    @property
+    def ROWB(self):
+        return self.I + 4 * self.NG
+
+    @property
+    def SROWB(self):
+        pieces = -(-self.ROWB // 16)
+        return 16 * (pieces + 1 - pieces % 2)
+
+    @property
+    def AROWB(self):
+        return self.I + 16
+
+    @property
+    def XROWS(self):
+        return min(XROWS_MAX, SDMA_CHUNK // self.H // 64 * 64)
+
+    @property
+    def THREADS(self):
+        return 64 * self.W
+
+
+def premises(W, H, I, E, prefill):  # noqa: E741
+    from .xfer import E_MAX
+
+    return (
+        (W in SDMA_WORLDS, f"world one of {SDMA_WORLDS}"),
+        (I % 64 == 0 and (I % 128 == 0 or W % 2 == 0), "I a multiple of 64"),
+        (H // W % 128 == 0, "H / world in 128-column blocks"),
+        (not prefill or H % 512 == 0, "prefill: H a multiple of 512"),
+        (not prefill or E <= E_MAX, f"prefill: at most xfer.E_MAX ({E_MAX}) experts"),
+        (not prefill or 64 * H <= SDMA_CHUNK, "prefill: 64 rows of H bytes within SDMA_CHUNK"),
+    )
+
+
+def stream_premises(W, H, I):  # noqa: E741
+    return ((I <= 1024, "stream: I at most 1024 (at most 8 workgroups of a 1 x 128 group a block)"),)
+
+
+def device_premises(cus, xcds):
+    return ((xcds in (1, 2, 4, 8) and cus % xcds == 0, "XCDs a power of two <= 8 dividing the CUs"),)

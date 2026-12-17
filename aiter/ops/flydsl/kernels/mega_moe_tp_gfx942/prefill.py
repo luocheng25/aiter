@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_gateup_lm128_rs_g128: the prefill Gate/Up (kernels.md 3.2 G): row tiles of 2 sorted blocks of one
-expert, x streamed through an LDS ring shared by 8 waves, the 1 x 128 quantized mid in down_lm's landing blocks, counted
-per chunk for xfer.compile_send."""
+import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -15,82 +13,48 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
 from ..communication_ops_utils import _to_ptr_global, atomic_add_global_at, atomic_or_global_at
-from .common import (
-    ACTS,
-    ERR_ENTRY,
-    SYS,
-    _DROP,
-    W16_BLOCK_BYTES,
-    W16_D_BLOCK_BYTES,
-    _address,
-    _ballot_any,
-    _bpermute,
-    _decode_word,
-    _decode_words,
-    _div_240,
-    _load,
-    _load_if,
-    _loop,
-    _mfma,
-    _nibbles,
-    _pack64,
-    _pack_fp8x4,
-    _recip,
-    _rsrc,
-    _spin,
-    _uniform,
-    _when,
-    delta_bytes_w16,
-    delta_dwords_w16,
-    fp8_lut,
-    launcher,
-    weight_bytes,
-)
-from .stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
-from .spec import CHB
-from .xfer import x_tag, xag_flag
+from .common import _DROP, _EPOCH_BITS, ACTS, CB_CHOICES, CHB, ERR_ENTRY, SYS, W16_BLOCK_BYTES
+from .common import W16_D_BLOCK_BYTES, _address, _ballot_any, _bpermute, _decode_word, _decode_words, _div_240
+from .common import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word, _load, _load_if, _loop, _mfma, _nibbles
+from .common import _pack64, _pack_fp8x4, _perm, _recip, _rsrc, _spin, _store, _store_if, _tid_lane_wave, _uniform
+from .common import _when, delta_bytes_w16, delta_dwords_w16, fp8_lut, launcher, weight_bytes
+from .xfer import CH_MAX, ROWS, x_tag, xag_flag
 
-G128_CLAMP = 2.0**126  # the largest reciprocal of a group's scale (a tiny amax's codes 0, not NaN)
 
-BNC = 8  # 16-channel blocks of an item, one per wave: 128 channels = one 1 x 128 group
-PB = 8192  # bytes of an LDS packet: 64 rows x 128 B of FP8
-A_LDS = 2 * PB  # the x ring: two packets
-E_SET = 2048  # an item's epilogue table: x scales of its rows (1 KiB), channel factors of its 256 gate / up channels
-E_LDS = 2 * E_SET  # two tables (items alternate)
-Q_SET = 64 * 8 * 4  # per row of a packet the 8 waves' |x| maxima
-Q_LDS = 2 * Q_SET  # two packets in flight (parity)
-NW = 10  # words of a wave's raw W block: gate 16 B, up 16 B, gate / up delta dwords
-E_MAX = 512  # experts of the tile map (one a thread)
-TW_MAX = 1024  # unused words past the tile map (they keep XR_AT and the LDS size)
-T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4  # tile map: experts' first / last block, tiles before them; wave totals; words
-TICK_Q = 16  # words from one XCD queue's ticket counter to the next (64 B apart)
-XCDS_MAX = 8  # XCD queues
-TICK_WORDS = TICK_Q * (XCDS_MAX + 1)  # the queues' ticket counters, then the count of workgroups done taking (zero
-# between launches: the last workgroup done resets them)
-# Stages of an item (its K block s // P, packet s % P; counted back from its end S) of the next item's ticket:
-# taken, resolved (thread 0; a queue out of tickets: the others' in turn), read by every wave with the tile search (two
-# ballots), the tile's expert and sorted ids, its x offsets and W descriptors (before the next item's first loads)
+G128_CLAMP = 2.0**126
+
+BNC = 8
+PB = 8192
+A_LDS = 2 * PB
+E_SET = 2048
+E_LDS = 2 * E_SET
+Q_SET = 64 * 8 * 4
+Q_LDS = 2 * Q_SET
+NW = 10
+E_MAX = 512
+TW_MAX = 1024
+T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4
+TICK_Q = 16
+XCDS_MAX = 8
+TICK_WORDS = TICK_Q * (XCDS_MAX + 1)
 TK_END = (12, 9, 8, 7, 6)
 
 
 def land_row_bytes(I):
-    """Bytes a landing row takes (Spec.ROWB): I FP8, then its ceil(I / 128) f32 scales of the 1 x 128 groups."""
     return I + 4 * -(-I // 128)
 
 
-XCD_CH = 40  # items of an XCD chunk
-NAME = "a8w4_gateup_lm128_rs_g128"
+XCD_CH = 40
+GATEUP_NAME = "a8w4_gateup_lm128_rs_g128"
 
 
 def _pin(value):
-    # Empty asm: producers stay before this point, readers after (else LLVM sinks MFMA chains / decodes past barriers).
     raw = _raw(value)
     out = llvm.inline_asm(raw.type, [raw], "", "=v,0", has_side_effects=True)
     return Vec(out) if isinstance(value, Vec) else type(value)(out)
 
 
 def _bf16_rne_bits(value):
-    # torch's .to(bfloat16) bits: RNE by the rounding bias, NaN as 0x7FC0 (gfx942 has no f32 -> BF16 instruction).
     bits = value.bitcast(fx.Uint32)
     rounded = bits + ((bits >> 16) & fx.Uint32(1)) + fx.Uint32(0x7FFF)
     return fx.isnan(value).select(fx.Uint32(0x7FC00000), rounded)
@@ -118,7 +82,6 @@ def _carry(lb, ub, init, fn):
 
 
 def _while(init, cond, fn):
-    # carried values init: while cond(values) values = fn(values)
     loc = ir.Location.unknown()
     types = [v.type for v in init]
     op = scf.WhileOp(types, list(init), loc=loc)
@@ -142,24 +105,11 @@ def _if_vals(cond, then_fn, else_fn, types):
     return list(op.results)
 
 
-def _store_s(rsrc, words, voffset, soffset):
-    words = list(words)
-    value = fx.Int32(words[0]) if len(words) == 1 else Vec.from_elements(words, fx.Uint32).bitcast(fx.Int32)
-    rocdl.raw_ptr_buffer_store(
-        value.ir_value(),
-        rsrc,
-        fx.Int32(voffset).ir_value(),
-        fx.Int32(soffset).ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, 0),
-    )
-
-
 def _u32s(vals):
     return [fx.Uint32(v).ir_value() for v in vals]
 
 
 def _spread(counts, n):
-    # the MFMA after which each VALU unit is emitted (by its VALU count, evenly over n MFMAs, in order)
     total = max(1, sum(counts))
     out, done = [], 0
     for cnt in counts:
@@ -169,45 +119,16 @@ def _spread(counts, n):
 
 
 def _decode16(raw4, delta, j):
-    # One lane's 16 bytes of a 16-byte-layout block (K 32g .. 32g + 31 of a row) -> the 4 MFMA operands (K 8c ..).
     lut = fp8_lut(delta, fx.Uint32(j & 3) * fx.Uint32(0x01010101))
     return _decode_words(raw4[0:2], lut) + _decode_words(raw4[2:4], lut)
 
 
 def compile_gateup_lm(spec):
-    """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, xrow,
-    xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_gateup_lm128_rs_g128 on spec.CUS persistent workgroups
-    of 512 threads (x arrives while it runs).
-
-    x FP8 [M, H] by token, x_scale f32 [M]; w / w_delta: the 16-byte A8W4 layout of [E, N, H] (N = 2 I: gate rows,
-    then up rows; H % 512 == 0); w_scale f32 [E, N]; sorted_ids int32 token | slot << 24 (token >= M: padding row),
-    sorted_expert_ids int32 per 64-row sorted block (experts ascending, E <= gateup_lm.E_MAX), num_valid int32 [1]
-    (blocks: ceil(num_valid / 64)). Tiles: every expert's blocks 2 at a time in block order (hsplit.compile_lm_tiles's,
-    built in every workgroup's LDS); item = tile x 128-column group (NT = ceil(I / 128) a tile, the last one I % 128
-    wide); the items in sorted order, in chunks of XCD_CH dealt to the XCDs' queues: workgroup L takes tickets of XCD L
-    % XCDS's in order, then of the others' (tick int32 [gateup_lm.TICK_WORDS]: zero at the launch, zero again at its
-    end).
-
-    land uint8 [blocks, 64, ROWB] (spec.ROWB = I + 4 NT; this rank's slot, every block of a tile): a block's 64 x I FP8
-    by row, then its f32 scales [NT][64] (row r at 2 (r % 32) + r // 32): mid = BF16 of the common.ACTS[ACT] mid
-    (SwiGLU: SiLU(gate) * up, clamped by LIMIT) of acc * w_scale * x_scale, scale = amax / 240 of the row's group (0:
-    1), FP8 = RN(x * min(1 / scale, G128_CLAMP)). cnt int32 [chunks]: chunk c of CHB blocks gets 1 per item and block of
-    the item in c (NT x its blocks in all), each once the item's stores are complete.
-
-    The VALU between the MFMAs of the compute stages: W block k + 1 decoded in block k's (gate half at packet 0, up half
-    at 1), the previous item's epilogue one 16-row block a stage (block b = (r, p): SwiGLU in stage b, its |max|
-    exchange in the memory part of b + 1, the 8 waves' maxima read in b + 2, the FP8 and scale in stage b + 2); the
-    next item's ticket in the stages S - TK_END (in the peeled end).
-
-    x's rows of rank s land in its inbox slot in xfer.compile_x_order's order while this kernel runs,
-    flags[xfer.xag_flag(W) + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of
-    expert e is taken once every other rank's count reaches xneed int32 [W, E][s][e] (wave 0 waits, at most limit, then
-    ERR_ENTRY in err; loaded into LDS at the start)."""
     N, K, E, WORLD, XCDS, CUS = 2 * spec.I, spec.H, spec.E, spec.W, spec.XCDS, spec.CUS
     SWIGLU_LIMIT, P, PF, WPF = spec.LIMIT, 2, 2, 2
     assert E <= E_MAX and CUS % XCDS == 0, (E, CUS)
-    assert E_MAX == 64 * 8  # search_wave: 8 experts a lane
-    assert XCDS <= XCDS_MAX and XCDS & (XCDS - 1) == 0, XCDS  # its queues: (home + i) & (XCDS - 1)
+    assert E_MAX == 64 * 8
+    assert XCDS <= XCDS_MAX and XCDS & (XCDS - 1) == 0, XCDS
     I = N // 2
     assert I % 64 == 0 and K % 512 == 0, (N, K)
     I16 = I // 16
@@ -217,31 +138,29 @@ def compile_gateup_lm(spec):
     NBLK = K // 128
     KD = delta_dwords_w16(K)
     W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes_w16(N, K)
-    RS = WPF  # raw W blocks in flight: block j loaded at stage (j - RS, 0)
-    # The previous item's stores (the epilogue: in stages <= S_ST) are complete past the memory part of stage S_ST + PF
-    # + 1: its wait for the x packet loaded after them. Counted at stage (KB_CNT, 0).
+    RS = WPF
     S_ST = 4 * P + 1
     KB_CNT = -(-(S_ST + PF + 2) // P)
-    HEAD = KB_CNT + 1  # peeled K blocks at an item's start
+    HEAD = KB_CNT + 1
     tk_take, tk_resolve, tk_search, tk_tile, tk_ctx = [NBLK * P - b for b in TK_END]
-    TAIL = max(2, RS)  # peeled K blocks at its end (loads for the next item, this item's epilogue table)
+    TAIL = max(2, RS)
     assert tk_take >= NBLK * P // 2, NBLK
-    TAIL = max(TAIL, NBLK - tk_take // P)  # the next item's ticket in the peeled end
-    assert tk_ctx + 1 < (NBLK - 2) * P, NBLK  # its context (x rows a stage later) before its first loads
+    TAIL = max(TAIL, NBLK - tk_take // P)
+    assert tk_ctx + 1 < (NBLK - 2) * P, NBLK
     HEAD += (NBLK - HEAD - TAIL) % RS
     MID = NBLK - HEAD - TAIL
     assert MID > 0 and MID % RS == 0 and PF + 1 <= TAIL * P
     S = NBLK * P
-    NA = PF + 1  # x packets in registers at an item's start: its stages 0 .. PF
-    NR = RS - 1  # raw W blocks carried at a K block's start (the next one already decoded)
-    NH = 16  # the decoded W words carried (gate 8, up 8)
-    NDYN = 4  # the item loop also carries the next item, its queue, the items done, more to come
+    NA = PF + 1
+    NR = RS - 1
+    NH = 16
+    NDYN = 4
     KEYS = [(p, r, gu) for p in range(P) for r in range(4) for gu in range(2)]
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
-    XR_AT = TM + T_LDS  # xneed [WORLD][E], then the seen counts [WORLD]
+    XR_AT = TM + T_LDS
     act_clamp, act_fn, lm_valu = ACTS[spec.ACT].clamp, ACTS[spec.ACT].act, ACTS[spec.ACT].lm_valu
-    XAG_AT = xag_flag(WORLD)  # flags' x_send words, a source rank each
+    XAG_AT = xag_flag(WORLD)
 
     def body(tid, lane, wave, L, lds, ptrs, M, xr):
         p_x, p_w, p_d, p_land, p_cnt, p_ids, p_se, p_nv, p_ws, p_xs, p_tk = ptrs
@@ -254,14 +173,11 @@ def compile_gateup_lm(spec):
         ids_rsrc = _rsrc(_address(p_ids), nblk * 256)
         se_rsrc = _rsrc(_address(p_se), nblk * 4)
         zero = Vec.filled(4, 0.0, fx.Float32)
-        # LDS: row r of a packet at r * 128, 16-byte column c at ((r ^ c) & 7) * 16; a lane of K group g4 reads the
-        # columns 2 g4, 2 g4 + 1 (K 32 g4 .. 32 g4 + 31: the K of its W16 word, MFMA c = K 32 g4 + 8 c ..).
         a_row = tid >> 3
         a_col = (tid & 7) * 16
         a_w = lds + a_row * 128 + ((a_row ^ (tid & 7)) & 7) * 16
         a_r = [lds + r16 * 128 + ((r16 ^ (2 * g4 + h)) & 7) * 16 for h in range(2)]
 
-        # Tile map: every expert's first / last sorted block (one writer each), its tiles before it (a scan).
         first_at, last_at, before_at = lds + TM, lds + TM + 4 * E_MAX, lds + TM + 8 * E_MAX
         wtot_at, dummy = lds + TM + 12 * E_MAX, lds + TM + 12 * E_MAX + 32
         _lds_put(first_at + tid * 4, 0)
@@ -303,25 +219,20 @@ def compile_gateup_lm(spec):
         full = n_items // (XCDS * XCD_CH)
 
         def q_len(x):
-            # items of XCD x's chunks (x, x + XCDS, ...)
             rest = n_items - full * (XCDS * XCD_CH) - x * XCD_CH
             return full * XCD_CH + (rest < 0).select(fx.Int32(0), (rest > XCD_CH).select(fx.Int32(XCD_CH), rest))
 
         def q_item(x, t):
-            # the item of XCD x's t-th
             return ((t // XCD_CH) * XCDS + x) * XCD_CH + t % XCD_CH
 
         gpu.barrier()
 
         def tile_of(t, e, uni=lambda v: v):
-            # (first block, blocks) of tile t of expert e: its first block + P (t - its tiles before), min(P, left)
             b0 = uni(_lds_word(first_at + e * 4) + P * (t - _lds_word(before_at + e * 4)))
             left = uni(_lds_word(last_at + e * 4)) - b0 + 1
             return b0, (left < P).select(left, fx.Int32(P))
 
         def search_wave(t):
-            # the same for a wave-uniform t: lane l tests expert 8 l, then lanes 0 .. 7 the 8 of the last block passed
-            # (tiles before an expert never decrease: the lanes passing are a prefix)
             def last(ok):
                 m = rocdl.ballot(T.i64, _raw(ok))
                 return fx.Int32(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [m], [], [])) - 1
@@ -329,12 +240,10 @@ def compile_gateup_lm(spec):
             e8 = _uniform(last(_lds_word(before_at + lane * 32) <= t) * 8)
             return _uniform(e8 + last((lane < 8) & (_lds_word(before_at + (e8 + (lane & 7)) * 4) <= t)))
 
-        # every rank's need per expert into LDS; the rows of each source seen landed so far (-1: none yet)
         p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit = xr
         xrow_rsrc = _rsrc(_address(p_xrow), M * 4)
         need_rsrc = _rsrc(_address(p_xneed), WORLD * E * 4)
         base = x_tag(_uniform(fx.Int32(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0])), 0)
-        # [e][source] words, read whole by every lane (no per-lane address lives across the item loop)
         xr_need, xr_seen = lds + XR_AT, lds + XR_AT + WORLD * E * 4
         _loop(tid, WORLD * E, 512, lambda i: _lds_put(xr_need + ((i % E) * WORLD + i // E) * 4,
                                                       _load(need_rsrc, i * 4, 0, 1)[0]))
@@ -342,7 +251,6 @@ def compile_gateup_lm(spec):
         gpu.barrier()
 
         def x_wait(e):
-            # wave 0: until every other rank's landed rows reach the need of expert e (the seen counts first)
             def wave0():
                 live = (lane < WORLD) & (lane != rank)
                 nv, sv = _lds_vec(xr_need + e * (4 * WORLD), WORLD, fx.Int32), _lds_vec(xr_seen, WORLD, fx.Int32)
@@ -368,8 +276,6 @@ def compile_gateup_lm(spec):
 
             _when(wave == 0, wave0)
 
-        # Tickets. Queue x's counter at word TICK_Q x of tick, the workgroups done taking at TICK_Q XCDS; the
-        # resolved (queue, item) of the next ticket for the waves at tk_at (the wave totals, free past the tile map).
         tk = _address(p_tk)
         tk_rsrc = _rsrc(tk, TICK_WORDS * 4)
         tk_at = wtot_at
@@ -378,8 +284,6 @@ def compile_gateup_lm(spec):
             return fx.Int32(atomic_add_global_at(tk + fx.Int64(x * (TICK_Q * 4)), 1))
 
         def steal(home):
-            # thread 0: the queues after home in turn, each with tickets left (a coherent read) taken one -> (queue,
-            # item; -1: none left anywhere)
             def step(v):
                 q, it, i = fx.Int32(v[0]), fx.Int32(v[1]), fx.Int32(v[2])
                 x = (home + i) & (XCDS - 1)
@@ -394,7 +298,6 @@ def compile_gateup_lm(spec):
             return fx.Int32(out[0]), fx.Int32(out[1])
 
         def resolve(q, t):
-            # thread 0: ticket t of queue q -> (queue, item) at tk_at
             got = _if_vals(t < q_len(q), lambda: [_raw(q), _raw(q_item(q, t))],
                            lambda: [_raw(v) for v in steal(q)], [T.i32, T.i32])
             _lds_put(tk_at, got[0])
@@ -404,7 +307,6 @@ def compile_gateup_lm(spec):
             return _uniform(_lds_word(tk_at)), _uniform(_lds_word(tk_at + 4))
 
         def finish():
-            # thread 0, past its last ticket: the workgroups done; the last resets every counter for the next launch
             def last():
                 for x in range(XCDS + 1):
                     fx.atomic_xchg(_to_ptr_global(tk + fx.Int64(x * (TICK_Q * 4))), fx.Int32(0))
@@ -427,7 +329,6 @@ def compile_gateup_lm(spec):
             return out
 
         def row_loads(nb, sids):
-            # the packets' rows of x in the inbox
             return [_load_if(xrow_rsrc, ok, token * 4, 1)[0] for token, ok in a_live(nb, sids)]
 
         def a_offs(nb, sids, rows=None):
@@ -453,9 +354,6 @@ def compile_gateup_lm(spec):
             )
 
         def out_of(nt, b0, nb):
-            # landing blocks b0 .. b0 + nb - 1 (nb 0: every store dropped); FP8 of packet p's row 16 r + r16 at
-            # qvo[p] + 16 r I, its scale (wave 0, K group 0) at svo[p] + word 32 (r % 2) + r // 2 (row R at 2 (R % 32)
-            # + R // 32: rows R, R + 32 adjacent for down_lm's 8-byte scale loads)
             cb = nt * BNC + wave
             okc = cb < I16
             rs = _rsrc(_address(p_land) + fx.Int64(b0) * GBLK, P * GBLK)
@@ -479,8 +377,6 @@ def compile_gateup_lm(spec):
             return _decode16(w4, d, j)
 
         def decode_units(raw, gu, j, out):
-            # decode() as VALU units for a compute stage (the LUT, then a word a unit: a dword pair's shifts with
-            # its first word), into out[0..7]
             w4, d = (raw[0:4], raw[8]) if gu == 0 else (raw[4:8], raw[9])
             lut, nib = {}, {}
 
@@ -497,14 +393,12 @@ def compile_gateup_lm(spec):
             return [(table, 4)] + [(word(c), 8 if c % 2 == 0 else 6) for c in range(4)]
 
         def ep_tab(old, p):
-            # memory part: the epilogue table's x scales of packet p's rows and this lane's channel factors
             tab = old[1]
             return (_lds_vec(tab + (64 * p + 4 * r16) * 4, 4, fx.Float32),
                     _lds_vec(tab + 1024 + (16 * wave + 4 * g4) * 4, 4, fx.Float32),
                     _lds_vec(tab + 1536 + (16 * wave + 4 * g4) * 4, 4, fx.Float32))
 
         def ep1_units(old, p, r, tv, d):
-            # compute part: block (p, r) of the previous item -> BF16 values d["xb"], this lane's |max| d["m"]
             acc = old[0]
             xsv, sg, su = tv
             g, u = acc[(p, r, 0)], acc[(p, r, 1)]
@@ -518,27 +412,27 @@ def compile_gateup_lm(spec):
                 return fn
 
             def fin():
-                xb = [(_bf16_rne_bits(x) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) for x in vals]
-                m = abs(xb[0])
-                for x in xb[1:]:
-                    m = fx.maxnumf(m, abs(x))
-                d["xb"], d["m"] = xb, m
+                d["xb"], d["m"] = bf16_max(vals)
 
             return [(one(v), lm_valu) for v in range(4)] + [(fin, 24)]
 
+        def bf16_max(vals):
+            xb = [(_bf16_rne_bits(x) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) for x in vals]
+            m = abs(xb[0])
+            for x in xb[1:]:
+                m = fx.maxnumf(m, abs(x))
+            return xb, m
+
         def ep_x(p, r, m):
-            # memory part: the row's |max| over this wave's 4 lane groups -> LDS
             for sh in (16, 32):
                 m = fx.maxnumf(m, _bpermute(((lane ^ sh) & 63) * 4, m.bitcast(fx.Int32)).bitcast(fx.Float32))
             _lds_store(lds + QP + (p % 2) * Q_SET + ((16 * r + r16) * 8 + wave) * 4, [m.bitcast(fx.Uint32)])
 
         def ep_rd(p, r):
-            # memory part: the 8 waves' maxima of the block's rows
             at = lds + QP + (p % 2) * Q_SET + (16 * r + r16) * 32
             return [_lds_vec(at + 16 * h, 4, fx.Float32) for h in range(2)]
 
         def ep2_units(old, p, r, xb, vecs):
-            # compute part: amax over the 8 waves -> scale, FP8 of block (p, r) and their stores
             o = old[2]
             d = {}
 
@@ -554,8 +448,8 @@ def compile_gateup_lm(spec):
                 d["y"] = fx.minnumf(_recip(d["s"]), fx.Float32(G128_CLAMP))
 
             def store():
-                _store_s(o["rs"], [_pack_fp8x4([v * d["y"] for v in xb])], o["qvo"][p], 16 * r * I)
-                _store_s(o["rs"], [d["s"].bitcast(fx.Uint32)], o["svo"][p], (32 * (r % 2) + r // 2) * 4)
+                _store(o["rs"], [_pack_fp8x4([v * d["y"] for v in xb])], o["qvo"][p], soffset=16 * r * I)
+                _store(o["rs"], [d["s"].bitcast(fx.Uint32)], o["svo"][p], soffset=(32 * (r % 2) + r // 2) * 4)
 
             return [(amax, 13), (recip, 5), (store, 10)]
 
@@ -563,18 +457,11 @@ def compile_gateup_lm(spec):
             return _load(x_rsrc, aoff[p], kb * 128, 4)
 
         def read_a(slot):
-            return [
-                [w for h in range(2) for w in _lds_vec(a_r[h] + slot * PB + r * 2048, 4)]
-                for r in range(4)
-            ]
+            return [[w for h in range(2) for w in _lds_vec(a_r[h] + slot * PB + r * 2048, 4)] for r in range(4)]
 
         def swiglu_vals(old, p):
-            # old: the previous item's accumulators, its table, out rows; x scale of row 64 p + 16 r + r16 at
-            # table word 64 p + 4 r16 + r, channel factors gate c at word 256 + c, up c at 384 + c.
-            acc, tab = old[0], old[1]
-            xsv = _lds_vec(tab + (64 * p + 4 * r16) * 4, 4, fx.Float32)
-            sg = _lds_vec(tab + 1024 + (16 * wave + 4 * g4) * 4, 4, fx.Float32)
-            su = _lds_vec(tab + 1536 + (16 * wave + 4 * g4) * 4, 4, fx.Float32)
+            acc = old[0]
+            xsv, sg, su = ep_tab(old, p)
             out = []
             for r in range(4):
                 g, u = acc[(p, r, 0)], acc[(p, r, 1)]
@@ -587,43 +474,24 @@ def compile_gateup_lm(spec):
             return out
 
         def q_phase1(old, p):
-            # packet p's BF16 mid (kept for phase 2), per row this wave's |max| -> LDS
             vals = swiglu_vals(old, p)
             out = []
             for r in range(4):
-                xb = [(_bf16_rne_bits(v) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) for v in vals[r]]
-                m = abs(xb[0])
-                for v in xb[1:]:
-                    m = fx.maxnumf(m, abs(v))
-                for sh in (16, 32):
-                    m = fx.maxnumf(m, _bpermute(((lane ^ sh) & 63) * 4, m.bitcast(fx.Int32)).bitcast(fx.Float32))
-                _lds_store(lds + QP + (p % 2) * Q_SET + ((16 * r + r16) * 8 + wave) * 4, [m.bitcast(fx.Uint32)])
+                xb, m = bf16_max(vals[r])
+                ep_x(p, r, m)
                 out.append(xb)
             return out
 
         def q_phase2(old, p, xb):
-            # the row's amax over the 8 waves (its 128-column group) -> scale, FP8
-            o = old[2]
             for r in range(4):
-                at = lds + QP + (p % 2) * Q_SET + (16 * r + r16) * 32
-                vecs = [_lds_vec(at + 16 * h, 4, fx.Float32) for h in range(2)]
-                part = [vec[i] for vec in vecs for i in range(4)]
-                amax = part[0]
-                for v in part[1:]:
-                    amax = fx.maxnumf(amax, v)
-                scale = _div_240(amax)
-                scale = (scale == 0.0).select(fx.Float32(1.0), scale)
-                y = fx.minnumf(_recip(scale), fx.Float32(G128_CLAMP))
-                _store_s(o["rs"], [_pack_fp8x4([v * y for v in xb[r]])], o["qvo"][p], 16 * r * I)
-                _store_s(o["rs"], [scale.bitcast(fx.Uint32)], o["svo"][p], (32 * (r % 2) + r // 2) * 4)
+                for fn, _ in ep2_units(old, p, r, xb[r], ep_rd(p, r)):
+                    fn()
 
         def count(o):
-            # 1 per block of the item in its chunk (every wave's stores complete)
             cnt = _address(p_cnt)
             _when(tid < o["nb"], lambda: atomic_add_global_at(cnt + fx.Int64(((o["b0"] + tid) // CHB) * 4), 1))
 
         def etab_load(b0, nt, e_ws):
-            # threads 0..64 P - 1: sorted id of the tile's row tid; 256..511: channel factor of item channel tid - 256
             c = tid - 256
             ch = (c & 127) + nt * 128
             ok = (tid >= 256) & (ch < I)
@@ -632,13 +500,11 @@ def compile_gateup_lm(spec):
             return sid, cs
 
         def etab_addr(tab):
-            rw = tid & 255  # row 64 p + 16 r + r16 -> word 64 p + 4 r16 + r
+            rw = tid & 255
             xs_at = tab + ((rw & ~63) + 4 * (rw & 15) + ((rw >> 4) & 3)) * 4
             return (tid < 256).select(xs_at, tab + 1024 + (tid - 256) * 4)
 
         def compute(st, p, first, units, act):
-            # units: VALU work emitted between the MFMAs, kept there by sched_group_barrier (MFMA, then its VALU);
-            # act 0 (a wave without channels in the item): the units alone
             if act is not None:
                 for fn, _ in units:
                     fn()
@@ -667,7 +533,6 @@ def compile_gateup_lm(spec):
             st["acc"].update(new)
 
         def stage(st, kb, p, cx, aoff, nxt, kn, old=None, tail=None, act=None):
-            # kb: this item's K block (int, or the loop's Int32); tail: index of a peeled last block
             first = isinstance(kb, int) and kb == 0
             s_g = kb * P + p if isinstance(kb, int) else None
             last = tail == TAIL - 1 and p == P - 1
@@ -675,8 +540,6 @@ def compile_gateup_lm(spec):
             if not last:
                 _lds_store(a_w + ((p + 1) % 2) * PB, st["a_q"].pop(0))
             st["aw"] = read_a(p % 2)
-            # x packet of stage t (issued before the W loads: loads complete in order, a slow W load would hold
-            # back the count of every later x packet) = kb P + p + PF + 1 (past S: the next item's)
             if tail is not None and (NBLK - TAIL + tail) * P + p + PF + 1 >= S:
                 t = (NBLK - TAIL + tail) * P + p + PF + 1 - S
                 st["a_q"].append(load_a(nxt["aoff"], t // P, t % P))
@@ -684,20 +547,16 @@ def compile_gateup_lm(spec):
                 st["a_q"].append(load_a(aoff, kb + (p + PF + 1) // P, (p + PF + 1) % P))
             rocdl.sched_barrier(0)
             if p == 0:
-                # W of block kb + RS (past the end: the next item's); block kb's was decoded in block kb - 1's compute
-                # stages
                 if tail is not None and NBLK - TAIL + tail + RS >= NBLK:
                     st["raw"].append(load_w(nxt["cx"], NBLK - TAIL + tail + RS - NBLK))
                 else:
                     st["raw"].append(load_w(cx, kb + RS))
-            # the next item: its ticket, the tile search, the tile's expert / sorted ids, offsets, descriptors
             if s_g == tk_take:
                 kn["t"] = _if_vals(tid == 0, lambda: [_raw(tk_add(kn["q"]))], lambda: [_raw(fx.Int32(0))], [T.i32])[0]
             elif s_g == tk_resolve:
                 t_k = fx.Int32(kn.pop("t"))
                 _when(tid == 0, lambda: resolve(kn["q"], t_k))
             elif s_g == tk_search:
-                # none left: the next item is this one again, its loads harmless, the loop ends
                 q2, it2 = ticket_read()
                 live = it2 >= 0
                 nxt["q"], nxt["valid"] = q2, live.select(fx.Int32(1), fx.Int32(0))
@@ -716,7 +575,7 @@ def compile_gateup_lm(spec):
                 nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
             elif s_g == tk_ctx + 1:
                 nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"], nxt.pop("rows"))
-            if tail == TAIL - 2 and p == 0:  # this item's epilogue table: sorted ids / channel factors, x scales, LDS
+            if tail == TAIL - 2 and p == 0:
                 st["e1"] = etab_load(st["b0"], st["nt"], cx["ws"])
             if tail == TAIL - 1 and p == 0:
                 sid, cs = st.pop("e1")
@@ -725,8 +584,6 @@ def compile_gateup_lm(spec):
             if tail == TAIL - 1 and p == 1:
                 _lds_store(etab_addr(st["tab"]), [st.pop("e2")])
             if old is not None:
-                # the previous item's epilogue, block b = stage s_g: its |max| exchange here at b + 1, the maxima
-                # read at b + 2; the table values for this stage's block
                 ep = st.setdefault("ep", {})
                 if 1 <= s_g <= 4 * P:
                     ep_x((s_g - 1) % P, (s_g - 1) // P, ep[s_g - 1].pop("m"))
@@ -745,8 +602,6 @@ def compile_gateup_lm(spec):
                 units += ep2_units(old, (s_g - 2) % P, (s_g - 2) // P, e2["xb"], e2["part"])
             if old is not None and s_g < 4 * P:
                 units += ep1_units(old, p, kb, st.pop("tv"), st["ep"].setdefault(s_g, {}))
-            # W of K block kb + 1 (past the end: the next item's block 0): its gate half at packet 0, up at 1; none in
-            # the K loop of a wave without channels in the item (its held W: the zeros of dropped loads)
             words = [None] * 8
             if act is None:
                 units += decode_units(st["raw"][0], p, kb + 1, words)
@@ -800,7 +655,7 @@ def compile_gateup_lm(spec):
             _lds_store(a_w, st["a_q"].pop(0))
             rocdl.s_waitcnt(lgkmcnt=0)
             _stage_end()
-            _when(grp == 1, _stage_end)  # group 1 one barrier behind
+            _when(grp == 1, _stage_end)
             kn = dict(item=_uniform(fx.Int32(vals[-NDYN])), q=_uniform(fx.Int32(vals[1 - NDYN])))
             nxt = {}
             for kb in range(HEAD):
@@ -819,13 +674,12 @@ def compile_gateup_lm(spec):
 
                 return _carry(0, MID // RS, pack_loop(st), mid)
 
-            # two K loops: this wave has channels in the item (every packet), or none
             types = [v.type for v in pack_loop(st)]
             unpack_loop(st, _if_vals(cx["okc"], lambda: mid_loop(None), lambda: mid_loop(0), types))
             for t in range(TAIL):
                 for p in range(P):
                     stage(st, NBLK - TAIL + t, p, cx, aoff, nxt, kn, tail=t)
-            _when(grp == 0, _stage_end)  # realign the groups
+            _when(grp == 0, _stage_end)
             assert len(st["a_q"]) == NA and len(st["raw"]) == NR and not st.get("ep")
             rocdl.s_waitcnt(lgkmcnt=0)
             _stage_end()
@@ -862,12 +716,10 @@ def compile_gateup_lm(spec):
             init = [_raw(fx.Int32(v)) for v in (nt0, b00, nb0, e0)] + [_raw(v) for v in aoff0]
             for t in range(NA):
                 init += _u32s(load_a(aoff0, t // P, t % P))
-            # block 0's W decoded ahead (every block's in the previous block's compute stages)
             held = [w for gu in range(2) for w in decode(raws[0], gu, 0)]
             raws = raws[1:]
             init += _u32s([w for raw in raws for w in raw])
             init += _u32s(held)
-            # no previous item: nb 0 drops every store and count
             z = fx.Int32(0)
             init += pack_old({}, (z, z, z))
             init += [_raw(fx.Int32(v)) for v in (it0, q0, 0, 1)]
@@ -891,37 +743,532 @@ def compile_gateup_lm(spec):
         finish()
 
     def entry(ptrs, M, xr):
-        tid = fx.Int32(gpu.thread_id("x"))
-        lane = tid & 63
-        wave = _uniform(tid >> 6)
+        tid, lane, wave = _tid_lane_wave()
         lds = _lds_base(XR_AT + WORLD * (E + 1) * 4)
         L = fx.Int32(gpu.block_id("x"))
         body(tid, lane, wave, L, lds, ptrs, M, xr)
 
-    @flyc.kernel(known_block_size=[512, 1, 1], name=NAME)
-    def a8w4_gateup_lm_xr(
-        p_x: fx.Pointer,
-        p_w: fx.Pointer,
-        p_d: fx.Pointer,
-        p_land: fx.Pointer,
-        p_cnt: fx.Pointer,
-        p_sorted_ids: fx.Pointer,
-        p_sorted_experts: fx.Pointer,
-        p_num_valid: fx.Pointer,
-        p_w_scale: fx.Pointer,
-        p_x_scale: fx.Pointer,
-        p_tick: fx.Pointer,
-        p_xrow: fx.Pointer,
-        p_xneed: fx.Pointer,
-        p_flags: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        limit: fx.Int32,
-    ):
+    @flyc.kernel(known_block_size=[512, 1, 1], name=GATEUP_NAME)
+    def a8w4_gateup_lm_xr(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_land: fx.Pointer, p_cnt: fx.Pointer,
+                          p_sorted_ids: fx.Pointer, p_sorted_experts: fx.Pointer, p_num_valid: fx.Pointer,
+                          p_w_scale: fx.Pointer, p_x_scale: fx.Pointer, p_tick: fx.Pointer, p_xrow: fx.Pointer,
+                          p_xneed: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, M: fx.Int32,
+                          rank: fx.Int32, limit: fx.Int32):
         ptrs = (p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
                 p_tick)
         entry(ptrs, M, (p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit))
 
     return launcher(a8w4_gateup_lm_xr, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=False)
+
+
+def _rta2(lo, hi):
+    return _perm(hi.bitcast(fx.Uint32) + fx.Uint32(0x8000), lo.bitcast(fx.Uint32) + fx.Uint32(0x8000), 0x07060302)
+
+
+WHOLES = ("", "extra", "trim")
+
+
+def down_name(P, CB, CB0, NCB):
+    return f"a8w4_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
+
+
+def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE=""):
+    N, K, WORLD, XCDS, CUS = spec.HN, spec.W * spec.I, spec.W, spec.XCDS, spec.CUS
+    PF, EPI_NEXT = (2, 1) if P == 2 else (1, 0)
+    assert CB in CB_CHOICES and WHOLE in WHOLES, (CB, WHOLE)
+    EXTRA, TRIM = (CB0 + NCB if WHOLE == "extra" else -1), WHOLE == "trim"
+    NS = CB // 64
+    NQ = CB // 128
+    B_LDS = CB * 128
+    RB = 32 * NS
+    assert P in (2, 4) and K % WORLD == 0 and N % 128 == 0 and CUS % XCDS == 0, (P, K, N)
+    assert NCB > 0 and (not TRIM or NCB == 1) and (CB0 + NCB + (EXTRA >= 0)) * CB <= N, (TRIM, NCB, CB0, N)
+    assert K % 128 == 0, K
+    NBLK = K // 128
+    KQ = delta_dwords_w16(K)
+    W_BYTES, D_BYTES = weight_bytes(N, K), delta_bytes_w16(N, K)
+    WT_BYTES = CB // 16 * NBLK * W16_BLOCK_BYTES
+    DT_BYTES = CB // 16 * KQ * W16_D_BLOCK_BYTES
+    NT = NCB
+    S = NBLK * P
+    O_PITCH = N * 2
+    STG_LDS = 8 * 16 * RB if EPI_NEXT else 0
+    LDS_BYTES = B_LDS + A_LDS + STG_LDS
+    CPX = CUS // XCDS
+    XCD_CH = CPX
+    AW = 4
+    IQ = K // WORLD
+    assert 2 * (WORLD - 1) <= 64 and WORLD & (WORLD - 1) == 0, WORLD
+    GA = 1
+    NF, TAILK = spec.NF, spec.T
+    NFULL = WORLD * NF
+    assert IQ == spec.I and NBLK == spec.KBLK, (IQ, NBLK)
+    CH_ROWS = 64
+    CHUNK_BYTES = CH_ROWS * spec.ROWB
+    B_LD, B_WR = ([q for q in range(NQ)], [2 + q for q in range(NQ)]) if P == 4 else ([0] * NQ, [1] * NQ)
+    NQ = len(B_LD)
+    NA = PF + 1
+    assert PF in (1, 2) and S % 2 == 0 and S - PF - 3 > 2, S
+
+    def body(tid, lane, wave, L, lds, ptrs, hs):
+        p_x, p_w, p_d, p_out, p_se, p_ws, p_tiles, p_nt, p_fl, p_ep, p_err = ptrs
+        rank, rows_cap, limit = hs
+        n_tiles = _uniform(fx.Int32(_load(_rsrc(_address(p_nt), 4), 0, 0, 1)[0]))
+        grp, wv = wave >> 2, wave & 3
+        g4, r16 = lane >> 4, lane & 15
+        x_at = _address(p_x)
+        se_rsrc = _rsrc(_address(p_se), fx.Int32(0x7FFFFFF0))
+        tl_rsrc = _rsrc(_address(p_tiles), n_tiles * 4)
+        zero = Vec.filled(4, 0.0, fx.Float32)
+        odd = wave & 1
+        b_w = [[lds + (NQ * odd + q) * PB + (16 * (wave >> 1) + r16) * 128 + ((r16 ^ (2 * g4 + j)) & 7) * 16
+                for j in range(2)] for q in range(NQ)]
+        b_r = [lds + (16 * wv + r16) * 128 + ((r16 ^ (g4 + 4 * h)) & 7) * 16 for h in range(2)]
+        a_row = tid >> 3
+        a_w = lds + B_LDS + a_row * 128 + ((a_row ^ (tid & 7)) & 7) * 16
+        a_r = [lds + B_LDS + (16 * grp + r16) * 128 + ((r16 ^ (g4 + 4 * h)) & 7) * 16 for h in range(2)]
+        LPR = RB // 16
+        RPR = 64 // LPR
+        stg = lds + (B_LDS + A_LDS if EPI_NEXT else B_LDS) + wave * (16 * RB)
+        stg_w = [stg + r16 * RB + (((2 * n + (g4 >> 1)) ^ (r16 & (LPR - 1))) * 16) + (g4 & 1) * 8 for n in range(NS)]
+        srow = lane // LPR
+        stg_r = stg + srow * RB + (((lane & (LPR - 1)) ^ (srow & (LPR - 1))) * 16)
+        o_voff = srow * O_PITCH + (lane & (LPR - 1)) * 16
+        w_voff, d_voff = lane * 16, lane * 4
+        a_col = (tid & 7) * 16
+        want = _uniform(fx.Int32(_load(_rsrc(_address(p_ep), 4), 0, 0, 1, aux=SYS)[0]))
+        fl_rsrc = _rsrc(_address(p_fl), (WORLD * CH_MAX + 2 * WORLD) * 4)
+        slot = ((rows_cap + CH_ROWS - 1) // CH_ROWS) * CHUNK_BYTES
+
+        def x_rsrc(q):
+            return _rsrc(x_at + fx.Int64(slot) * q, fx.Int32(_DROP - 0x100))
+        a_vo = a_row * IQ + a_col
+        a_hi = (tid & 7) >> 2
+        acc_row = 16 * grp + r16
+        a_vt = a_vo + a_hi * (slot - 64) if TAILK else None
+
+        xcd, j0 = L % XCDS, L // XCDS
+        n_items = n_tiles * NT
+        if TRIM:
+            n_items = n_items - (n_tiles - (n_tiles // CUS) * CUS)
+        if EXTRA >= 0:
+            n_extra = n_tiles - (n_tiles // CUS) * CUS
+            n_items = n_items + n_extra
+        full = n_items // (XCDS * XCD_CH)
+        rest = n_items - full * (XCDS * XCD_CH) - xcd * XCD_CH
+        n_x = full * XCD_CH + (rest < 0).select(fx.Int32(0), (rest > XCD_CH).select(fx.Int32(XCD_CH), rest))
+        n_k = (n_x - j0 + (CPX - 1)) // CPX
+        n_k = (n_x > j0).select(n_k, fx.Int32(0))
+
+        def item_of(k):
+            i = j0 + k * CPX
+            return ((i // XCD_CH) * XCDS + xcd) * XCD_CH + i % XCD_CH
+
+        def tile_word(item):
+            tile = item // NT
+            if EXTRA >= 0:
+                tile = (item < n_tiles * NT).select(tile, item - n_tiles * (NT - 1) - n_extra)
+            return _load(tl_rsrc, fx.Int32(0), tile * 4, 1)[0]
+
+        def split(item, word):
+            w = _uniform(fx.Int32(word))
+            nt = item - (item // NT) * NT + CB0
+            if EXTRA >= 0:
+                nt = (item < n_tiles * NT).select(nt, fx.Int32(EXTRA))
+            return nt, w & 0xFFFFFF, w >> 24
+
+        def context(nt, b0, nb, e):
+            return dict(
+                nt=nt,
+                nb=nb,
+                w=_rsrc(_address(p_w) + fx.Int64(e) * W_BYTES + fx.Int64(nt) * WT_BYTES, WT_BYTES),
+                d=_rsrc(_address(p_d) + fx.Int64(e) * D_BYTES + fx.Int64(nt) * DT_BYTES, DT_BYTES),
+                ws=_rsrc(_address(p_ws) + fx.Int64(e) * (N * 4) + fx.Int64(nt) * (CB * 4), CB * 4),
+                out=_rsrc(
+                    _address(p_out) + fx.Int64(b0) * (64 * O_PITCH) + fx.Int64(nt) * (CB * 2),
+                    (nb > 0).select(nb * (64 * O_PITCH) - (O_PITCH - CB * 2), fx.Int32(0)),
+                ),
+            )
+
+        def load_a(kb, p, bn):
+            b0_, nb_ = bn
+            row0 = (fx.Int32(p) < nb_).select(b0_ * 64 + 64 * p, b0_ * 64)
+            base = (row0 // CH_ROWS) * CHUNK_BYTES + (row0 % CH_ROWS) * IQ
+            if kb < NFULL:
+                q, j = divmod(kb, NF)
+                return _load(x_rsrc(q), a_vo, base + 128 * j, 4)
+            return _load(x_rsrc(2 * (kb - NFULL)), a_vt, base + 128 * NF, 4)
+
+        def put_a(dst, words):
+            _lds_store(dst, list(words))
+
+        def flag_at(b0, nb):
+            c0, c1 = b0 // CHB, (b0 + nb - 1) // CHB
+            k = lane % (WORLD - 1)
+            c = c0 + lane // (WORLD - 1)
+            live = (lane < 2 * (WORLD - 1)) & (c <= c1)
+            return live, (((rank + 1 + k) & (WORLD - 1)) * CH_MAX + c) * 4
+
+        def flag_vals(b0, nb):
+            live, at = flag_at(b0, nb)
+            return _load_if(fl_rsrc, live, at, 1, aux=SYS)[0]
+
+        def flags_wait(b0, nb, seen):
+            live, at = flag_at(b0, nb)
+
+            def behind(v):
+                return ((fx.Int32(v) - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)
+
+            def slow():
+                def poll():
+                    return _ballot_any(live & behind(_load_if(fl_rsrc, live, at, 1, aux=SYS)[0]))
+
+                failed = fx.Int32(_load(_rsrc(_address(p_err), 4), 0, 0, 1, aux=SYS)[0]) != 0
+                late = _spin(poll, failed.select(fx.Int32(0), limit))
+                _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
+
+            _when(_ballot_any(live & behind(seen)), slow)
+
+        def load_b(cx, kb, q):
+            rg = NQ * wave + q
+            w = _load(cx["w"], w_voff, (rg * NBLK + kb) * W16_BLOCK_BYTES, 4)
+            return w + [_load(cx["d"], d_voff, (rg * KQ + kb // 4) * W16_D_BLOCK_BYTES, 1)[0]]
+
+        def write_b(kb, q, piece):
+            lut = fp8_lut(piece[4], fx.Uint32((kb % 4) * 0x01010101))
+            for j in range(2):
+                _lds_store(b_w[q][j], _decode_words(piece[2 * j : 2 * j + 2], lut))
+
+        def read_held():
+            return {(n, h): _lds_vec(b_r[h] + n * PB, 4) for n in range(NS) for h in range(2)}
+
+        def read_a(s):
+            return {(r, h): _lds_vec(a_r[h] + (s % 2) * PB + r * 4096, 4) for r in range(2) for h in range(2)}
+
+        def op(v, w):
+            return _pack64(v[2 * w], v[2 * w + 1])
+
+        def g_groups(kb):
+            if kb < NFULL:
+                return [divmod(kb, NF)]
+            t = kb - NFULL
+            return [(2 * t, NF), (2 * t + 1, NF)]
+
+        def g_scales(kb, p, b0, nb):
+            row0 = (fx.Int32(p) < nb).select(b0 * 64 + 64 * p, b0 * 64)
+            base = (row0 // CH_ROWS) * CHUNK_BYTES + CH_ROWS * IQ + (row0 % CH_ROWS) * 4
+            return [[fx.Uint32(v).bitcast(fx.Float32) for v in
+                     _load(x_rsrc(q), acc_row * 8, base + j * (CH_ROWS * 4), 2)] for q, j in g_groups(kb)]
+
+        def g_units(kb):
+            halves = [(0, 1)] if kb < NFULL else [(0,), (1,)]
+            return [(r, n2, hs) for hs in halves for n2 in range(NS // 2) for r in range(2)]
+
+        def g_keys(r, n2, p):
+            return [(2 * p + r, 2 * n2 + i) for i in range(2)]
+
+        def set_elem(v, e, x):
+            vals = [v[i] for i in range(4)]
+            vals[e] = x
+            return Vec.from_elements(vals, fx.Float32)
+
+        def g_retire(old, part, s, mul):
+            return part * s if mul else fx.Float32(fx.fma(part, s, old))
+
+        def g_stage(acc, gst, kb, p, nb, held, aops, scs):
+            units = g_units(kb)
+            pkeys, pmul = gst["keys"], gst["mul"]
+            touched = list(pkeys or []) + [k for r, n2, _ in units[:-1] for k in g_keys(r, n2, p)]
+            last = units[-1]
+
+            def run(mfmas):
+                a = {k: acc.get(k, zero) for k in touched}
+                if not mfmas:
+                    return [_raw(a[k]) for k in touched] + [_raw(t) for t in gst["pb"]] + [_raw(gst["sb"])]
+                prev = (gst["pb"], gst["sb"], pkeys, pmul) if pkeys else None
+                for r, n2, hs in units:
+                    s_u = scs[hs[0] if kb >= NFULL else 0][r]
+                    part = [None, None]
+                    steps = [(h, w, i) for h in hs for w in range(2) for i in range(2)]
+                    for mi, (h, w, i) in enumerate(steps):
+                        src = zero if (h == hs[0] and w == 0) else part[i]
+                        part[i] = _mfma(op(held[(2 * n2 + i, h)], w), op(aops[(r, h)], w), src)
+                        if prev is not None:
+                            rocdl.sched_barrier(0)
+                            for x in range(8):
+                                if x * len(steps) // 8 == mi:
+                                    pi, e = divmod(x, 4)
+                                    key = prev[2][pi]
+                                    v = g_retire(a[key][e], prev[0][pi][e], prev[1], prev[3])
+                                    a[key] = set_elem(a[key], e, _pin(v))
+                            rocdl.sched_barrier(0)
+                    prev = (part, s_u, g_keys(r, n2, p), kb == 0)
+                return [_raw(a[k]) for k in touched] + [_raw(t) for t in prev[0]] + [_raw(prev[1])]
+
+            types = [T.f32x4] * (len(touched) + 2) + [T.f32]
+            if p == 0:
+                vals = run(True)
+            else:
+                vals = _if_vals(fx.Int32(p) < nb, lambda: run(True), lambda: run(False), types)
+            for k, v in zip(touched, vals):
+                acc[k] = Vec(v)
+            gst.update(pb=[Vec(vals[-3]), Vec(vals[-2])], sb=fx.Float32(vals[-1]), keys=g_keys(last[0], last[1], p),
+                       mul=kb == 0)
+        def g_tail(acc, gst, kb, nb):
+            cands = [g_keys(1, NS // 2 - 1, c) for c in range(P - 1)]
+            keys = [k for ks in cands for k in ks]
+
+            def fix():
+                a = {k: acc.get(k, zero) for k in keys}
+                for c, ks in enumerate(cands):
+                    on = nb == c + 1
+                    for pi, key in enumerate(ks):
+                        vals = []
+                        for e in range(4):
+                            old = a[key][e]
+                            vals.append(on.select(g_retire(old, gst["pb"][pi][e], gst["sb"], kb == 0), old))
+                        a[key] = Vec.from_elements(vals, fx.Float32)
+                return [_raw(a[k]) for k in keys] + [_raw(zero), _raw(zero)]
+
+            def keep():
+                return [_raw(acc.get(k, zero)) for k in keys] + [_raw(t) for t in gst["pb"]]
+
+            vals = _if_vals(nb < P, fix, keep, [T.f32x4] * (len(keys) + 2))
+            for k, v in zip(keys, vals):
+                acc[k] = Vec(v)
+            gst["pb"] = [Vec(vals[-2]), Vec(vals[-1])]
+
+        def g_finish(acc, gst, nb):
+            g_tail(acc, gst, NBLK - 1, nb)
+            for pi, key in enumerate(gst["keys"]):
+                acc[key] = Vec.from_elements(
+                    [g_retire(acc[key][e], gst["pb"][pi][e], gst["sb"], False) for e in range(4)], fx.Float32)
+
+        def epilogue(acc, cs, out, js=None):
+            js = list(range(2 * P)) if js is None else js
+            for j in js:
+                words = []
+                for n in range(NS):
+                    v = acc[(j, n)]
+                    vals = [v[e] * cs[n][e] for e in range(4)]
+                    words += [_rta2(vals[0], vals[1]), _rta2(vals[2], vals[3])]
+                for n in range(NS):
+                    _lds_store(stg_w[n], words[2 * n : 2 * n + 2])
+                row0 = 64 * (j // 2) + 32 * (j % 2) + 16 * grp
+                for h in range(16 // RPR):
+                    x = _lds_vec(stg_r + RPR * h * RB, 4)
+                    _store(out, [x[0], x[1], x[2], x[3]], o_voff, soffset=(row0 + RPR * h) * O_PITCH + wv * RB)
+
+        def item(k, vals):
+            nt, b0, nb, e = [_uniform(fx.Int32(v)) for v in vals[:4]]
+            a_q = [[fx.Uint32(v) for v in vals[4 + AW * i : 4 + AW * (i + 1)]] for i in range(NA)]
+            cx = context(nt, b0, nb, e)
+            o = 4 + AW * NA
+            gst = {"pb": None, "sb": None, "keys": None, "mul": False}
+            sc_q = [[[fx.Float32(v) for v in vals[o + 2 * i : o + 2 * i + 2]]] for i in range(GA)]
+            o += 2 * GA
+            acc, cs_o, out_o = unpack_old(vals[o:]) if EPI_NEXT else ({}, None, None)
+            put_a(a_w, a_q.pop(0))
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _stage_end()
+            _when(grp == 1, _stage_end)
+            k_n = (k + 1 < n_k).select(k + 1, k)
+            item_n = item_of(k_n)
+            nxt, b_ld, held, cs = {}, {}, None, None
+
+            def g_load(s):
+                u = s + GA
+                if u < S:
+                    sc_q.append(g_scales(*divmod(u, P), b0, nb))
+                else:
+                    sc_q.append(g_scales(*divmod(u - S, P), nxt["b0"], nxt["nb"]))
+
+            for s in range(S):
+                kb, p = divmod(s, P)
+                first, last = kb == 0, kb == NBLK - 1
+                scs = sc_q.pop(0)
+                _prio(0)
+                if s + 1 < S:
+                    put_a(a_w + ((s + 1) % 2) * PB, a_q.pop(0))
+                if p == 0:
+                    held = read_held()
+                for q in range(NQ):
+                    if B_WR[q] == p:
+                        write_b(0 if last else kb + 1, q, b_ld.pop(q))
+                aops = read_a(s)
+                if s == 0:
+                    nxt["word"] = tile_word(item_n)
+                elif s == 1:
+                    nxt["nt"], nxt["b0"], nxt["nb"] = split(item_n, nxt["word"])
+                    nxt["e"] = _load(se_rsrc, fx.Int32(0), nxt["b0"] * 4, 1)[0]
+                elif s == 2:
+                    nxt["e"] = _uniform(fx.Int32(nxt["e"]))
+                    nxt["cx"] = context(nxt["nt"], nxt["b0"], nxt["nb"], nxt["e"])
+                    nxt["fl"] = flag_vals(nxt["b0"], nxt["nb"])
+                if s == S - PF - 3:
+                    flags_wait(nxt["b0"], nxt["nb"], nxt["fl"])
+                g_load(s)
+                t = s + PF + 1
+                tkb, tp = divmod(t - S if t >= S else t, P)
+                a_q.append(load_a(tkb, tp, (nxt["b0"], nxt["nb"]) if t >= S else (b0, nb)))
+                for q in range(NQ):
+                    if B_LD[q] == p:
+                        b_ld[q] = load_b(nxt["cx"], 0, q) if last else load_b(cx, kb + 1, q)
+                if s == S - 1:
+                    cs = [_load(cx["ws"], g4 * 16, (16 * NS * wv + 16 * n) * 4, 4) for n in range(NS)]
+                if first and EPI_NEXT:
+                    epilogue(acc, cs_o, out_o, [2 * p, 2 * p + 1])
+                rocdl.s_waitcnt(lgkmcnt=0)
+                _stage_end()
+                _prio(0)
+                if p == 0 and kb > 0:
+                    g_tail(acc, gst, kb - 1, nb)
+                g_stage(acc, gst, kb, p, nb, held, aops, scs)
+                _prio(0)
+                _stage_end()
+            _when(grp == 0, _stage_end)
+            assert not b_ld and len(a_q) == NA and len(sc_q) == GA
+            g_finish(acc, gst, nb)
+            if not EPI_NEXT:
+                epilogue(acc, f32s(cs), cx["out"])
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _stage_end()
+            out = [_raw(fx.Int32(nxt[kk])) for kk in ("nt", "b0", "nb", "e")]
+            out += _u32s([w for a in a_q for w in a])
+            out += [_raw(v) for sc in sc_q for g in sc for v in g]
+            if EPI_NEXT:
+                out += pack_old(acc, cs, (nt, b0, nb))
+            return out
+
+        def f32s(cs):
+            return [[fx.Uint32(c).bitcast(fx.Float32) for c in cw] for cw in cs]
+
+        KEYS = [(j, n) for j in range(2 * P) for n in range(NS)]
+
+        def pack_old(acc, cs, ctx3):
+            if cs is None:
+                cs = [[fx.Uint32(0)] * 4] * NS
+            return [_raw(acc.get(k, zero)) for k in KEYS] + _u32s([c for cw in cs for c in cw]) + [
+                _raw(fx.Int32(v)) for v in ctx3]
+
+        def unpack_old(vals):
+            acc = {k: Vec(v) for k, v in zip(KEYS, vals[: len(KEYS)])}
+            cw = [fx.Uint32(v) for v in vals[len(KEYS) : len(KEYS) + 4 * NS]]
+            nt_o, b0_o, nb_o = [_uniform(fx.Int32(v)) for v in vals[len(KEYS) + 4 * NS :]]
+            out = context(nt_o, b0_o, nb_o, fx.Int32(0))["out"]
+            return acc, f32s([cw[4 * n : 4 * n + 4] for n in range(NS)]), out
+
+        def run():
+            item0 = item_of(fx.Int32(0))
+            nt0, b00, nb0 = split(item0, tile_word(item0))
+            e0 = _uniform(fx.Int32(_load(se_rsrc, fx.Int32(0), b00 * 4, 1)[0]))
+            cx0 = context(nt0, b00, nb0, e0)
+            for q in range(NQ):
+                write_b(0, q, load_b(cx0, 0, q))
+            init = [_raw(fx.Int32(v)) for v in (nt0, b00, nb0, e0)]
+            flags_wait(b00, nb0, flag_vals(b00, nb0))
+            for t in range(NA):
+                tkb, tp = divmod(t, P)
+                init += _u32s(load_a(tkb, tp, (b00, nb0)))
+            init += [_raw(v) for t in range(GA) for g in g_scales(*divmod(t, P), b00, nb0) for v in g]
+            if EPI_NEXT:
+                init += pack_old({}, None, (fx.Int32(0), fx.Int32(0), fx.Int32(0)))
+            vals = _carry(0, n_k, init, item)
+            if EPI_NEXT:
+                acc_l, cs_l, out_l = unpack_old(vals[4 + AW * NA + 2 * GA :])
+                epilogue(acc_l, cs_l, out_l)
+
+        _when(n_k > 0, run)
+
+    @flyc.kernel(known_block_size=[512, 1, 1], name=down_name(P, CB, CB0, NCB))
+    def a8w4_down_lm_h(p_x: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_out: fx.Pointer, p_sorted_ids: fx.Pointer,
+                       p_sorted_experts: fx.Pointer, p_w_scale: fx.Pointer, p_tiles: fx.Pointer, p_ntiles: fx.Pointer,
+                       p_flags: fx.Pointer, p_epoch: fx.Pointer, p_err: fx.Pointer, p_rscale: fx.Pointer, M: fx.Int32,
+                       rank: fx.Int32, rows: fx.Int32, limit: fx.Int32):
+        tid, lane, wave = _tid_lane_wave()
+        lds = _lds_base(LDS_BYTES)
+        L = fx.Int32(gpu.block_id("x"))
+        P_ = (p_x, p_w, p_d, p_out, p_sorted_experts, p_w_scale, p_tiles, p_ntiles, p_flags, p_epoch, p_err)
+        body(tid, lane, wave, L, lds, P_, (rank, rows, limit))
+
+    def grid(a):
+        return (CUS, 1, 1)
+
+    return launcher(
+        a8w4_down_lm_h, grid, (512, 1, 1), derived={"p_rscale": lambda a: a["p_w_scale"]}, packed_fp32=False
+    )
+
+
+LM_TILES_NAME = "a8w4_lm_tiles"
+
+
+@functools.cache
+def compile_lm_tiles(*, E, P=4):
+    EPT = -(-E // 256)
+    ES = 256 * EPT
+    FIRST, LAST, BEFORE, WTOT, DUMMY = 0, ES, 2 * ES, 3 * ES, 3 * ES + 4
+
+    def body(p_se, p_nv, p_tiles, p_nt):
+        tid, lane, wave = _tid_lane_wave()
+        lds = _lds_base((3 * ES + 8) * 4)
+        nv = _uniform(fx.Int32(_load(_rsrc(_address(p_nv), 4), 0, 0, 1)[0]))
+        nb = (nv + (ROWS - 1)) // ROWS
+        se = _rsrc(_address(p_se), (nb + 1) * 4)
+        for k in range(EPT):
+            _lds_put(lds + (FIRST + tid * EPT + k) * 4, 0)
+            _lds_put(lds + (LAST + tid * EPT + k) * 4, -1)
+        gpu.barrier()
+
+        def bounds(b):
+            e = fx.Int32(_load(se, b * 4, 0, 1)[0])
+            prev = fx.Int32(_load_if(se, b > 0, (b - 1) * 4, 1)[0])
+            nxt = fx.Int32(_load_if(se, b + 1 < nb, (b + 1) * 4, 1)[0])
+            head = (b == 0) | (prev != e)
+            tail = (b + 1 == nb) | (nxt != e)
+            _lds_put(lds + head.select(FIRST + e, DUMMY) * 4, b)
+            _lds_put(lds + tail.select(LAST + e, DUMMY) * 4, b)
+
+        _loop(tid, nb, 256, bounds)
+        gpu.barrier()
+        tiles = []
+        for k in range(EPT):
+            e = tid * EPT + k
+            n = _lds_word(lds + (LAST + e) * 4) - _lds_word(lds + (FIRST + e) * 4) + 1
+            tiles.append((n + (P - 1)) // P)
+        local = tiles[0]
+        for t in tiles[1:]:
+            local = local + t
+        incl = local
+        for d in (1, 2, 4, 8, 16, 32):
+            other = _bpermute(((lane - d) & 63) * 4, incl)
+            incl = incl + (lane >= d).select(other, fx.Int32(0))
+        _lds_put(lds + (lane == 63).select(WTOT + wave, DUMMY) * 4, incl)
+        gpu.barrier()
+        totals = [_lds_word(lds + (WTOT + w) * 4) for w in range(4)]
+        before = incl - local
+        for w in range(3):
+            before = before + (wave > w).select(totals[w], fx.Int32(0))
+        for k in range(EPT):
+            _lds_put(lds + (BEFORE + tid * EPT + k) * 4, before)
+            before = before + tiles[k]
+        gpu.barrier()
+        out = _rsrc(_address(p_tiles), nb * 4)
+
+        def place(b):
+            e = fx.Int32(_load(se, b * 4, 0, 1)[0])
+            pos = b - _lds_word(lds + (FIRST + e) * 4)
+            n = _lds_word(lds + (LAST + e) * 4) - _lds_word(lds + (FIRST + e) * 4) + 1
+            left = n - pos
+            word = b | ((left < P).select(left, fx.Int32(P)) << 24)
+            at = _lds_word(lds + (BEFORE + e) * 4) + pos // P
+            _store_if(out, [fx.Uint32(word)], pos % P == 0, at * 4)
+
+        _loop(tid, nb, 256, place)
+        total = totals[0] + totals[1] + totals[2] + totals[3]
+        _store_if(_rsrc(_address(p_nt), 4), [fx.Uint32(total)], tid == 0, fx.Int32(0))
+
+    @flyc.kernel(name=LM_TILES_NAME, known_block_size=[256, 1, 1])
+    def kernel(p_se: fx.Pointer, p_nv: fx.Pointer, p_tiles: fx.Pointer, p_nt: fx.Pointer):
+        body(p_se, p_nv, p_tiles, p_nt)
+
+    return launcher(kernel, lambda a: (1, 1, 1), (256, 1, 1))

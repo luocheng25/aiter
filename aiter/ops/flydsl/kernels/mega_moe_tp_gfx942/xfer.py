@@ -1,37 +1,28 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""SDMA transfers (kernels.md 3.5 D, E): x_send (this rank's x rows into every peer's entry
-inbox, in the order of x_order: their least routed expert, with the tables gateup_lm takes them by), send (the mid
-all-gather: each chunk of sorted blocks once the Gate/Up counted it; the stream tier's, send_stream, inside its
-Gate/Up), push (route sums to their home ranks).
-One workgroup of Spec.THREADS threads: wave k < W - 1 writes the packets of the SDMA queue to rank + 1 + k
-(Workspace.add_xag); flags: flag_words."""
-
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, rocdl
 
-from ..communication_ops_utils import atomic_or_global_at
+from ..communication_ops_utils import atomic_add_global_at, atomic_or_global_at
 from . import sdma
-from .common import _EPOCH_BITS, ERR_ENTRY, SYS, _address, _bpermute, _entry, _load, _load_if, _loop, _rsrc, _spin
-from .common import _store_if, _uniform, _when, _when_int, launcher
-from .stream import _lds_base, _lds_inc, _lds_put, _lds_word
-from .spec import CHB, CHB_S, WORLDS
+from .common import _DROP, _EPOCH_BITS, AR_SENTINEL, CHB, CHB_S, ERR_ENTRY, ERR_SUM, SDMA_CHUNK, SDMA_CHUNK_SHIFT
+from .common import SDMA_WORLDS, SYS, WORLDS, _address, _ballot_any, _bf16_pair, _bpermute, _entry, _keep, _lds_base
+from .common import _lds_inc, _lds_put, _lds_word, _load, _load_if, _loop, _pack64, _perm, _pick, _report_timeout, _rsrc
+from .common import _s_load, _spin, _store, _store_if, _tid_lane_wave, _uniform, _when, _when_int, launcher
 
-ROWS = 64  # rows of a sorted block
-CH_MAX = 1024  # chunk counters / flags per source rank
-PUSH_GROUPS = 8  # column groups with a flag each (compile_push GROUP)
+
+ROWS = 64
+CH_MAX = 1024
+PUSH_GROUPS = 8
 XORDER_NAME = "a8w4_xag_order"
-XO_WAVES, XO_KEYS = 16, 512  # compile_x_order: waves, counters (least expert 0 .. E)
-E_MAX = XO_KEYS - 2  # experts compile_x_order takes
+XO_WAVES, XO_KEYS, XO_U = 16, 512, 4
+E_MAX = XO_KEYS - 2
 
 
-# A rank's flags (Workspace.add_xag's gflags, int32 [flag_words(WORLD)]) by source rank src: [src CH_MAX + c] chunk c of
-# src's mid landed (ag_send), done_flag(WORLD) + src all of it; push_flag(WORLD, g) + src src's route sums of column
-# group g of this rank's tokens (push); xag_flag(WORLD) + src x_tag(epoch, rows of src's x landed here so far) (x_send).
 def done_flag(WORLD):
     return WORLD * CH_MAX
 
@@ -49,12 +40,10 @@ def flag_words(WORLD):
 
 
 def chunks_max(rows, chb):
-    """Chunks of rows sorted rows (a multiple of ROWS) at chb blocks a chunk."""
     return -(-(rows // ROWS) // chb)
 
 
 def _poll(addr, value, interval):
-    # sdma.poll with another interval (POLL_REGMEM DW5: interval [15:0], retry count [27:16], 0xFFF: no limit).
     words = sdma.poll(addr, value)
     return words[:5] + [interval | (0xFFF << 16)]
 
@@ -64,12 +53,10 @@ def _epoch(p_epoch):
 
 
 def x_tag(epoch, rows):
-    """An xag_flag value: rows (< 2**20) of an epoch's x landed; read as the wrapping difference to x_tag(epoch, 0)."""
     return (epoch << 20) + rows
 
 
 def _idle_wait(ring, wptr, p_err, first, limit):
-    # The queue idle (the previous call's packets done), at most limit (then ERR_ENTRY): 1 when it gave up.
     failed = fx.Int32(_load(_rsrc(_address(p_err), 4), 0, 0, 1, aux=SYS)[0]) != 0
     late = _spin(lambda: ring.done() != fx.Int32(wptr), failed.select(fx.Int32(0), limit))
     _when(late & first, lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
@@ -79,19 +66,14 @@ def _idle_wait(ring, wptr, p_err, first, limit):
 XSEND_NAME = "a8w4_xag_sdma"
 SEND_NAME = "a8w4_midag_sdma"
 PUSH_NAME = "a8w4_sum_push"
-PER = 3  # ring slots of a send chunk: POLL, COPY, FENCE
-POLL_IV = 4  # a POLL every 4 x 16 engine clocks
-# The stream send's chunks but its last: a POLL every 256 x 16 engine clocks (a queue's POLLs slow the Gate/Up's weight
-# loads while it runs; the last chunk lands as the Gate/Up ends).
+PER = 3
+POLL_IV = 4
 POLL_IV_EARLY = 256
 
 
 def _queue(spec, desc):
-    # (lane, wave, lane 0, whether this wave sends, its queue k, the ring, its write pointer)
-    assert spec.W in WORLDS, spec.W
-    tid = fx.Int32(gpu.thread_id("x"))
-    lane = tid & 63
-    wave = _uniform(tid >> 6)
+    assert spec.W in SDMA_WORLDS, spec.W
+    tid, lane, wave = _tid_lane_wave()
     sending = wave < spec.W - 1
     k = sending.select(wave, fx.Int32(0))
     ring = sdma.Ring(_address(desc), k, lane, spec.W - 1)
@@ -100,14 +82,8 @@ def _queue(spec, desc):
 
 @functools.cache
 def compile_x_send(spec):
-    """Launcher (desc, src, qtab, tab, epoch, err, rank, m, limit, stream), one workgroup, once this rank's m rows of x
-    are quantized in src (FP8 [m, H], SDMA-readable; compile_x_order's order): queue k (to rank + 1 + k; idle,
-    else waits up to limit, then ERR_ENTRY in err) gets per chunk c of spec.XROWS rows COPY them -> this rank's slot
-    of the peer's entry inbox (qtab int64 [2, W] as int32, row 0: every rank's inbox, xq [W m, H] first), FENCE the
-    peer's flags[xag_flag(W) + rank] = x_tag(e, its rows so far) (e = epoch[0] + 1: this call's, send's
-    later; tab: send's, row 1 every rank's flags); then the ring's done. compile_send appends after these packets."""
     CROWS, H, WORLD = spec.XROWS, spec.H, spec.W
-    assert 0 < CROWS * H <= sdma.CHUNK, (CROWS, H)
+    assert 0 < CROWS * H <= SDMA_CHUNK, (CROWS, H)
 
     def body(p_desc, p_src, p_qtab, p_tab, p_epoch, p_err, rank, m, limit):
         _, lane, first, sending, k, ring, wptr = _queue(spec, p_desc)
@@ -144,17 +120,8 @@ def compile_x_send(spec):
         _when(sending & (busy == 0), submit)
 
     @flyc.kernel(name=XSEND_NAME, known_block_size=[spec.THREADS, 1, 1])
-    def kernel(
-        p_desc: fx.Pointer,
-        p_src: fx.Pointer,
-        p_qtab: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        m: fx.Int32,
-        limit: fx.Int32,
-    ):
+    def kernel(p_desc: fx.Pointer, p_src: fx.Pointer, p_qtab: fx.Pointer, p_tab: fx.Pointer, p_epoch: fx.Pointer,
+               p_err: fx.Pointer, rank: fx.Int32, m: fx.Int32, limit: fx.Int32):
         body(p_desc, p_src, p_qtab, p_tab, p_epoch, p_err, rank, m, limit)
 
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
@@ -162,12 +129,10 @@ def compile_x_send(spec):
 
 def _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM=64, p_cs=None,
                   NB=None):
-    # Queue k's packets of the mid all-gather (compile_send; send_stream: blocks of BM rows, compact rows by p_cs, NB
-    # counts a block).
     WORLD, CS = spec.W, p_cs is not None
     (CB, ROWB), NB = ((CHB_S, spec.SROWB) if CS else (CHB, spec.ROWB)), NB or spec.NG
     CH_BYTES = CB * BM * ROWB
-    assert BM in (16, 32, 64) and (CS or BM == 64) and 0 < CH_BYTES <= sdma.CHUNK, (BM, CS, CH_BYTES)
+    assert BM in (16, 32, 64) and (CS or BM == 64) and 0 < CH_BYTES <= SDMA_CHUNK, (BM, CS, CH_BYTES)
     peer = (rank + 1 + k) & (WORLD - 1)
     slot = fx.Int64(rank) * fx.Int64(rows) * ROWB
     src = _entry(tab, WORLD, 0, rank) + slot
@@ -206,13 +171,6 @@ def _send_packets(spec, ring, wptr, lane, first, k, rank, rows, tab, want, block
 
 @functools.cache
 def compile_send(spec):
-    """Launcher (desc, num_valid, cnt, tab, epoch, err, rank, rows, limit, stream) of the prefill mid all-gather, one
-    workgroup after compile_x_send's packets and before the Gate/Up (which adds spec.NG to a chunk's counter per sorted
-    block it completes): epoch[0] += 1 (e); the chunk counters cnt int32 [chunks] zeroed; queue k (to rank + 1 + k)
-    gets per chunk c of CHB (spec.py) sorted blocks of 64 rows (ceil(num_valid / 64) blocks): POLL cnt[c] == NG x its
-    blocks, COPY their rows (spec.ROWB bytes each) of this rank's slot -> the peer's slot of this rank, FENCE the
-    peer's flags[rank * CH_MAX + c] = e; then the peer's flags[done_flag(W) + rank] = e and the ring's
-    done. tab int64 [2, W] as int32: every rank's landing [W slots of rows x ROWB] and flags. err, limit: not read."""
     WORLD = spec.W
 
     def body(p_desc, p_nv, p_cnt, p_tab, p_epoch, rank, rows):
@@ -222,7 +180,6 @@ def compile_send(spec):
         blocks = (nv + 63) // 64
         n_chunks = (blocks + (CHB - 1)) // CHB
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
-        # The counters zeroed before the Gate/Up (the previous call's POLLs: done, compile_x_send waited for that).
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         cnt = _rsrc(_address(p_cnt), n_chunks * 4)
@@ -234,36 +191,16 @@ def compile_send(spec):
         _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
     @flyc.kernel(name=SEND_NAME, known_block_size=[spec.THREADS, 1, 1])
-    def kernel(
-        p_desc: fx.Pointer,
-        p_nv: fx.Pointer,
-        p_cnt: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        rank: fx.Int32,
-        rows: fx.Int32,
-        limit: fx.Int32,
-    ):
+    def kernel(p_desc: fx.Pointer, p_nv: fx.Pointer, p_cnt: fx.Pointer, p_tab: fx.Pointer, p_epoch: fx.Pointer,
+               p_err: fx.Pointer, rank: fx.Int32, rows: fx.Int32, limit: fx.Int32):
         body(p_desc, p_nv, p_cnt, p_tab, p_epoch, rank, rows)
 
     return launcher(kernel, lambda a: (1, 1, 1), (spec.THREADS, 1, 1))
 
 
 def send_stream(spec, BM, waves, per_block, p_desc, p_nv, p_cnt, p_tab, p_epoch, p_err, rank, rows, limit, p_cs):
-    """The stream tier's mid all-gather inside a kernel (gateup_s's send workgroup of `waves` waves, after
-    entry.compile_entry_sort, which zeroed the chunk counters cnt): epoch[0] += 1 (e); wave w writes the packets of
-    queues w, w + waves, .. < W - 1 (to rank + 1 + k; each idle first: the previous call's packets done, else it waits
-    up to limit, then ERR_ENTRY in err): per chunk c of CHB_S sorted blocks of BM rows (ceil(num_valid / BM) blocks)
-    POLL cnt[c] == per_block (the Gate/Up's workgroups a block) x its blocks (every POLL_IV_EARLY but the last
-    chunk's), COPY its compact rows cs[c CHB_S] .. cs[min((c + 1) CHB_S, blocks)] - 1 (spec.SROWB bytes each) of this
-    rank's slot -> the peer's slot of this rank, FENCE the peer's flags[rank * CH_MAX + c] = e; then the peer's
-    flags[done_flag(W) + rank] = e and the ring's done. tab int64 [2, W] as int32: every rank's landing [W slots
-    of rows x SROWB] and flags."""
     WORLD = spec.W
-    tid = fx.Int32(gpu.thread_id("x"))
-    lane = tid & 63
-    wave = _uniform(tid >> 6)
+    tid, lane, wave = _tid_lane_wave()
     first = lane == 0
     want = (_epoch(p_epoch) + 1) & _EPOCH_BITS
     nv = _uniform(fx.Int32(_load(_rsrc(_address(p_nv), 4), 0, 0, 1)[0]))
@@ -282,18 +219,12 @@ def send_stream(spec, BM, waves, per_block, p_desc, p_nv, p_cnt, p_tab, p_epoch,
                 spec, ring, wptr, lane, first, k, rank, rows, tab, want, blocks, n_chunks, p_cnt, BM, p_cs, per_block
             ),
         )
-    gpu.barrier()  # every wave read the epoch before it moves on
+    gpu.barrier()
     _store_if(_rsrc(_address(p_epoch), 4), [fx.Uint32(want)], tid == 0, 0, SYS)
 
 
 @functools.cache
 def compile_push(spec, *, GROUP=0):
-    """Launcher (desc, src, tab, epoch, rank, nbytes, stride, off, stream), one workgroup after the route sums of column
-    group GROUP (src: [W, nbytes] bytes, block p the sums of rank p's tokens, written through): queue k (after the
-    all-gather's packets) gets COPY src block p -> off bytes into rank p's landing block of this rank (stride bytes
-    apart; tab int64 [3, W] as int32: row 1 every rank's landing, row 2 its flags), in pieces of at most sdma.CHUNK,
-    FENCE p's flags[push_flag(W, GROUP) + rank] = epoch[0] (this call's, send's), the ring's done
-    (hsplit.compile_y waits for them)."""
     assert 0 <= GROUP < PUSH_GROUPS, GROUP
     WORLD = spec.W
 
@@ -307,16 +238,16 @@ def compile_push(spec, *, GROUP=0):
             src = _address(p_src) + fx.Int64(peer) * fx.Int64(nbytes)
             dst = _entry(tab, WORLD, 1, peer) + fx.Int64(rank) * fx.Int64(stride) + fx.Int64(off)
             flags = _entry(tab, WORLD, 2, peer)
-            ncp = (nbytes + (sdma.CHUNK - 1)) >> sdma.CHUNK_SHIFT
+            ncp = (nbytes + (SDMA_CHUNK - 1)) >> SDMA_CHUNK_SHIFT
             used = (ncp + 2) * sdma.SLOT
             size = (used + 63) & ~63
             offset, pad, new = ring.place(wptr, size)
             ring.pad(wptr, pad)
 
             def piece(i):
-                n = nbytes - i * sdma.CHUNK
-                n = (n < sdma.CHUNK).select(n, fx.Int32(sdma.CHUNK))
-                at = fx.Int64(i) * sdma.CHUNK
+                n = nbytes - i * SDMA_CHUNK
+                n = (n < SDMA_CHUNK).select(n, fx.Int32(SDMA_CHUNK))
+                at = fx.Int64(i) * SDMA_CHUNK
                 ring.store(offset + i * sdma.SLOT, sdma.copy_linear(src + at, dst + at, n) + sdma.nops(1))
 
             _loop(lane, ncp, 64, piece)
@@ -337,23 +268,14 @@ def compile_push(spec, *, GROUP=0):
 
 
 @functools.cache
-def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
-    """Launcher (ids, perm, tab, rank, m, stream), one workgroup of 1024 threads before compile_x_send (the H-split's):
-    this rank's m tokens (ids int32 [m, COLS], the first TOPK routed, -1 masked) by their least routed expert (E: none;
-    in any order within one) -> perm int64 [m] (row j of the order: token perm[j]); into every rank's tables (tab int64
-    [2, WORLD] as int32: every rank's xrow int32 [WORLD m], xneed int32 [WORLD, E]), written through: xrow[rank m + t]
-    = rank m + (t's row in the order) on the others, rank m + t here; xneed[rank][e] = this rank's tokens of least
-    expert <= e on the others. The entry's quant_ag (after it) publishes them with its flags. U tokens a thread a
-    round."""
+def compile_x_order(*, WORLD, TOPK, COLS, E):
     assert E <= E_MAX and TOPK < COLS, (E, TOPK, COLS)
     NT = 64 * XO_WAVES
 
     def body(p_ids, p_perm, p_tab, rank, m):
-        tid = fx.Int32(gpu.thread_id("x"))
-        lane = tid & 63
-        wave = _uniform(tid >> 6)
-        cnt_at = _lds_base(XO_KEYS * 4 + 128)  # tokens per least expert, then the next row of each
-        wt_at = cnt_at + XO_KEYS * 4  # the key scan's wave totals
+        tid, lane, wave = _tid_lane_wave()
+        cnt_at = _lds_base(XO_KEYS * 4 + 128)
+        wt_at = cnt_at + XO_KEYS * 4
         dummy = wt_at + 64
         ids = _rsrc(_address(p_ids), m * (COLS * 4))
         perm = _rsrc(_address(p_perm), m * 8)
@@ -363,10 +285,9 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
         gpu.barrier()
 
         def keys(i):
-            # this thread's tokens of round i, whether each is < m, and its counter
             out = []
-            for u in range(U):
-                t = (i * U + u) * NT + tid
+            for u in range(XO_U):
+                t = (i * XO_U + u) * NT + tid
                 ok = t < m
                 k = fx.Int32(E)
                 for j in range(TOPK):
@@ -375,10 +296,9 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
                 out.append((t, ok, ok.select(cnt_at + k * 4, dummy)))
             return out
 
-        rounds = (m + (NT * U - 1)) // (NT * U)
+        rounds = (m + (NT * XO_U - 1)) // (NT * XO_U)
         _loop(0, rounds, 1, lambda i: [_lds_inc(at) for _, _, at in keys(i)])
         gpu.barrier()
-        # thread k (< XO_KEYS): key k's first row (exclusive scan of the counts); the counter becomes the next row
         tot = _lds_word(mine.select(cnt_at + tid * 4, dummy))
         incl = tot
         for d in (1, 2, 4, 8, 16, 32):
@@ -411,3 +331,249 @@ def compile_x_order(*, WORLD, TOPK, COLS, E, U=4):
         body(p_ids, p_perm, p_tab, rank, m)
 
     return launcher(kernel, lambda a: (1, 1, 1), (NT, 1, 1))
+
+
+def _missing(words):
+    ones = fx.Uint32(0xFFFFFFFF)
+    hit = None
+    for w in words:
+        h = ((w | fx.Uint32(0xFFFF0000)) == ones) | ((w | fx.Uint32(0xFFFF)) == ones)
+        hit = h if hit is None else hit | h
+    return hit
+
+
+def _canonical(words):
+    out = []
+    for w in words:
+        w = ((w | fx.Uint32(0xFFFF0000)) == fx.Uint32(0xFFFFFFFF)).select(w ^ fx.Uint32(0x8000), w)
+        w = ((w | fx.Uint32(0xFFFF)) == fx.Uint32(0xFFFFFFFF)).select(w ^ fx.Uint32(0x80000000), w)
+        out.append(w)
+    return out
+
+
+ROUTE_SUM_NAME = "a8w4_route_sum_h"
+Y_NAME = "a8w4_hsplit_y"
+CAT_NAME = "a8w4_hsplit_cat_lamport"
+
+
+def cat_unit_cols(NP):
+    return 256 if NP % 256 == 0 else 128
+
+
+def cat_inbox_words(UNITS, WORLD, UC):
+    return 2 * WORLD * UNITS * (UC // 2)
+
+
+def _rne_words(acc):
+    words = []
+    for j in range(4):
+        lo = acc[2 * j].bitcast(fx.Uint32)
+        hi = acc[2 * j + 1].bitcast(fx.Uint32)
+        lo = lo + fx.Uint32(0x7FFF) + ((lo >> 16) & fx.Uint32(1))
+        hi = hi + fx.Uint32(0x7FFF) + ((hi >> 16) & fx.Uint32(1))
+        words.append(_perm(hi, lo, 0x07060302))
+    return words
+
+
+def _add_bf16(a, b):
+    acc = []
+    for j in range(4):
+        x, y = fx.Uint32(a[j]), fx.Uint32(b[j])
+        acc.append((x << 16).bitcast(fx.Float32) + (y << 16).bitcast(fx.Float32))
+        acc.append((x & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) + (y & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
+    return _rne_words(acc)
+
+
+def _route_words(routes, loc, tw, t, c, *, TOPK, COLS, NP, COL0, TW=True):
+    acc = [fx.Float32(0.0)] * 8
+    for s in range(TOPK):
+        r = fx.Int32(_load(loc, (t * COLS + s) * 4, 0, 1)[0])
+        w = _load(tw, (t * COLS + s) * 4, 0, 1)[0].bitcast(fx.Float32) if TW else None
+        v = _load_if(routes, r >= 0, r * (NP * 2) + COL0 * 2 + c * 16, 4)
+        for j in range(4):
+            lo, hi = (v[j] << 16).bitcast(fx.Float32), (v[j] & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)
+            acc[2 * j] = acc[2 * j] + (lo if w is None else lo * w)
+            acc[2 * j + 1] = acc[2 * j + 1] + (hi if w is None else hi * w)
+    return _rne_words(acc)
+
+
+def _route_rsrcs(p_r, p_loc, p_tw, M, COLS):
+    return (_rsrc(_address(p_r), fx.Int32(_DROP - 0x100)), _rsrc(_address(p_loc), M * (COLS * 4)),
+            _rsrc(_address(p_tw), M * (COLS * 4)))
+
+
+@functools.cache
+def compile_route_sum(*, N, TOPK, COLS, WGS, WORLD, PITCH=0, COL0=0, TW=True):
+    assert N % 8 == 0, N
+    CH = N // 8
+    NP = PITCH or N
+
+    name = ROUTE_SUM_NAME + ("_wt_rs" if TW else "_s") + (f"_c{COL0}" if PITCH else "")
+
+    @flyc.kernel(name=name, known_block_size=[256, 1, 1])
+    def kernel(p_r: fx.Pointer, p_loc: fx.Pointer, p_ms: fx.Pointer, p_tw: fx.Pointer, p_out: fx.Pointer,
+               M: fx.Int32, rank: fx.Int32):
+        g = fx.Int32(gpu.block_id("x")) * 256 + fx.Int32(gpu.thread_id("x"))
+        rs = _route_rsrcs(p_r, p_loc, p_tw, M, COLS)
+        out = _rsrc(_address(p_out), M * (N * 2))
+        m = M // WORLD
+
+        def piece(i):
+            t = i // CH
+            c = i - t * CH
+            t = t + (t >= rank * m).select(m, fx.Int32(0))
+            words = _route_words(*rs, t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=COL0, TW=TW)
+            _store(out, words, t * (N * 2) + c * 16, SYS)
+
+        _loop(g, (M - m) * CH, WGS * 256, piece)
+
+    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1), derived={"p_ms": lambda a: a["p_tw"]})
+
+
+@functools.cache
+def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
+    assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _, _ in GROUPS), (WORLD, GROUPS)
+    CHO = NP // 8
+
+    @flyc.kernel(name=Y_NAME + ("" if SH else "_s"), known_block_size=[256, 1, 1])
+    def kernel(p_land: fx.Pointer, p_sh: fx.Pointer, p_home: fx.Pointer, p_flags: fx.Pointer, p_epoch: fx.Pointer,
+               p_err: fx.Pointer, p_r: fx.Pointer, p_loc: fx.Pointer, p_ms: fx.Pointer, p_tw: fx.Pointer,
+               M: fx.Int32, rank: fx.Int32, limit: fx.Int32):
+        tid, lane, wave = _tid_lane_wave()
+        g = fx.Int32(gpu.block_id("x")) * 256 + tid
+        m = M // WORLD
+        land = _rsrc(_address(p_land), fx.Int32(WORLD * STRIDE))
+        sh = _rsrc(_address(p_sh), m * (WORLD * NP * 2))
+        home = _rsrc(_address(p_home), m * (WORLD * NP * 2))
+        rs = _route_rsrcs(p_r, p_loc, p_tw, M, COLS)
+
+        def own(i):
+            t = i // CHO
+            c = i - t * CHO
+            words = _route_words(*rs, rank * m + t, c, TOPK=TOPK, COLS=COLS, NP=NP, COL0=0, TW=TW)
+            hoff = t * (WORLD * NP * 2) + rank * (NP * 2) + c * 16
+            _store(home, _add_bf16(words, _load(sh, hoff, 0, 4)) if SH else words, hoff)
+
+        _loop(g, m * CHO, WGS * 256, own)
+        flags = _rsrc(_address(p_flags), flag_words(WORLD) * 4)
+        want = _epoch(p_epoch)
+        peer = (lane < WORLD) & (lane != rank)
+        for col0, cols, off, at in GROUPS:
+            CH = cols // 8
+
+            def pending(at=at):
+                seen = fx.Int32(_load_if(flags, peer, (at + lane) * 4, 1, aux=SYS)[0])
+                return _ballot_any(peer & (((seen - want) & _EPOCH_BITS) > (_EPOCH_BITS >> 1)))
+
+            def wait(pending=pending):
+                _report_timeout(_spin(pending, limit) & (lane == 0), p_err, ERR_ENTRY)
+
+            _when(wave == 0, wait)
+            gpu.barrier()
+
+            def piece(i, col0=col0, off=off, CH=CH):
+                k = i // (m * CH)
+                j = i - k * (m * CH)
+                q = (rank + 1 + k) & (WORLD - 1)
+                t = j // CH
+                c = j - t * CH
+                v = _load(land, q * STRIDE + off + j * 16, 0, 4, aux=SYS)
+                hoff = t * (WORLD * NP * 2) + (q * NP + col0) * 2 + c * 16
+                _store(home, _add_bf16(v, _load(sh, hoff, 0, 4)) if SH else v, hoff)
+
+            _loop(g, (WORLD - 1) * m * CH, WGS * 256, piece)
+
+    return launcher(kernel, lambda a: (WGS, 1, 1), (256, 1, 1), derived={"p_ms": lambda a: a["p_tw"]})
+
+
+@functools.cache
+def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
+    assert WORLD in WORLDS and NP % 128 == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
+    UC = cat_unit_cols(NP)
+    NW = UC // 128
+    CU = NP // UC
+    UB = 2 * UC
+    INBOX = cat_inbox_words(UNITS, WORLD, UC) * 4
+    ROW = WORLD * NP * 2
+    PIECES = COLS * ROWB // 16
+    ONES = [fx.Uint32(0xFFFFFFFF)] * NW
+    SENT = [fx.Uint32(AR_SENTINEL)] * 4
+
+    def unit(u, lane, M, rank, limit, land, slot, p_loc, p_src, p_out, p_tab, p_parity, p_err):
+        t = u // CU
+        c = u - t * CU
+        col = c * UC + lane * (2 * NW)
+        state = [_s_load(p_parity, u), _s_load(p_err, 0)]
+        for q in range(0, 2 * WORLD, 4):
+            row = _s_load(p_tab, q, count=4)
+            state += [fx.Int32(row[i]) for i in range(4)]
+        loc_rsrc = _rsrc(_address(p_loc), M * (COLS * 4))
+        locs = fx.Int32(_load_if(loc_rsrc, lane < COLS, t * (COLS * 4) + lane * 4, 1)[0])
+        src = _rsrc(_address(p_src), fx.Int32(_DROP - 0x100))
+        rows = []
+        for s in range(COLS):
+            r = fx.Int32(rocdl.readlane(fx.Int32.ir_type, locs.ir_value(), fx.Int32(s).ir_value()))
+            rows.append(_load_if(src, r >= 0, r * (NP * 2) + col * 2, NW))
+        _keep(state)
+        acc = None
+        for words in rows:
+            vals = []
+            for w in words:
+                vals += [(w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)]
+            acc = vals if acc is None else [a + b for a, b in zip(acc, vals)]
+        sent = _canonical([_bf16_pair(acc[2 * j], acc[2 * j + 1]) for j in range(NW)])
+        buf, err = state[0], state[1]
+        bases = [_pack64(fx.Uint32(state[2 + 2 * i]), fx.Uint32(state[3 + 2 * i])) for i in range(WORLD)]
+        out = _rsrc(_address(p_out), M * ROW)
+        _store(out, sent, t * ROW + (rank * NP + col) * 2)
+        own = _rsrc(_pick(bases, rank), INBOX)
+        peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
+
+        def at(s):
+            return ((buf * WORLD + s) * UNITS + u) * UB + lane * (4 * NW)
+
+        for p in peers:
+            _store(_rsrc(_pick(bases, p), INBOX), sent, at(rank), SYS)
+        for q in range(WORLD):
+            for i in range(-(-PIECES // (CU * 64))):
+                k = c * 64 + lane + i * (CU * 64)
+                _store_if(land, SENT, k < PIECES, q * slot + t * (COLS * ROWB) + k * 16, SYS)
+
+        def poll():
+            words, miss = [], None
+            for s in peers:
+                got = _load(own, at(s), 0, NW, aux=SYS)
+                words += got
+                m = _missing(got)
+                miss = m if miss is None else miss | m
+            return _ballot_any(miss), words
+
+        late, words = _spin(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=NW * (WORLD - 1),
+                            cast=fx.Uint32)
+        for k, s in enumerate(peers):
+            _store(out, words[NW * k : NW * k + NW], t * ROW + (s * NP + col) * 2)
+            _store(own, ONES, at(s), SYS)
+        _report_timeout(late & (lane == 0), p_err, ERR_SUM)
+        _store_if(_rsrc(_address(p_parity), UNITS * 4), [buf ^ fx.Int32(1)], lane == 0, u * 4)
+
+    @flyc.kernel(name=CAT_NAME, known_block_size=[256, 1, 1])
+    def kernel(p_loc: fx.Pointer, p_src: fx.Pointer, p_out: fx.Pointer, p_tab: fx.Pointer, p_parity: fx.Pointer,
+               p_err: fx.Pointer, M: fx.Int32, rank: fx.Int32, limit: fx.Int32, p_land: fx.Pointer, p_lpar: fx.Pointer,
+               slot: fx.Int32):
+        tid = fx.Int32(gpu.thread_id("x"))
+        lane = tid & 63
+        u = _uniform(fx.Int32(gpu.block_id("x")) * 4 + (tid >> 6))
+        par = fx.Int32(_s_load(p_lpar, 0))
+        land = _rsrc(_address(p_land) + fx.Int64(par) * fx.Int64(slot * WORLD), slot * WORLD)
+        args = (p_loc, p_src, p_out, p_tab, p_parity, p_err)
+        _when(u < M * CU, lambda: unit(u, lane, M, rank, limit, land, slot, *args))
+        gpu.barrier()
+
+        def arrive():
+            old = fx.Int32(atomic_add_global_at(_address(p_lpar) + fx.Int64(4), 1))
+            flip = [fx.Uint32(par ^ fx.Int32(1)), fx.Uint32(0)]
+            _when(old == (M * CU + 3) // 4 - 1, lambda: _store(_rsrc(_address(p_lpar), 8), flip, fx.Int32(0), SYS))
+
+        _when(tid == 0, arrive)
+
+    return launcher(kernel, lambda a: ((a["M"] * CU + 3) // 4, 1, 1), (256, 1, 1))

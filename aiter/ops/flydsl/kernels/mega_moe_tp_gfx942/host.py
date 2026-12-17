@@ -1,59 +1,39 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host side of MegaMoeTPGfx942, shared per communicator (kernels.md 2.3): Comm, the TP group's communicator, and
-Workspace, the fused sums' symmetric buffers."""
-
 import collections
 
 import torch
 import torch.distributed as dist
 
-from . import cross_rank, decode, hsplit, sdma, spec, xfer
+from . import common, decode, entry, sdma, xfer
 
-_AR_SENTINEL_I32 = spec.AR_SENTINEL - (1 << 32)  # as an int32 fill value
+_AR_SENTINEL_I32 = common.AR_SENTINEL - (1 << 32)
 
-# The decode kernel's state of one DEST (Workspace.add_dhsplit): its heap, mid landing and exit slots, their
-# tables (every rank's address, int64 [world] as int32) and the Gate/Up and Down parity words.
 DecodeH = collections.namedtuple("DecodeH", "heap land exit ltab xtab gpar dpar")
-# The decode kernel's entry state of one (topk, inter) (Workspace.add_decode_entry): its heap, entry flags,
-# etab (every rank's quant_ag inbox and flags, int64 [2, world] as int32) and call counters ecnt / pcnt.
 DecodeEntry = collections.namedtuple("DecodeEntry", "heap flags etab ecnt pcnt")
-# The ar stream tier's state of one (topk, inter) (Workspace.add_stream_ar): its heap, landing, exit inbox, ptab,
-# xtab and parities.
 StreamAR = collections.namedtuple("StreamAR", "heap land box ptab xtab lpar upar")
 
 
 class Comm:
-    """A TP group's communicator (group, its gloo cpu_group)."""
-
     def __init__(self, group, cpu_group, device):
+        self._own_cpu_group = None
         if cpu_group is None:
-            ranks = (
-                dist.get_process_group_ranks(group)
-                if group is not None
-                else list(range(dist.get_world_size()))
-            )
-            cpu_group = self._own_cpu_group = dist.new_group(
-                ranks=ranks, backend="gloo"
-            )
-        else:
-            self._own_cpu_group = None
+            ranks = dist.get_process_group_ranks(group) if group is not None else list(range(dist.get_world_size()))
+            cpu_group = self._own_cpu_group = dist.new_group(ranks=ranks, backend="gloo")
         self.group, self.cpu_group, self.device = group, cpu_group, device
-        self.world = dist.get_world_size(group=group)
 
     def close(self):
         if self._own_cpu_group is not None:
-            dist.barrier(group=self._own_cpu_group)  # collective: every rank is done with the group
+            dist.barrier(group=self._own_cpu_group)
             dist.destroy_process_group(self._own_cpu_group)
             self._own_cpu_group = None
 
 
-_SHARED: dict = {}  # key -> [object, references]
+_SHARED: dict = {}
 
 
 def acquire(key, make):
-    """The object shared under key with one more reference; make() creates it for the first one (collective)."""
     if key not in _SHARED:
         _SHARED[key] = [make(), 0]
     _SHARED[key][1] += 1
@@ -61,28 +41,19 @@ def acquire(key, make):
 
 
 def release(key):
-    """Drops a reference of acquire; the last one closes the object (collective)."""
-    entry = _SHARED.get(key)
-    if entry is None:
-        return
-    entry[1] -= 1
-    if entry[1] <= 0:
-        del _SHARED[key]
-        entry[0].close()
+    held = _SHARED.get(key)
+    if held is not None:
+        held[1] -= 1
+        if held[1] <= 0:
+            del _SHARED[key]
+            held[0].close()
 
 
 def _table(heap, *bufs):
-    # Every rank's address of each buffer: int64 [len(bufs), world], viewed as int32.
     return torch.stack([heap.p2p_table(t) for t in bufs]).view(torch.int32)
 
 
 class Workspace:
-    """Symmetric (hipIpc) buffers of the decode kernel (add_dhsplit; ag_rs: add_decode_entry), the ar
-    stream tier (add_stream_ar), quant_ag (add_entry), the SDMA x all-gather (add_xag) and the H-splits' (add_gcnt,
-    add_midag, add_hland, add_push, add_xorder: built by their first batch) for one communicator, H and m_max.
-    Creation, the add_* methods, reset and close are collective over the communicator's gloo group; a buffer built on
-    first use is never built inside CUDA graph capture (_heap raises)."""
-
     def __init__(self, comm, rank, world, H, m_max):
         self.comm, self.rank, self.world = comm, rank, world
         self.H, self.m_max = H, m_max
@@ -90,14 +61,11 @@ class Workspace:
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
         self.gpheap = self.gpush = self.gptab = self.gstage = None
-        self.dh = {}  # DEST -> DecodeH (add_dhsplit)
-        self.dentry = {}  # (topk, inter) -> DecodeEntry (add_decode_entry)
-        self.har = {}  # (topk, inter) -> StreamAR (add_stream_ar)
+        self.hheap = self.hland = self.htab = None
+        self.xheap = self.xrow = self.xneed = self.xstage = self.xtab = self.xperm = None
+        self.dh, self.dentry, self.har = {}, {}, {}
 
     def _heap(self, *bufs, memory="uncached"):
-        # Collective: a symmetric heap of (shape, dtype, fill or None) buffers, filled before the handles are
-        # published (from then on a peer may write into them). Not while capturing: the fill, the synchronize and the
-        # handles' exchange cannot be recorded -- every rank raises here, before any collective of it.
         from ...communication_ops_host_utils import IpcSymmetricHeap
 
         with torch.cuda.device(self.comm.device):
@@ -107,13 +75,8 @@ class Workspace:
                 "MegaMoeTPGfx942: this batch's first use of a workspace buffer (collective, synchronizing) is inside "
                 "CUDA graph capture; run the batch size eagerly first (prepare(), or the warm-up before capture)"
             )
-        heap = IpcSymmetricHeap(
-            rank=self.rank,
-            world_size=self.world,
-            device=self.comm.device,
-            group=self.comm.cpu_group,
-            memory=memory,
-        )
+        heap = IpcSymmetricHeap(rank=self.rank, world_size=self.world, device=self.comm.device,
+                                group=self.comm.cpu_group, memory=memory)
         made, error = [], None
         try:
             made = [heap.create_tensor(shape, dtype) for shape, dtype, _ in bufs]
@@ -127,32 +90,18 @@ class Workspace:
         return heap, made
 
     def add_entry(self):
-        """Collective: quant_ag's buffers, once (the inbox within 32-bit offsets: the layer's constructor checks it);
-        a no-op when they exist."""
         if self.qinbox is not None:
             return
-        nbytes = cross_rank.ag_inbox_bytes(self.H, self.m_max)
+        nbytes = entry.ag_inbox_bytes(self.H, self.m_max)
         assert nbytes < 2**31, nbytes
-        flag_words = (cross_rank.ag_entry_flag_words(self.world),)
-        # flags zeroed before publishing: every flag's first wait is for epoch 1
-        heap, (inbox, flags) = self._heap(
-            ((nbytes,), torch.uint8, None), (flag_words, torch.int32, 0)
-        )
+        flag_words = (entry.ag_entry_flag_words(self.world),)
+        heap, (inbox, flags) = self._heap(((nbytes,), torch.uint8, None), (flag_words, torch.int32, 0))
         self.qtab = _table(heap, inbox, flags)
-        self.qepoch = torch.zeros(
-            cross_rank.AG_EPOCH_WORDS, dtype=torch.int32, device=self.comm.device
-        )
+        self.qepoch = torch.zeros(entry.AG_EPOCH_WORDS, dtype=torch.int32, device=self.comm.device)
         self.qheap, self.qinbox, self.qflags = heap, inbox, flags
 
-    def add_dhsplit(self, topk, inter, dest):
-        """Collective: the decode kernel's state (decode.compile_decode) of DEST dest (("ag_rs", topk,
-        inter): its ag_rs mode's, ("ar", topk, inter): its ar mode's), once, on a heap of its own (uncached; peers
-        write into both) -> dh[dest]: land int32 [decode.fused_h_landing_words] and exit int32
-        [decode.fused_h_exit_words] (SENTINEL), ltab / xtab and the parity words gpar / dpar (0); the existing one
-        for the same topk and inter. One per DEST: both modes flip the parity words of the tokens they reach, but only
-        ag_rs writes (and resets) the routing words after the landing -- on one state an ar call between two ag_rs ones
-        would leave the second's routing words of its parity holding the first's, read before its own land."""
-        words = decode.fused_h_landing_words(topk, inter, self.world)
+    def add_dhsplit(self, mode, topk, inter):
+        dest, words = (mode, topk, inter), decode.fused_h_landing_words(topk, inter, self.world)
         if dest in self.dh:
             assert self.dh[dest].land.numel() == words, (self.dh[dest].land.numel(), words)
             return self.dh[dest]
@@ -161,22 +110,14 @@ class Workspace:
             ((words,), torch.int32, decode.SENTINEL), ((xwords,), torch.int32, decode.SENTINEL)
         )
         dev = self.comm.device
-        parity = decode.fused_parity_words(topk, inter, self.H)
-        g, d = (torch.zeros(n, dtype=torch.int32, device=dev) for n in parity)
+        g, d = (torch.zeros(n, dtype=torch.int32, device=dev) for n in decode.fused_parity_words(topk, inter, self.H))
         tabs = (heap.p2p_table(t).view(torch.int32) for t in (land, xslots))
         self.dh[dest] = DecodeH(heap, land, xslots, *tabs, g, d)
         return self.dh[dest]
 
     def add_decode_entry(self, topk, inter):
-        """Collective (after add_entry): the state of the decode kernel (decode.compile_decode) of
-        topk routing columns and inter in its ag_rs mode, once per (topk, inter): add_dhsplit's of DEST ("ag_rs", topk,
-        inter) and, on a heap of their own, the entry flags (decode.FUSED_FLAG_BYTES, 0), etab int64 [2, world] as
-        int32 (every rank's quant_ag inbox and flags) and the call counters ecnt / pcnt (decode.fused_entry_words:
-        Gate/Up tasks, pushers; 0) -- the decode kernels of the workspace's other layers (DeepSeek-V4.1-Flash's and its
-        MTP layer's) number their Gate/Up tasks' counters by their own topk -> (DecodeH, DecodeEntry); the existing
-        ones for the same topk and inter."""
         key = (topk, inter)
-        dh = self.add_dhsplit(topk, inter, ("ag_rs", *key))
+        dh = self.add_dhsplit("ag_rs", topk, inter)
         if key not in self.dentry:
             heap, (flags,) = self._heap(((decode.FUSED_FLAG_BYTES // 4,), torch.int32, 0))
             etab = torch.stack([self.qtab.view(torch.int64)[0], heap.p2p_table(flags)]).view(torch.int32)
@@ -186,15 +127,6 @@ class Workspace:
         return dh, self.dentry[key]
 
     def add_stream_ar(self, topk, inter, rows, rowb, units):
-        """Collective: the ar stream tier's state (gateup_s and down_s MODE "ar", hsplit.compile_cat_lamport)
-        of topk routing columns and inter, once per (topk, inter) -- the workspace's other ar layers
-        (DeepSeek-V4.1-Flash's and its MTP layer's) land their rows by their own topk --, on a heap of its own
-        (uncached; peers write into both) -> StreamAR: land uint8 [2 parities, world slots of rows x rowb bytes]
-        (spec.AR_SENTINEL) and box int32 [hsplit.cat_inbox_words(units, world, unit columns)] (all ones); ptab int64
-        [spec.ar_ptab_words / 2] as int32 (each peer's address of this rank's slot, rank + 1 + k's at k), xtab
-        (every rank's box, int64 [world] as int32), lpar int32 [2] (the landing's parity, its exit's arrivals) and upar
-        int32 [units] (the exit units' parities), zero; the existing one for the same topk and inter (for the same
-        sizes)."""
         key = (topk, inter)
         if key in self.har:
             har = self.har[key]
@@ -203,11 +135,11 @@ class Workspace:
             return har
         heap, (land, box) = self._heap(
             ((2 * self.world * rows * rowb // 4,), torch.int32, _AR_SENTINEL_I32),
-            ((hsplit.cat_inbox_words(units, self.world, hsplit.cat_unit_cols(self.H // self.world)),), torch.int32, -1),
+            ((xfer.cat_inbox_words(units, self.world, xfer.cat_unit_cols(self.H // self.world)),), torch.int32, -1),
         )
         dev, slot = self.comm.device, rows * rowb
         bases = heap.p2p_table(land)
-        ptab = torch.zeros(spec.ar_ptab_words(self.world) // 2, dtype=torch.int64, device=dev)
+        ptab = torch.zeros(common.ar_ptab_words(self.world) // 2, dtype=torch.int64, device=dev)
         for k in range(self.world - 1):
             ptab[k] = bases[(self.rank + 1 + k) % self.world] + self.rank * slot
         xtab = heap.p2p_table(box).view(torch.int32)
@@ -217,9 +149,6 @@ class Workspace:
         return self.har[key]
 
     def add_xag(self):
-        """Collective: the SDMA queues and flags of the H-splits (xfer.py), once: gflags (xfer.flag_words), gepoch,
-        gtab int64 [2, world] as int32 (row 1: every rank's gflags; row 0: add_midag's gland, 0 until then) and gsdma:
-        an SDMA queue to each other rank (rank + 1 + k); a no-op when they exist."""
         if self.gheap is not None:
             return
         i32, dev = torch.int32, self.comm.device
@@ -236,26 +165,19 @@ class Workspace:
         dist.barrier(group=self.comm.cpu_group)
 
     def add_gcnt(self, words):
-        """Collective: the H-splits' counters gcnt int32 [words] (each chunk's, then the prefill H-split's blocks';
-        zero, ag_send zeroes a call's), on a heap of their own, once; a no-op when they exist."""
         if self.gcnt is not None:
             assert self.gcnt.numel() >= words, (self.gcnt.numel(), words)
             return
         self.gcheap, (self.gcnt,) = self._heap(((words,), torch.int32, 0))
 
     def add_midag(self, rows, rowb):
-        """Collective: the prefill H-split's mid all-gather (xfer.py), once: add_xag's and add_gcnt's (CH_MAX +
-        rows / ROWS words), then on a heap of its own, for up to rows sorted rows of rowb bytes, gland uint8 [world,
-        rows, rowb] (slot r: rank r's rows): row 0 of gtab (and of gptab) every rank's gland; a no-op when it exists."""
         if self.gland is not None:
             assert self.grows >= rows and self.growb >= rowb, (self.grows, rows, self.growb, rowb)
             return
         self.add_xag()
         self.add_gcnt(xfer.CH_MAX + rows // xfer.ROWS)
-        # land zeroed once: the bytes no Gate/Up writes (padding rows, past a row's scale) stay 0, not stale memory.
         heap, (land,) = self._heap(((self.world, rows, rowb), torch.uint8, 0))
         table = heap.p2p_table(land)
-        # In place: launches recorded before (x_send's, push's; in CUDA graphs too) keep their tables.
         self.gtab.view(torch.int64)[0].copy_(table)
         if self.gptab is not None:
             self.gptab.view(torch.int64)[0].copy_(table)
@@ -265,11 +187,6 @@ class Workspace:
         dist.barrier(group=self.comm.cpu_group)
 
     def add_push(self, nbytes):
-        """Collective (after add_xag): the H-splits' push landing gpush uint8 [world, nbytes] (block r: rank r's route
-        sums of this rank's tokens), gptab int64 [3, world] as int32 (every rank's gland -- 0 until add_midag --,
-        gpush, gflags; compile_push reads rows 1 and 2) and the pushes' source gstage BF16 [world x nbytes / 2] (a
-        call's route sums, the blocks of each rank's tokens in rank order; on the heap like every buffer an SDMA queue
-        reads or writes: no VMM memory), once."""
         if self.gpush is not None:
             assert self.gpush.shape[1] >= nbytes, (self.gpush.shape, nbytes)
             return
@@ -282,10 +199,7 @@ class Workspace:
         self.gptab = torch.stack([land, ptab, ftab]).view(torch.int32)
 
     def add_hland(self, nbytes):
-        """Collective (after add_xag): the stream tier's H-split landing hland uint8 [world, nbytes] (slot r: rank r's
-        quarter of the mid) in fine-grained memory (the Down's re-reads stay in L2), htab (every rank's hland, gflags),
-        once (the layers of a workspace ask for one size); a no-op when it exists."""
-        if getattr(self, "hland", None) is not None:
+        if self.hland is not None:
             assert self.hland.shape[1] >= nbytes, (self.hland.shape, nbytes)
             return
         heap, (land,) = self._heap(((self.world, nbytes), torch.uint8, 0), memory="finegrained")
@@ -293,12 +207,7 @@ class Workspace:
         self.htab = torch.stack([heap.p2p_table(land), self.gheap.p2p_table(self.gflags)]).view(torch.int32)
 
     def add_xorder(self, experts):
-        """Collective: the H-split's x all-gather in arrival order (xfer.compile_x_order), once: xrow int32 [m_max]
-        (every token's row of the entry inbox), xneed int32 [world, experts] (per source rank its tokens of least expert
-        <= e), xtab (every rank's xrow, xneed), xstage uint8 [m_max / world, H] (this rank's rows in that order, the
-        SDMA's source) and xperm int64 [m_max / world] (the order; kept: a call's own would be freed before its gather
-        ran, its block free to the side stream's writes)."""
-        if getattr(self, "xheap", None) is not None:
+        if self.xheap is not None:
             assert self.xneed.shape[1] == experts, (self.xneed.shape, experts)
             return
         heap, (xrow, xneed, xstage) = self._heap(
@@ -311,8 +220,6 @@ class Workspace:
         self.xperm = torch.empty((self.m_max // self.world,), dtype=torch.int64, device=self.comm.device)
 
     def entry_views(self, M, width):
-        """quant_ag's outputs in this rank's entry inbox: xq FP8 [M, H], xs f32 [M], ids int32 / weights f32
-        [M, width], one region after the other."""
         inbox, xs0 = self.qinbox, M * self.H
         ids0 = xs0 + M * 4
         tw0 = ids0 + M * width * 4
@@ -324,8 +231,6 @@ class Workspace:
         )
 
     def reset(self):
-        """Collective: back to the initial flags, epochs, counters, parities and sentinels, between two barriers so
-        that no kernel of any rank runs meanwhile."""
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
         for dh in self.dh.values():
@@ -334,56 +239,29 @@ class Workspace:
             dh.gpar.zero_()
             dh.dpar.zero_()
         for e in self.dentry.values():
-            e.flags.zero_()
-            e.ecnt.zero_()
-            e.pcnt.zero_()
+            for t in (e.flags, e.ecnt, e.pcnt):
+                t.zero_()
         for har in self.har.values():
             har.land.view(torch.int32).fill_(_AR_SENTINEL_I32)
             har.box.fill_(-1)
             har.lpar.zero_()
             har.upar.zero_()
-        if self.qinbox is not None:
-            self.qflags.zero_()
-            self.qepoch.zero_()
-        if self.gheap is not None:
-            self.gflags.zero_()
-            self.gepoch.zero_()
-        if self.gcnt is not None:
-            self.gcnt.zero_()
+        for t in (self.qflags, self.qepoch, self.gflags, self.gepoch, self.gcnt):
+            if t is not None:
+                t.zero_()
         torch.cuda.synchronize(self.comm.device)
         dist.barrier(group=self.comm.cpu_group)
 
     def close(self):
-        """Collective."""
-        for dh in self.dh.values():
-            dh.heap.close()
-        self.dh = {}
-        for e in self.dentry.values():
-            e.heap.close()
-        self.dentry = {}
-        for har in self.har.values():
-            har.heap.close()
-        self.har = {}
-        if self.qheap is not None:
-            self.qheap.close()
-        if self.gpheap is not None:
-            self.gpheap.close()
-            self.gpheap = self.gpush = self.gptab = self.gstage = None
-        if getattr(self, "xheap", None) is not None:
-            self.xheap.close()
-            self.xheap = self.xrow = self.xneed = self.xstage = self.xtab = self.xperm = None
+        for state in (*self.dh.values(), *self.dentry.values(), *self.har.values()):
+            state.heap.close()
+        for heap in (self.qheap, self.gpheap, self.xheap):
+            if heap is not None:
+                heap.close()
         if self.gheap is not None:
-            # The queues only once every rank's kernels are done (no packet left to run).
             torch.cuda.synchronize(self.comm.device)
             dist.barrier(group=self.comm.cpu_group)
             self.gsdma.close()
-            for heap in (self.glheap, self.gcheap):
+            for heap in (self.glheap, self.gcheap, self.gheap, self.hheap):
                 if heap is not None:
                     heap.close()
-            self.gheap.close()
-            if getattr(self, "hheap", None) is not None:
-                self.hheap.close()
-                self.hheap = self.hland = self.htab = None
-        self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
-        self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
-        self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
