@@ -990,7 +990,7 @@ def test_path_budget():
 # fused / folded bounds (the Stream rows' shared; Pro folds 257-832): pro_layer_tp8 256; Pro DP's stream tier, the w2h
 # family's (ModelLayer.w2h_modes; blocks of 16 up to M_r 32 -- the shared expert's weight loads non-temporal up to 16
 # --, of 32 in XCD chunks, of 64 with the entry's head from 201 to 576, its last): pro_dp8 32 / 33 and 7 / 10 / 104 /
-# 105 / 353 (once the TP-layout stream's block, reduce_flag and folded shared bounds and the TP-layout prefill's first);
+# 105 / 353 (once the TP-layout stream's block, Down-then-reduce and folded shared bounds and the TP prefill's first);
 # Pro's persistent Gate/Up (16-byte w1, from 98304 routes: M 16384): pro_layer_tp8 16384; Pro DP's prefill, the w2h
 # family's (ModelLayer.w2h_modes): 2049 (x in 4 SDMA chunks of 576
 # rows; the H-split batch of the 1 x 128 guard and PEER) and 4096 (its last batch); DeepSeek-V4.1-Flash's (w2 only as
@@ -1143,9 +1143,9 @@ def test_rejected_arguments(pool):
 
 # Tier tables (CPU): a MODELS row whose table breaks one of plan.check's rules, or whose shape breaks a premise of the
 # kernels its table takes, raises ValueError naming it when it is built (MODELS holds valid tables only: no shape
-# reaches these). One break a rule of the Decode, Stream and Prefill rows, the row order and the table's end (each way
-# a Stream row's w2h rule breaks), on a w2h and a TP-layout layer (the MTP layer with the TP-layout tables it had
-# before the w2h family took its comm modes); one break a kernel premise.
+# reaches these). One break a rule of the Decode, Stream and Prefill rows, the row order and the table's end (TP-layout
+# rows on an ag_rs table or a w2h layer), on a w2h and a TP-layout layer (the MTP layer, ar only, with the TP-layout ar
+# table it had before the w2h family took that mode); one break a kernel premise.
 def test_tables_checked():
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import (
@@ -1167,103 +1167,66 @@ def test_tables_checked():
         (1024, Stream(32, shared="fold")),
         (R(28), Stream(32, shared="fold", down="tp", tp=L._tp_fields(5, 16, 8, 8, NXT=128, NYT=64))),
         (R(32), Stream(64, shared="fold", down="tp", tp=L._tp_fields(5, 16, 8, 8, NXT=128, NYT=64))),
-        (None, Prefill(tp=L._tp_fields(5, 32, 16, 4, GX=8, GY=4, CW=(3, 3, 2, 1, 1)))),
+        (None, Prefill(tp=L._tp_fields(5, 32, 16, 4, GX=8, GY=4))),
     ))
-    tp_ag_rs = Table((
-        (1, Decode()),
-        (25, Stream(16, shared="fold")),
-        (R(12), Stream(16, shared="fold", down="flag")),
-        (R(28), Stream(32, shared="fold", down="flag")),
-        (R(32), Stream(64, shared="fold", down="flag")),
-        (None, Prefill(tp=L._tp_fields(4, 32, 16, 4, GX=8, GY=4, CW=(4, 3, 2, 1), XS=1))),
-    ))
-    tp = dataclasses.replace(mtp, w2h_modes=(), ar=tp_ar, ag_rs=tp_ag_rs)
-    fused, entry = Decode("fused_h"), Decode("fused_h", entry=True)
-    on_w2h, two = "h / h_ar (fused) on w2h layers, TP downs else", (6, Decode())
+    tp = dataclasses.replace(mtp, modes=("ar",), w2h_modes=(), ar=tp_ar, ag_rs=None)
+    tp_rows, two = "TP-layout rows (Decode, Stream, Prefill) on ar tables", (6, Decode())
 
     def tp_ar(row, **table):  # the TP-layout layer's ar table: its decode row, then row (M 64)
         return Table((two, (64, row)), **table)
 
     # Kernel premises (plan._premises, past the tables' contracts): a layer whose shape breaks a premise of a kernel
     # its tables take raises ValueError listing it -- the w2h layer with 512 experts (its ag_rs prefill, the w2h
-    # family's), on 8 GPUs (H / world as on 4: its whole-layer ar kernel's world) or 2 (the w2h family's world), with
-    # I 640 (no 64-channel tail group), H 6144 (on the prefill H-split: 768 rows of x past an SDMA COPY; column groups
-    # 5 / 1), ar only with H 4608 (H / world 1152 not in the w2h family's ar exit's 256-column
-    # units; Down H workgroups of 128 columns), topk 7 or 15 (8 / 16 routing columns), the TP-layout one with H 3584
-    # (ag_rs), topk 16 (two), on 2 GPUs (Down_tp) or 16, with H 5376, an activation no Gate/Up kernel has; and a
-    # down_h row of the H-splits not dividing H / world (a Stream rule).
-    lm6 = Prefill("h", shared="local", wgs=64, preq=True, lm=(2, (5, 1), ()))
-    # the w2h layer's ar table before the w2h family took that mode: its whole-layer ar kernel (fused_h)
-    fused_ar = {"w2h_modes": ("ag_rs",), "ar": Table(((16, fused), (64, Stream(16, down="h_ar", down_h=(4, 2, 4)))),
-                                                     chunks=True)}
+    # family's), on 2 GPUs (the w2h family's world), ar only with H 4608 (H / world 1152 not in the w2h family's ar
+    # exit's 256-column units; Down H workgroups of 128 columns), topk 15 (16 routing columns), the MTP layer ag_rs only
+    # with H 3584 (its decode and prefill rows of H / world 896), the TP-layout one with topk 16 (two), on 2 GPUs
+    # (Down_tp) or 16, with H 5376, an activation no Gate/Up kernel has.
+    ag_rs_896 = Table(((4, HDecode()), (None, HPrefill(2, ((128, 6), (128, 1))))))
     premises = (
         (tp, {"act": "geglu"}, "act one of common.ACTS ('swiglu',)"),
-        (w2h, {"experts": 512}, "w2h prefill: at most midag.E_MAX (510) experts"),
-        (w2h, {"world": 8, "hidden": 10240, **fused_ar}, "fused_h: world decode.FUSED_H_WORLD (4)"),
+        (w2h, {"experts": 512}, "w2h prefill: at most xfer.E_MAX (510) experts"),
         (w2h, {"world": 2, "hidden": 2560}, "w2h: world one of (4, 8)"),
-        (w2h, {"inter": 640, **fused_ar}, "the H-splits: w1_w16, I = 128 k + 64"),
-        (w2h, {"hidden": 6144, "ag_rs": Table(((4, entry), (None, lm6)))},
-         "prefill h: HSPLIT_XAG_ROWS (768) rows of H bytes within sdma.CHUNK (4194304)"),
         (w2h, {"hidden": 4608, "modes": ("ar",), "w2h_modes": ("ar",), "ag_rs": None,
-               "ar": Table(((16, fused), (64, HStream(16, (4, 2, 4)))), chunks=True)},
+               "ar": Table(((16, HDecode()), (64, HStream(16, (4, 2, 4)))), chunks=True)},
          "w2h ar: H / world a multiple of hsplit.CAT_UNIT_COLS (256)"),
-        (w2h, {"topk": 7, **fused_ar}, "decode.FUSED_H_COLS (7) routing columns"),
         (w2h, {"topk": 15}, "ag_rs: at most cross_rank.AG_WIDTH_MAX (15) routing columns"),
-        (tp, {"hidden": 3584}, "ag_rs: H a multiple of cross_rank.AG_CHUNK (1024)"),
+        (mtp, {"hidden": 3584, "modes": ("ag_rs",), "w2h_modes": ("ag_rs",), "ar": None, "ag_rs": ag_rs_896},
+         "ag_rs: H a multiple of cross_rank.AG_CHUNK (1024)"),
         (tp, {"topk": 16, "modes": ("ar",), "ag_rs": None, "ar": Table(tp.ar.rows[:1] + tp.ar.rows[-1:])},
          "two: at most decode.MIXED_COLS_MAX (16) routing columns"),
         (tp, {"world": 2}, "tp: world one of down_tp.WORLDS (4, 8)"),
         (tp, {"world": 16}, "world one of common.WORLDS (2, 4, 8)"),
         (tp, {"hidden": 5376}, "H a multiple of stream.PREP_CHUNK (512)"),
-        (w2h, {"ar": Table(((16, fused), (64, Stream(16, down="h_ar", down_h=(8, 4, 8)))), chunks=True)},
-         "down_h: H / world in 16 R W-column blocks"),
     )
     for model, change, premise in premises:
         with pytest.raises(ValueError, match=re.escape(premise)):
             dataclasses.replace(model, **change)
 
     broken = (
-        (tp, "ag_rs", None, "a table for each of the comm modes"),
+        (tp, "ar", None, "a table for each of the comm modes"),
         (tp, "ar", Table(((6, Decode()), (6, Decode()))), "Decode rows by increasing bound"),
-        (w2h, "ag_rs", Table(((9, entry),)), "at most decode.MAX_M"),  # M_r 9: 36 rows
-        (tp, "ar", Table(((6, fused),)), "fused_h on w2h layers, two on others"),
-        (w2h, "ar", Table(((16, Decode()),)), "fused_h on w2h layers, two on others"),
-        (tp, "ar", Table(((6, Decode(entry=True)),)), "entry on ag_rs only"),
-        (w2h, "ag_rs", Table(((4, fused),)), "fused_h's ag_rs variant with the entry"),
-        (tp, "ar", Table(((6, Decode(tasks=2)),)), "tasks 1 / 2 (fused_h)"),
-        (w2h, "ag_rs", Table(((4, Decode("fused_h", entry=True, pre=True)),)), "pre on fused_h ar only"),
-        (w2h, "ar", Table(((16, fused),), graph_hi=16), "within an ar table's decode rows"),
+        (w2h, "ag_rs", Table(((9, HDecode()),)), "at most decode.MAX_M"),  # M_r 9: 36 rows
+        (w2h, "ar", Table(((16, Decode()),)), tp_rows),
+        (mtp, "ag_rs", Table(((1, Decode()), *mtp.ag_rs.rows[1:])), tp_rows),
+        (w2h, "ar", Table(((16, HDecode()),), graph_hi=16), "within an ar table's decode rows"),
         (tp, "ar", Table((two, (64, Stream(16)), (128, Decode()))), "then Stream rows"),
         (tp, "ar", tp_ar(Stream(8)), "block 16 / 32 / 64, shared fused / fold"),
         (tp, "ar", tp_ar(Stream(16, down="flag")), "down one of"),
-        (tp, "ar", tp_ar(Stream(16, down="h_ar", down_h=(4, 2, 4))), on_w2h),
-        (w2h, "ar", Table(((16, fused), (64, Stream(16)))), on_w2h),
-        (w2h, "ag_rs", Table(((4, entry), (16, Stream(16, shared="fold", down="h")))), on_w2h),
-        (tp, "ar", tp_ar(Stream(16, down="tp")), "tp (tp), down_h (h_ar)"),
-        (w2h, "ar", Table(((16, fused), (64, Stream(16, down="h_ar")))), "tp (tp), down_h (h_ar)"),
-        (w2h, "ag_rs", Table(((4, entry), (16, Stream(16, down="h")))), "down_h (h_ar) and h"),
-        (tp, "ar", tp_ar(Stream(16, rxcd=4)), "rxcd on the H-splits"),
-        (tp, "ar", tp_ar(Stream(16, wgs=16)), "the entry (wgs, head, sort_in) on ag_rs"),
-        (tp, "ag_rs", Table(((1, Decode()), (25, Stream(16, sort_in=True)))), "head / sort_in: wgs, fused"),
-        (tp, "ar", tp_ar(Stream(16), chunks=True), "chunks past an ar table's last row, an h_ar one"),
+        (w2h, "ar", Table(((16, HDecode()), (64, Stream(16)))), tp_rows),
+        (tp, "ar", tp_ar(Stream(16, down="tp")), "tp (tp)"),
+        (tp, "ar", tp_ar(Stream(16), chunks=True), "chunks past an ar table's last row, an HStream one"),
     )
-    # Prefill rows (plan._prefill_rules): one field of a valid row changed a rule -- pf a Down_tp one, hs the H-split's
-    # of the w2h layer's ag_rs table --, then a table's row order and its end.
-    pf = Prefill(tp=(("NSPLIT", 4), ("NX", 32), ("NY", 16), ("TT", 4)))
-    hs, rep = Prefill("h", shared="local", wgs=64, preq=True, lm=(2, (4, 1), ())), dataclasses.replace
+    # Prefill rows (plan._prefill_rules): one field of a valid row changed a rule -- pf a Down_tp one; pf as the last
+    # row of the MTP layer's ag_rs table: TP-layout rows --, then a table's row order and its end.
+    pf, rep = Prefill(tp=(("NSPLIT", 4), ("NX", 32), ("NY", 16), ("TT", 4))), dataclasses.replace
 
     def last(row, first=two):  # a decode row (two: the TP-layout layer's ar one), then row, the last (bound None)
         return Table((first, (None, row)))
 
     broken += (
-        (tp, "ag_rs", last(hs, (1, Decode())), "down h (ag_rs) on w2h layers, tp else"),
-        (tp, "ar", last(rep(pf, tp=())), "tp (tp), lm (h)"),
-        (w2h, "ag_rs", last(rep(hs, shared="fold"), (4, entry)), "shared fold / c_s / local (h: local)"),
-        (tp, "ar", last(rep(pf, shared="c_s")), "local on ag_rs, c_s on ar w2_w16"),
-        (tp, "ar", last(rep(pf, wgs=16)), "the entry (wgs, preq) on ag_rs"),
-        (tp, "ag_rs", last(rep(pf, wgs=16, preq=True), (1, Decode())), "preq: local, wgs"),
-        (w2h, "ag_rs", last(rep(hs, preq=False), (4, entry)), "h: preq, w1_w16, at most gateup_lm.E_MAX experts"),
-        (w2h, "ag_rs", last(rep(hs, lm=(2, (4, 2), ())), (4, entry)), "lm's column groups"),
+        (tp, "ar", last(rep(pf, tp=())), "tp (tp)"),
+        (tp, "ar", last(rep(pf, shared="local")), "shared fold / c_s"),
+        (mtp, "ag_rs", Table((*mtp.ag_rs.rows[:-1], (None, pf))), tp_rows),
         (tp, "ar", Table((two, (64, pf), (128, Stream(16)))), "then Prefill rows (the last bound: None)"),
         (tp, "ar", Table((two, (64, pf))), "past the last row chunks, else the last row's bound None"),
     )
@@ -1272,17 +1235,17 @@ def test_tables_checked():
             dataclasses.replace(model, **{mode: table})
     # The w2h family (ModelLayer.w2h_modes, plan.HDecode / HStream / HPrefill rows: plan._hdecode_rules, _hstream_rules,
     # _hprefill_rules, w2h/spec.premises and w2h/decode.premises) on Pro: its w2h_modes past its comm modes, an
-    # HPrefill / HStream / HDecode row on a layer without them (HDecode on Pro's ar table too; its pre on ag_rs),
-    # HPrefill's P and column groups (one group, past H / world), the HStream block, Down H columns (256 a workgroup:
-    # not dividing 896) and head (7 of 7 chunks),
+    # HPrefill / HStream / HDecode row on a layer without them (the TP-layout layer's ag_rs table; HDecode on Pro's ar
+    # table too; its pre on ag_rs), HPrefill's P and column groups (one group, past H / world), the HStream block, Down
+    # H columns (256 a workgroup: not dividing 896) and head (7 of 7 chunks),
     # HDecode's rows (M_r 5: 40); shapes breaking the family's premises (I 416, 512 experts, the stream landing rows of
     # I 1024 past LDS at blocks of 64, I 1088 on blocks of 16 / 32 only: past the stream Gate/Up's 16 workgroups a
-    # block, w1 not in the 16-byte layout, 2 GPUs: an ag_rs table of a decode row and an HPrefill row of H / world
-    # 3584; I 64: 4 pushers for 8 ranks; I 9216 with no HStream row: the decode kernel's mid rows past LDS); on
-    # DeepSeek-V4.1-Flash's ar table an HStream row with the entry's head (ag_rs only).
+    # block, 2 GPUs: an ag_rs table of a decode row and an HPrefill row of H / world 3584; I 64: 4 pushers for 8
+    # ranks; I 9216 with no HStream row: the decode kernel's mid rows past LDS); on DeepSeek-V4.1-Flash's ar table an
+    # HStream row with the entry's head (ag_rs only).
     pro, hp = next(m for m in L.MODELS if m.name == "DeepSeek-V4-Pro TP8"), HPrefill(2, ((128, 6), (128, 1)))
     rows, hs = pro.ag_rs.rows[:-1], HStream(32, (4, 2, 4))
-    two_gpus = Table(((1, Decode(entry=True)), (None, rep(hp, groups=((256, 13), (256, 1))))))
+    two_gpus = Table(((1, HDecode()), (None, rep(hp, groups=((256, 13), (256, 1))))))
 
     def stream_row(row):  # Pro's ag_rs table with its first HStream row replaced
         i = next(i for i, (_, r) in enumerate(pro.ag_rs.rows) if isinstance(r, HStream))
@@ -1290,13 +1253,14 @@ def test_tables_checked():
 
     family = (
         (pro, {"w2h_modes": ("ag_rs", "a2a")}, "w2h_modes ('ag_rs', 'a2a') among its comm modes"),
-        (tp, {"ag_rs": Table((*tp.ag_rs.rows[:-1], (None, hp)))}, "HPrefill on the ag_rs table of a ModelLayer.w2h"),
+        (tp, {"modes": ("ar", "ag_rs"), "ag_rs": Table(((None, hp),))},
+         "HPrefill on the ag_rs table of a ModelLayer.w2h"),
         (pro, {"ag_rs": Table((*rows, (None, rep(hp, P=3))))}, "HPrefill: P 2 / 4, wgs"),
         (pro, {"ag_rs": Table((*rows, (None, rep(hp, groups=((128, 7),)))))}, "HPrefill's column groups"),
         (pro, {"ag_rs": Table((*rows, (None, rep(hp, groups=((256, 3), (128, 2))))))}, "HPrefill's column groups"),
         (pro, {"inter": 416}, "w2h: I a multiple of 64"),
-        (pro, {"experts": 512}, "w2h prefill: at most midag.E_MAX (510) experts"),
-        (tp, {"ag_rs": Table((tp.ag_rs.rows[0], (tp.ag_rs.rows[-2][0], hs), tp.ag_rs.rows[-1]))},
+        (pro, {"experts": 512}, "w2h prefill: at most xfer.E_MAX (510) experts"),
+        (tp, {"modes": ("ar", "ag_rs"), "ag_rs": Table(((R(1), hs), (None, hp)))},
          "HStream on the ag_rs table of a ModelLayer.w2h"),
         (pro, {"ag_rs": stream_row(rep(hs, block=48))}, "HStream: block 16 / 32 / 64"),
         (pro, {"ag_rs": stream_row(rep(hs, down_h=(8, 2, 8)))}, "HStream's down_h"),
@@ -1304,14 +1268,13 @@ def test_tables_checked():
         (w2h, {"ar": Table((*w2h.ar.rows[:2], (R(1), rep(hs, head=0))), chunks=True)}, "HStream's head on ag_rs"),
         (pro, {"inter": 1024}, "HStream: a block's landing rows in LDS"),
         (pro, {"inter": 1088, "ag_rs": Table(pro.ag_rs.rows[:3] + pro.ag_rs.rows[-1:])}, "w2h stream: I at most 1024"),
-        (pro, {"w1_w16": False}, "w2h stream: w1_w16"),
-        (pro, {"w1_w16": False}, "w2h prefill: w1_w16, H a multiple of 512"),
         (pro, {"world": 2, "ag_rs": two_gpus}, "w2h: world one of (4, 8)"),
-        (tp, {"ag_rs": Table(((1, HDecode()), *tp.ag_rs.rows[1:]))}, "HDecode on the ag_rs table of a ModelLayer.w2h"),
+        (tp, {"modes": ("ar", "ag_rs"), "ag_rs": Table(((1, HDecode()), (None, hp)))},
+         "HDecode on the ag_rs table of a ModelLayer.w2h"),
         (pro, {"ar": Table(((22, HDecode()), *pro.ar.rows[1:]))}, "HDecode on the ar table of a ModelLayer.w2h_modes"),
         (pro, {"ag_rs": Table(((2, HDecode(pre=True)), *pro.ag_rs.rows[1:]))}, "HDecode's pre on ar only"),
         (pro, {"ag_rs": Table(((5, HDecode()), *pro.ag_rs.rows[1:]))}, "at most decode.MAX_M (32) rows"),
-        (pro, {"inter": 64}, "w2h decode: w1_w16, I / 16 >= world"),
+        (pro, {"inter": 64}, "w2h decode: I / 16 >= world"),
         (pro, {"inter": 9216, "ag_rs": Table(pro.ag_rs.rows[:1] + pro.ag_rs.rows[-1:])},
          "w2h decode: its LDS within common.LDS_BYTES (65536)"),
     )
@@ -1439,7 +1402,7 @@ def test_cuda_graph(pool, shape, M, tokens, first):
 
 # --- 2.3 waits on peers: shapes and the benchmark start every rank together and never time out ----------------------
 # Per fused exit: the last rank starts 0.5 s late (right sums, no error bits); then, waits cut to 50 ms, it skips a
-# call: the others give up in time with PEER's error bits (need, may; 1 reduce_flag / Down_tp, 2 decode,
+# call: the others give up in time with PEER's error bits (need, may; 1 Down_tp, 2 decode,
 # 4 moesum_lamport, 8 the ag_rs entry) and check_errors() raises; its own call then returns; reset() restores
 # right sums. ds_layer_tp4 4: the whole-layer decode kernel on w2h (its Down on every rank's mid slice, its exit on
 # every rank's partials); ds_layer_tp4 17: the ar stream H-split (the Down H on every rank's mid rows, reported as the
@@ -1601,79 +1564,8 @@ def test_hsplit_g128_precision_guard(pool, shape):
             assert r["near_f32g"] * G128_NEAR <= r["near_row"], r
 
 
-# --- 2.4d the w2h family against the H-split kernels it replaced on DeepSeek-V4.1-Flash's DP shape (Flash shadow): its
-# MODELS row with the ag_rs table it had before the w2h family (w2h_modes ar: the whole-layer decode kernel with the
-# entry, two / one Gate/Up tasks a workgroup up to M_r 2 / 4, the stream H-split's rows of the blocks, Down H, XCD chunks
-# and head of its HStream rows, the prefill H-split's of the P and column groups of its HPrefill rows) builds a second
-# ds_dp4 layer on the same weights: its w2h the same bytes, the layer's output (the w2h family's) on masked routing
-# bitwise the twin's at M_r 1 / 2 (the twin's decode kernel with two Gate/Up tasks a workgroup), 3 / 4 (one; the two
-# layers' calls alternating on one workspace: the entry inbox, flags and counters shared, each decode kernel's landing
-# and exit slots its own), 5 / 16 (blocks of 16), 17 / 64 (of 32), 65 / 256 / 400 (in XCD chunks), 401 / 1120 (of 64,
-# the entry's head), 1121 / 1409 / 2048 (row tiles of 128) and 4097 (of 256). No shape reaches both families of one
-# layer.
-SHADOW_M = (1, 2, 3, 4, 5, 16, 17, 64, 65, 256, 400, 401, 1120, 1121, 1409, 2048, 4097)
-
-
-def _job_shadow(state, shape):
-    from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
-    from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942.plan import (
-        Decode,
-        HDecode,
-        HPrefill,
-        HStream,
-        Prefill,
-        Stream,
-        Table,
-    )
-
-    if not state.member(shape):
-        return None
-    layer, raw, shared = _layer(state, shape)
-    ds = layer._model
-
-    def twin_rows(b, row):  # the H-split kernels' rows of a w2h family row
-        if isinstance(row, HDecode):
-            return ((2, Decode("fused_h", entry=True, tasks=2)), (b, Decode("fused_h", entry=True)))
-        if isinstance(row, HStream):
-            h = {"rxcd": row.rxcd, "head": row.head, "wgs": row.wgs}
-            return ((b, Stream(row.block, down="h", down_h=row.down_h, sort_in=True, **h)),)
-        if not isinstance(row, HPrefill):
-            return ((b, row),)
-        opts = (("PF", 1), ("EPI_NEXT", 0)) if row.P == 4 else ()
-        lm = (row.P, tuple(n for _, n in row.groups), opts)
-        return ((b, Prefill("h", shared="local", wgs=row.wgs, preq=True, lm=lm)),)
-
-    rows = tuple(r for b, row in ds.ag_rs.rows for r in twin_rows(b, row))
-    shadow = dataclasses.replace(ds, w2h_modes=tuple(m for m in ds.w2h_modes if m != "ag_rs"), ag_rs=Table(rows))
-    models, L.MODELS = L.MODELS, tuple(shadow if m is ds else m for m in L.MODELS)
-    try:
-        twin = new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)})
-    finally:
-        L.MODELS = models
-    try:
-        out = [{"w2h": all(torch.equal(a, b) for a, b in zip(layer._w2h_g, twin._w2h_g))}]
-        for M in SHADOW_M:
-            args = _batch(state, shape, M, 1, masked=True)[1]
-            want = twin.forward(*args).clone()
-            same = torch.equal(layer.forward(*args), want)
-            err = layer.poll_errors() | twin.poll_errors()
-            out.append({"M": M, "same": same, "path": ">".join(twin.last_path), "err": err})
-        return out
-    finally:
-        twin.close()
-
-
-def test_w2h_flash_shadow(pool):
-    _skip_wide(pool, "ds_dp4")
-    for r in _rows(pool.run("shadow", shape="ds_dp4"), "ds_dp4"):
-        assert r.get("w2h", True) and r.get("err", 0) == 0 and r.get("same", True), r
-        path = r.get("path", "")
-        family = any(k in path for k in ("a8w4_decode_fused_h", "a8w4_down_stream_h_bm", "a8w4_down_lm"))
-        assert "M" not in r or family and "_w2h_" not in path and ("a8w4_down_lm" in path) == (r["M"] > 1120), r
-
-
 # --- 2.5 the ag_rs entry's quantization and sum order, bitwise: the tolerance passes another one ---------------------
-# A DP shape has its ar layer's weights (WEIGHTS_OF): on the decode, moesum_lamport and reduce_flag paths (DP_RULE's
+# A DP shape has its ar layer's weights (WEIGHTS_OF): on the decode path (DP_RULE's
 # first part) its rows are bitwise the ar layer's (M_r > 1 on _hard_rows, non-finite outputs left out); on the prefill
 # path (its second part, the home ranks sum column blocks) the output is the f32 sum in rank order 0..W-1 of the ranks'
 # partials (the layer with only that rank's weights live, the others zero), rounded to BF16 once. pro_dp8: the same on

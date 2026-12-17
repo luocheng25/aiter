@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_quant_ag[_head]_sort_det: the w2h family's stream entry (kernels.md 3.1 A, B): quant_ag DIRECT's push
-workgroups and the deterministic sort with compact block starts in one launch (stream.compile_stream_prep ENTRY / DET /
-CSTART / FUSED on any of the family's world sizes: the sorting workgroups wait for the routes in loads of at most 4
+"""a8w4_w2h_quant_ag[_head]_sort_det: the w2h family's stream entry (kernels.md 3.1 A, B): quant_ag's push workgroups
+and the deterministic sort with compact block starts in one launch (stream.compile_stream_prep DET / FUSED's sort with
+the entry, on any of the family's world sizes: the sorting workgroups wait for the routes in loads of at most 4
 words)."""
 
 import functools
@@ -45,7 +45,10 @@ def kernel_name(HEAD=None):
 
 
 def _sort_arrive(WORLD, p_tab, p_epoch, p_err, rank, limit, nwg, j, n_sort):
-    # cross_rank.ag_sort_arrive with the route flags of a push workgroup read 4 words a load (WORLD 8: two).
+    # A sorting workgroup j of the n_sort (< AG_SORT_GEN) of the quant_ag_body SORT entry (nwg <= AG_SORT_NWG push
+    # workgroups): wait (wave 0, bounded, ERR_ENTRY) until every push workgroup's routes landed here (R[w][s] at its
+    # epoch + 1), the route flags of a push workgroup read 4 words a load (WORLD 8: two), then arrive once (j 0 tops
+    # the generation up to AG_SORT_GEN).
     tid = fx.Int32(gpu.thread_id("x"))
     lane = tid & 63
     wave = _uniform(tid >> 6)
@@ -78,16 +81,15 @@ def _sort_arrive(WORLD, p_tab, p_epoch, p_err, rank, limit, nwg, j, n_sort):
 def compile_entry_sort(spec, *, BM, HEAD=None):
     """Launcher (ids, w, x, sorted_ids, sorted_weights, sorted_expert_ids, num_valid, loc, xq, xs, out, M, n_sort, rows,
     x_local, ids_local, tw_local, tab, epoch, err, m, rank, limit, nwg, cs, cnt, chunks, stream) of the stream tier's
-    entry (spec:
-    Spec; H % 1024): the launch of stream.compile_stream_prep with ENTRY = (spec.W, HEAD), DET, CSTART, FUSED, SHARED,
-    not QUANT (stream.stream_prep_sizes; ids / w / xq / xs this rank's entry inbox, Workspace.entry_views, the routing
-    spec.COLS wide; nwg = cross_rank.ag_grid(m, <= AG_SORT_NWG) push workgroups first): every rank's rows of x BF16
-    [m, H] quantized and their routing gathered into the inbox (quant_ag DIRECT; HEAD: only the rows' first HEAD
-    1024-byte chunks sent to the peers), the routes sorted into blocks of BM rows in (token, slot) order within an
-    expert, the shared expert's column as the first ceil(M / BM) blocks (expert E), cs int32 [blocks + 1] the compact
-    block starts; the first sorting workgroup zeroes the mid all-gather's chunk counters cnt int32 [chunks] once every
-    rank's routes landed (every rank's previous call is past its Y: every queue's POLLs of it done; xfer.compile_send
-    CS)."""
+    entry (spec: Spec; H % 1024): stream.compile_stream_prep DET, FUSED, SHARED, not QUANT with quant_ag's push
+    workgroups (spec.W, HEAD) and the compact block starts in its launch (stream.stream_prep_sizes; ids / w / xq / xs
+    this rank's entry inbox, Workspace.entry_views, the routing spec.COLS wide; nwg = cross_rank.ag_grid(m, <=
+    AG_SORT_NWG) push workgroups first): every rank's rows of x BF16 [m, H] quantized and their routing gathered into
+    the inbox (quant_ag; HEAD: only the rows' first HEAD 1024-byte chunks sent to the peers), the routes sorted into
+    blocks of BM rows in (token, slot) order within an expert, the shared expert's column as the first ceil(M / BM)
+    blocks (expert E), cs int32 [blocks + 1] the compact block starts; the first sorting workgroup zeroes the mid
+    all-gather's chunk counters cnt int32 [chunks] once every rank's routes landed (every rank's previous call is past
+    its Y: every queue's POLLs of it done; xfer.compile_send CS)."""
     WORLD, H, TOPK, E = spec.W, spec.H, spec.COLS, spec.E
     assert H % PREP_CHUNK == 0 and H % AG_CHUNK == 0 and BM in (16, 32, 64), (H, BM)
     RAUX = SYS  # the routes: written by other workgroups of this launch
@@ -226,7 +228,7 @@ def compile_entry_sort(spec, *, BM, HEAD=None):
         _store_if(se_rsrc, [fx.Uint32(E)], head, (p >> LOG_BM) * 4)
         _store_if(cs_rsrc, [fx.Uint32(p)], head, (p >> LOG_BM) * 4)
 
-    push = quant_ag_body(WORLD=WORLD, H=H, WIDTH=TOPK, DIRECT=True, HEAD=HEAD, SORT=True)
+    push = quant_ag_body(WORLD=WORLD, H=H, WIDTH=TOPK, HEAD=HEAD, SORT=True)
 
     @flyc.kernel(known_block_size=[256, 1, 1], name=kernel_name(HEAD))
     def a8w4_w2h_entry_sort(

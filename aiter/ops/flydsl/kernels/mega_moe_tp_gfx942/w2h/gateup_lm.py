@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_gateup_lm128_g128: the w2h family's prefill Gate/Up (kernels.md 3.2 E): row tiles of 2 sorted blocks of one
+"""a8w4_w2h_gateup_lm128_g128: the w2h family's prefill Gate/Up (kernels.md 3.2 G): row tiles of 2 sorted blocks of one
 expert, x streamed through an LDS ring shared by 8 waves, the 1 x 128 quantized mid in down_lm's landing blocks, counted
 per chunk for xfer.compile_send."""
 
@@ -46,12 +46,38 @@ from ..common import (
     launcher,
     weight_bytes,
 )
-from ..gateup_lm import BNC, E_LDS, E_MAX, E_SET, G128_CLAMP, NW, PB, Q_LDS, Q_SET, T_LDS, TICK_Q, TICK_WORDS, TK_END
-from ..gateup_lm import A_LDS, XCDS_MAX
-from ..midag import x_tag, xag_flag
 from ..prefill import _bf16_rne_bits, _pin
 from ..stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
 from .spec import CHB
+from .xfer import x_tag, xag_flag
+
+G128_CLAMP = 2.0**126  # the largest reciprocal of a group's scale (a tiny amax's codes 0, not NaN)
+
+BNC = 8  # 16-channel blocks of an item, one per wave: 128 channels = one 1 x 128 group
+PB = 8192  # bytes of an LDS packet: 64 rows x 128 B of FP8
+A_LDS = 2 * PB  # the x ring: two packets
+E_SET = 2048  # an item's epilogue table: x scales of its rows (1 KiB), channel factors of its 256 gate / up channels
+E_LDS = 2 * E_SET  # two tables (items alternate)
+Q_SET = 64 * 8 * 4  # per row of a packet the 8 waves' |x| maxima
+Q_LDS = 2 * Q_SET  # two packets in flight (parity)
+NW = 10  # words of a wave's raw W block: gate 16 B, up 16 B, gate / up delta dwords
+E_MAX = 512  # experts of the tile map (one a thread)
+TW_MAX = 1024  # unused words past the tile map (they keep XR_AT and the LDS size)
+T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4  # tile map: experts' first / last block, tiles before them; wave totals; words
+TICK_Q = 16  # words from one XCD queue's ticket counter to the next (64 B apart)
+XCDS_MAX = 8  # XCD queues
+TICK_WORDS = TICK_Q * (XCDS_MAX + 1)  # the queues' ticket counters, then the count of workgroups done taking (zero
+# between launches: the last workgroup done resets them)
+# Stages of an item (its K block s // P, packet s % P; counted back from its end S) of the next item's ticket:
+# taken, resolved (thread 0; a queue out of tickets: the others' in turn), read by every wave with the tile search (two
+# ballots), the tile's expert and sorted ids, its x offsets and W descriptors (before the next item's first loads)
+TK_END = (12, 9, 8, 7, 6)
+
+
+def land_row_bytes(I):
+    """Bytes a landing row takes (Spec.ROWB): I FP8, then its ceil(I / 128) f32 scales of the 1 x 128 groups."""
+    return I + 4 * -(-I // 128)
+
 
 XCD_CH = 40  # items of an XCD chunk
 NAME = "a8w4_w2h_gateup_lm128_g128"
@@ -160,8 +186,8 @@ def compile_gateup_lm(spec):
     exchange in the memory part of b + 1, the 8 waves' maxima read in b + 2, the FP8 and scale in stage b + 2); the
     next item's ticket in the stages S - TK_END (in the peeled end).
 
-    x's rows of rank s land in its inbox slot in midag.compile_x_order's order while this kernel runs,
-    flags[midag.xag_flag(W) + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of
+    x's rows of rank s land in its inbox slot in xfer.compile_x_order's order while this kernel runs,
+    flags[xfer.xag_flag(W) + s] counting them (x_tag(epoch[0], rows)); token t's row is xrow int32 [M]; an item of
     expert e is taken once every other rank's count reaches xneed int32 [W, E][s][e] (wave 0 waits, at most limit, then
     ERR_ENTRY in err; loaded into LDS at the start)."""
     N, K, E, WORLD, XCDS, CUS = 2 * spec.I, spec.H, spec.E, spec.W, spec.XCDS, spec.CUS

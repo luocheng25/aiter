@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Kernel-driven SDMA copies (the H-split Down's mid all-gather and push, midag.py): user-mode SDMA queues (KFD
+"""Kernel-driven SDMA copies (the H-split Down's mid all-gather and push, w2h/xfer.py): user-mode SDMA queues (KFD
 CREATE_QUEUE, SDMA_BY_ENG_ID), one per (device, peer) on an xGMI engine KFD recommends for the link, whose packets
 (SDMA 4.4.2) a kernel wave writes, then the write pointer and the doorbell. The doorbell page is ROCr's: the device
 must have run a kernel before a queue is created."""

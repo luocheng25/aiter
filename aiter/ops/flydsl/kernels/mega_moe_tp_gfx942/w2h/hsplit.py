@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""H-split Down helpers (kernels.md 3.5 E): lm_tiles, the row tiles of down_lm from the sort (on the device, no host
+"""H-split Down helpers (kernels.md 3.5 D, E): lm_tiles, the row tiles of down_lm from the sort (on the device, no host
 sync); route_sum, this rank's route sums of its H slice for the other ranks' tokens (X); compile_y, the home output
 of this rank's tokens: its own route sums, then what the other ranks pushed (Y); compile_cat_lamport, the ar stream
-H-split's exit a8w4_hsplit_cat_lamport (kernels.md 3.5 E3)."""
+H-split's exit a8w4_hsplit_cat_lamport (kernels.md 3.5 F)."""
 
 import functools
 
@@ -12,9 +12,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, rocdl
 
-from ..communication_ops_utils import atomic_add_global_at
-from . import midag
-from .common import (
+from ...communication_ops_utils import atomic_add_global_at
+from ..common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
@@ -42,8 +41,10 @@ from .common import (
     _when,
     launcher,
 )
-from .cross_rank import _canonical, _missing
-from .stream import AR_SENTINEL, _lds_base, _lds_put, _lds_word
+from ..cross_rank import _canonical, _missing
+from ..stream import _lds_base, _lds_put, _lds_word
+from . import xfer
+from .spec import AR_SENTINEL
 
 ROWS = 64  # rows of a sorted block
 LM_TILES_NAME = "a8w4_lm_tiles"
@@ -221,7 +222,7 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
     launch after the last push, WGS workgroups of 256 threads: first rank's own NP columns, home[t, rank NP + c] =
     the route sum of global token rank M / WORLD + t (compile_route_sum's, PITCH NP, from column 0) + shared[t, the
     same]; then per column group of GROUPS ((COL0, COLS, OFF, AT) each, in order) wave 0 of every workgroup waits
-    until every other rank's flags[AT + src] (AT: midag.push_flag's) is this call's epoch (at most limit, then
+    until every other rank's flags[AT + src] (AT: xfer.push_flag's) is this call's epoch (at most limit, then
     ERR_ENTRY in err) and the workgroup adds what they pushed (compile_push's landing: rank q's block [M / WORLD,
     COLS] BF16 at land + q STRIDE + OFF): home[t, q NP + COL0 + c] = land block q [t, c] + shared[t, q NP + COL0 + c].
     TW: as compile_route_sum's; SH False: no shared rows (not read; the stream tier's shared expert is a route)."""
@@ -250,8 +251,8 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
             _store(home, _add_bf16(words, _load(sh, hoff, 0, 4)) if SH else words, hoff)
 
         _loop(g, m * CHO, WGS * 256, own)
-        flags = _rsrc(_address(p_flags), midag.flag_words(WORLD) * 4)
-        want = midag._epoch(p_epoch)
+        flags = _rsrc(_address(p_flags), xfer.flag_words(WORLD) * 4)
+        want = xfer._epoch(p_epoch)
         peer = (lane < WORLD) & (lane != rank)
         for col0, cols, off, at in GROUPS:
             CH = cols // 8
@@ -284,12 +285,12 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
 @functools.cache
 def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
     """Launcher (loc, routes, out, tab, parity, err, M, rank, limit, land, lpar, slot, stream): the ar stream
-    H-split's exit (kernels.md 3.5 E3), out BF16 [M, WORLD NP] on every rank: columns q NP .. q NP + NP - 1 of token t
+    H-split's exit (kernels.md 3.5 F), out BF16 [M, WORLD NP] on every rank: columns q NP .. q NP + NP - 1 of token t
     rank q's route sum over the slots s < COLS of routes_q[loc[t, s]] (routes BF16 [rows, NP] by sorted row, loc int32
     [M, COLS], < 0: none; f32 adds in slot order, rounded to nearest even once). A wave a unit (token t, CAT_UNIT_COLS
     columns of this rank's NP): its sum (0xFFFF halves -> 0x7FFF: never the sentinel) -> out and every peer's inbox
     slot (parity[u], rank, unit) with system scope; token t's rows of every slot of the landing's parity lpar[0] (uint8
-    [2 parities, WORLD slots of slot bytes], ROWB-byte rows at t COLS ..: compile_a8w4_gateup_stream QPUSH's, this
+    [2 parities, WORLD slots of slot bytes], ROWB-byte rows at t COLS ..: compile_gateup_s ar's, this
     rank's Down H done with them) back to AR_SENTINEL; then every peer's piece of the unit from this rank's inbox -> out
     (at most limit -- none once err is set --, then ERR_SUM in err), those slots back to the sentinel (all ones), the
     unit's parity flipped. The workgroup arriving last at lpar[1] flips lpar[0] and zeroes lpar[1]. tab int64 [WORLD]

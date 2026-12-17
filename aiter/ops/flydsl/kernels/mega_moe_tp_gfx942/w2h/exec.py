@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The w2h family's executor (kernels.md 1.7): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
+"""The w2h family's executor (kernels.md 1.1): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
 ModelLayer.w2h_modes holds its comm mode, launched through the layer (its _launch, workspace, weights, error bits and
 wait limits): the decode (plan.HDecode), stream (plan.HStream; ar: in chunks) and prefill (plan.HPrefill) tiers."""
 
@@ -9,9 +9,9 @@ import importlib
 
 import torch
 
-from .. import cross_rank, hsplit, midag, plan, stream
+from .. import cross_rank, plan, stream
 from ..plan import HDecode, HStream
-from . import decode, down_lm, down_s, gateup_lm, gateup_s, xfer
+from . import decode, down_lm, down_s, gateup_lm, gateup_s, hsplit, xfer
 from . import entry as w2h_entry
 from .spec import CHB, CHB_S, Spec, device_premises
 
@@ -45,8 +45,8 @@ class Executor:
             key = (L._width(), L._weights.inter_padded)
             self._dh = L._ws.add_dhsplit(*key, ("w2h_ar", *key))
         elif self.decodes:
-            # a state of its own: its Down workgroups' parity words are not decode.compile_decode_fused_h's, and the
-            # decode kernels of the workspace's other layers count their Gate/Up tasks by their own topk
+            # a state of its own: the decode kernels of the workspace's other layers count their Gate/Up tasks by their
+            # own topk
             self._dh, self._de = L._ws.add_w2h_decode(L._width(), L._weights.inter_padded)
         if self.ar_streams:
             # a chunk's rows (its table's last stream row): the landing's routes, the exit's units of 256 columns
@@ -90,7 +90,7 @@ class Executor:
                    * Spec(W=m.world, H=m.hidden, I=m.inter, E=m.experts, TOPK=m.topk).SROWB for m in L._ws_mates())
 
     def _decode(self, c, x, tw, ids, home):
-        # plan.HDecode (kernels.md 3.2 A): the whole layer in one launch (decode.compile_decode): ag_rs this rank's
+        # plan.HDecode (kernels.md 3.2 B): the whole layer in one launch (decode.compile_decode): ag_rs this rank's
         # rows in (the entry fused in), their outputs into home; ar the batch's rows, its output into home.
         L, sp = self.layer, self.spec
         cfg, w, dh, e = L.cfg, L._weights, self._dh, self._de
@@ -107,7 +107,7 @@ class Executor:
         return home
 
     def _stream(self, c, x_local, tw, ids, home):
-        # plan.HStream (kernels.md 3.5 E2): the entry (quant_ag DIRECT) in the launch of the deterministic sort with
+        # plan.HStream (kernels.md 3.5 E): the entry (quant_ag) in the launch of the deterministic sort with
         # compact block starts (zeroing the chunk counters); gateup_s (the mid per 1 x 128 group into this rank's slot,
         # counting the chunks; its first workgroup submits the send: an SDMA queue to each peer POLLs the chunk counts,
         # COPYs this rank's compact rows of its landing slot to theirs, FENCEs their chunk flags); down_s (every rank's
@@ -135,11 +135,11 @@ class Executor:
         loc = torch.empty((M, cols), dtype=i32, device=dev)
         cs = torch.empty((blocks + 1,), dtype=i32, device=dev)
         ws.add_xag()
-        ws.add_gcnt(midag.CH_MAX + L._midag_rows() // midag.ROWS)
+        ws.add_gcnt(xfer.CH_MAX + L._midag_rows() // xfer.ROWS)
         cap = min(cfg.max_local_tokens * world, L._stream_end) * cols  # the landing's rows a slot
         ws.add_hland(self._land_bytes())
         chunks = -(-blocks // CHB_S)
-        assert M * cols <= cap and chunks <= midag.CH_MAX, (M, cap, chunks)
+        assert M * cols <= cap and chunks <= xfer.CH_MAX, (M, cap, chunks)
         grid = cross_rank.ag_grid(m, kw["WGS"])
         shared_wgs = -(-(-(-M // block_m) * block_m) // 256)
         assert grid <= cross_rank.AG_SORT_NWG and n_sort + shared_wgs < cross_rank.AG_SORT_GEN, (grid, n_sort, M)
@@ -172,7 +172,7 @@ class Executor:
         L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
         push = self._kernel(xfer.compile_push, sp, GROUP=0)
         L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * hn * 2, stride, 0)
-        groups = ((0, hn, 0, midag.push_flag(world, 0)),)
+        groups = ((0, hn, 0, xfer.push_flag(world, 0)),)
         y = self._kernel(hsplit.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=groups, TOPK=cols, COLS=cols,
                          TW=False, SH=False, WGS=wgs)
         args = (ws.gpush, home, home, ws.gflags, ws.gepoch, L._err, routes, loc, routes, M, rank, limit)
@@ -180,7 +180,7 @@ class Executor:
         return home
 
     def _stream_ar(self, c, x, tw, ids, out):
-        # plan.HStream on an ar table (kernels.md 3.5 E3): c's chunks of the batch's rows (past its table's last row,
+        # plan.HStream on an ar table (kernels.md 3.5 F): c's chunks of the batch's rows (past its table's last row,
         # equal chunks of at most that many) -> out BF16 [M, H] on every rank. A chunk: stream_prep's sort (the shared
         # expert's blocks first) quantizing x; gateup_s ar (each route's mid row quantized per row into every rank's
         # landing slot of the call's parity, by route); down_s ar (every rank's rows by route as they land, this rank's
@@ -229,7 +229,7 @@ class Executor:
         L._midag_ws()  # the landing, queues and flags (collective, the first batch)
         ws.add_xorder(max(m.experts for m in L._ws_mates()))  # its x_order's [W, E] rows within the workspace's
         perm, limit = ws.xperm[:m], L._limit_of(M)
-        order = self._kernel(midag.compile_x_order, WORLD=sp.W, TOPK=sp.TOPK, COLS=width, E=sp.E)
+        order = self._kernel(xfer.compile_x_order, WORLD=sp.W, TOPK=sp.TOPK, COLS=width, E=sp.E)
         L._launch(c.take("x_order").label, order, ids, perm, ws.xtab, rank, m)
         rows, src = xq[own].view(torch.int64), ws.xstage[:m]
         torch.index_select(rows, 0, perm, out=src.view(torch.int64))
@@ -237,13 +237,13 @@ class Executor:
         L._launch(c.take("x_send").label, send, ws.gsdma.desc, src, ws.qtab, ws.gtab, ws.gepoch, L._err, rank, m, limit)
         st = c.take("quant_ag")
         grid = cross_rank.ag_grid(m, dict(st.kw)["WGS"])
-        ag = cross_rank.compile_quant_ag(WORLD=sp.W, H=H, WIDTH=width, DIRECT=True, PREQ=True, HEAD=0)
+        ag = cross_rank.compile_quant_ag(WORLD=sp.W, H=H, WIDTH=width, PREQ=True, HEAD=0)
         args = (x, ids, tw, xq, xs, ido, two, ws.qtab, ws.qepoch, L._err, m, rank, limit, grid)
         L._launch(st.label, ag, *args)
         return xq, xs, ido, two
 
     def _prefill(self, c, x_local, tw, ids, home):
-        # plan.HPrefill (kernels.md 3.5 E): the entry (x all-gathered by SDMA in least-expert order); the whole shared
+        # plan.HPrefill (kernels.md 3.5 D): the entry (x all-gathered by SDMA in least-expert order); the whole shared
         # expert of this rank's rows on the side stream (_SharedLocal); the deterministic sort; send (an SDMA queue to
         # each peer POLLs the chunk counts, COPYs this rank's rows of its landing slot to theirs, FENCEs their flags);
         # gateup_lm (items of 2 sorted blocks of an expert x one 128-column group in sorted order, each once its
@@ -264,7 +264,7 @@ class Executor:
         routes, grid = local.routes, sort[2].numel()
         rows = grid * 64
         assert ws.growb == sp.ROWB and ws.grows % 64 == 0, (ws.growb, sp.ROWB, ws.grows)
-        assert midag.chunks_max(ws.grows, CHB) <= midag.CH_MAX, ws.grows
+        assert xfer.chunks_max(ws.grows, CHB) <= xfer.CH_MAX, ws.grows
         send = self._kernel(xfer.compile_send, sp)
         L._launch(c.take("send").label, send, ws.gsdma.desc, sort[3], ws.gcnt, ws.gtab, ws.gepoch, L._err, rank,
                   ws.grows, limit)
@@ -322,7 +322,7 @@ class Executor:
                           off)
             landed.append((gi, off, col0, cols))
             off += nb
-        groups = tuple((col0, cols, off, midag.push_flag(world, gi)) for gi, off, col0, cols in landed)
+        groups = tuple((col0, cols, off, xfer.push_flag(world, gi)) for gi, off, col0, cols in landed)
         y = self._kernel(hsplit.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=groups, TOPK=sp.TOPK,
                          COLS=loc.shape[1], WGS=4 * cus)
         # The side stream writes routes' shared rows and loc's last column; before Y the current stream reads neither

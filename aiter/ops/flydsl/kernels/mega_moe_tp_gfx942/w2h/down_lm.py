@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_down_lm<64 P>_w2h: the w2h family's prefill Down (kernels.md 3.4 D), large row tiles x CB columns of this rank's
+"""a8w4_down_lm<64 P>_w2h: the w2h family's prefill Down (kernels.md 3.4 E), large row tiles x CB columns of this rank's
 H / W over the whole K = W I, x the mid all-gather's landing (xfer.compile_send)."""
 
 import flydsl.compiler as flyc
@@ -39,9 +39,9 @@ from ..common import (
     launcher,
     weight_bytes,
 )
-from ..midag import CH_MAX
 from ..stream import _lds_base, _lds_store, _lds_vec
 from .spec import CB_CHOICES, CHB
+from .xfer import CH_MAX
 
 
 def _carry(lb, ub, init, fn):

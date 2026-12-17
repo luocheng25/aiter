@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Down_tp: the cross-rank sum streamed out of the prefill / streaming Down and its gather kernel.
-Design: kernels.md, 3.5 D (Down_tp) and 2.4."""
+Design: kernels.md 3.5 C (Down_tp) and 2.3."""
 
 import functools
 from dataclasses import dataclass
@@ -16,8 +16,6 @@ from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_REDUCE,
-    OWN_HOME,
-    OWN_TILE,
     POISON,
     SYS,
     _address,
@@ -61,9 +59,8 @@ def _wait(p_err, limit, poll):
 class DownTP:
     """Streamed cross-rank sum of the prefill / streaming Down: compute (C), reduce (X) and owner (Y) workgroups in one
     grid. WORLD 4 / 8 ranks, H, TOPK = loc's columns (a folded shared expert's included), TT tokens per tile, NSPLIT
-    column blocks (CW: their widths in 512 columns); NX / NY (NXT / NYT in the last block) X / Y workgroups per block,
-    GX / GY tiles per flag group; OWNER: OWN_TILE or OWN_HOME (no all-gather); XS: X applies the row scales (C rounds
-    route rows RTA). The route stores (C) are SYS."""
+    equal column blocks; NX / NY (NXT / NYT in the last block) X / Y workgroups per block, GX / GY tiles per flag
+    group; a tile owned by rank tile % WORLD, its sums all-gathered. The route stores (C) are SYS."""
 
     WORLD: int
     H: int
@@ -76,9 +73,6 @@ class DownTP:
     NYT: int = 128
     GX: int = 4
     GY: int = 2
-    CW: tuple = ()
-    OWNER: int = OWN_TILE
-    XS: int = 0
     # Eighths of task_pad before a block's X / Y workgroups: AX <= AY keeps Y(q) after X(q) in every grid.
     AX: int = 2
     AY: int = 6
@@ -86,14 +80,7 @@ class DownTP:
     def __post_init__(self):
         assert self.WORLD in WORLDS, self.WORLD
         assert 0 <= self.AX <= self.AY <= 8, (self.AX, self.AY)
-        if self.CW:
-            assert (
-                len(self.CW) == self.NSPLIT
-                and min(self.CW) >= 1
-                and 512 * sum(self.CW) == self.H
-            ), (self.CW, self.NSPLIT, self.H)
-        else:
-            assert self.H % (512 * self.NSPLIT) == 0, (self.H, self.NSPLIT)
+        assert self.H % (512 * self.NSPLIT) == 0, (self.H, self.NSPLIT)
         assert self.NSPLIT <= NSPLIT_MAX, self.NSPLIT
         assert self.TT in TILE_TOKENS, self.TT
         assert 1 <= self.TOPK <= 64, self.TOPK
@@ -106,56 +93,20 @@ class DownTP:
             self.NYT,
         )
         assert 1 <= self.GX <= 8 and 1 <= self.GY <= 8, (self.GX, self.GY)
-        for w in set(self._widths()):
-            assert self._upw(w) * self.TOPK <= 64, (self.TT, self.TOPK, w)
+        assert self._upw() * self.TOPK <= 64, (self.TT, self.TOPK)
         assert self.GY * self.WORLD <= 64, (self.GY, self.WORLD)
-        assert self.OWNER in (OWN_TILE, OWN_HOME), self.OWNER
-        assert self.XS in (0, 1), self.XS
-
-    @property
-    def AG(self):
-        return self.OWNER == OWN_TILE
-
-    @property
-    def dest(self):
-        return "dp" if self.OWNER == OWN_HOME else "ar"
 
     def down_name(self, tier, block_m):
-        return tp_name(f"a8w4_down_{tier}_bm{block_m}", self.dest)
+        return tp_name(f"a8w4_down_{tier}_bm{block_m}", "ar")
 
     def gather_name(self):
-        return tp_name("a8w4_down", self.dest, "_gather" if self.AG else "_wait")
+        return tp_name("a8w4_down", "ar", "_gather")
 
-    def _upw(self, w=None):
-        return -(-self.TT * (w or self.H // self.NSPLIT // 512) // 4)
-
-    def _widths(self):
-        return self.CW or (self.H // self.NSPLIT // 512,) * self.NSPLIT
+    def _upw(self):
+        return -(-self.TT * (self.H // self.NSPLIT // 512) // 4)
 
     def _col0(self, q):
-        if not self.CW:
-            return q * (self.H // self.NSPLIT)
-        starts = [512 * sum(self.CW[:s]) for s in range(self.NSPLIT)]
-        if isinstance(q, int):
-            return starts[q]
-        col = fx.Int32(0)
-        for s in range(1, self.NSPLIT):
-            col = (q >= s).select(fx.Int32(starts[s]), col)
-        return col
-
-    def _width_of(self, q):
-        w = fx.Int32(self.CW[0])
-        for s in range(1, self.NSPLIT):
-            w = (q == s).select(fx.Int32(self.CW[s]), w)
-        return w
-
-    def _by_width(self, q, fn):
-        if not self.CW:
-            fn(None)
-            return
-        width = self._width_of(q)
-        for w in sorted(set(self.CW)):
-            _when(width == w, lambda w=w: fn(w))
+        return q * (self.H // self.NSPLIT)
 
     def _counts(self, q):
         S, NX, NY = self.NSPLIT, self.NX, self.NY
@@ -208,14 +159,8 @@ class DownTP:
 
     def finish(self, role, idx, blk, a):
         _when(role == ROLE_COMPUTE, lambda: self._signal(a, blk))
-        _when(
-            role == ROLE_REDUCE,
-            lambda: self._by_width(blk, lambda w: self._reduce(a, blk, idx, w)),
-        )
-        _when(
-            role == ROLE_OWNER,
-            lambda: self._by_width(blk, lambda w: self._owner(a, blk, idx, w)),
-        )
+        _when(role == ROLE_REDUCE, lambda: self._reduce(a, blk, idx))
+        _when(role == ROLE_OWNER, lambda: self._owner(a, blk, idx))
 
     def _signal(self, a, part):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -233,7 +178,7 @@ class DownTP:
     def _geometry(self, M, tpq, p_tab, rank):
         W = self.WORLD
         ROW = 2 * self.H
-        tiles, rps, home, tpr = _tiles(M, self.TT, W, self.OWNER)
+        tiles, rps = _tiles(M, self.TT, W)
         slots = tpq * NSPLIT_MAX
         return {
             "ROW": ROW,
@@ -244,32 +189,24 @@ class DownTP:
             "inbox_bytes": rps * (W * ROW),
             "flag_bytes": slots * ((W + 1) * 4),
             "out_bytes": M * ROW,
-            "home": home,
-            "tpr": tpr,
-            "out0": 0 if self.AG else rank * home,
-            "own_out_bytes": M * ROW if self.AG else home * ROW,
+            "out0": 0,
+            "own_out_bytes": M * ROW,
         }
 
     def _owner_of(self, tile):
         return tile % self.WORLD
 
     def _owned(self, rank, g):
-        if self.OWNER == OWN_TILE:
-            return (g["tiles"] - rank + (self.WORLD - 1)) // self.WORLD
-        return g["tpr"]
+        return (g["tiles"] - rank + (self.WORLD - 1)) // self.WORLD
 
     def _owned_tile(self, rank, i):
         return rank + self.WORLD * i
 
     def _span(self, tile, g, M):
-        if self.OWNER == OWN_TILE:
-            return tile * self.TT, M, tile // self.WORLD
-        owner = tile % self.WORLD
-        i = tile // self.WORLD
-        return owner * g["home"] + i * self.TT, (owner + 1) * g["home"], i
+        return tile * self.TT, M, tile // self.WORLD
 
-    def _units(self, t0, q, M, w=None):
-        CH = w or self.H // self.NSPLIT // 512
+    def _units(self, t0, q, M):
+        CH = self.H // self.NSPLIT // 512
         UNITS = self.TT * CH
         tid = fx.Int32(gpu.thread_id("x"))
         lane = tid & 63
@@ -285,11 +222,11 @@ class DownTP:
             units.append((token, col * 2, ok))
         return units
 
-    def _reduce(self, a, q, j, w=None):
+    def _reduce(self, a, q, j):
         W, TT, TOPK, G = self.WORLD, self.TT, self.TOPK, self.GX
-        CH = w or self.H // self.NSPLIT // 512
+        CH = self.H // self.NSPLIT // 512
         UNITS = TT * CH
-        UPW = self._upw(w)
+        UPW = self._upw()
         g = self._geometry(a.M, a.tpq, a.p_tab, a.rank)
         ROW, rps, tab, tiles = g["ROW"], g["rps"], g["tab"], g["tiles"]
         tid = fx.Int32(gpu.thread_id("x"))
@@ -300,11 +237,6 @@ class DownTP:
         flags = [_rsrc(_entry(tab, W, 2, p), g["flag_bytes"]) for p in range(W)]
         ep_rsrc = _rsrc(_address(a.p_epoch), g["slots"] * 4)
         loc_rsrc = _rsrc(_address(a.p_loc), M * (TOPK * 4))
-        if self.XS:
-            TR = a.topk
-            sc_rsrc = _rsrc(_address(a.p_a_scale), M * (TR * 4))
-            # No bound but _DROP's: read at loc's sorted rows only.
-            sw_rsrc = _rsrc(_address(a.p_weights), _DROP)
         ctr_rsrc = _rsrc(_address(a.p_ctr), self.NSPLIT * 4)
         src_base = _address(a.p_routes)
         cnt = self._counts(q)[0]
@@ -339,28 +271,6 @@ class DownTP:
             offset = ok.select(token * (TOPK * 4) + lk * 4, fx.Int32(_DROP))
             return fx.Int32(_load(loc_rsrc, offset, 0, 1, aux=SYS)[0])
 
-        def scale_load(i, loc):
-            idx = wave + 4 * lu
-            t0, end, _ = self._span(tile_of(i), g, M)
-            token = t0 + idx // CH
-            ok = (lane < UPW * TOPK) & (i < n) & (token < end) & (idx < UNITS)
-            ok = ok & (lk < TR) & (loc >= 0)
-            ms = _load_if(sc_rsrc, ok, token * (TR * 4) + lk * 4, 1)[0]
-            sw = _load_if(sw_rsrc, ok, loc * 4, 1)[0]
-            return [fx.Int32(ms), fx.Int32(sw)]
-
-        def row_scales(loc, ms, sw):
-            routed = ms.bitcast(fx.Float32) * sw.bitcast(fx.Float32)
-            scale = (lk < TR).select(routed, fx.Float32(1.0))
-            return (loc >= 0).select(scale, fx.Float32(0.0)).bitcast(fx.Int32)
-
-        def lane_word(value, at):
-            return fx.Int32(
-                rocdl.readlane(
-                    fx.Int32.ir_type, value.ir_value(), fx.Int32(at).ir_value()
-                )
-            )
-
         def step_loads(i, slots):
             words = []
             for u in range(UPW):
@@ -384,47 +294,32 @@ class DownTP:
             )
 
         def body(i, state):
-            if self.XS:
-                words, loc_i, loc_next = state[:-4], state[-4], state[-3]
-                scales = row_scales(loc_i, state[-2], state[-1])
-            else:
-                words, loc_i, loc_next = state[:-2], state[-2], state[-1]
+            words, loc_next = state[:-2], state[-1]
             tile = tile_of(i)
             owner = _uniform(self._owner_of(tile))
             t0, _, i_own = self._span(tile, g, M)
             region = (rank + (W - 1) - owner) & (W - 1)
             base = region * rps + i_own * TT - t0
             dest = _rsrc(_pick(inbox_addr, owner), g["inbox_bytes"])
-            sc_next = []
             rows = [[fx.Uint32(w) for w in words[4 * m : 4 * m + 4]] for m in range(UPW * TOPK)]
-            if self.XS:
-                partials = [
-                    _sum_bf16(rows[v * TOPK : (v + 1) * TOPK], [lane_word(scales, v * TOPK + k) for k in range(TOPK)])
-                    for v in range(UPW)
-                ]
-            else:
-                partials = [_sum_bf16(rows[v * TOPK : (v + 1) * TOPK]) for v in range(UPW)]
-            if self.XS:
-                sc_next = scale_load(i + 1, loc_next)  # the next tile's scales
+            partials = [_sum_bf16(rows[v * TOPK : (v + 1) * TOPK]) for v in range(UPW)]
             words = step_loads(i + 1, loc_next)  # the next tile's routes
             loc_far = loc_load(i + 2)
             for v in range(UPW):
                 token, col2, ok = unit(i, v)
                 _store_if(dest, partials[v], ok, (base + token) * ROW + col2, SYS)
             _when((i % G == G - 1) | (i == n - 1), lambda: release(i))
-            return words + [loc_next, loc_far] + sc_next
+            return words + [loc_next, loc_far]
 
         loc0 = loc_load(fx.Int32(0))
         start = step_loads(fx.Int32(0), loc0) + [loc0, loc_load(fx.Int32(1))]
-        if self.XS:
-            start += scale_load(fx.Int32(0), loc0)
         # Nothing in flight into the loop: its waits count only the previous iteration's memory operations.
         rocdl.s_waitcnt(vmcnt=0)
         _loop_carry(0, n, 1, start, body)
 
-    def _owner(self, a, q, j, w=None):
+    def _owner(self, a, q, j):
         W, TT, G = self.WORLD, self.TT, self.GY
-        UPW = self._upw(w)
+        UPW = self._upw()
         g = self._geometry(a.M, a.tpq, a.p_tab, a.rank)
         ROW, rps, tab = g["ROW"], g["rps"], g["tab"]
         tid = fx.Int32(gpu.thread_id("x"))
@@ -444,7 +339,7 @@ class DownTP:
         def loads(i):
             t0, end, _ = self._span(self._owned_tile(rank, i), g, M)
             parts = []
-            for token, col2, ok in self._units(t0, q, end, w):
+            for token, col2, ok in self._units(t0, q, end):
                 for s in range(W):
                     row = ((s + (W - 1) - rank) & (W - 1)) * rps + i * TT - t0 + token
                     parts.append(
@@ -474,7 +369,7 @@ class DownTP:
             for k in range(G):
                 i = first + k
                 t0, end, _ = self._span(self._owned_tile(rank, i), g, M)
-                units = self._units(t0, q, end, w)
+                units = self._units(t0, q, end)
                 totals = [_sum_bf16(parts[u * W : (u + 1) * W]) for u in range(UPW)]
                 if k + 1 < G:
                     parts = loads(i + 1)
@@ -482,8 +377,6 @@ class DownTP:
                     ok = ok & (i < owned)
                     offset = token * ROW + col2
                     _store_if(out_rsrc, total, ok, offset - g["out0"] * ROW)
-                    if not self.AG:
-                        continue
                     for p in range(W):
                         _store_if(landing[p], total, ok & (rank != p), offset, SYS)
             ok = (tid < G) & (first + tid < owned)
@@ -513,16 +406,13 @@ class TPArgs:
     tpq: object
     limit: object
     task_pad: object
-    p_a_scale: object = None
-    p_weights: object = None
-    topk: object = None
 
 
 @functools.cache
-def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
+def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1):
     """Launcher (out, tab, epoch, ctr, err, M, rank, tpq, limit, nwg, stream) of Down_tp's second kernel: copies the
-    rows the other ranks' owners summed from landing into out (OWN_HOME: only waits for them), G items per workgroup,
-    nwg = ceil(NSPLIT * tiles / G), and zeroes ctr."""
+    rows the other ranks' owners summed from landing into out, G items per workgroup, nwg = ceil(NSPLIT * tiles / G),
+    and zeroes ctr."""
     assert 1 <= G <= 64, G
     spec = DownTP(
         WORLD=WORLD,
@@ -532,10 +422,7 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
         NSPLIT=NSPLIT,
         NX=4,
         NY=4,
-        OWNER=OWNER,
-        CW=CW,
     )
-    AG = spec.AG
 
     def body(p_out, p_tab, p_epoch, p_ctr, p_err, M, rank, tpq, limit, nwg):
         tid = fx.Int32(gpu.thread_id("x"))
@@ -570,37 +457,25 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
                 want = epoch & _EPOCH_BITS
                 _wait(p_err, limit, _ag_pending(own_flags, ag0, v, want, p_err, lane))
 
-                def rows_of(w):
-                    rows = []
-                    t0, end, _ = spec._span(tile, g, M)
-                    for token, col2, ok in spec._units(t0, q, end, w):
-                        offset = ok.select(token * ROW + col2, drop)
-                        rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
-                    for words, offset in rows:
-                        _store(out_rsrc, words, offset)
-
-                if AG:
-                    spec._by_width(q, rows_of)
+                rows = []
+                t0, end, _ = spec._span(tile, g, M)
+                for token, col2, ok in spec._units(t0, q, end):
+                    offset = ok.select(token * ROW + col2, drop)
+                    rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
+                for words, offset in rows:
+                    _store(out_rsrc, words, offset)
                 _store_if(ep_rsrc, [epoch], tid == 0, v * 4)
 
             _when(_uniform(spec._owner_of(tile)) != rank, copy)
 
-        gpb = (tiles + (G - 1)) // G if CW else None
-
         def group(i):
-            if CW:
-                qi = i // gpb
-                t0g = (i - qi * gpb) * G
-                q = qi
-                tile = t0g + lane
-            else:
-                f0 = i * G
-                f = f0 + lane
-                q = f // tiles
-                tile = f - q * tiles
+            f0 = i * G
+            f = f0 + lane
+            q = f // tiles
+            tile = f - q * tiles
             live = (
                 (lane < G)
-                & (tile < tiles if CW else f < total)
+                & (f < total)
                 & (spec._owner_of(tile) != rank)
             )
             v = q * tpq + tile
@@ -608,33 +483,25 @@ def compile_tp_gather(*, WORLD, H, TT, NSPLIT, G=1, OWNER=OWN_TILE, CW=()):
             want = epoch & _EPOCH_BITS
             _wait(p_err, limit, _ag_pending(own_flags, ag0, v, want, p_err, lane, live))
 
-            def rows_of(w):
-                rows = []
-                for k in range(G):
-                    if CW:
-                        qg, tg = qi, t0g + k
-                        mine = tg < tiles
-                    else:
-                        fg = f0 + k
-                        qg = fg // tiles
-                        tg = fg - qg * tiles
-                        mine = fg < total
-                    mine = mine & (spec._owner_of(tg) != rank)
-                    t0, end, _ = spec._span(tg, g, M)
-                    for token, col2, ok in spec._units(t0, qg, end, w):
-                        offset = (ok & mine).select(token * ROW + col2, drop)
-                        rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
-                for words, offset in rows:
-                    _store(out_rsrc, words, offset)
-
-            if AG:
-                spec._by_width(q, rows_of)
+            rows = []
+            for k in range(G):
+                fg = f0 + k
+                qg = fg // tiles
+                tg = fg - qg * tiles
+                mine = fg < total
+                mine = mine & (spec._owner_of(tg) != rank)
+                t0, end, _ = spec._span(tg, g, M)
+                for token, col2, ok in spec._units(t0, qg, end):
+                    offset = (ok & mine).select(token * ROW + col2, drop)
+                    rows.append((_load(own_landing, offset, 0, 4, aux=SYS), offset))
+            for words, offset in rows:
+                _store(out_rsrc, words, offset)
             _store_if(ep_rsrc, [epoch], live & (tid < 64), v * 4)
 
         if G == 1:
             _loop(first, total, nwg, item)
         else:
-            _loop(first, NSPLIT * gpb if CW else (total + (G - 1)) // G, nwg, group)
+            _loop(first, (total + (G - 1)) // G, nwg, group)
 
     @flyc.kernel(name=spec.gather_name(), known_block_size=[256, 1, 1])
     def kernel(

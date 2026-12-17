@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_gateup_bm{B}_sh[_ag]_q[_ar]: the w2h family's stream Gate/Up (kernels.md 3.2 B, 3.5 E2, E3): sorted blocks
+"""a8w4_w2h_gateup_bm{B}_sh[_ag]_q[_ar]: the w2h family's stream Gate/Up (kernels.md 3.2 D, 3.5 E, F): sorted blocks
 of B rows streaming their expert's w1 (16-byte layout; the shared expert's blocks fused in), the mid quantized per
 1 x 128 group of this rank's I slice into its landing slot by compact row, counted per chunk for xfer.compile_send (CS);
 ar: per row into every rank's landing by route."""
@@ -76,10 +76,9 @@ from ..stream import (
     _xcd_routed,
     _xcd_shared,
     _zeros,
-    ar_ptab_words,
 )
 from . import xfer
-from .spec import CHB_S
+from .spec import CHB_S, ar_ptab_words
 
 GROUP_WAVES = 8  # blocks of 64 rows, no tail group: a workgroup's waves, a 1 x 128 group (16 gate / up channels a wave)
 PAIR_WAVES = 4  # else: 64 channels a workgroup, a group over a pair of workgroups
@@ -101,10 +100,11 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
     """Launcher (x, w, w_delta, land, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, M, shared_w,
     shared_scale, [tab, epoch, err, m, rank, limit,] cnt, qsync, qerr, qlimit, cs, desc, stab, sepoch, srank, srows,
     task_num, stream) of the stream
-    tier's Gate/Up (spec: Spec; w1_w16; H % 1024 with HEAD): the common.ACTS[spec.ACT] mid of each route of x FP8
-    [M, H] (x_scale f32 [M]) in sorted blocks of BM (16 / 32 / 64) rows (compile_stream_prep DET / CSTART / FUSED's);
+    tier's Gate/Up (spec: Spec; H % 1024 with HEAD): the common.ACTS[spec.ACT] mid of each route of x FP8
+    [M, H] (x_scale f32 [M]) in sorted blocks of BM (16 / 32 / 64) rows (entry.compile_entry_sort's; ar:
+    compile_stream_prep's);
     w / w_delta / w_scale f32 [E, 2I]: this rank's I slice of w1 in the 16-byte layout of common.py (gate rows first);
-    blocks of expert E the shared expert's (shared_w: weights.shared_stream_w1 W16, shared_scale f32 [2I], their loads'
+    blocks of expert E the shared expert's (shared_w: weights.shared_stream_w1, shared_scale f32 [2I], their loads'
     cache policy bits AUX). Each block's mid is quantized per 1 x 128 group (the last one T wide when spec.T) as
     row_quant_fp8 quantizes a row, into land, this rank's landing slot uint8 [rows, spec.SROWB] by compact row (sorted
     block b's valid rows at cs[b] ..: I FP8, then the row's spec.NG f32 group scales, group k's at byte I + 4 k),
@@ -116,20 +116,20 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
     workgroup adds 1 to its block's chunk counter cnt[b // CHB_S] once its stores are done (entry.compile_entry_sort
     zeroed them); one more workgroup, launched first, submits the mid all-gather's packets (xfer.send_stream: desc,
     stab = Workspace.htab, its epoch sepoch, srank, srows rows a slot, qerr, qlimit). HEAD (the fused entry,
-    kernels.md 3.2 B): x is this rank's quant_ag inbox (Workspace.entry_views, tab = Workspace.qtab) after quant_ag
+    kernels.md 3.2 D): x is this rank's quant_ag inbox (Workspace.entry_views, tab = Workspace.qtab) after quant_ag
     HEAD, which wrote this rank's m rows at rank m, every rank's scales and the first HEAD 1024 K-bytes of every rank's
     rows; min(AG_PUSHERS, 64 / W) workgroups send the rest of this rank's rows to every peer and flag each chunk with
     epoch[0]; the blocks wait for a chunk's flags before loading it (limit, ERR_ENTRY in err). RXCD > 0: the routed
     blocks in XCD chunks of RXCD sorted blocks (stream._xcd_routed).
-    MODE "ar" (the ar stream tier, kernels.md 3.5 E3; no HEAD; compile_stream_prep FUSED's sort): launcher (x, ..., M,
-    shared_w, shared_scale, qs, qsync, qerr, qlimit, ptab, ppar, qpar, task_num, stream); a workgroup is 64 channels of
-    a block (I / 64 of them, PAIR_WAVES waves), the rows' abs-max taken over the block's workgroups through qsync int32
-    [task_num QSYNC_WORDS] (as above), each row quantized as row_quant_fp8 quantizes it into land, this rank's slot of
-    its own landing (spec.AROWB-byte rows: route (token, slot)'s at row token COLS + slot, I FP8 then the row's f32
-    scale and 12 zero bytes), and every peer's (ptab int64 [W - 1] as int32, stream.ar_ptab_words: each peer's address
-    of this rank's slot, rank + 1 + k's at k), all qpar x ppar[0] bytes past those addresses (the call's parity), with
-    system scope and no flag (the data is the flag: stream.AR_SENTINEL until written; a workgroup's 64 channels of a row
-    one 64-byte run); qs unread."""
+    MODE "ar" (the ar stream tier, kernels.md 3.2 D, 3.5 F; no HEAD; compile_stream_prep FUSED's sort): launcher (x,
+    ..., M, shared_w, shared_scale, qs, qsync, qerr, qlimit, ptab, ppar, qpar, task_num, stream); a workgroup is 64
+    channels of a block (I / 64 of them, PAIR_WAVES waves), the rows' abs-max taken over the block's workgroups through
+    qsync int32 [task_num QSYNC_WORDS] (as above), each row quantized as row_quant_fp8 quantizes it into land, this
+    rank's slot of its own landing (spec.AROWB-byte rows: route (token, slot)'s at row token COLS + slot, I FP8 then the
+    row's f32 scale and 12 zero bytes), and every peer's (ptab int64 [W - 1] as int32, ar_ptab_words: each peer's
+    address of this rank's slot, rank + 1 + k's at k), all qpar x ppar[0] bytes past those addresses (the call's
+    parity), with system scope and no flag (the data is the flag: AR_SENTINEL until written; a workgroup's 64 channels
+    of a row one 64-byte run); qs unread."""
     AR = MODE == "ar"
     assert MODE in ("ag_rs", "ar") and (HEAD is None or not AR), (MODE, HEAD)
     I, K, TOPK, E, NF, T = spec.I, spec.H, spec.COLS, spec.E, spec.NF, spec.T

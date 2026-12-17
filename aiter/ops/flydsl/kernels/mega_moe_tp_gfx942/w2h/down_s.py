@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_down_stream_h_w2h_bm{B}_sh_g128 / _ar: the w2h family's stream Down H (kernels.md 3.5 E2, E3): each sorted
+"""a8w4_down_stream_h_w2h_bm{B}_sh_g128 / _ar: the w2h family's stream Down H (kernels.md 3.4 C, 3.5 E, F): each sorted
 block's rows of every rank's landing slot (the stream Gate/Up's 1 x 128 quantized mid, xfer.compile_send CS; ar: its
 per-row quantized mid by route) times this rank's H / W columns of w2h over the whole K, the route rows scaled by their
 weights."""
@@ -45,10 +45,8 @@ from ..common import (
     sorted_blocks,
     weight_bytes,
 )
-from ..midag import CH_MAX
 from ..stream import (
     _LUT_LDS,
-    AR_SENTINEL,
     _block_head,
     _f32,
     _first,
@@ -63,7 +61,8 @@ from ..stream import (
     _xcd_shared,
     _zeros,
 )
-from .spec import CHB_S
+from .spec import AR_SENTINEL, CHB_S
+from .xfer import CH_MAX
 
 W_AUX = 2  # cache policy bits of the routed weight loads
 
@@ -84,7 +83,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
     """Launcher (land, w, w_delta, out, sorted_ids, sorted_weights, sorted_expert_ids, num_valid, w_scale, M, flags,
     epoch, err, rank, slot, limit, cs, shared_w, shared_scale, task_num, stream) of the stream tier's Down H (spec:
     Spec) on sorted blocks of BM (16 / 32 / 64) rows: land uint8 [W, slot bytes], slot q rank q's I slice of the mid by
-    compact row (sorted block b's valid rows at cs[b] .., compile_stream_prep CSTART's; spec.SROWB bytes a row,
+    compact row (sorted block b's valid rows at cs[b] .., entry.compile_entry_sort's; spec.SROWB bytes a row,
     compile_gateup_s's); w / w_delta / w_scale f32 [E, HN] w2h (this rank's HN = H / W rows over the whole K = W I in
     the 16-byte layout of
     common.py, K in weights.w2h_k_order) -> out BF16 [task_num BM, HN] by sorted row (padding rows untouched):
@@ -94,13 +93,14 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
     A block first waits until every other rank's flag of the chunk (CHB_S blocks) of its next block (its own when last)
     is this call's epoch (flags[q CH_MAX + chunk], epoch[0]: xfer.compile_send's; at most limit, then ERR_ENTRY in err):
     the SDMA lands a queue's chunks in order, and a block's last landing line may hold the next block's first bytes.
-    Blocks of expert E take shared_w ([W] x weights.shared_stream_w2 of each slice [HN, I], W16) and shared_scale f32
-    [W, HN] (each group's dot product x its scale x the slice's channel factor; their loads' cache policy bits AUX),
+    Blocks of expert E take shared_w ([W] x weights.shared_stream_w2 of each slice [HN, I], the 8-byte order) and
+    shared_scale f32 [W, HN] (each group's dot product x its scale x the slice's channel factor; their loads' cache
+    policy bits AUX),
     launched first (stream._xcd_shared); RXCD > 0: the routed blocks in XCD chunks of RXCD sorted blocks.
-    MODE "ar" (the ar stream tier, kernels.md 3.5 E3; flags and cs unread; compile_stream_prep FUSED's sort): land is
-    the landing every rank's compile_gateup_s ar writes, uint8 [2 parities, W slots of slot bytes] (epoch[0]: this
+    MODE "ar" (the ar stream tier, kernels.md 3.4 C, 3.5 F; flags and cs unread; compile_stream_prep FUSED's sort): land
+    is the landing every rank's compile_gateup_s ar writes, uint8 [2 parities, W slots of slot bytes] (epoch[0]: this
     call's parity), route (token, slot)'s row at token COLS + slot of each slot, spec.AROWB bytes: I FP8 then the row's
-    f32 scale; a slice's rows loaded with system scope and re-read until no data word is stream.AR_SENTINEL (at most
+    f32 scale; a slice's rows loaded with system scope and re-read until no data word is AR_SENTINEL (at most
     limit -- none once err is set --, then ERR_ENTRY in err); each slice's dot product (its units in one f32 chain) x
     the row's scale (acc = fma(dot, scale, acc), the first a product)."""
     AR = MODE == "ar"

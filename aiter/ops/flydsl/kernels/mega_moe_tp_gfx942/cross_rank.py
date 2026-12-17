@@ -1,37 +1,30 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Cross-rank kernels (kernels.md 3.5 B-C, 3.1 A, 2.4): route + cross-rank sum a8w4_moesum_{ar,rs}_lamport, the
-reduction after Down a8w4_[moesum_]{ar,rs}_flag and the DP entry a8w4_quant_ag."""
+"""Cross-rank kernels (kernels.md 3.5 B, 3.1 A, 2.3): route + cross-rank sum a8w4_moesum_ar_lamport and the DP entry
+a8w4_quant_ag (its body also the w2h family's stream entry's)."""
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import gpu, rocdl
+from flydsl.expr import gpu
 
-from ..communication_ops_utils import atomic_add_global_at
 from .common import (
     _DROP,
     _EPOCH_BITS,
-    DESTS,
     ERR_ENTRY,
-    ERR_REDUCE,
     ERR_SUM,
-    OWN_HOME,
-    POISON,
     SYS,
     WORLDS,
     _abs_bits_max,
     _address,
-    _ag_pending,
     _ballot_any,
     _entry,
     _f32_pairs,
     _flag_peers,
     _fp8_byte,
     _fp8_word_q,
-    _home,
     _keep,
     _lanes_max,
     _load,
@@ -50,7 +43,6 @@ from .common import (
     _store,
     _store_if,
     _sum_bf16,
-    _tiles,
     _token_rows,
     _uniform,
     _uniform_if,
@@ -72,8 +64,7 @@ def landing_words(UNITS):
     return 2 * UNITS * (_UNIT_BYTES // 4)
 
 
-def moesum_lamport_name(DEST):
-    return tp_name("a8w4_moesum", DEST, "_lamport")
+MOESUM_LAMPORT_NAME = tp_name("a8w4_moesum", "ar", "_lamport")
 
 
 def _missing(words):
@@ -99,21 +90,20 @@ def _canonical(words):
 
 
 @functools.cache
-def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
+def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS):
     """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2, 4 or 8)
-    ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once.
-    H % 512 == 0; out BF16 [M, H] ("dp": this rank's [M / WORLD, H]); tab int64 [2, WORLD] (as int32) inbox / landing
-    addresses; parity int32 [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048).
-    Each rank owns a unit per call (ar: M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
+    ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once, on every
+    rank. H % 512 == 0; out BF16 [M, H]; tab int64 [2, WORLD] (as int32) inbox / landing addresses; parity int32
+    [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048). Each rank owns a unit per
+    call (M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
     assert WORLD in WORLDS, WORLD
     assert H % 512 == 0, H
     assert 0 < TOPK <= 64, TOPK
-    assert DEST in DESTS, DEST
     CB = H // 512
     ROW = 2 * H
     INBOX = inbox_words(UNITS, WORLD) * 4
     LANDING = landing_words(UNITS) * 4
-    TABLES = 2 if DEST == "ar" else 1
+    TABLES = 2
     ONES = [fx.Uint32(0xFFFFFFFF)] * 4
 
     def body(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit):
@@ -170,45 +160,29 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
                 inbox = _rsrc(_pick(bases[:WORLD], owner), INBOX)
                 _store(inbox, sent, slot(rank), SYS)
 
-            if DEST == "ar":
-                owner = u & (WORLD - 1)
-                landing = [_rsrc(b, LANDING) for b in bases[WORLD:]]
-                own_landing = _rsrc(_pick(bases[WORLD:], rank), LANDING)
-                at = buf * (UNITS * _UNIT_BYTES) + pack
-                out = _rsrc(_address(p_out), M * ROW)
+            owner = u & (WORLD - 1)
+            landing = [_rsrc(b, LANDING) for b in bases[WORLD:]]
+            own_landing = _rsrc(_pick(bases[WORLD:], rank), LANDING)
+            at = buf * (UNITS * _UNIT_BYTES) + pack
+            out = _rsrc(_address(p_out), M * ROW)
 
-                def as_owner():
-                    total = _canonical(_sum_bf16(receive()))
-                    _store(out, total, t * ROW + col2)
-                    for p in range(WORLD):
-                        _store_if(landing[p], total, rank != p, at, SYS)
+            def as_owner():
+                total = _canonical(_sum_bf16(receive()))
+                _store(out, total, t * ROW + col2)
+                for p in range(WORLD):
+                    _store_if(landing[p], total, rank != p, at, SYS)
 
-                def as_peer():
-                    send(owner)
+            def as_peer():
+                send(owner)
 
-                    def poll():
-                        got = _load(own_landing, at, 0, 4, aux=SYS)
-                        return _ballot_any(_missing(got)), got
+                def poll():
+                    got = _load(own_landing, at, 0, 4, aux=SYS)
+                    return _ballot_any(_missing(got)), got
 
-                    late, got = _spin(poll, wait_limit, carry=4, cast=fx.Uint32)
-                    _store(own_landing, ONES, at, SYS)
-                    _store(out, got, t * ROW + col2)
-                    _report_timeout(late & (lane == 0), p_err, ERR_SUM)
-
-            else:
-                owner = _home(t, M, WORLD)
-                local = M >> (WORLD.bit_length() - 1)
-
-                def as_owner():
-                    total = _sum_bf16(receive())
-                    _store(
-                        _rsrc(_address(p_out), local * ROW),
-                        total,
-                        (t - rank * local) * ROW + col2,
-                    )
-
-                def as_peer():
-                    send(owner)
+                late, got = _spin(poll, wait_limit, carry=4, cast=fx.Uint32)
+                _store(own_landing, ONES, at, SYS)
+                _store(out, got, t * ROW + col2)
+                _report_timeout(late & (lane == 0), p_err, ERR_SUM)
 
             _when(owner == rank, as_owner)
             _when(owner != rank, as_peer)
@@ -221,7 +195,7 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
 
         _when(u < M * CB, unit)
 
-    @flyc.kernel(name=moesum_lamport_name(DEST), known_block_size=[256, 1, 1])
+    @flyc.kernel(name=MOESUM_LAMPORT_NAME, known_block_size=[256, 1, 1])
     def kernel(
         p_loc: fx.Pointer,
         p_src: fx.Pointer,
@@ -238,160 +212,10 @@ def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS, DEST):
     return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1), extra=("nwg",))
 
 
-REDUCE_FLAG_NAME = tp_name("a8w4_moesum", "dp", "_flag")
-
-
-@functools.cache
-def compile_reduce_flag(*, WORLD, H, TOPK):
-    """Launcher (loc, src, out, tab, epoch, err, M, rank, slots, limit, nwg, stream): out = this rank's [M / WORLD, H]
-    of the sum over WORLD (2, 4 or 8) ranks of their BF16 partials sum_k src[loc[t, k]] (BF16 routes by sorted row,
-    loc int32 [M, TOPK], < 0: none), rounded once; a tile is a token, summed by its home rank (OWN_HOME, no
-    broadcast). H % 512 == 0; tab int64 [3, WORLD] (as int32) landing / inbox / flags; epoch int32 [slots], slots >=
-    tiles; err int32 [1]; limit in LIMIT_TICKS; nwg workgroups of 256 threads."""
-    assert WORLD in WORLDS, WORLD
-    assert H % 512 == 0, H
-    assert 0 < TOPK <= 64, TOPK
-    TT = 1  # tokens per tile
-    ROW = 2 * H  # bytes of a BF16 row
-    CH = H // 512  # 512-column chunks of a row
-    ITEMS = TT * CH  # (token, chunk) items of a tile
-    IPW = -(-ITEMS // 4)  # items per wave
-
-    def body(p_loc, p_src, p_out, p_tab, p_epoch, p_err, M, rank, slots, limit, nwg):
-        tid = fx.Int32(gpu.thread_id("x"))
-        lane = tid & 63
-        wave = _uniform(tid >> 6)
-        first = fx.Int32(gpu.block_id("x"))
-        tiles, rps, home, _ = _tiles(M, TT, WORLD, OWN_HOME)
-        inbox_bytes = rps * ((WORLD - 1) * ROW)
-        flag_bytes = slots * ((WORLD + 1) * 4)
-        ag0 = slots * WORLD
-        tab = _rsrc(_address(p_tab), 3 * WORLD * 8)
-        inbox_addr = [_entry(tab, WORLD, 1, p) for p in range(WORLD)]
-        flags = [_rsrc(_entry(tab, WORLD, 2, p), flag_bytes) for p in range(WORLD)]
-        own_inbox = _rsrc(_entry(tab, WORLD, 1, rank), inbox_bytes)
-        own_flags = _rsrc(_entry(tab, WORLD, 2, rank), flag_bytes)
-        out_rsrc = _rsrc(_address(p_out), home * ROW)
-        ep_rsrc = _rsrc(_address(p_epoch), slots * 4)
-        err_rsrc = _rsrc(_address(p_err), 4)
-        src_base = _address(p_src)
-        loc_rsrc = _rsrc(_address(p_loc), M * (TOPK * 4))
-
-        def place(tile):
-            owner = _uniform(tile % WORLD)
-            t0 = owner * home + (tile // WORLD) * TT
-            return owner, t0, owner * home + home
-
-        def item(t0, j, end):
-            idx = wave + 4 * j
-            token = t0 + idx // CH
-            col = (idx % CH) * 512 + lane * 8
-            ok = token < end
-            if 4 * j + 3 >= ITEMS:
-                ok = ok & (idx < ITEMS)
-            return token, col * 2, ok
-
-        def wait(poll):
-            return _wave0_wait(poll, limit, err_rsrc, p_err, lane, wave, ERR_REDUCE)
-
-        def epoch_of(tile):
-            return fx.Int32(_uniform(_load(ep_rsrc, tile * 4, 0, 1)[0])) + 1
-
-        def tile_body(tile):
-            owner, t0, end = place(tile)
-            base = (tile // WORLD) * TT - t0
-            epoch = epoch_of(tile)
-
-            items = []
-            for j in range(IPW):
-                token, col2, ok = item(t0, j, end)
-                rows = _token_rows(src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW)
-                partial = _sum_bf16(rows)
-                items.append((partial, token, col2, ok))
-                rocdl.sched_barrier(0)
-
-            def owner_part():
-                pending = _peers_pending(own_flags, tile, epoch, lane, rank, WORLD)
-                # Only wave 0 knows whether the wait gave up: then thread 0 poisons the AG flags.
-                poison = (wait(pending) != 0).select(fx.Int32(POISON), fx.Int32(0))
-                for partial, token, col2, ok in items:
-                    parts = []
-                    for s in range(WORLD):
-                        region = (s + (WORLD - 1) - rank) & (WORLD - 1)
-                        row = region * rps + base + token
-                        got = _load_if(
-                            own_inbox, ok & (rank != s), row * ROW + col2, 4, aux=SYS
-                        )
-                        parts.append(
-                            [(rank == s).select(w, g) for w, g in zip(partial, got)]
-                        )
-                    total = _sum_bf16(parts)
-                    _store_if(out_rsrc, total, ok, (token - owner * home) * ROW + col2)
-                    rocdl.sched_barrier(0)
-                _flag_peers(
-                    flags,
-                    lambda: [(epoch & _EPOCH_BITS) | poison],
-                    lambda p: ((tid == 0) & (rank != p)).select(
-                        (ag0 + tile) * 4, fx.Int32(_DROP)
-                    ),
-                )
-                _store_if(ep_rsrc, [epoch], tid == 0, tile * 4)
-
-            def peer_part():
-                owner_inbox = _rsrc(_pick(inbox_addr, owner), inbox_bytes)
-                region = (rank + (WORLD - 1) - owner) & (WORLD - 1)
-                for partial, token, col2, ok in items:
-                    row = region * rps + base + token
-                    _store_if(owner_inbox, partial, ok, row * ROW + col2, SYS)
-                _flag_peers(
-                    flags,
-                    lambda: [epoch],
-                    lambda p: ((tid == 0) & (owner == p)).select(
-                        (tile * WORLD + rank) * 4, fx.Int32(_DROP)
-                    ),
-                )
-
-            _when(owner == rank, owner_part)
-            _when(owner != rank, peer_part)
-
-        def wait_body(tile):
-            # A tile's other ranks wait for its owner's flag (no rows come back: OWN_HOME).
-            owner = place(tile)[0]
-
-            def wait_owner():
-                epoch = epoch_of(tile)
-                want = epoch & _EPOCH_BITS
-                wait(_ag_pending(own_flags, ag0, tile, want, p_err, lane))
-                _store_if(ep_rsrc, [epoch], tid == 0, tile * 4)
-
-            _when(owner != rank, wait_owner)
-
-        _loop(first, tiles, nwg, tile_body)
-        _loop(first, tiles, nwg, wait_body)
-
-    @flyc.kernel(name=REDUCE_FLAG_NAME, known_block_size=[256, 1, 1])
-    def kernel(
-        p_loc: fx.Pointer,
-        p_src: fx.Pointer,
-        p_out: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_epoch: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        slots: fx.Int32,
-        limit: fx.Int32,
-        nwg: fx.Int32,
-    ):
-        body(p_loc, p_src, p_out, p_tab, p_epoch, p_err, M, rank, slots, limit, nwg)
-
-    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1))
-
-
 def ag_push(x_rsrc, ids_rsrc, tw_rsrc, inbox, m, rank, lane, wave, H, WIDTH):
-    """One workgroup: this rank's m rows (x BF16, ids / tw [m, WIDTH]) into an inbox (a peer's or its own) as
-    compile_quant_ag's push writes them (not DIRECT): the bytes of compile_stream_prep at row rank * m + r, then the
-    scale, ids and weights."""
+    """One workgroup: this rank's m rows (x BF16, ids / tw [m, WIDTH]) into an inbox (a peer's or its own) as records
+    of H + AG_META bytes (the w2h family's ag_rs decode entry): the bytes of compile_stream_prep at row rank * m + r,
+    then the scale, ids and weights."""
     REC = H + AG_META
     MW = 1 + 2 * WIDTH
 
@@ -510,20 +334,17 @@ def _ag_fp8_words(values, scale, recip, odd):
     )
 
 
-def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=False):
+def quant_ag_body(*, WORLD, H, WIDTH, PREQ=False, HEAD=None, SORT=False):
     """compile_quant_ag's workgroup: body(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg[, w])
-    (w: the push workgroup, default the block id). SORT (DIRECT, no PREQ; stream.compile_stream_prep ENTRY): the rows'
-    ids and weights first, written through on every rank and flagged R[w][rank] = this call's epoch on every rank
-    (this one too: the same kernel's sorting workgroups wait for them, ag_sort_arrive); the epoch stored back only
-    once those workgroups arrived (AG_SORT_GEN on the count at AG_SDONE of epoch [AG_EPOCH_WORDS]), so that they read
-    every push workgroup's epoch of this call."""
+    (w: the push workgroup, default the block id). SORT (no PREQ; w2h/entry.compile_entry_sort): the rows' ids and
+    weights first, written through on every rank and flagged R[w][rank] = this call's epoch on every rank (this one
+    too: the same kernel's sorting workgroups wait for them); the epoch stored back only once those workgroups arrived
+    (AG_SORT_GEN on the count at AG_SDONE of epoch [AG_EPOCH_WORDS]), so that they read every push workgroup's epoch
+    of this call."""
     assert WORLD in WORLDS, WORLD
     assert H % AG_CHUNK == 0, H
     assert 1 <= WIDTH <= AG_WIDTH_MAX, WIDTH
-    assert DIRECT or not PREQ
-    assert DIRECT or HEAD is None
-    assert not SORT or (DIRECT and not PREQ), (SORT, DIRECT, PREQ)
-    REC = H + AG_META
+    assert not SORT or not PREQ, (SORT, PREQ)
     CHUNKS = H // 1024
     SENT = CHUNKS if HEAD is None else HEAD
     assert 0 <= SENT <= CHUNKS, HEAD
@@ -554,7 +375,7 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
         M = m * WORLD
         quads = (m + 3) // 4
         tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
-        rec_bytes = M * (H + 4 * MW) if DIRECT else M * REC
+        rec_bytes = M * (H + 4 * MW)
         flag_bytes = (ag_entry_flag_words(WORLD) if SORT else ag_flag_words(WORLD)) * 4
         peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
         peer_inbox = [_rsrc(_entry(tab, WORLD, 0, p), rec_bytes) for p in peers]
@@ -610,7 +431,7 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
             return id_word, tw_word
 
         def meta_at(g):
-            # DIRECT: lane 0's scale, lanes 1 .. 2 WIDTH the ids and weights of row g in the inbox's regions
+            # lane 0's scale, lanes 1 .. 2 WIDTH the ids and weights of row g in the inbox's regions
             xs0 = M * H
             ido0 = xs0 + M * 4 - 4
             two0 = ido0 + M * (WIDTH * 4) - WIDTH * 4
@@ -657,7 +478,7 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
                     _store_if(xq_rsrc, words, live, g * H + col)
                     for inbox in peer_inbox if c < SENT else []:
                         _store_if(
-                            inbox, words, live, g * (H if DIRECT else REC) + col, SYS
+                            inbox, words, live, g * H + col, SYS
                         )
                 scale_bits = scale.bitcast(fx.Uint32)
             if SORT:
@@ -670,7 +491,7 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
                 )
                 meta_ok = ok & (lane < MW)
                 store_meta(g, ok, meta)
-            at = meta_at(g) if DIRECT else g * REC + H + lane * 4
+            at = meta_at(g)
             for inbox in peer_inbox:
                 _store_if(inbox, [meta], meta_ok, at, SYS)
 
@@ -683,29 +504,6 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
             at = meta_at(rank * m + r)
             for inbox in [own_inbox] + peer_inbox:
                 _store_if(inbox, [word], ok & (lane >= 1) & (lane < MW), at, SYS)
-
-        def copy(q):
-            r = q * 4 + wave
-            ok = r < m
-            cols = columns(ok)
-            rows = []
-            for s in peers:
-                g = s * m + r
-                got = [
-                    (
-                        _load_if(own_inbox, live, g * REC + col, 4, aux=SYS),
-                        live.select(g * H + col, fx.Int32(_DROP)),
-                    )
-                    for col, live in cols
-                ]
-                meta = _load_if(
-                    own_inbox, ok & (lane < MW), g * REC + H + lane * 4, 1, aux=SYS
-                )[0]
-                rows.append((g, got, meta))
-            for g, got, meta in rows:
-                for words, at in got:
-                    _store(xq_rsrc, words, at)
-                store_meta(g, ok, meta)
 
         if SORT:
             # Read before R[w][rank] goes out: no sorting workgroup of this call arrives before it.
@@ -727,8 +525,6 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
         _wave0_wait(
             pending, limit, err_rsrc, p_err, lane, wave, ERR_ENTRY, gave_up=False
         )
-        if not DIRECT:
-            _loop(w, quads, nwg, copy)
         if SORT:
 
             def unsorted():
@@ -743,53 +539,20 @@ def quant_ag_body(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None, SORT=
     return body
 
 
-def ag_sort_arrive(WORLD, p_tab, p_epoch, p_err, rank, limit, nwg, j, n_sort):
-    """A sorting workgroup j of the n_sort (< AG_SORT_GEN) of a quant_ag_body SORT entry (nwg <= AG_SORT_NWG push
-    workgroups): wait (wave 0, bounded, ERR_ENTRY) until every push workgroup's routes landed here (R[w][s] at its
-    epoch + 1, read now: the push workgroups store it back only after this generation arrived), then arrive once
-    (j 0 tops the generation up to AG_SORT_GEN)."""
-    tid = fx.Int32(gpu.thread_id("x"))
-    lane = tid & 63
-    wave = _uniform(tid >> 6)
-    tab = _rsrc(_address(p_tab), 2 * WORLD * 8)
-    own_flags = _rsrc(_entry(tab, WORLD, 1, rank), ag_entry_flag_words(WORLD) * 4)
-    ep_rsrc = _rsrc(_address(p_epoch), AG_EPOCH_WORDS * 4)
-    err_rsrc = _rsrc(_address(p_err), 4)
-    live = lane < nwg
-    want = (fx.Int32(_load_if(ep_rsrc, live, lane * 4, 1, aux=SYS)[0]) + 1) & _EPOCH_BITS
-    flags = (ag_route_flag0(WORLD) + lane * WORLD) * 4
-
-    def pending():
-        seen = _load_if(own_flags, live, flags, WORLD, aux=SYS)
-        late = fx.Int32(seen[0]) != want
-        for s in range(1, WORLD):
-            late = late | (fx.Int32(seen[s]) != want)
-        return _ballot_any(live & late)
-
-    _wave0_wait(pending, limit, err_rsrc, p_err, lane, wave, ERR_ENTRY, gave_up=False)
-    step = (j == 0).select(fx.Int32(AG_SORT_GEN + 1) - n_sort, fx.Int32(1))
-    _when(
-        tid == 0,
-        lambda: atomic_add_global_at(_address(p_epoch) + fx.Int64(AG_SDONE * 4), step),
-    )
-
-
 @functools.cache
-def compile_quant_ag(*, WORLD, H, WIDTH, DIRECT=False, PREQ=False, HEAD=None):
+def compile_quant_ag(*, WORLD, H, WIDTH, PREQ=False, HEAD=None):
     """Launcher (x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg, stream): all ranks' m rows of
     x BF16 [m, H], ids int32 / tw f32 [m, WIDTH] -> xq FP8 [WORLD * m, H] (the bytes of compile_stream_prep), xs f32
-    [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m. WORLD 2, 4 or 8, H % 1024 == 0,
-    WORLD * m * (H + AG_META) < 2**31; tab int64 [2, WORLD] (as int32) inbox / flags, epoch int32 [AG_EPOCH_WORDS],
-    nwg = ag_grid(m) (the same on every rank). Reusing the inbox in the next call relies on this call's
-    reduce-scatter exit hearing from every peer (m >= 1). DIRECT: the outputs are this rank's inbox
-    (Workspace.entry_views), every rank writes its rows there on every rank and nothing is copied; the next call's
-    writes then rely on this call's last reads of them coming before its reduce-scatter sends (not so on the decode
-    tier). PREQ (DIRECT; kernel ag_name(True)): this rank's rows are in its slot of xq / xs already (the same bytes,
-    compile_row_quant_fp8) and only sent; x is not read. HEAD (DIRECT; kernel ag_name(PREQ, True)): only the first
-    HEAD 1024-byte chunks of each row go to the peers with the scales, ids and weights (the stream Gate/Up's fused
-    entry sends the rest); the whole rows stay in this rank's slot."""
+    [WORLD * m], ido / two [WORLD * m, WIDTH], rank r's rows at r * m: this rank's inbox (Workspace.entry_views),
+    every rank writes its rows there on every rank. WORLD 2, 4 or 8, H % 1024 == 0, WORLD * m * (H + AG_META) <
+    2**31; tab int64 [2, WORLD] (as int32) inbox / flags, epoch int32 [AG_EPOCH_WORDS], nwg = ag_grid(m) (the same on
+    every rank). The next call's writes rely on this call's last reads of the inbox coming before its reduce-scatter
+    sends (m >= 1). PREQ (kernel ag_name(True)): this rank's rows are in its slot of xq / xs already (the same bytes,
+    compile_row_quant_fp8) and only sent; x is not read. HEAD (kernel ag_name(PREQ, True)): only the first HEAD
+    1024-byte chunks of each row go to the peers with the scales, ids and weights; the whole rows stay in this rank's
+    slot."""
     SENT = H // 1024 if HEAD is None else HEAD
-    body = quant_ag_body(WORLD=WORLD, H=H, WIDTH=WIDTH, DIRECT=DIRECT, PREQ=PREQ, HEAD=HEAD)
+    body = quant_ag_body(WORLD=WORLD, H=H, WIDTH=WIDTH, PREQ=PREQ, HEAD=HEAD)
 
     @flyc.kernel(name=ag_name(PREQ, SENT < H // 1024), known_block_size=[256, 1, 1])
     def kernel(

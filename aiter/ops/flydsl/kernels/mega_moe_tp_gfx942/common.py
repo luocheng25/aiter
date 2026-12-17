@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Helpers of all kernels (MXFP4 layout and decode, buffer / LDS access, FP8 row quantization, cross-rank sync) and
-mid kernels row_quant_fp8, a8w4_shared_mid. Design: kernels.md 2.1, 2.3, 2.4, 3.6."""
+mid kernels row_quant_fp8, a8w4_shared_mid. Design: kernels.md 2.1, 2.2, 2.3, 3.3, 3.6."""
 
 import dataclasses
 import inspect
@@ -12,7 +12,6 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl._mlir.dialects import rocdl as rocdl_dialect
-from flydsl.expr import arith as farith
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -22,21 +21,14 @@ from ..communication_ops_utils import atomic_or_global_at, memrealtime
 from ..moe_gemm_2stage.gfx9_fp8 import common as fxh
 from ..moe_gemm_2stage.gfx9_fp8.common import BufferTensor
 
-# Layout per expert of N rows x K (prepare_moe_a8w4_ptpc_weight): q uint8 [N/16, K/64, 4, 16, 8], lane 16b + r reads
-# K 16b..16b+15 of row r, dword c = K 8c..8c+7, byte i = k_i | k_(i+4) << 4; d uint8 [N/16, ceil(K/256), 2, 16, 4] =
-# 8 * min(cmax - code, MAX_DELTA) of 32-K group 2kb + h at [kb // 4, h, r, kb % 4]; s f32 [N] = 2**(cmax - 132).
-W_BLOCK_BYTES = 512
-D_BLOCK_BYTES = 128
-MAX_DELTA = 11
-# The 16-byte layout of Pro's w2 (w2_w16, K % 128 == 0): q uint8 [N/16, K/128, 4, 16, 16], lane 16g + r reads K 32g..32g+31
-# of row r (one E8M0 group), dword c = K 8c..8c+7 with the byte order above; d uint8 [N/16, ceil(K/512), 4, 16, 4] =
-# 8 * min(cmax - code, MAX_DELTA) of group g of 128-K block 4kd + b at [kd, g, r, b]; s as above.
+# The 16-byte layout per expert of N rows x K (prepare_moe_a8w4_ptpc_weight, K % 128 == 0): q uint8 [N/16, K/128, 4,
+# 16, 16], lane 16g + r reads K 32g..32g+31 of row r (one E8M0 group), dword c = K 8c..8c+7, byte i = k_i | k_(i+4) <<
+# 4; d uint8 [N/16, ceil(K/512), 4, 16, 4] = 8 * min(cmax - code, MAX_DELTA) of group g of 128-K block 4kd + b at
+# [kd, g, r, b]; s f32 [N] = 2**(cmax - 132).
 W16_BLOCK_BYTES = 1024
 W16_D_BLOCK_BYTES = 256
-
-
-def delta_dwords(k):
-    return (k // 64 + 3) // 4
+W_BLOCK_BYTES = 512  # half a 16-row x 64-K FP8 block (the shared expert's in the decode kernels)
+MAX_DELTA = 11
 
 
 def delta_dwords_w16(k):
@@ -45,10 +37,6 @@ def delta_dwords_w16(k):
 
 def weight_bytes(n, k):
     return n * k // 2
-
-
-def delta_bytes(n, k):
-    return n // 16 * delta_dwords(k) * D_BLOCK_BYTES
 
 
 def delta_bytes_w16(n, k):
@@ -158,16 +146,6 @@ def swiglu_clamp(gate, up, limit):
     return fx.minnumf(gate, top), fx.minnumf(fx.maxnumf(up, fx.Float32(-limit)), top)
 
 
-def lane_offsets(tid, K):
-    lane = tid % 64
-    wave = tid // 64
-    KB = K // 64
-    KQ = delta_dwords(K)
-    w_off = lane * 8 + wave * (KB * W_BLOCK_BYTES)
-    d_off = (lane // 32) * 64 + (lane % 16) * 4 + wave * (KQ * D_BLOCK_BYTES)
-    return fx.Int32(w_off), fx.Int32(d_off)
-
-
 _DROP = 0x7FFFFF00  # past every buffer: loads return 0, stores are dropped
 
 
@@ -241,28 +219,8 @@ def _bpermute(address, value):
     return fx.Int32(rocdl.ds_bpermute(T.i32, _raw(address), _raw(value)))
 
 
-def _swap_halves(vals, is_up, partner):
-    gate, up = [], []
-    for k in range(4):
-        keep = is_up.select(vals[4 + k], vals[k])
-        send = is_up.select(vals[k], vals[4 + k])
-        got = _bpermute(partner, send.bitcast(fx.Int32)).bitcast(fx.Float32)
-        gate.append(is_up.select(got, keep))
-        up.append(is_up.select(keep, got))
-    return gate, up
-
-
 def _pack64(lo, hi):
     return Vec.from_elements([lo, hi], fx.Uint32).bitcast(fx.Int64)[0]
-
-
-def _decode(raw, lut):
-    lo, hi = lut
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    even = ((raw << 4) & sign) | _perm(hi, lo, raw & mag)
-    odd = (raw & sign) | _perm(hi, lo, (raw >> 4) & mag)
-    return _pack64(even, odd)
 
 
 def _decode_pair(raw, lut):
@@ -317,12 +275,6 @@ def _fp8_raw(q):
 def _fp8_byte(q):
     byte = _fp8_raw(q)
     return (byte == fx.Uint32(0x80)).select(fx.Uint32(0), byte)
-
-
-def _clamp240(q):
-    return fx.Float32(
-        farith.minnumf(farith.maxnumf(q, fx.Float32(-240.0)), fx.Float32(240.0))
-    )
 
 
 def _uniform_if(cond, then_fn, else_words):
@@ -566,14 +518,6 @@ def _fp8_word_q(q0, q1, q2, q3):
     return mag | (packed & keep)
 
 
-def _store_at(rsrc, value, voffset, soffset, aux=0):
-    # One buffer store of value (any width: a dword, an i8) at voffset + soffset.
-    rocdl_dialect.RawPtrBufferStoreOp(
-        _raw(value), rsrc, fx.Int32(voffset).ir_value(), fx.Int32(soffset).ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
-    )
-
-
 def _fp8_words_fast(values, quant):
     q = [quant(v) for v in values]
     return Vec.from_elements(
@@ -591,7 +535,6 @@ POISON = 1 << 30  # AG flag bit: the owner gave up waiting; the low bits hold th
 _EPOCH_BITS = POISON - 1
 _LIMIT_SHIFT = 10  # limit unit: 1024 ticks of the 100 MHz timer
 LIMIT_TICKS = 1 << _LIMIT_SHIFT
-OWN_TILE, OWN_HOME = 0, 1
 DESTS = ("ar", "dp")  # result on every rank / on the token's home rank only
 WORLDS = (2, 4, 8)  # the ranks the cross-rank kernels take (powers of 2: peer (rank + k) & (WORLD - 1))
 
@@ -603,14 +546,10 @@ def tp_name(base, dest, tail=""):
     return base + ("_rs" if dest == "dp" else "_ar") + tail
 
 
-def _tiles(M, TT, WORLD, OWNER):
-    # (tiles, inbox rows per source rank, home rows, tiles per rank); OWN_HOME tiles each home's rows apart.
-    if OWNER == OWN_TILE:
-        tiles = (M + (TT - 1)) // TT
-        return tiles, (tiles + (WORLD - 1)) // WORLD * TT, None, None
-    home = M // WORLD
-    tpr = (home + (TT - 1)) // TT
-    return tpr * WORLD, tpr * TT, home, tpr
+def _tiles(M, TT, WORLD):
+    # (tiles, inbox rows per source rank) of Down_tp: tile t owned by rank t % WORLD.
+    tiles = (M + (TT - 1)) // TT
+    return tiles, (tiles + (WORLD - 1)) // WORLD * TT
 
 
 def _when(cond, fn, else_fn=None):
