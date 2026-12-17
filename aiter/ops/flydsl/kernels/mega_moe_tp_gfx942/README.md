@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-17 12:15）· 目标：把 DeepSeek-V4.1-Flash TP4 的 AR 与 DP 各档都切到 w2h 新族，输出与基线逐位相同、不慢；Flash MTP TP4 当作换参数的 Flash（w1 改 16 B、只存 w2h，AR 与 DP 都切新族，不要求逐位、过 FP32 判据、不慢）；删 Flash / MTP 独用的旧 kernel 与 8 B 布局，重写 kernels.md 并过听讲（M1–M3）；M4：Pro AR 也切 w2h 新族、ar 借 ag_rs 的权重（单节点可同时部署），删整个 TP 排法族；Pro AR 对 M4 不逐位（FP32 + 各卡与两次调用逐位），部署范围（eager ≤ 256、graph ≤ 136）几何不慢、单例最多慢 5%；Flash、MTP、Pro DP 对 M3 逐位（1× 相对冻结基线）· 已完成 5 个里程碑（含本提交 M4） · 累计 1.009× · 下一步：写报告
+> 由 mf 生成（12-17 16:55）· 目标：把 DeepSeek-V4.1-Flash TP4 的 AR 与 DP 各档都切到 w2h 新族，输出与基线逐位相同、不慢；Flash MTP TP4 当作换参数的 Flash（w1 改 16 B、只存 w2h，AR 与 DP 都切新族，不要求逐位、过 FP32 判据、不慢）；删 Flash / MTP 独用的旧 kernel 与 8 B 布局，重写 kernels.md 并过听讲（M1–M3）；M4：Pro AR 也切 w2h 新族、ar 借 ag_rs 的权重（单节点可同时部署），删整个 TP 排法族；Pro AR 对 M4 不逐位（FP32 + 各卡与两次调用逐位），部署范围（eager ≤ 256、graph ≤ 136）几何不慢、单例最多慢 5%；Flash、MTP、Pro DP 对 M3 逐位（1× 相对冻结基线）· 已完成 6 个里程碑（含本提交 M5a） · 累计 — · 下一步：M5 等价重构精简代码：删死参数与死分支、去重、提公共构件（IR 不变）、删全部注释与极简 docstring、文件 19 → 约 11 个；kernels.md 小节重排、删（M4 删）占位、改新文件名
 
 <!-- /mf:summary -->
 
@@ -144,46 +144,46 @@ Pro AR 换到 H 切：部署范围内 14 例几何 1.019×（对 M4a 1.014×；�
 - MTP 对原冻结基线不逐位（w1 改 16 B 布局、换到 H 切），过同一判据、两次调用逐位。
 
 <!-- mf:perf -->
-基线来源（mf 记录）：12-17 03:47 冻结于提交 `52a4f1a14e`，bench 跑 3 次取中位数，GPU0,1,2,3,4,5,6,7，噪声 ±0.45%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py --cases pro_layer_tp8_m1 pro_layer_tp8_m2 pro_layer_tp8_m4 pro_layer_tp8_m8 pro…`。对照实现与精度参考的来源见本节手写部分。
+基线来源（mf 记录）：12-17 16:38 冻结于提交 `4fe9041125`，bench 跑 3 次取中位数，GPU0,1,2,3,4,5,6,7，噪声 ±0.30%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py --cases pro_layer_tp8_m1 pro_layer_tp8_m2 pro_layer_tp8_m4 pro_layer_tp8_m8 pro…`。对照实现与精度参考的来源见本节手写部分。
 
-最近的性能里程碑 M4：相对冻结基线 1.009×，相对 M4a 1.007×（mf 复核 V16：同卡 ABBA 4 对，GPU0,1,2,3,4,5,6,7，噪声 ±0.60%）。
+最近的性能里程碑 M4：相对当时的冻结基线 1.009×（mf 复核 V16，旧 bench）。之后 bench 改了（重新冻结于 `4fe9041125`，含 M4 的代码）：下表是当前代码在新 bench 上的逐 case 数据。
 
-<details><summary>逐 case（30 个，mf 生成）</summary>
+<details><summary>逐 case（30 个，mf 冻结 3 次中位，当前代码）</summary>
 
-| case | 基线 | 当前 | 累计加速 | 增量加速 | 对照 µs | 当前/对照 | 基线 TB/s | 当前 TB/s | 对照 TB/s | 基线 TFLOPS | 当前 TFLOPS | 对照 TFLOPS |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| ds_dp4_m1 | 54.5 | 54.09 | 1.004× | 1.005× | 138.54 | 0.391 | 2.26 (42.7%) | 2.28 (43.0%) | 0.89 (16.8%) | 9.09 (0.3%) | 9.16 (0.4%) | 3.58 (0.1%) |
-| ds_dp4_m4096 | 3336.88 | 3298.74 | 1.012× | 1.019× | 6155.79 | 0.536 | 0.58 (10.9%) | 0.58 (11.0%) | 0.31 (5.9%) | 608 (23.3%) | 615 (23.5%) | 330 (12.6%) |
-| ds_layer_tp4_g1 | 19.24 | 19.26 | 0.999× | 0.994× | 18.77 | 1.029 | 1.96 (37.0%) | 1.96 (37.0%) | 2.01 (38.0%) | 6.44 (0.2%) | 6.43 (0.2%) | 6.60 (0.3%) |
-| ds_layer_tp4_g136 | 481.105 | 481.7 | 0.998× | 1.002× | 495.98 | 0.970 | 3.42 (64.5%) | 3.42 (64.5%) | 3.32 (62.6%) | 35.0 (1.3%) | 35.0 (1.3%) | 34.0 (1.3%) |
-| ds_layer_tp4_m1 | 20.915 | 20.93 | 0.998× | 0.997× | 30.11 | 0.695 | 1.81 (34.1%) | 1.80 (34.0%) | 1.25 (23.7%) | 5.92 (0.2%) | 5.92 (0.2%) | 4.11 (0.2%) |
-| ds_layer_tp4_m16 | 156.85 | 156.455 | 1.002× | 1.000× | 157.99 | 0.990 | 2.65 (49.9%) | 2.65 (50.0%) | 2.63 (49.6%) | 12.6 (0.5%) | 12.7 (0.5%) | 12.5 (0.5%) |
-| ds_layer_tp4_m256 | 508.35 | 507.77 | 1.001× | 1.000× | 526.90 | 0.963 | 3.56 (67.2%) | 3.56 (67.3%) | 3.43 (64.8%) | 62.4 (2.4%) | 62.4 (2.4%) | 60.2 (2.3%) |
-| mtp_dp4_m1 | 37.28 | 37.51 | 0.995× | 0.999× | 65.51 | 0.573 | 1.78 (33.6%) | 1.77 (33.3%) | 1.01 (19.1%) | 7.59 (0.3%) | 7.55 (0.3%) | 4.32 (0.2%) |
-| mtp_layer_tp4_m1 | 15.67 | 15.65 | 1.000× | 0.995× | 23.66 | 0.661 | 1.50 (28.3%) | 1.50 (28.3%) | 0.99 (18.7%) | 4.52 (0.2%) | 4.52 (0.2%) | 2.99 (0.1%) |
-| mtp_layer_tp4_m64 | 167.72 | 167.22 | 1.001× | 1.003× | 182.95 | 0.914 | 2.96 (55.8%) | 2.96 (55.9%) | 2.71 (51.1%) | 27.0 (1.0%) | 27.1 (1.0%) | 24.8 (0.9%) |
-| pro_dp8_m1 | 85.7 | 86.01 | 0.996× | 0.994× | 133.97 | 0.642 | 2.41 (45.4%) | 2.40 (45.2%) | 1.54 (29.0%) | 10.8 (0.4%) | 10.8 (0.4%) | 6.90 (0.3%) |
-| pro_dp8_m2 | 149.54 | 148.72 | 1.005× | 1.004× | 172.79 | 0.861 | 2.59 (48.9%) | 2.61 (49.2%) | 2.24 (42.3%) | 12.4 (0.5%) | 12.4 (0.5%) | 10.7 (0.4%) |
-| pro_dp8_m8 | 324.415 | 326.35 | 0.995× | 0.995× | 342.50 | 0.952 | 3.41 (64.4%) | 3.39 (64.0%) | 3.23 (61.0%) | 22.8 (0.9%) | 22.7 (0.9%) | 21.6 (0.8%) |
-| pro_dp8_m32 | 483.23 | 483.53 | 0.999× | 1.001× | 512.15 | 0.944 | 3.50 (66.1%) | 3.50 (66.1%) | 3.31 (62.4%) | 61.2 (2.3%) | 61.2 (2.3%) | 57.8 (2.2%) |
-| pro_dp8_m512 | 1244.39 | 1246.32 | 1.000× | 1.002× | 1765.13 | 0.706 | 1.39 (26.2%) | 1.39 (26.2%) | 0.98 (18.5%) | 381 (14.6%) | 380 (14.5%) | 268 (10.3%) |
-| pro_dp8_m4096 | 5777.67 | 5839.99 | 0.989× | 0.998× | 11607.33 | 0.503 | 0.32 (6.0%) | 0.31 (5.9%) | 0.16 (3.0%) | 656 (25.1%) | 649 (24.8%) | 326 (12.5%) |
-| pro_layer_tp8_g1 | 18.51 | 17.57 | 1.060× | 1.025× | 18.82 | 0.934 | 1.89 (35.7%) | 1.99 (37.6%) | 1.86 (35.1%) | 6.25 (0.2%) | 6.58 (0.3%) | 6.14 (0.2%) |
-| pro_layer_tp8_g8 | 82.48 | 84.605 | 0.975× | 0.975× | 93.33 | 0.907 | 2.57 (48.5%) | 2.51 (47.3%) | 2.27 (42.9%) | 11.2 (0.4%) | 10.9 (0.4%) | 9.91 (0.4%) |
-| pro_layer_tp8_g16 | 149.905 | 136.88 | 1.094× | 1.097× | 134.02 | 1.024 | 2.57 (48.4%) | 2.81 (53.0%) | 2.87 (54.1%) | 12.3 (0.5%) | 13.5 (0.5%) | 13.8 (0.5%) |
-| pro_layer_tp8_g64 | 356.935 | 358.745 | 0.995× | 0.997× | 353.18 | 1.016 | 3.05 (57.5%) | 3.03 (57.3%) | 3.08 (58.2%) | 20.7 (0.8%) | 20.6 (0.8%) | 20.9 (0.8%) |
-| pro_layer_tp8_g136 | 462.205 | 474.965 | 0.973× | 0.958× | 470.15 | 1.010 | 3.27 (61.7%) | 3.18 (60.1%) | 3.22 (60.7%) | 34.0 (1.3%) | 33.1 (1.3%) | 33.4 (1.3%) |
-| pro_layer_tp8_m1 | 19.91 | 20.905 | 0.956× | 0.945× | 30.19 | 0.687 | 1.76 (33.2%) | 1.67 (31.6%) | 1.16 (21.9%) | 5.81 (0.2%) | 5.53 (0.2%) | 3.83 (0.1%) |
-| pro_layer_tp8_m2 | 29.935 | 30.12 | 1.006× | 0.997× | 44.50 | 0.675 | 2.02 (38.2%) | 2.01 (38.0%) | 1.36 (25.7%) | 7.73 (0.3%) | 7.68 (0.3%) | 5.20 (0.2%) |
-| pro_layer_tp8_m4 | 46.82 | 43.55 | 1.073× | 1.063× | 73.11 | 0.596 | 2.41 (45.5%) | 2.59 (48.9%) | 1.54 (29.1%) | 9.88 (0.4%) | 10.6 (0.4%) | 6.33 (0.2%) |
-| pro_layer_tp8_m8 | 85.46 | 81.97 | 1.044× | 1.042× | 112.56 | 0.730 | 2.48 (46.8%) | 2.59 (48.8%) | 1.88 (35.5%) | 10.8 (0.4%) | 11.3 (0.4%) | 8.22 (0.3%) |
-| pro_layer_tp8_m16 | 148.18 | 134.49 | 1.102× | 1.102× | 150.89 | 0.891 | 2.60 (49.0%) | 2.86 (53.9%) | 2.55 (48.1%) | 12.5 (0.5%) | 13.8 (0.5%) | 12.3 (0.5%) |
-| pro_layer_tp8_m32 | 219.03 | 208.41 | 1.048× | 1.047× | 219.36 | 0.951 | 3.10 (58.5%) | 3.26 (61.5%) | 3.10 (58.5%) | 16.9 (0.6%) | 17.8 (0.7%) | 16.9 (0.6%) |
-| pro_layer_tp8_m64 | 305.975 | 311.93 | 0.980× | 0.977× | 312.21 | 1.000 | 3.56 (67.1%) | 3.49 (65.8%) | 3.49 (65.8%) | 24.2 (0.9%) | 23.7 (0.9%) | 23.7 (0.9%) |
-| pro_layer_tp8_m128 | 404.48 | 409.12 | 0.988× | 0.990× | 423.39 | 0.965 | 3.69 (69.7%) | 3.65 (68.9%) | 3.53 (66.6%) | 36.6 (1.4%) | 36.2 (1.4%) | 35.0 (1.3%) |
-| pro_layer_tp8_m256 | 478.79 | 480.33 | 0.998× | 0.996× | 490.94 | 0.977 | 3.55 (67.0%) | 3.54 (66.8%) | 3.47 (65.4%) | 61.8 (2.4%) | 61.6 (2.4%) | 60.3 (2.3%) |
+| case | 当前 µs | 当前 TB/s | 当前 TFLOPS |
+|---|---|---|---|
+| ds_dp4_m1 | 50.83 | 2.38 (44.9%) | 9.75 (0.4%) |
+| ds_dp4_m4096 | 3302.66 | 0.58 (11.0%) | 614 (23.5%) |
+| ds_layer_tp4_g1 | 19.75 | 1.91 (36.1%) | 6.27 (0.2%) |
+| ds_layer_tp4_g136 | 474.9 | 3.43 (64.6%) | 35.5 (1.4%) |
+| ds_layer_tp4_m1 | 20.86 | 1.81 (34.2%) | 5.94 (0.2%) |
+| ds_layer_tp4_m16 | 151.63 | 2.71 (51.0%) | 13.1 (0.5%) |
+| ds_layer_tp4_m256 | 501.8 | 3.60 (67.9%) | 63.2 (2.4%) |
+| mtp_dp4_m1 | 36.8 | 1.74 (32.8%) | 7.69 (0.3%) |
+| mtp_layer_tp4_m1 | 15.35 | 1.53 (28.9%) | 4.61 (0.2%) |
+| mtp_layer_tp4_m64 | 154.13 | 3.11 (58.6%) | 29.4 (1.1%) |
+| pro_dp8_m1 | 80.73 | 2.62 (49.5%) | 11.5 (0.4%) |
+| pro_dp8_m2 | 145.93 | 2.68 (50.5%) | 12.7 (0.5%) |
+| pro_dp8_m8 | 315.36 | 3.46 (65.2%) | 23.5 (0.9%) |
+| pro_dp8_m32 | 474.08 | 3.57 (67.3%) | 62.4 (2.4%) |
+| pro_dp8_m512 | 1260.46 | 1.37 (25.9%) | 376 (14.4%) |
+| pro_dp8_m4096 | 5700.45 | 0.32 (6.1%) | 665 (25.4%) |
+| pro_layer_tp8_g1 | 19.55 | 1.79 (33.8%) | 5.91 (0.2%) |
+| pro_layer_tp8_g8 | 84.62 | 2.49 (47.0%) | 10.9 (0.4%) |
+| pro_layer_tp8_g16 | 136.69 | 2.81 (53.1%) | 13.5 (0.5%) |
+| pro_layer_tp8_g64 | 356.99 | 3.09 (58.2%) | 20.7 (0.8%) |
+| pro_layer_tp8_g136 | 472.16 | 3.16 (59.6%) | 33.3 (1.3%) |
+| pro_layer_tp8_m1 | 20.24 | 1.73 (32.6%) | 5.71 (0.2%) |
+| pro_layer_tp8_m2 | 29.46 | 2.09 (39.5%) | 7.85 (0.3%) |
+| pro_layer_tp8_m4 | 43.87 | 2.57 (48.6%) | 10.5 (0.4%) |
+| pro_layer_tp8_m8 | 77.49 | 2.72 (51.3%) | 11.9 (0.5%) |
+| pro_layer_tp8_m16 | 127.93 | 3.01 (56.7%) | 14.5 (0.6%) |
+| pro_layer_tp8_m32 | 201.09 | 3.35 (63.2%) | 18.4 (0.7%) |
+| pro_layer_tp8_m64 | 311.51 | 3.54 (66.7%) | 23.8 (0.9%) |
+| pro_layer_tp8_m128 | 405.13 | 3.62 (68.3%) | 36.5 (1.4%) |
+| pro_layer_tp8_m256 | 473.78 | 3.54 (66.9%) | 62.5 (2.4%) |
 
-TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，括号内占峰值（带宽 5.3 TB/s、算力 2614.9 TFLOPS）；对照 = a8w4_ptpc（MF_REF，同一 bench 进程、同一协议）
+TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，括号内占峰值（带宽 5.3 TB/s、算力 2614.9 TFLOPS）
 
 </details>
 
@@ -191,27 +191,25 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 
 ## 5. 测试覆盖
 
-| 基本功能：[test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py) `-m basic`（`commands.correctness`，50 例，8 卡）：每种 last_path 各一例（4 卡与 8 卡各算，Flash 与 MTP 同标签时取先出现的一例；Pro AR 6 种、Pro DP 6 种）、sglang ar 实例的 4 种层各一例、两个空批、工作区垃圾 17 例、档表核对与路径预算 3 例；每例调两次（第二次用 int64 / bf16 的非连续路由视图写进 NaN 预填的 out），核路径、错误位、判据、两次调用逐位（AR 另核各卡逐位）、padding 行为 0、out 原样返回；各层另核不再持有本卡 I 切片的 shared w2（`shared_w2` / `shared_w2_scale`：已换成交换来的本卡 H/W 行） | 用例 | 结果 |
+| 基本功能：[test_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py) `-m basic`（`commands.correctness`，32 例，8 卡）：`test_basic` 的 31 行与 `test_tables`。`test_basic` 的表 `ROWS` 一行是一个形状与批，每个 kernel 组（各步的标签与编译参数，加子批数；eager 与捕获里各算）至少一行，每种 last_path（按模式与 4 / 8 卡）至少一行在 basic 里；每行调两次（第二次用 int64 / bf16 的非连续路由视图写进 NaN 预填的 out，AR 的 out 错开 2 B），核路径、错误位、FP32 判据、两次调用逐位（AR 另核各卡逐位）、padding 行为 0、out 原样返回、各层不再持有本卡 I 切片的 shared w2；MTP 两种层与 Pro DP 层先用另一组权重建、再 `set_weights`。行上的列另核：z 工作区垃圾（收件箱、落地 / 推送 / 暂存区与分配器空闲块填垃圾，路由止于 4 KiB 页界，再调同一批逐位相同）；d DP 层 decode 的输出与同权重 AR 层逐位相同；l sglang 的 ar 实例借新建 DP 层的权重（`w2h_only=True`）：与自持层逐位、持有的就是出借方的权重，出借方换权重、`close` 后仍逐位；g / G 见 CUDA graph 行 | 用例 | 结果 |
 |---|---|---|
-| decode 档 #1、#2：整层单 kernel，AR 版（Flash 的 M1、Pro 的 M 1–2 是先解码的版本；Pro AR 的 Gate/Up 任务先发 x）与 DP 版（入口并进）；MTP 的版本 Down WG 64 列、带 64 尾组，basic 里只由垃圾用例走到、核重跑逐位；sglang 的 ar 实例（`max_local_tokens` 256，借 DP 或 `w2h_only=True` 的层：输出与自持层逐位相同，借来的层只持有出借方的权重张量）；整层单 kernel 在分配器空闲块填垃圾后再调同一批（落地区、出口槽与奇偶字是协议状态，不填） | ds_layer_tp4_m1；ds_dp4_m1；pro_layer_tp8_m1；pro_dp8_m1；ds_borrow_tp4_m2、ds_w2h_borrow_tp4_m4、ds_w2h_borrow_dp_tp4_m4；test_workspace_garbage：ds_layer_tp4_m4、mtp_layer_tp4_m4、ds_dp4_m4、mtp_dp4_m4、pro_dp8_m2、pro_layer_tp8_m4 | 过 |
-| stream 档 #3、#4：AR 的 H 切（三种层同标签）：块 16 / 32 / 64（mid 按行 scale 写进各卡落地区、Down H 读 w2h、出口拼列；Pro 的出口 128 列单元）与过子批上限的子批（Flash 与 Pro 2817 两个、8192 三个）；DP：块 16 / 32（入口并进确定性排序）与块 64（入口只发首块、Gate/Up 推行；Pro 每 WG 一个 1×128 组），mid 的发包并进 Gate/Up；sglang ar 实例的 M1024；垃圾用例（落地区、收件箱与奇偶是协议状态，不填；再调时路由止于 4 KiB 页界、起点不按 16 B 对齐） | ds_layer_tp4_m17、m65、m2817、m8192；mtp_layer_tp4_m1025；pro_layer_tp8_m13、m137、m833、m2817、m8192；ds_ar256_tp4_m1024；ds_dp4_m5、m256；mtp_dp4_m214；pro_dp8_m3、m33、m201；test_workspace_garbage：ds_layer_tp4_m17、mtp_layer_tp4_m13、pro_layer_tp8_m13、ds_dp4_m5、m401、mtp_dp4_m214、pro_dp8_m201 | 过 |
-| prefill 档 #5：DP 的 H 切（三种层；x 按 token 最小 expert 号的顺序由 SDMA 全收集，大行 tile Gate/Up 按项等 x、取票、收尾按 1×128 组量化，确定性排序两次 launch，mid 全收集与推送，Down 合并组 scale，2 个列组，侧流 shared Down GEMM 在切行 tile 之后发、最后一次 launch 前汇合；行 tile 128、256 各一例）；H 切的持久缓冲与空闲块填垃圾后再调同一批；空批不发 kernel | ds_dp4_m1409、m4097；pro_dp8_m577、m1153；test_workspace_garbage：ds_dp4_m1536、m4097、mtp_dp4_m961、pro_dp8_m577；空批 ds_layer_tp4_m0、ds_dp4_m0 | 过 |
-| 分档（档表）：planner 按各层档表规划路径表每行与 GRAPH 每例（捕获里）：规划出的 kernel 序列与路径表逐字相同（含 AR 过上限的子批），bf16 mid 的行恰是 prefill 档；各表每行（本形状的批走得到的）至少被一行路径表或 GRAPH 例规划到；路径预算：每个（模型、模式、档）规划出的结构签名 ≤ 2 种（现在都只有 1 种）（CPU，不建层） | test_paths_planned、test_tables_covered、test_path_budget | 过（CPU） |
+| decode 档 #1、#2：整层单 kernel，AR 版（Flash 与 MTP 的 M1、Pro 的 M2 是先解码的版本；MTP 的版本 Down WG 64 列、带 64 尾组；Pro 的 Gate/Up 任务先发 x）与 DP 版（入口并进） | ds_layer_tp4_m1、m7（l、z）；mtp_layer_tp4_m1、m7（l、z）；pro_layer_tp8_m2（l）；ds_dp4_m3（d、z）；mtp_dp4_m3（d、z）；pro_dp8_m1（d、z） | 过 |
+| stream 档 #3、#4：AR 的 H 切块 16 / 32 / 64（mid 按行 scale 写进各卡落地区、Down H 读 w2h、出口拼列；Pro 的出口 128 列单元）与过子批上限的子批（2817 两个、8192 三个）；DP 的块 16 / 32（入口并进确定性排序）与块 64（入口只发首块、Gate/Up 推行；Pro 每 WG 一个 1×128 组），mid 的发包并进 Gate/Up | ds_layer_tp4_m37（l、z）、m101、m1500、m2817、m8192；mtp_layer_tp4_m29（l、z）；pro_layer_tp8_m77（l、z）、m201、m1500、m2817、m8192；ds_dp4_m11（z）、m37、m701（z）；mtp_dp4_m517（z）；pro_dp8_m7、m101、m353（z） | 过 |
+| prefill 档 #5：DP 的 H 切（x 按 token 最小 expert 号的顺序由 SDMA 全收集，大行 tile Gate/Up 按项等 x、取票、收尾按 1×128 组量化，确定性排序两次 launch，mid 全收集与推送，Down 合并组 scale，2 个列组，侧流 shared；行 tile 128、256 各有） | ds_dp4_m2049（z）、m4097（z）；mtp_dp4_m1201（z）；pro_dp8_m577（z）、m2049 | 过 |
+| CUDA graph：g 在该行的层上 `prepare`、侧流预热后捕获，两组输入重放，核路径、判据、AR 各卡逐位，再 eager 调一次与重放逐位；`G<n>` 新建 `max_local_tokens` = M 的层，先捕获 n，再直接捕获没在捕获外跑过的 H 切批次 M：各卡在集合操作之前报错，`prepare` 后再捕获、重放 | g：ds_layer_tp4_m1、m7、m37、m101、m1500、m2817；mtp_layer_tp4_m29；pro_layer_tp8_m2、m77、m2817；ds_dp4_m3、m11、m701；mtp_dp4_m3、m517、m1201；pro_dp8_m1、m353、m577。G701：ds_dp4_m2049（prefill 档的 H 切首批） | 过 |
+| 分档（档表，CPU、不建层）：每行的路径 = planner 按档表规划的路径（eager 与捕获里）；全部 M 枚举出的 kernel 组变化点 = `BOUNDS`，每个 kernel 组都有路径相同的行；路径预算：每个（模型、模式、档）的结构签名 ≤ 2 种；H 切 32 位偏移：Flash `max_local_tokens` 33946 过、33947 拒，MTP / Pro 到入口缓冲上限（102300 / 36792）不拒；档表违反建表规则、形状破了 kernel 前提时建 `MODELS` 行即报 ValueError（30 条，[kernels.md 1.6](kernels.md#16-接新模型) 的规则名） | test_tables | 过（CPU） |
 
-| 性能：同一文件 `python <文件> --cases <例>`（`commands.bench` 在 8 卡上跑 30 例，M4a 重新冻结（噪声 ±0.45%）：Pro AR eager M 1–256 的 2 的幂（9）；Pro AR CUDA graph M 1 / 8 / 16 / 64 / 136（5：sglang 的 Pro decode ar 实例在 graph 里跑 M ≤ 136，这几例加进了受保护 bench 区的 graph 例表）；守护 Pro DP `M_r` 1 / 2 / 8 / 32 / 512 / 4096（6）、Flash AR M 1 / 16 / 256、DP `M_r` 1 / 4096、graph M 1 / 136（7）、MTP AR M 1 / 64、DP `M_r` 1（3）；其余例同法另跑；每次计时都过判据与逐位检查（graph 例核最后一次重放）；起池时先自检两实现的 shared 侧流都与主流并发，否则退出） | case | 结果 |
+| 性能：同一文件 `python <文件> --cases <例>`，只测本实现（`commands.bench` 在 8 卡上跑 30 例：Pro AR eager M 1–256 的 2 的幂（9）、CUDA graph M 1 / 8 / 16 / 64 / 136（5，sglang 的 Pro decode 在 graph 里跑 M ≤ 136）；守护 Pro DP `M_r` 1 / 2 / 8 / 32 / 512 / 4096（6），Flash AR M 1 / 16 / 256、DP `M_r` 1 / 4096、graph M 1 / 136（7），MTP AR M 1 / 64、DP `M_r` 1（3）） | case | 结果 |
 |---|---|---|
-| 每个形状的全部分档：AR 的 M 取 1…32768、DP 的 M_r 取 1…8192（Pro 到 4096）的 2 的幂，另加档内的点；Flash TP4 另有 CUDA graph 口径 11 例、Pro TP8 5 例（sglang 的 decode：捕获里 decode 档到 9、之后是 stream 档；计时协议见 bench 注释）；`ds_w2h_*` 8 例：层多传 `w2h_only=True`，构造与同 M 的 `ds_*` 例相同 | ds_layer_tp4_m*、mtp_layer_tp4_m*；ds_dp4_m*、mtp_dp4_m*；pro_layer_tp8_m*、pro_dp8_m*；ds_layer_tp4_g*、pro_layer_tp8_g*；ds_w2h_tp4_g*、ds_w2h_dp4_m* | 30 例对冻结基线的结果见第 4 节；`--kernels`（手动开）另打印每个 kernel 的 TFLOPS、TB/s（整层单 kernel 与入口、发包、推送 kernel 没有模型，记 `?`） |
+| eager：每次调用前冲 512 MiB 缓存、空等 max(200 µs, 2 × 主机下发)、各卡对齐，30 次（4 组输入轮换）取每次最慢卡的中位；graph：`prepare`、预热后把 4 组输入捕获进一张图，背靠背重放 120 次；4 组输入的输出都过 FP32 判据与逐位检查（AR 各卡逐位，DP 再调一次逐位），不过不出数；起池时先自检 shared 侧流与主流并发，否则退出；其余例同法另跑 | `<形状>_m<M>`（eager）、AR 形状的 `<形状>_g<M>`（graph），形状：ds_layer_tp4、mtp_layer_tp4、pro_layer_tp8、ds_dp4、mtp_dp4、pro_dp8 | 30 例都过检查；逐 case 的 µs、TB/s、TFLOPS 见第 4 节生成块（bench 不带对照实现，mf 表没有「对照」列） |
+| 对 EP 实现 [hybrid-eval](https://github.com/tingqli/aiter/commits/tmp/mega-gfx942-hybrid-eval/)（提交 5377daea3a，EP8 a8w4 over MORI，不含 shared）：另一个文件 [bench_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/bench_mega_moe_tp_gfx942.py)，`MEGA_TP_HYBRID_SRC` 指它的树；DP 例、同一冷缓存协议，三臂按调用轮换：本实现、hybrid-eval 最快的过判据路径、hybrid-eval 串上本实现的 shared 链 | pro_dp8_m512、m2048、m4096 | 三臂都过 FP32 判据；耗时比见第 6 节 |
 
-| 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，152 例，8 卡） | 为什么前两类覆盖不了 | 用例 | 结果 |
+| 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，35 例，8 卡） | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
-| 其余路径行：Flash 37 条、MTP AR 12 条、MTP DP 16 条（各档首末批、块界两侧、sglang 的补齐点、子批前后，同 M3）；Pro AR 9 条（decode 的 2、5、9、10 与末行 12，stream 块 16 的末行 136、块 32 的 256 与末行 832、子批前的末批 2816）；Pro DP 14 条（各档末行与块界、行 tile 与 x 分段的批）；传了 `w2h_only=True` 的层另比同形状的层逐位相同；层先用另一组权重建好、再 `set_weights` | 路径同基本功能行；bench 不核路径与区间端点、不比两次调用，也不建借权重的层 | test_basic 的非 basic 行 | 过 |
-| 表外的层、非法配置、权重、参数在首个集合操作前报错，之后仍算对；`weights_from` 的各种误用与出借方缺本层要读的数组；E8M0 码 255；档表违反建表规则时建 `MODELS` 行即报 ValueError（每条规则一例），形状破了 kernel 前提时一次列出（每条前提一例，[kernels.md 1.6](kernels.md#16-接新模型) 的规则名） | 只建表内形状、只传合法参数；`MODELS` 里只有合法的档表 | test_rejected_arguments；test_tables_checked（CPU） | 过 |
-| DP 层建层时查 H 切的 32 位偏移：Flash `max_local_tokens` 到 33946（33947 报错），MTP / Pro 到各自入口缓冲的上限（102300 / 36792）都不拒 | 要每卡 3 万–10 万行的批，用例与 bench 的层到不了 | test_hsplit_offsets_checked（CPU）；33947 的报错在 test_rejected_arguments | 过 |
-| 实例的生命周期：借来的权重归借方（Flash、MTP 与 Pro 的 ar 实例借 ag_rs 层：Pro M2 / 13 / 136，stream 档的 shared w2 行（128×128 块 scale）取自出借方的汇集；出借方换权重、再 `close`，借方的输出始终与自建权重的层逐位相同）；自带 gloo 组的通信器在调用之间关闭（池里不传 `cpu_group` 建的层，4 卡池 MTP AR、8 卡池 Pro AR） | 用例与 bench 的层建一次、只设一次权重、开到池退出 | test_borrowed_weights_outlive_lender（Flash、MTP、Pro）、test_own_gloo_group_close | 过 |
-| CUDA graph 捕获、两组输入重放：Flash AR M1 / 2 / 4 / 9 / 10 / 16 / 17 / 833 / 2817，MTP AR 13 / 4097，Pro AR M1 / 5 / 9 / 10 / 12 / 13 / 136 / 2817（10 / 12 捕获里走 stream 档，按 `GRAPH_PATH` 核），DP 的三档（Flash、MTP、Pro）；sglang ar 实例 M2 / 13；两种 H 切各用一层捕获它的首个 H 切批次：没在捕获外跑过时各卡在集合操作之前报错，`prepare` 后再捕获；每例重放后再 eager 调一次，输出与重放逐位相同（`GRAPH_PATH` 的批除外） | 都是 eager；H 切的缓冲在第一次 H 切批次才建；AR 的档界在捕获里另取 | test_cuda_graph | 过 |
-| 晚到 0.5 s 仍对；缺席时超时置错误位、报错，`reset()` 恢复：Flash AR M4 / 17、Pro AR M5（decode）/ 13 / 2817（stream 与子批：Down H 等各卡写来的 mid 行、出口等各卡的列）；DP：Flash 与 Pro 的三档、MTP 的 decode；sglang ar 实例 M17；DP 形状晚到的那次之前先调一次同组 AR 层（decode 状态按模式各一套） | 各卡同时启动、不超时 | test_peer_waits_and_timeouts | 过 |
-| mid 量化的精度守护（bf16 mid 对按行量化 f32、H 切的 1×128 对按行，Flash 与 Pro DP）；DP 的逐位规则：三种层 `M_r` 1 的输出与 AR 相同（两边都是整层单 kernel），stream 块 64 与 prefill 的输出与各卡 partial 之和按 FP32 参考判 | 参考与 kernel 同舍入、同分组，容差看不出；容差放过别的量化与求和序 | test_mid_precision_guard、test_hsplit_g128_precision_guard、test_dp_entry_and_sum_order | 过 |
-| 未覆盖：`MODELS` 里形状对上、模式不在该行的拒绝；多种激活；建表前提挡在前面的 kernel 内断言；路由越读本身的访存错；真实权重精度、多 stream 并发、各卡 M_r 不同、建工作区出错清理；分块转换与两实例的显存；sglang 两实例的端到端（Flash 只在仓库外核过，Pro 没跑）；Pro AR 范围外大批只在 bench 例另跑、不核路径；仓库外另有跨树逐位核对（四池：Flash、MTP、Pro DP 对 M3 全同，Pro AR 预期改变，同名 kernel 的 ISA 只改名、同内容） | — | — | — |
+| 其余 kernel 组各一行（路径标签与 basic 行相同，编译参数或子批数不同：Down H 分工、XCD 分组、Pro AR 不先解码的 decode、MTP 的块界、子批与行 tile 256）及其列：z（Pro AR M5）、l（Pro M133）、g 5 行（Flash M13、Pro M11 在捕获里走 stream 档，重放不与 eager 比逐位）、G3（`max_local_tokens` 250 的层先捕获 M3、再捕获 stream 档的 H 切首批 M250） | basic 每种 last_path 只取一行；bench 不核路径 | test_basic 的非 basic 行（19 行） | 过 |
+| 非法参数：表外的层、非法配置、权重与参数在首个集合操作前报错（37 种：`weights_from` 的误用与出借方缺本层要读的数组、E8M0 码 255、NaN 权重、32 位偏移、超 `max_local_tokens` 的批……），之后层仍逐位算对；`w2h_only=True` 的借用（ar 借 ar、ag_rs 借 ag_rs、ar 借 ag_rs）；空批不发 kernel；自带 gloo 组的通信器随层关闭（池里不传 `cpu_group` 建的层：8 卡池 Pro AR、4 卡池 MTP AR） | 只建表内形状、只传合法参数；用例的层开到池退出 | test_errors[args] | 过 |
+| 晚到 0.5 s 仍对；缺席时别卡的等待超时、置错误位、`check_errors()` 报错，`reset()` 后恢复：Flash AR M4 / 17、Pro AR M5 / 13 / 2817、sglang ar 实例 M17；DP：Flash `M_r` 1 / 5 / 256 / 401 / 2049、Pro 1 / 10 / 2049、MTP 1；DP 形状晚到的那次之前先调一次同组 AR 层 | 各卡同时启动、不超时 | test_errors[peer:…]（15 例） | 过 |
+| 未覆盖：`MODELS` 里形状对上、模式不在该行的拒绝；多种激活；建表前提挡在前面的 kernel 内断言；路由越读本身的访存错；真实权重精度、多 stream 并发、各卡 M_r 不同、建工作区出错清理；分块转换与两实例的显存；sglang 两实例的端到端（Flash 只在仓库外核过，Pro 没跑）。不单独测（走的代码上面都已走到）：判据能否分辨 mid 的量化方式（bf16、按行、1×128 组）、DP 各卡 partial 之和的单独核对、自持 + `w2h_only=True` 的层与 AR 借 AR 层的前向、自持的 256 token ar 层、借权重层上的捕获。仓库外另有跨树逐位核对（四池：Flash、MTP、Pro DP 对 M3 全同，Pro AR 预期改变，同名 kernel 的 ISA 只改名、同内容） | — | — | — |
 
 ## 6. 风险与待定
 
@@ -239,9 +237,11 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - M1 ✅ 已推送 · 维护 · Flash DP 与 MTP DP 切到 w2h 新族：Flash 换档表（逐… · 1.053× 对基线 · [提交](https://github.com/luocheng25/aiter/commit/a1b9495676376c77c44d9ff40bf0edf79d96394b)
 - M2 ✅ 已推送 · 维护 · 新族加 AR 模式：Flash AR 与 MTP AR 切到 w2h 新族（d… · 1.021× 对 M1 · [提交](https://github.com/luocheng25/aiter/commit/f2cf539e37f61661ac97bb5ecaecd1aa36fb67c6)
 - M3 ✅ 已推送 · 维护 · 搬家与删旧：新族复用的旧工具搬进 w2h/、删掉只有 Flash / MTP … · 1.001× 对 M2 · [提交](https://github.com/luocheng25/aiter/commit/dded76874683793d1468174220f8aef61217d504)
-- M4 ✅ 本提交 · 维护 · Pro AR 切 w2h 新族并删整个 TP 排法族：8 卡 decode A… · 1.007× 对 M4a（预期 1×）
+- M4 ✅ 已推送 · 维护 · Pro AR 切 w2h 新族并删整个 TP 排法族：8 卡 decode A… · 1.007× 对 M4a（预期 1×） · [提交](https://github.com/luocheng25/aiter/commit/a55a436f77a5e910d3ec81ddbaa0abb8071f4dfb)
 - M4a ✅ 已推送 · 维护 · bench 加 Pro AR 的 CUDA graph 例（g1 / g8 /… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/71d8aa76cc709ad643dafef6ab5cadad3db95457)
+- M5 ⏳ 承诺 · 维护 · 等价重构精简代码：删死参数与死分支、去重、提公共构件（IR 不变）、删全部注释… · 预期 1×
+- M5a ✅ 本提交 · 维护 · 测试与 bench 重排：测试文件 2754 → 997 行（本分支 benc… · 预期 1×
 
-下一步（本提交的承诺）：写报告
+下一步（本提交的承诺）：M5 等价重构精简代码：删死参数与死分支、去重、提公共构件（IR 不变）、删全部注释与极简 docstring、文件 19 → 约 11 个；kernels.md 小节重排、删（M4 删）占位、改新文件名
 
 <!-- /mf:roadmap -->
