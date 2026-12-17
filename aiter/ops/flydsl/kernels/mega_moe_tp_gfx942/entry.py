@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_quant_ag[_head]_sort_det: the w2h family's stream entry (kernels.md 3.1 A, B): quant_ag's push workgroups
+"""a8w4_quant_ag_stream[_head]_sort_det: the stream entry (kernels.md 3.1 A, B): quant_ag's push workgroups
 and the deterministic sort with compact block starts in one launch (stream.compile_stream_prep DET / FUSED's sort with
-the entry, on any of the family's world sizes: the sorting workgroups wait for the routes in loads of at most 4
+the entry, on either world size (4, 8): the sorting workgroups wait for the routes in loads of at most 4
 words)."""
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import gpu, range_constexpr, rocdl
 
-from ...communication_ops_utils import atomic_add_global_at
-from ..common import (
+from ..communication_ops_utils import atomic_add_global_at
+from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
@@ -34,14 +34,14 @@ from ..common import (
     _when,
     launcher,
 )
-from ..cross_rank import AG_CHUNK, AG_EPOCH_WORDS, AG_SDONE, AG_SORT_GEN, ag_entry_flag_words, ag_route_flag0
-from ..cross_rank import ag_name, quant_ag_body
-from ..stream import _PREP_PIECE, _PREP_ROUND, PREP_CHUNK, _lds_base, _lds_inc, _lds_put, _lds_word
+from .cross_rank import AG_CHUNK, AG_EPOCH_WORDS, AG_NAME, AG_SDONE, AG_SORT_GEN, ag_entry_flag_words, ag_route_flag0
+from .cross_rank import quant_ag_body
+from .stream import _PREP_PIECE, _PREP_ROUND, PREP_CHUNK, _lds_base, _lds_inc, _lds_put, _lds_word
 
 
 def kernel_name(HEAD=None):
     """Symbol and last_path label of compile_entry_sort."""
-    return ag_name(False, HEAD is not None).replace("a8w4_", "a8w4_w2h_", 1) + "_sort_det"
+    return AG_NAME + "_stream" + "_head" * (HEAD is not None) + "_sort_det"
 
 
 def _sort_arrive(WORLD, p_tab, p_epoch, p_err, rank, limit, nwg, j, n_sort):
@@ -231,7 +231,7 @@ def compile_entry_sort(spec, *, BM, HEAD=None):
     push = quant_ag_body(WORLD=WORLD, H=H, WIDTH=TOPK, HEAD=HEAD, SORT=True)
 
     @flyc.kernel(known_block_size=[256, 1, 1], name=kernel_name(HEAD))
-    def a8w4_w2h_entry_sort(
+    def a8w4_quant_ag_stream_sort(
         p_ids: fx.Pointer,
         p_w: fx.Pointer,
         p_x: fx.Pointer,
@@ -365,4 +365,4 @@ def compile_entry_sort(spec, *, BM, HEAD=None):
         wgs = a["n_sort"] + ((a["M"] + (BM - 1)) // BM * BM + 255) // 256
         return (wgs + a["nwg"], 1, 1)
 
-    return launcher(a8w4_w2h_entry_sort, grid, (256, 1, 1))
+    return launcher(a8w4_quant_ag_stream_sort, grid, (256, 1, 1))

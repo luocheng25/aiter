@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_gateup_bm{B}_sh[_ag]_q[_ar]: the w2h family's stream Gate/Up (kernels.md 3.2 D, 3.5 E, F): sorted blocks
+"""a8w4_gateup_stream_h_{rs,ar}_bm{B}_sh[_ag]_q: the stream Gate/Up (kernels.md 3.2 D, 3.5 E, F): sorted blocks
 of B rows streaming their expert's w1 (16-byte layout; the shared expert's blocks fused in), the mid quantized per
 1 x 128 group of this rank's I slice into its landing slot by compact row, counted per chunk for xfer.compile_send (CS);
 ar: per row into every rank's landing by route."""
@@ -12,8 +12,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 
-from ...communication_ops_utils import atomic_add_global_at
-from ..common import (
+from ..communication_ops_utils import atomic_add_global_at
+from .common import (
     ACTS,
     _DROP,
     _EPOCH_BITS,
@@ -59,8 +59,8 @@ from ..common import (
     sorted_blocks,
     weight_bytes,
 )
-from ..cross_rank import AG_CHUNK, AG_STREAM_WORDS, ag_stream_flag0
-from ..stream import (
+from .cross_rank import AG_CHUNK, AG_STREAM_WORDS, ag_stream_flag0
+from .stream import (
     _LUT_LDS,
     QSYNC_WORDS,
     _block_head,
@@ -92,7 +92,7 @@ AG_PUSH_ROWS = 2  # rows a pushing wave has in flight
 
 def kernel_name(BM, HEAD=None, MODE="ag_rs"):
     """Symbol and last_path label of compile_gateup_s."""
-    return f"a8w4_w2h_gateup_bm{BM}_sh" + "_ag" * (HEAD is not None) + "_q" + "_ar" * (MODE == "ar")
+    return f"a8w4_gateup_stream_h_{'ar' if MODE == 'ar' else 'rs'}_bm{BM}_sh" + "_ag" * (HEAD is not None) + "_q"
 
 
 @functools.cache
@@ -676,7 +676,7 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
     ARP, ARI = (fx.Pointer, fx.Int32) if AR else (fx.Constexpr, fx.Constexpr)
 
     @flyc.kernel(known_block_size=[64 * W, 1, 1], name=kernel_name(BM, HEAD, MODE))
-    def a8w4_w2h_gateup(
+    def a8w4_gateup_stream_h(
         p_x: fx.Pointer,
         p_w: fx.Pointer,
         p_d: fx.Pointer,
@@ -686,7 +686,7 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
         p_num_valid: fx.Pointer,
         p_w_scale: fx.Pointer,
         p_x_scale: fx.Pointer,
-        p_unused: fx.Pointer,  # unread: keeps the kernel argument layout of stream.compile_a8w4_gateup_stream
+        p_unused: fx.Pointer,  # unread: keeps the kernel argument layout
         M: fx.Int32,
         rows: fx.Int32,
         p_sw: fx.Pointer,
@@ -771,7 +771,7 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
         return (G, blocks + PROWS if PROWS else blocks, 1)
 
     return launcher(
-        a8w4_w2h_gateup,
+        a8w4_gateup_stream_h,
         grid,
         (64 * W, 1, 1),
         extra=("task_num",),

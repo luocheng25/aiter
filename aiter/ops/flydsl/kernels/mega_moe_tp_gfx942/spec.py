@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The w2h family's shape (kernels.md 1.6): Spec, the constants its kernels derive from it, w2h's K blocks and the
-family's premises (plan.check)."""
+"""A layer's shape (kernels.md 1.6): Spec, the constants the kernels derive from it, w2h's K blocks and the
+kernels' premises (plan.check)."""
 
 import dataclasses
 
-from .. import sdma
+from . import sdma
 
 WORLDS = (4, 8)  # the ranks: an SDMA queue a peer, a wave each (xfer.py)
 CB_CHOICES = (128, 256)  # columns of a down_lm item
@@ -25,7 +25,7 @@ def ar_ptab_words(WORLD):
 
 @dataclasses.dataclass(frozen=True)
 class Spec:
-    """A layer's shape as the family's kernels take it: W ranks, hidden H, this rank's I (a multiple of 64), E routed
+    """A layer's shape as the kernels take it: W ranks, hidden H, this rank's I (a multiple of 64), E routed
     experts, TOPK routed columns (then the shared expert's), the Gate/Up activation ACT (common.ACTS) with its limit
     LIMIT (0: none), the device's CUS compute units on XCDS XCDs."""
 
@@ -97,49 +97,27 @@ class Spec:
         return 64 * self.W
 
 
-def k_groups(spec, kb):
-    """(rank slot, group) of each half of w2h's 128-K block kb: one full group, or (T 64) two ranks' tail groups."""
-    full = spec.W * spec.NF
-    if kb < full:
-        return [divmod(kb, spec.NF)]
-    t = kb - full
-    return [(2 * t, spec.NF), (2 * t + 1, spec.NF)]
-
-
 def premises(W, H, I, E, prefill):  # noqa: E741
-    """(ok, premise) pairs of the family's kernels on a layer of this shape (prefill: it has prefill rows)."""
+    """(ok, premise) pairs of the kernels on a layer of this shape (prefill: it has prefill rows)."""
     from .xfer import E_MAX  # xfer imports this module
 
     return (
-        (W in WORLDS, f"w2h: world one of {WORLDS}"),
-        (I % 64 == 0 and (I % 128 == 0 or W % 2 == 0), "w2h: I a multiple of 64"),
-        (H // W % 128 == 0, "w2h: H / world in 128-column blocks"),
-        (not prefill or H % 512 == 0, "w2h prefill: H a multiple of 512"),
-        (not prefill or E <= E_MAX, f"w2h prefill: at most xfer.E_MAX ({E_MAX}) experts"),
-        (not prefill or 64 * H <= sdma.CHUNK, "w2h prefill: 64 rows of H bytes within sdma.CHUNK"),
+        (W in WORLDS, f"world one of {WORLDS}"),
+        (I % 64 == 0 and (I % 128 == 0 or W % 2 == 0), "I a multiple of 64"),
+        (H // W % 128 == 0, "H / world in 128-column blocks"),
+        (not prefill or H % 512 == 0, "prefill: H a multiple of 512"),
+        (not prefill or E <= E_MAX, f"prefill: at most xfer.E_MAX ({E_MAX}) experts"),
+        (not prefill or 64 * H <= sdma.CHUNK, "prefill: 64 rows of H bytes within sdma.CHUNK"),
     )
 
 
 def stream_premises(W, H, I):  # noqa: E741
-    """(ok, premise) pairs of the family's stream kernels (gateup_s, down_s) on a layer of this shape."""
-    return ((I <= 1024, "w2h stream: I at most 1024 (at most 8 workgroups of a 1 x 128 group a block)"),)
-
-
-def ar_premises(W, H):
-    """(ok, premise) pairs of the family's ar stream tier (gateup_s / down_s MODE "ar", hsplit.compile_cat_lamport)."""
-    from .hsplit import CAT_UNIT_COLS as unit  # hsplit imports this module (through xfer)
-
-    return ((H // W % unit == 0, f"w2h ar: H / world a multiple of hsplit.CAT_UNIT_COLS ({unit})"),)
+    """(ok, premise) pairs of the stream kernels (gateup_s, down_s) on a layer of this shape."""
+    return ((I <= 1024, "stream: I at most 1024 (at most 8 workgroups of a 1 x 128 group a block)"),)
 
 
 def device_premises(cus, xcds):
     """(ok, premise) pairs of the device: gateup_lm's XCD queues and down_lm's XCD chunks."""
     return (
-        (xcds in (1, 2, 4, 8) and cus % xcds == 0, "w2h: XCDs a power of two <= 8 dividing the CUs"),
+        (xcds in (1, 2, 4, 8) and cus % xcds == 0, "XCDs a power of two <= 8 dividing the CUs"),
     )
-
-
-def land_bytes(spec, rows):
-    """Bytes of a prefill landing slot of rows sorted rows (a multiple of 64); the kernels address within a slot (two
-    for a tail block) with 32-bit offsets."""
-    return rows * spec.ROWB

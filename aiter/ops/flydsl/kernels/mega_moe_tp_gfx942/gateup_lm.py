@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_w2h_gateup_lm128_g128: the w2h family's prefill Gate/Up (kernels.md 3.2 G): row tiles of 2 sorted blocks of one
+"""a8w4_gateup_lm128_rs_g128: the prefill Gate/Up (kernels.md 3.2 G): row tiles of 2 sorted blocks of one
 expert, x streamed through an LDS ring shared by 8 waves, the 1 x 128 quantized mid in down_lm's landing blocks, counted
 per chunk for xfer.compile_send."""
 
@@ -14,8 +14,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from ...communication_ops_utils import _to_ptr_global, atomic_add_global_at, atomic_or_global_at
-from ..common import (
+from ..communication_ops_utils import _to_ptr_global, atomic_add_global_at, atomic_or_global_at
+from .common import (
     ACTS,
     ERR_ENTRY,
     SYS,
@@ -46,8 +46,7 @@ from ..common import (
     launcher,
     weight_bytes,
 )
-from ..prefill import _bf16_rne_bits, _pin
-from ..stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
+from .stream import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word
 from .spec import CHB
 from .xfer import x_tag, xag_flag
 
@@ -80,7 +79,21 @@ def land_row_bytes(I):
 
 
 XCD_CH = 40  # items of an XCD chunk
-NAME = "a8w4_w2h_gateup_lm128_g128"
+NAME = "a8w4_gateup_lm128_rs_g128"
+
+
+def _pin(value):
+    # Empty asm: producers stay before this point, readers after (else LLVM sinks MFMA chains / decodes past barriers).
+    raw = _raw(value)
+    out = llvm.inline_asm(raw.type, [raw], "", "=v,0", has_side_effects=True)
+    return Vec(out) if isinstance(value, Vec) else type(value)(out)
+
+
+def _bf16_rne_bits(value):
+    # torch's .to(bfloat16) bits: RNE by the rounding bias, NaN as 0x7FC0 (gfx942 has no f32 -> BF16 instruction).
+    bits = value.bitcast(fx.Uint32)
+    rounded = bits + ((bits >> 16) & fx.Uint32(1)) + fx.Uint32(0x7FFF)
+    return fx.isnan(value).select(fx.Uint32(0x7FC00000), rounded)
 
 
 def _stage_end():
@@ -163,7 +176,7 @@ def _decode16(raw4, delta, j):
 
 def compile_gateup_lm(spec):
     """Launcher (x, w, w_delta, land, cnt, sorted_ids, sorted_expert_ids, num_valid, w_scale, x_scale, tick, xrow,
-    xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_w2h_gateup_lm128_g128 on spec.CUS persistent workgroups
+    xneed, flags, epoch, err, M, rank, limit, stream) of a8w4_gateup_lm128_rs_g128 on spec.CUS persistent workgroups
     of 512 threads (x arrives while it runs).
 
     x FP8 [M, H] by token, x_scale f32 [M]; w / w_delta: the 16-byte A8W4 layout of [E, N, H] (N = 2 I: gate rows,

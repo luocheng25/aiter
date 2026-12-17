@@ -12,8 +12,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, rocdl
 
-from ...communication_ops_utils import atomic_add_global_at
-from ..common import (
+from ..communication_ops_utils import atomic_add_global_at
+from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
@@ -41,8 +41,8 @@ from ..common import (
     _when,
     launcher,
 )
-from ..cross_rank import _canonical, _missing
-from ..stream import _lds_base, _lds_put, _lds_word
+from .cross_rank import _canonical, _missing
+from .stream import _lds_base, _lds_put, _lds_word
 from . import xfer
 from .spec import AR_SENTINEL
 
@@ -51,13 +51,17 @@ LM_TILES_NAME = "a8w4_lm_tiles"
 ROUTE_SUM_NAME = "a8w4_route_sum_h"
 Y_NAME = "a8w4_hsplit_y"
 CAT_NAME = "a8w4_hsplit_cat_lamport"
-CAT_UNIT_COLS = 256  # an exit unit: one token's 256 columns of a rank's H / WORLD, 4 BF16 (8 bytes) a lane
-CAT_UNIT_BYTES = 2 * CAT_UNIT_COLS
 
 
-def cat_inbox_words(UNITS, WORLD):
-    """int32 words of compile_cat_lamport's inbox: [2 parities, WORLD sources, UNITS units of CAT_UNIT_BYTES]."""
-    return 2 * WORLD * UNITS * (CAT_UNIT_BYTES // 4)
+def cat_unit_cols(NP):
+    """Columns of compile_cat_lamport's exit unit (one token's, a wave) for NP columns a rank: 256 (4 BF16 a lane)
+    where they divide NP, else 128 (2 BF16 a lane; NP in 128-column blocks)."""
+    return 256 if NP % 256 == 0 else 128
+
+
+def cat_inbox_words(UNITS, WORLD, UC):
+    """int32 words of compile_cat_lamport's inbox: [2 parities, WORLD sources, UNITS units of UC BF16 columns]."""
+    return 2 * WORLD * UNITS * (UC // 2)
 
 
 @functools.cache
@@ -287,27 +291,30 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
     """Launcher (loc, routes, out, tab, parity, err, M, rank, limit, land, lpar, slot, stream): the ar stream
     H-split's exit (kernels.md 3.5 F), out BF16 [M, WORLD NP] on every rank: columns q NP .. q NP + NP - 1 of token t
     rank q's route sum over the slots s < COLS of routes_q[loc[t, s]] (routes BF16 [rows, NP] by sorted row, loc int32
-    [M, COLS], < 0: none; f32 adds in slot order, rounded to nearest even once). A wave a unit (token t, CAT_UNIT_COLS
-    columns of this rank's NP): its sum (0xFFFF halves -> 0x7FFF: never the sentinel) -> out and every peer's inbox
-    slot (parity[u], rank, unit) with system scope; token t's rows of every slot of the landing's parity lpar[0] (uint8
-    [2 parities, WORLD slots of slot bytes], ROWB-byte rows at t COLS ..: compile_gateup_s ar's, this
+    [M, COLS], < 0: none; f32 adds in slot order, rounded to nearest even once). A wave a unit (token t,
+    cat_unit_cols(NP) columns of this rank's NP): its sum (0xFFFF halves -> 0x7FFF: never the sentinel) -> out and every
+    peer's inbox slot (parity[u], rank, unit) with system scope; token t's rows of every slot of the landing's parity
+    lpar[0] (uint8 [2 parities, WORLD slots of slot bytes], ROWB-byte rows at t COLS ..: compile_gateup_s ar's, this
     rank's Down H done with them) back to AR_SENTINEL; then every peer's piece of the unit from this rank's inbox -> out
     (at most limit -- none once err is set --, then ERR_SUM in err), those slots back to the sentinel (all ones), the
     unit's parity flipped. The workgroup arriving last at lpar[1] flips lpar[0] and zeroes lpar[1]. tab int64 [WORLD]
     (as int32): every rank's inbox (cat_inbox_words, all ones when allocated); parity int32 [UNITS], lpar int32 [2]
-    (zero when allocated); M NP / CAT_UNIT_COLS <= UNITS."""
-    assert WORLD in WORLDS and NP % CAT_UNIT_COLS == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
-    CU = NP // CAT_UNIT_COLS
-    INBOX = cat_inbox_words(UNITS, WORLD) * 4
+    (zero when allocated); M NP / cat_unit_cols(NP) <= UNITS."""
+    assert WORLD in WORLDS and NP % 128 == 0 and 0 < COLS <= 64 and ROWB % 16 == 0, (WORLD, NP, COLS)
+    UC = cat_unit_cols(NP)
+    NW = UC // 128  # words (BF16 pairs) a lane
+    CU = NP // UC
+    UB = 2 * UC  # bytes of a unit
+    INBOX = cat_inbox_words(UNITS, WORLD, UC) * 4
     ROW = WORLD * NP * 2
     PIECES = COLS * ROWB // 16  # a token's 16-byte pieces of a landing slot
-    ONES = [fx.Uint32(0xFFFFFFFF)] * 2
+    ONES = [fx.Uint32(0xFFFFFFFF)] * NW
     SENT = [fx.Uint32(AR_SENTINEL)] * 4
 
     def unit(u, lane, M, rank, limit, land, slot, p_loc, p_src, p_out, p_tab, p_parity, p_err):
         t = u // CU
         c = u - t * CU
-        col = c * CAT_UNIT_COLS + lane * 4
+        col = c * UC + lane * (2 * NW)
         state = [_s_load(p_parity, u), _s_load(p_err, 0)]
         for q in range(0, 2 * WORLD, 4):
             row = _s_load(p_tab, q, count=4)
@@ -318,7 +325,7 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
         rows = []
         for s in range(COLS):
             r = fx.Int32(rocdl.readlane(fx.Int32.ir_type, locs.ir_value(), fx.Int32(s).ir_value()))
-            rows.append(_load_if(src, r >= 0, r * (NP * 2) + col * 2, 2))
+            rows.append(_load_if(src, r >= 0, r * (NP * 2) + col * 2, NW))
         _keep(state)
         acc = None
         for words in rows:
@@ -326,7 +333,7 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
             for w in words:
                 vals += [(w << 16).bitcast(fx.Float32), (w & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)]
             acc = vals if acc is None else [a + b for a, b in zip(acc, vals)]
-        sent = _canonical([_bf16_pair(acc[0], acc[1]), _bf16_pair(acc[2], acc[3])])
+        sent = _canonical([_bf16_pair(acc[2 * j], acc[2 * j + 1]) for j in range(NW)])
         buf, err = state[0], state[1]
         bases = [_pack64(fx.Uint32(state[2 + 2 * i]), fx.Uint32(state[3 + 2 * i])) for i in range(WORLD)]
         out = _rsrc(_address(p_out), M * ROW)
@@ -335,7 +342,7 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
         peers = [(rank + k) & (WORLD - 1) for k in range(1, WORLD)]
 
         def at(s):
-            return ((buf * WORLD + s) * UNITS + u) * CAT_UNIT_BYTES + lane * 8
+            return ((buf * WORLD + s) * UNITS + u) * UB + lane * (4 * NW)
 
         for p in peers:
             _store(_rsrc(_pick(bases, p), INBOX), sent, at(rank), SYS)
@@ -347,16 +354,16 @@ def compile_cat_lamport(*, WORLD, NP, COLS, UNITS, ROWB):
         def poll():
             words, miss = [], None
             for s in peers:
-                got = _load(own, at(s), 0, 2, aux=SYS)
+                got = _load(own, at(s), 0, NW, aux=SYS)
                 words += got
                 m = _missing(got)
                 miss = m if miss is None else miss | m
             return _ballot_any(miss), words
 
-        late, words = _spin(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=2 * (WORLD - 1),
+        late, words = _spin(poll, (err != fx.Int32(0)).select(fx.Int32(0), limit), carry=NW * (WORLD - 1),
                             cast=fx.Uint32)
         for k, s in enumerate(peers):
-            _store(out, words[2 * k : 2 * k + 2], t * ROW + (s * NP + col) * 2)
+            _store(out, words[NW * k : NW * k + NW], t * ROW + (s * NP + col) * 2)
             _store(own, ONES, at(s), SYS)
         _report_timeout(late & (lane == 0), p_err, ERR_SUM)
         _store_if(_rsrc(_address(p_parity), UNITS * 4), [buf ^ fx.Int32(1)], lane == 0, u * 4)

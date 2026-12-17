@@ -54,16 +54,6 @@ def fp8_lut(deltas, selector):
     return lo, hi
 
 
-def fp4x8_to_fp8(raw, lut):
-    lo, hi = lut
-    raw = fx.Uint32(raw)
-    sign = fx.Uint32(0x80808080)
-    mag = fx.Uint32(0x07070707)
-    even = ((raw << 4) & sign) | _perm(hi, lo, raw & mag)
-    odd = (raw & sign) | _perm(hi, lo, (raw >> 4) & mag)
-    return Vec.from_elements([even, odd], fx.Uint32).bitcast(fx.Float8E4M3FNUZ)
-
-
 XCDS = 4  # workgroup L of a launch runs on XCD L % XCDS
 LDS_BYTES = 64 * 1024
 
@@ -126,17 +116,6 @@ def load_dword(buffer, voffset_bytes, soffset_bytes, aux=0):
         aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
     ).result
     return Vec.from_elements([fx.Uint32(value)], fx.Uint32)
-
-
-def store_vector(buffer, vector, voffset_bytes, soffset_bytes, aux=0):
-    resource = fx.rocdl.get_buffer_rsrc(fx.get_iter(buffer))
-    rocdl_dialect.RawPtrBufferStoreOp(
-        _raw(vector),
-        resource,
-        voffset_bytes.ir_value(),
-        soffset_bytes.ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, aux),
-    )
 
 
 def swiglu_clamp(gate, up, limit):
@@ -530,26 +509,12 @@ def _fp8_words_fast(values, quant):
 
 
 SYS = 17  # sc0 | sc1 (system scope): stores write through, loads bypass the caches
-ERR_REDUCE, ERR_DECODE, ERR_SUM, ERR_ENTRY = 1, 2, 4, 8  # err bit per kernel family
+ERR_DECODE, ERR_SUM, ERR_ENTRY = 2, 4, 8  # err bit per kernel family
 POISON = 1 << 30  # AG flag bit: the owner gave up waiting; the low bits hold the epoch
 _EPOCH_BITS = POISON - 1
 _LIMIT_SHIFT = 10  # limit unit: 1024 ticks of the 100 MHz timer
 LIMIT_TICKS = 1 << _LIMIT_SHIFT
-DESTS = ("ar", "dp")  # result on every rank / on the token's home rank only
 WORLDS = (2, 4, 8)  # the ranks the cross-rank kernels take (powers of 2: peer (rank + k) & (WORLD - 1))
-
-
-def tp_name(base, dest, tail=""):
-    """Kernel symbol of a cross-rank kernel, also its last_path label: base, the collective ("_ar" for dest "ar",
-    "_rs" for "dp"), tail."""
-    assert dest in DESTS and base.startswith("a8w4"), (base, dest)
-    return base + ("_rs" if dest == "dp" else "_ar") + tail
-
-
-def _tiles(M, TT, WORLD):
-    # (tiles, inbox rows per source rank) of Down_tp: tile t owned by rank t % WORLD.
-    tiles = (M + (TT - 1)) // TT
-    return tiles, (tiles + (WORLD - 1)) // WORLD * TT
 
 
 def _when(cond, fn, else_fn=None):
@@ -675,22 +640,6 @@ def _peers_pending(own_flags, slot, want, lane, rank, WORLD):
     return pending
 
 
-def _ag_pending(own_flags, ag0, slot, want, p_err, lane, live=None):
-    # The owner sets the AG flag of slot to want, or to want | POISON when it gave up (reported here).
-    def pending():
-        at = (ag0 + slot) * 4
-        if live is None:
-            seen = fx.Int32(_load(own_flags, at, 0, 1, aux=SYS)[0])
-        else:
-            seen = fx.Int32(_load_if(own_flags, live, at, 1, aux=SYS)[0])
-        report = lane == 0 if live is None else live
-        _report_timeout(report & (seen == (want | POISON)), p_err, ERR_REDUCE)
-        late = (seen & _EPOCH_BITS) != want
-        return _ballot_any(late if live is None else live & late)
-
-    return pending
-
-
 def _ld64(rsrc, offset, aux=0):
     w = _load(rsrc, offset, 0, 2, aux=aux)
     return _pack64(fx.Uint32(_uniform(w[0])), fx.Uint32(_uniform(w[1])))
@@ -700,49 +649,12 @@ def _entry(tab, world, row, p):
     return _ld64(tab, (row * world + p) * 8)
 
 
-def _route_row(src_base, loc, ok, col2, ROW, aux=0):
-    live = loc >= 0 if ok is None else ok & (loc >= 0)
-    # One row per descriptor from a 64-bit base: routes may exceed the 2 GiB voffset range.
-    row = _rsrc(src_base + fx.Int64(live.select(loc, 0)) * ROW, ROW)
-    return _load_if(row, live, col2, 4, aux=aux)
-
-
-def _lane_rows(src_base, locs, first, n, ok, col2, ROW, aux=0):
-    rows = []
-    for k in range(first, first + n):
-        loc = fx.Int32(
-            rocdl.readlane(fx.Int32.ir_type, locs.ir_value(), fx.Int32(k).ir_value())
-        )
-        rows.append(_route_row(src_base, loc, ok, col2, ROW, aux))
-    return rows
-
-
-def _token_rows(src_base, loc_rsrc, ok, lane, token, col2, TOPK, ROW):
-    live = lane < TOPK if ok is None else ok & (lane < TOPK)
-    locs = fx.Int32(_load_if(loc_rsrc, live, token * (TOPK * 4) + lane * 4, 1)[0])
-    return _lane_rows(src_base, locs, 0, TOPK, ok, col2, ROW)
-
-
 def _f32_pairs(words):
     values = []
     for word in words:
         values.append((word << 16).bitcast(fx.Float32))
         values.append((word & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32))
     return values
-
-
-def _sum_bf16(rows, scales=None):
-    total = None
-    for words, bits in zip(rows, scales or [None] * len(rows)):
-        scale = None if bits is None else bits.bitcast(fx.Float32)
-        values = _f32_pairs(words)
-        if total is None:
-            total = values if scale is None else [v * scale for v in values]
-        elif scale is None:
-            total = [a + b for a, b in zip(total, values)]
-        else:
-            total = [fx.Float32(fx.fma(v, scale, t)) for v, t in zip(values, total)]
-    return [_bf16_pair(total[2 * i], total[2 * i + 1]) for i in range(4)]
 
 
 def _s_load(p, offset, count=1):
@@ -954,11 +866,6 @@ def compile_row_quant_fp8(cols, in_dtype):
 
 # DPP controls: quad_perm [1, 0, 3, 2], quad_perm [2, 3, 0, 1], row_half_mirror, row_mirror.
 _ROW_DPP = (0xB1, 0x4E, 0x141, 0x140)
-
-
-def mid_row_lanes(I):
-    """Lanes per row of compile_shared_mid for many rows: 8 up to I 320, else 16 (few rows take 64)."""
-    return 8 if I // 8 <= 40 else 16
 
 
 def _row_max(value, lanes):

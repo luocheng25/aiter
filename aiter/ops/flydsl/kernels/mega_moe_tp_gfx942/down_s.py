@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_down_stream_h_w2h_bm{B}_sh_g128 / _ar: the w2h family's stream Down H (kernels.md 3.4 C, 3.5 E, F): each sorted
+"""a8w4_down_stream_h_rs_bm{B}_sh_g128 / _ar_bm{B}_sh: the stream Down H (kernels.md 3.4 C, 3.5 E, F): each sorted
 block's rows of every rank's landing slot (the stream Gate/Up's 1 x 128 quantized mid, xfer.compile_send CS; ar: its
 per-row quantized mid by route) times this rank's H / W columns of w2h over the whole K, the route rows scaled by their
 weights."""
@@ -13,7 +13,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from ..common import (
+from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
@@ -45,7 +45,7 @@ from ..common import (
     sorted_blocks,
     weight_bytes,
 )
-from ..stream import (
+from .stream import (
     _LUT_LDS,
     _block_head,
     _f32,
@@ -68,9 +68,9 @@ W_AUX = 2  # cache policy bits of the routed weight loads
 
 
 def kernel_name(BM, MODE="ag_rs"):
-    """Symbol and last_path label of compile_down_s (the benchmark takes its 1 x 128 reference by the _g128 end, ar's
-    per-row one by its _ar end)."""
-    return f"a8w4_down_stream_h_w2h_bm{BM}_sh" + ("_ar" if MODE == "ar" else "_g128")
+    """Symbol and last_path label of compile_down_s (the benchmark takes its 1 x 128 reference by the
+    a8w4_down_stream_h start and _g128 end, ar's per-row one where the name does not end so)."""
+    return f"a8w4_down_stream_h_{'ar' if MODE == 'ar' else 'rs'}_bm{BM}_sh" + ("" if MODE == "ar" else "_g128")
 
 
 def lds_bytes(spec, BM, MODE="ag_rs"):
@@ -86,7 +86,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
     compact row (sorted block b's valid rows at cs[b] .., entry.compile_entry_sort's; spec.SROWB bytes a row,
     compile_gateup_s's); w / w_delta / w_scale f32 [E, HN] w2h (this rank's HN = H / W rows over the whole K = W I in
     the 16-byte layout of
-    common.py, K in weights.w2h_k_order) -> out BF16 [task_num BM, HN] by sorted row (padding rows untouched):
+    common.py, K in weights.w2_k_order) -> out BF16 [task_num BM, HN] by sorted row (padding rows untouched):
     sorted_weight x channel factor x the f32 sum, in slice then group order, of each group's dot product x the row's
     group scale (acc = fma(dot, scale, acc), the first a product). DOWN_H = (waves, R, LA): a workgroup's waves, each R
     16-column blocks (HN a multiple of 16 R waves), weight loads in flight a wave in 64-K steps (routed: LA // 2 units).
@@ -442,7 +442,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
         (body_shared if shared else body)(subs, lut_lds, act_lds, dummy, _first(block, subs), *rest)
 
     @flyc.kernel(known_block_size=[64 * W, 1, 1], name=kernel_name(BM, MODE))
-    def a8w4_down_stream_h_w2h(
+    def a8w4_down_stream_h(
         p_land: fx.Pointer,
         p_w: fx.Pointer,
         p_d: fx.Pointer,
@@ -520,7 +520,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
         return (G, blocks(a), 1)
 
     return launcher(
-        a8w4_down_stream_h_w2h,
+        a8w4_down_stream_h,
         grid,
         (64 * W, 1, 1),
         extra=("task_num",),

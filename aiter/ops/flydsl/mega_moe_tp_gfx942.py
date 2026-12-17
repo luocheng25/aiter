@@ -18,16 +18,13 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from .kernels.mega_moe_tp_gfx942 import (
     common,
     cross_rank,
-    decode,
-    down_tp,
+    gateup_lm,
     host,
     plan,
     stream,
 )
-from .kernels.mega_moe_tp_gfx942.plan import Decode, HDecode, HPrefill, HStream, Prefill, R, Stream, Table
-from .kernels.mega_moe_tp_gfx942.prefill import compile_a8w4_gemm1, compile_a8w4_gemm2
-from .kernels.mega_moe_tp_gfx942.w2h import exec as w2h_exec
-from .kernels.mega_moe_tp_gfx942.w2h import gateup_lm
+from .kernels.mega_moe_tp_gfx942.exec import Executor
+from .kernels.mega_moe_tp_gfx942.plan import Decode, Prefill, R, Stream, Table
 from .kernels.mega_moe_tp_gfx942.weights import (
     SHARED_NAMES,
     _to_w16_layout,
@@ -38,7 +35,7 @@ from .kernels.mega_moe_tp_gfx942.weights import (
     shared_stream_w2,
     unshuffle_codes,
     unshuffle_experts,
-    w2h_k_order,
+    w2_k_order,
     whole_shared,
 )
 from .kernels.moe_gemm_2stage.gfx9_fp8.common import _TORCH_TO_FX
@@ -56,19 +53,9 @@ FIRST_WAIT_S = 300.0
 _TIMER_HZ = 100e6  # s_memrealtime on gfx942
 
 # Dispatch and kernel options (README 3.1, kernels.md 1.4 and section 3); tuned for the layers of MODELS only.
-STREAM_DOWN_PREFETCH = 4
-STREAM_DOWN_PREFETCH_SMALL = 2
-STREAM_DOWN_W_AUX_H5120 = 2
-STREAM_GATEUP_PREFETCH = 5
-STREAM_GATEUP_W_AUX = 2
-STREAM_GATEUP_SHARED_WAVES = {16: 7, 32: 5, 64: 4}
-STREAM_GATEUP_ACT_BYTES_H5120 = 16
-GATHER_ITEMS = 4
-GATHER_FROM = 2048
 SHARED_GEMM_CHUNK_BYTES = 40960 * 5120
-SHARED_MID_WAVE_ROW_MAX_M = 512
-# The w2h family's ag_rs mid quantized per 1 x 128 group of each rank's I slice ([128] x 4 + [64] for I 576; its
-# prefill Down merges the group scales in its K loop over w2h reordered by K group, weights.w2h_k_order). HSPLIT_G128:
+# The ag_rs mid quantized per 1 x 128 group of each rank's I slice ([128] x 4 + [64] for I 576; its
+# prefill Down merges the group scales in its K loop over w2h reordered by K group, weights.w2_k_order). HSPLIT_G128:
 # always on (no per-row H-split mid any more), kept for readers of the flag.
 HSPLIT_G128 = True
 
@@ -79,16 +66,10 @@ _MAX_BYTES = 1 << 31
 _PAGE = 4096
 
 
-def _tp_fields(NSPLIT, NX, NY, TT, **fields):
-    # plan.Stream / plan.Prefill's tp: a Down_tp's DownTP fields but WORLD, H and TOPK, as (name, value) pairs
-    return tuple({"NSPLIT": NSPLIT, "NX": NX, "NY": NY, "TT": TT, **fields}.items())
-
-
 # The shared expert's preshuffle GEMM tiles by (N, K): (from M rows, (tile_m, tile_n, tile_k)), increasing; the whole
 # shared experts (_SharedLocal) of Pro by its N 6144 / 7168, of DeepSeek-V4.1 by its N 4608 / 5120 (its Down's K 2304
 # is not 512-aligned: from 0 rows).
 SHARED_GEMM = {
-    (1152, 5120): ((4096, (64, 192, 256)),),
     (4608, 5120): ((1024, (128, 192, 128)),),
     (5120, 2304): ((0, (64, 128, 128)), (1024, (128, 128, 128))),
     (6144, 7168): ((1024, (128, 192, 128)),),
@@ -110,8 +91,8 @@ class Serving:
 class ModelLayer:
     """A row of ``MODELS``: a model layer's name, ``MegaMoeTPConfig`` shape (``world_size``, ``model_dim``, routed
     ``experts``, ``topk``, this rank's ``inter_dim``), whether it has an FP8 shared expert, its comm modes, how sglang
-    runs it by comm mode (empty: unknown), its kernel hooks and its tier table of each comm mode (``plan.Table``;
-    checked by ``plan.check`` here)."""
+    runs it by comm mode (empty: unknown), its kernel hooks and its tier table of each comm mode (``plan.Table``, the
+    tiers of kernels.md 1.1; checked by ``plan.check`` here)."""
 
     name: str
     world: int
@@ -122,20 +103,10 @@ class ModelLayer:
     shared: bool
     modes: tuple
     serving: dict
-    # w2 only as w2h (this rank's H / world rows over every rank's I: _hsplit_weights), no TP-layout copy: its tables
-    # take no TP-layout rows (plan's rules), its ag_rs layer's max_local_tokens keeps the H-split's landing [world, rows,
-    # row bytes] and route sums [rows, H / world] within 32-bit offsets (MegaMoeTPGfx942._hsplit_ok).
-    w2h: bool = False
-    # The comm modes whose tables' rows (plan.HDecode / HStream / HPrefill) run the w2h family
-    # (kernels/mega_moe_tp_gfx942/w2h, kernels.md 1.1) on w2 as w2h (a TP-layout w2 too only for the other rows of such
-    # a table: MegaMoeTPGfx942._tp_w2): DeepSeek-V4.1-Flash's and its MTP layer's ("ar", "ag_rs"), Pro's ("ag_rs",),
-    # every row of their tables the family's.
-    w2h_modes: tuple = ()
-    # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD: the prefill tier's, the
-    # streamed Down_tp and the stream tier's with the fused shared expert (the w2h family's gateup_lm: a power of two,
-    # at most gateup_lm.XCDS_MAX).
+    # The device's XCDs (MI300X 8, MI308X 4) for the kernels that deal work out by XCD (the stream tier's shared and
+    # routed blocks, the prefill's gateup_lm and down_lm items; gateup_lm: a power of two, at most
+    # gateup_lm.XCDS_MAX).
     xcds: int = common.XCDS
-    decode_w_aux: tuple = (0, 0)  # cache policy bits of the decode Gate/Up's and mixed Down's weight loads
     act: str = "swiglu"  # the Gate/Up kernels' activation (common.ACTS; the config's by ACTIVATIONS)
     ar: Table | None = None
     ag_rs: Table | None = None
@@ -153,85 +124,85 @@ class ModelLayer:
 # rejected. The rows of one (world_size, model_dim) share a workspace (host.Workspace). serving, what sglang runs:
 # DeepSeek-V4.1-Flash on 8x MI325X as two 4-GPU instances (luocheng25/sglang deepseek_v4.1_mi325, scheme C; both
 # layers w2h), prefill (attention CP4) on the ag_rs layer, decode (attention TP4) on an ar layer on its weights
-# (weights_from); the deployment of its MTP layer and of DeepSeek-V4-Pro is unknown.
+# (weights_from); DeepSeek-V4-Pro's decode on an ar layer too (serving), on its ag_rs layer's weights; the deployment of
+# its MTP layer and the rest of DeepSeek-V4-Pro's is unknown.
 MODELS = (
     # Fitted on 4x MI300X (kernels.md 1.4); H-split columns: H / world 1280 = 5 blocks of 256 (column groups 4 / 1).
     ModelLayer("DeepSeek-V4.1-Flash TP4", 4, 5120, 384, 6, 576, True, ("ar", "ag_rs"), serving={
         "ar": Serving(max_local_tokens=256, max_m=256, graph_max_m=136),
         "ag_rs": Serving(max_local_tokens=8192, max_m=4096),
-    }, w2h=True, w2h_modes=("ar", "ag_rs"), xcds=8, decode_w_aux=(2, 2), ar=Table((
-        # the w2h family's whole-layer decode kernel (w2h_modes; kernels.md 3.2 B), at M 1 w2h decoded before the mid
+    }, xcds=8, ar=Table((
+        # the whole-layer decode kernel (kernels.md 3.2 B), at M 1 w2h decoded before the mid
         # arrives (pre)
-        (1, HDecode(pre=True)),
-        (16, HDecode()),
-        # the w2h family's ar stream tier (w2h_modes; kernels.md 3.5 F); blocks of 32 up to M 136 with 64 Down H
+        (1, Decode(pre=True)),
+        (16, Decode()),
+        # the ar stream tier (kernels.md 3.5 F); blocks of 32 up to M 136 with 64 Down H
         # columns a wave
-        (R(1), HStream(16, (4, 2, 4))),
-        (136, HStream(32, (4, 4, 4))),
-        (256, HStream(32, (4, 2, 4))),
-        (R(13), HStream(32, (4, 2, 4), rxcd=4)),
-        (R(44), HStream(64, (8, 2, 8), rxcd=4)),
+        (R(1), Stream(16, (4, 2, 4))),
+        (136, Stream(32, (4, 4, 4))),
+        (256, Stream(32, (4, 2, 4))),
+        (R(13), Stream(32, (4, 2, 4), rxcd=4)),
+        (R(44), Stream(64, (8, 2, 8), rxcd=4)),
     ), graph_hi=9, chunks=True), ag_rs=Table((
-        # the w2h family (w2h_modes; kernels.md 3.2 B, 3.5 E, D): its whole-layer decode kernel, its stream tier
+        # kernels.md 3.2 B, 3.5 E, D: its whole-layer decode kernel, its stream tier
         # (blocks of 16 / 32 / 64, past M_r 64 the routed blocks in XCD chunks, blocks of 64 with the entry's head up
         # to R 70), its prefill (H / world 1280 in column groups of 4 blocks of 256 and 1; Down row tiles of 128 rows,
         # past M_r 4096 of 256)
-        (4, HDecode()),
-        (R(1), HStream(16, (4, 2, 4))),
-        (64, HStream(32, (4, 2, 4))),
-        (R(25), HStream(32, (4, 2, 4), rxcd=4)),
-        (R(70), HStream(64, (8, 2, 8), rxcd=4, head=1)),
-        (4096, HPrefill(2, ((256, 4), (256, 1)), wgs=64)),
-        (None, HPrefill(4, ((256, 4), (256, 1)), wgs=64)),
+        (4, Decode()),
+        (R(1), Stream(16, (4, 2, 4))),
+        (64, Stream(32, (4, 2, 4))),
+        (R(25), Stream(32, (4, 2, 4), rxcd=4)),
+        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
+        (4096, Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
-    # Its MTP layer: ar the w2h family (w2h_modes; kernels.md 3.2 B, 3.5 F; on 4x MI300X): its whole-layer decode
+    # Its MTP layer: ar (kernels.md 3.2 B, 3.5 F; on 4x MI300X): its whole-layer decode
     # kernel up to M 12 (at M 1 pre), its stream tier (blocks of 16, of 32 past R 1, in XCD chunks past R 2, of 64 past
     # R 13), past R 96 in chunks of it; ag_rs (fitted on 4x
-    # MI300X) the w2h family (w2h_modes; kernels.md 3.2 B, 3.5 E, D): its whole-layer decode kernel up to M_r 4, its
+    # MI300X; kernels.md 3.2 B, 3.5 E, D): its whole-layer decode kernel up to M_r 4, its
     # stream tier (H / world 1280 Down H columns; past M_r 64 the routed blocks in XCD chunks, past R 20 blocks of 64
     # with the entry's head), past R 90 its prefill (1280 columns in groups of 4 blocks of 256 and 1; Down row tiles of
     # 128 rows, past M_r 1536 of 256).
-    ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), serving={},
-               w2h_modes=("ar", "ag_rs"), ar=Table((
-        (1, HDecode(pre=True)),
-        (12, HDecode()),
-        (R(1), HStream(16, (4, 2, 4))),
-        (R(2), HStream(32, (4, 2, 4))),
-        (R(13), HStream(32, (4, 2, 4), rxcd=4)),
-        (R(96), HStream(64, (8, 2, 8), rxcd=4)),
+    ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), serving={}, ar=Table((
+        (1, Decode(pre=True)),
+        (12, Decode()),
+        (R(1), Stream(16, (4, 2, 4))),
+        (R(2), Stream(32, (4, 2, 4))),
+        (R(13), Stream(32, (4, 2, 4), rxcd=4)),
+        (R(96), Stream(64, (8, 2, 8), rxcd=4)),
     ), chunks=True), ag_rs=Table((
-        (4, HDecode()),
-        (R(4), HStream(16, (4, 2, 4))),
-        (64, HStream(32, (4, 2, 4))),
-        (R(20), HStream(32, (4, 2, 4), rxcd=4)),
-        (R(90), HStream(64, (8, 2, 8), rxcd=4, head=1)),
-        (1536, HPrefill(2, ((256, 4), (256, 1)), wgs=64)),
-        (None, HPrefill(4, ((256, 4), (256, 1)), wgs=64)),
+        (4, Decode()),
+        (R(4), Stream(16, (4, 2, 4))),
+        (64, Stream(32, (4, 2, 4))),
+        (R(20), Stream(32, (4, 2, 4), rxcd=4)),
+        (R(90), Stream(64, (8, 2, 8), rxcd=4, head=1)),
+        (1536, Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
-    # Fitted on 8x MI300X (kernels.md 1.4); column blocks of 1024 or 512 (H 7168 = 14 x 512; the streamed Down_tp
-    # takes equal widths).
-    ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), serving={}, xcds=8,
-               decode_w_aux=(2, 2), w2h_modes=("ag_rs",), ar=Table((
-        (22, Decode()),
-        (R(0.75), Stream(16)),
-        (256, Stream(32)),
-        (R(13), Stream(32, shared="fold")),
-        (R(56), Stream(64, down="tp", tp=_tp_fields(7, 32, 16, 8, NXT=256, NYT=128))),
-        # from M 8192 the folded shared Down as Down_tp's C_s tasks (kernels.md 3.6)
-        (8191, Prefill(tp=_tp_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8))),
-        (8192, Prefill(shared="c_s", tp=_tp_fields(14, 32, 16, 4, GX=8, GY=4, AX=4, AY=8))),
-        (None, Prefill(shared="c_s", tp=_tp_fields(14, 48, 24, 4, GX=8, GY=4))),
-    )), ag_rs=Table((
-        # the w2h family (w2h_modes; kernels.md 3.2 B, 3.5 E, D): its whole-layer decode kernel, its stream tier
+    # Fitted on 8x MI300X (kernels.md 1.4); H / world = 896 = 7 x 128 Down H columns. ar (kernels.md
+    # 3.2 B, 3.5 F; the exit's units of 128 columns): its whole-layer decode kernel up to M 12 (up to M 2 pre;
+    # inside CUDA graph capture up to M 9), its stream tier (blocks of 16 up to M 136 -- sglang's largest batch under
+    # CUDA graph --, of 32 up to R 13, of 64 up to R 44; the routed blocks in XCD chunks of 4 / 2 / 4), past R 44 in
+    # chunks of it.
+    ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), serving={
+        "ar": Serving(max_local_tokens=256, max_m=256, graph_max_m=136),
+    }, xcds=8, ar=Table((
+        (2, Decode(pre=True)),
+        (12, Decode()),
+        (136, Stream(16, (4, 2, 4), rxcd=4)),
+        (R(13), Stream(32, (4, 2, 4), rxcd=2)),
+        (R(44), Stream(64, (4, 2, 4), rxcd=4)),
+    ), graph_hi=9, chunks=True), ag_rs=Table((
+        # kernels.md 3.2 B, 3.5 E, D: its whole-layer decode kernel, its stream tier
         # (H / world = 896 Down H columns in workgroups of 128; past M_r 32 the routed blocks in XCD chunks), past
         # M_r 576 its prefill (896 columns in groups of 3 blocks of 256 and 1 of 128; Down row tiles of 128 rows, past
         # M_r 1152 of 256)
-        (2, HDecode()),
-        (32, HStream(16, (4, 2, 4))),
-        (R(25), HStream(32, (4, 2, 4), rxcd=4)),
-        (576, HStream(64, (4, 2, 4), rxcd=4, head=1)),
-        (1152, HPrefill(2, ((256, 3), (128, 1)))),
-        (None, HPrefill(4, ((256, 3), (128, 1)))),
+        (2, Decode()),
+        (32, Stream(16, (4, 2, 4))),
+        (R(25), Stream(32, (4, 2, 4), rxcd=4)),
+        (576, Stream(64, (4, 2, 4), rxcd=4, head=1)),
+        (1152, Prefill(2, ((256, 3), (128, 1)))),
+        (None, Prefill(4, ((256, 3), (128, 1)))),
     ))),
 )
 
@@ -348,25 +319,6 @@ def _arg(t):
     return ptr_arg(t, _TORCH_TO_FX.get(t.dtype))
 
 
-def _stream_down_shared(N, K, block_m):
-    return (
-        block_m >= 32
-        and N % 512 == 0
-        and stream.down_stream_lds(K, block_m, W=4, R=8)
-        <= common.LDS_BYTES
-    )
-
-
-def _stream_down_params(N, K, block_m):
-    # (four waves of 8 row blocks share the activation rows in LDS, eight waves of 4 in their place, the options).
-    shared = _stream_down_shared(N, K, block_m)
-    eight = shared and block_m == 64 and K >= 512
-    small = block_m == 32 and K >= 512
-    lds_acts = eight or small or (shared and block_m == 32)
-    prefetch = STREAM_DOWN_PREFETCH if block_m == 64 else STREAM_DOWN_PREFETCH_SMALL
-    return shared, eight, {"PREFETCH": prefetch, "W_AUX": STREAM_DOWN_W_AUX_H5120, "LDS_ACTS": lds_acts}
-
-
 def _prep_routes(t):
     # A routing tensor stream_prep reads in 16-byte pieces from its start (its bounds rounded up to 16 bytes): t, or
     # where the last piece runs onto the next page (t off 16-byte alignment, e.g. a caller's row slice ending at its
@@ -377,85 +329,6 @@ def _prep_routes(t):
         return t
     buf = t.new_empty(t.numel() + pad // t.element_size())
     return buf[: t.numel()].view(t.shape).copy_(t)
-
-
-@functools.cache
-def _stream_gateup_kernel(
-    N,
-    K,
-    topk,
-    block_m,
-    experts,
-    limit,
-    act,
-    device,
-    *,
-    shared=False,
-    aux=0,
-    xcds=0,
-):
-    waves = 4  # a workgroup's
-    steps = max(STREAM_GATEUP_ACT_BYTES_H5120 * waves // block_m, 1)
-    wide = block_m == 64 and K % 128 == 0
-    tile = {"W": waves, "ACT_STEPS": max(steps, 2) if wide else steps, "LUT_LDS": not wide}
-    if shared:
-        # The routed-only kernel's occupancy (its registers; LDS at block 64).
-        tile.update(SHARED=True, WAVES_PER_EU=STREAM_GATEUP_SHARED_WAVES[block_m])
-        if aux:
-            tile["SHARED_AUX"] = aux
-        if xcds:
-            tile["XCDS"] = xcds
-    return stream.compile_a8w4_gateup_stream(
-        N=N,
-        K=K,
-        TOPK=topk,
-        BLOCK_M=block_m,
-        E=experts,
-        PREFETCH=STREAM_GATEUP_PREFETCH,
-        W_AUX=STREAM_GATEUP_W_AUX,
-        SWIGLU_LIMIT=limit,
-        ACT=act,
-        **tile,
-    )
-
-
-@functools.cache
-def _stream_down_kernel(
-    N,
-    K,
-    topk,
-    block_m,
-    experts,
-    device,
-    tp,
-    xcds=common.XCDS,
-    shared=False,
-    aux=0,
-):
-    shared_lds, eight, options = _stream_down_params(N, K, block_m)
-    tile = dict(R=4, W=8) if eight else dict(R=8, W=4) if shared_lds else {}  # noqa: C408
-    if tp is not None:
-        # Down_tp: four waves of 8 row blocks; LDS_ACTS on block 32 only.
-        tile = {"R": 8, "W": 4, "SHARE": shared_lds, "TP": tp}
-        options["LDS_ACTS"] = shared_lds and block_m == 32
-        if xcds != common.XCDS:
-            options["XCDS"] = xcds
-    if shared:
-        options["SHARED"] = True
-        if aux:
-            options["SHARED_AUX"] = aux
-        if tp is None and xcds != common.XCDS:
-            # the fused shared blocks taken XCD by XCD (the Down, not Down_tp: compile_a8w4_down_stream)
-            options["XCDS"] = xcds
-    return stream.compile_a8w4_down_stream(
-        N=N,
-        K=K,
-        TOPK=topk,
-        BLOCK_M=block_m,
-        E=experts,
-        **options,
-        **tile,
-    )
 
 
 @functools.cache
@@ -506,87 +379,8 @@ def _shared_gemm(xq, wq, x_scale, w_scale, out, chunk=None):
     flydsl_preshuffle_gemm_a8(xq, wq, x_scale, w_scale, out, tile_m, tile_n, tile_k)
 
 
-class _SharedFold:
-    # The shared expert as one more route of the routed experts' last reduction (kernels.md 3.6): its Gate/Up GEMM,
-    # shared_fold_mid and Down GEMM write M rows of the routes buffer from the routed path's FP8 input. With a side
-    # stream: start records the dependency on the current stream, fork issues the chain there (after the routed
-    # Gate/Up launch), join makes the current stream wait for it (before the kernel that reads its rows); else start
-    # issues it. c: the plan's cursor (the fold steps' labels).
-    def __init__(self, layer, tw, ids, side, c):
-        self.layer, self.tw, self.ids, self.side, self.c = layer, tw, ids, side, c
-        self.current = torch.cuda.current_stream(layer.device)
-        self.pending = None
-        self.c_out = None  # (q, scale) views: shared_fold_mid writes there, the Down runs in Down_tp (C_s)
-
-    def _chain(self, xq, xs, out, loc, base):
-        layer, w = self.layer, self.layer._weights
-        M, H = xq.shape
-        dev = xq.device
-        gate_up = torch.empty(
-            (M, w.shared_w1.shape[0]), dtype=torch.bfloat16, device=dev
-        )
-        gemm = (xq, w.shared_w1, xs.view(M, 1), w.shared_w1_scale, gate_up)
-        _shared_gemm(*gemm, _shared_chunk(M, H))
-        layer._path.append(self.c.take("fold_gateup").label)
-        kp = w.shared_w2.shape[1]
-        if self.c_out is None:
-            mq = torch.empty((M, kp), dtype=torch.float8_e4m3fnuz, device=dev)
-            ms = torch.empty((M, 1), dtype=torch.float32, device=dev)
-        else:
-            mq, ms = self.c_out
-            kp = mq.shape[1]  # Down_tp's K (the GEMM's is padded to 128)
-        lanes = (
-            64
-            if M <= SHARED_MID_WAVE_ROW_MAX_M
-            else common.mid_row_lanes(w.inter_padded)
-        )
-        mid = _kernel(
-            common.compile_shared_mid,
-            dev.index,
-            I=w.inter_padded,
-            KP=kp,
-            COLS=self.ids.shape[1],
-            E=w.experts,
-            SWIGLU_LIMIT=layer._limit,
-            ACT=layer._model.act,
-            LANES=lanes,
-        )
-        name = self.c.take("fold_mid").label
-        layer._launch(name, mid, gate_up, self.ids, self.tw, mq, ms, loc, M, base)
-        if self.c_out is not None:
-            return
-        _shared_gemm(mq, w.shared_w2, ms, w.shared_w2_scale, out)
-        layer._path.append(self.c.take("fold_down").label)
-
-    def start(self, xq, xs, out, loc, base):
-        if self.side is None:
-            self._chain(xq, xs, out, loc, base)
-            return
-        ready = torch.cuda.Event()
-        ready.record(self.current)
-        self.pending = (ready, xq, xs, out, loc, base)
-
-    def fork(self):
-        if self.pending is None:
-            return
-        ready, *args = self.pending
-        self.pending = None
-        self.side.wait_event(ready)
-        self.layer._path.append(self.c.take("fold_fork").label)
-        with torch.cuda.stream(self.side):
-            self._chain(*args)
-        for t in (*args[:4], self.tw, self.ids):
-            t.record_stream(self.side)
-
-    def join(self):
-        self.fork()
-        if self.side is not None:
-            self.current.wait_stream(self.side)
-            self.layer._path.append(self.c.take("fold_join").label)
-
-
 class _SharedLocal:
-    # The w2h family's ag_rs prefill tier (plan.HPrefill, local): the whole shared expert on this rank's M_r rows
+    # The ag_rs prefill tier (plan.Prefill, local): the whole shared expert on this rank's M_r rows
     # (kernels.md 3.6), on a side stream from before the entry on: created before quant_ag (records the dependency),
     # launch -- before the front end -- allocates routes (the sorted rows, then M_r shared rows) and loc and issues the
     # chain: loc's last column -1, row quant of x, Gate/Up GEMM, shared_local_mid (loc's last column of this rank's
@@ -706,14 +500,12 @@ class MegaMoeTPGfx942:
         ``group``: the TP process group (None: the default group); ``cpu_group``: a gloo group of its ranks (None:
         created with ``torch.distributed.new_group``, so every rank of the job must construct its layer at the same
         point); ``device``: default the current CUDA device. The instances of one (group, cpu_group, device) share
-        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. An instance whose
-        comm mode its ``ModelLayer.w2h_modes`` holds (both layers of DeepSeek-V4.1-Flash TP4 and of its MTP layer, the
-        ag_rs one of DeepSeek-V4-Pro TP8) keeps ``w2`` as w2h (this rank's ``model_dim / world_size`` rows over every
-        rank's ``inter_dim``), for its table's w2h family rows (kernels.md 1.1; README 2, 3.1: an ar layer's batches
-        past its stream tier in chunks of it), exchanged by its ``set_weights`` (collective); an ar one's workspace
-        holds its decode tier's state and its stream tier's landing and exit inbox; a TP-layout copy, and the workspace
-        buffers of the TP-layout tiers, only for rows of its table that are not the family's (those five: none).
-        ``w2h_only``: no effect on these (kept for the callers that pass it), ValueError on the other layers.
+        a communicator, and with one ``model_dim`` and ``max_local_tokens`` the fused sums' buffers. Every layer of
+        ``MODELS`` runs the tiers of kernels.md 1.1 in both comm modes: it keeps ``w2`` as w2h (this rank's
+        ``model_dim / world_size`` rows over every rank's ``inter_dim``; README 2, 3.1: an ar layer's batches past its
+        stream tier in chunks of it), exchanged by its ``set_weights`` (collective); an ar one's workspace holds its
+        decode tier's state and its stream tier's landing and exit inbox. ``w2h_only``: accepted and ignored (kept for
+        the callers that pass it; every layer keeps ``w2`` as w2h only).
 
         ``weights_from`` (no weights given then): another open instance of the same layer -- the same ``world_size``,
         ``rank``, ``model_dim``, ``inter_dim``, ``experts`` and ``topk``, the ranks of ``group`` and ``device`` -- whose
@@ -722,17 +514,16 @@ class MegaMoeTPGfx942:
         ``set_weights`` gives it weights of its own; ``close`` of one leaves the other's.
 
         Raises ValueError off gfx942, for an unknown ``comm_mode`` or activation, a gfx950 field, a bad
-        ``swiglu_limit``, a layer outside ``MODELS``, ``w2h_only`` on a comm mode outside its ``ModelLayer.w2h_modes``,
-        an ag_rs layer with ``ModelLayer.w2h`` whose ``max_local_tokens`` takes the H-split past its 32-bit offsets (at
-        most 33946 for DeepSeek-V4.1-Flash TP4), a cfg rank /
+        ``swiglu_limit``, a layer outside ``MODELS``, an ag_rs layer whose ``max_local_tokens`` takes the H-split's
+        route sums past their 32-bit offsets (its largest batch, at most ``forward``'s: at most 33946 for
+        DeepSeek-V4.1-Flash TP4), a cfg rank /
         world_size other than the group's, and an ag_rs layer whose entry inbox -- ``world_size`` x
         ``max_local_tokens`` rows of ``model_dim`` + 128 bytes -- reaches 2**31 bytes (``max_local_tokens`` at most
         102300 for DeepSeek-V4.1-Flash TP4 and its MTP layer, 36792 for DeepSeek-V4-Pro TP8); and as ``set_weights``.
         With ``weights_from``: ValueError for weights given too, a closed instance or another layer, group or device,
         and for converted weights it does not hold that this layer's batches read (an ag_rs layer's whole shared
-        expert from an ar one, an ar layer's TP-layout ``w2`` from a w2h family one -- the ar layer of Pro from its
-        ag_rs one -- and its shared rows of ``w2_scale`` -- batches of its table's c_s prefill
-        rows (Pro: from 8192 rows) -- from an ag_rs one); TypeError for no weights and no ``weights_from``.
+        expert from an ar one, an ar layer's stream tier's shared w2 rows from an ag_rs one whose batches all take its
+        decode tier); TypeError for no weights and no ``weights_from``.
         """
         if not mega_moe_tp_gfx942_supported():
             raise ValueError("MegaMoeTPGfx942: needs gfx942")
@@ -769,26 +560,19 @@ class MegaMoeTPGfx942:
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
-        # the w2h family's tiers (ModelLayer.w2h_modes): w2 as w2h, whatever w2h_only says
-        self._w2h_only = cfg.comm_mode in self._model.w2h_modes
-        self._w2h_exec = w2h_exec.Executor(self) if self._w2h_only else None
-        if w2h_only and not self._w2h_only:
+        self._exec = Executor(self)  # the tiers' executor: w2 as w2h, whatever w2h_only says
+        if cfg.comm_mode == "ag_rs" and not self._hsplit_ok():
             raise ValueError(
-                f"MegaMoeTPGfx942: w2h_only is for the comm modes of ModelLayer.w2h_modes, got "
-                f"comm_mode={cfg.comm_mode!r} for {self._model.name}: its other modes read the TP-layout w2"
-            )
-        if self._model.w2h and cfg.comm_mode == "ag_rs" and not self._hsplit_ok():
-            raise ValueError(
-                f"MegaMoeTPGfx942: max_local_tokens {cfg.max_local_tokens} takes the H-split's landing and route sums "
-                f"past 32-bit byte offsets ({self._model.name}: w2 only as the H-split's, ModelLayer.w2h)"
+                f"MegaMoeTPGfx942: max_local_tokens {cfg.max_local_tokens} takes the H-split's route sums (the Down "
+                f"output's rows of model_dim / world_size) past 32-bit byte offsets ({self._model.name})"
             )
         if weights_from is not None:
             self._check_lender(weights_from, group)
         self._weights = self._shared = self._comm = None
         self._shared_full = self._shared_rows = None
-        self._w2h = self._w2h_g = self._hsplit_rows = None
-        self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2h_g)
-        self._sw2h = None  # w2h: the shared expert's w2 rows of this rank's H / world from every rank
+        self._w2 = self._hsplit_rows = None
+        self._sw2s = None  # the stream tier's H-split Down's shared rows (_gather_shared; its routed w2: _w2)
+        self._sw2d = None  # w2h: the shared expert's w2 rows of this rank's H / world from every rank
         # Kernels (and the shared expert's steps) of the most recent forward in launch order.
         self.last_path: tuple[str, ...] = ()
         self._path = []
@@ -812,19 +596,14 @@ class MegaMoeTPGfx942:
         )
         try:
             H, m_max = cfg.model_dim, cfg.max_local_tokens * world
-            # The model layers of one (world, H) share the workspace: sized for their largest moesum_lamport batch.
-            mid_m = min(m_max, max(plan.lamport_end(m) for m in MODELS if (m.world, m.hidden) == (world, H)))
             self._ws_key = (self._comm_key, H, m_max)
             self._ws = host.acquire(
                 self._ws_key,
-                lambda: host.Workspace(self._comm, rank, world, H, m_max, mid_m=mid_m),
+                lambda: host.Workspace(self._comm, rank, world, H, m_max),
             )
-            if self._tp_w2():
-                self._ws.add_tp()  # the buffers of the TP-layout w2's tiers, which the w2h tiers never read
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
-            if self._w2h_exec is not None:
-                self._w2h_exec.workspace()
+            self._exec.workspace()
             if self._shared_rows is not None:
                 self._gather_shared()
             if self._hsplit_rows is not None:
@@ -860,11 +639,9 @@ class MegaMoeTPGfx942:
         of 128), folded to per-row scales. The previous weights are released first; the routed experts are converted
         a chunk at a time (``weights.CONVERT_CHUNK_BYTES``), their temporaries in a private allocator pool released
         right after. An ag_rs layer with local prefill rows (Pro, DeepSeek-V4.1) also gathers every rank's shared slice
-        into the whole shared expert; one of ``ModelLayer.w2h_modes`` (both layers of DeepSeek-V4.1 and of its MTP
-        layer, Pro ag_rs) exchanges ``w2``'s rows and, for its table's w2h decode rows and ar stream rows, the shared
-        expert's w2 rows too with every rank: collective. ``w2`` and the shared expert's ``w2`` stay in the TP layout
-        only on layers some of whose table rows read it (Pro ar; every row of the others' tables is the w2h
-        family's).
+        into the whole shared expert; every layer exchanges ``w2``'s rows (w2h) and, for its table's decode rows and ar
+        stream rows, the shared expert's w2 rows too with every rank: collective. ``w2`` and the shared expert's ``w2``
+        are not kept in any other layout.
 
         Raises TypeError for routed weights of another dtype or a shared argument that is no tensor; ValueError for
         other shapes or another device than the layer's, adding or dropping the shared expert, a partial shared set,
@@ -893,53 +670,37 @@ class MegaMoeTPGfx942:
         _check_scale(w2_scale, E, H, inter // 32)
         with torch.no_grad():
             self._weights = self._shared_full = self._shared_rows = None
-            self._w2h = self._w2h_g = self._hsplit_rows = None
-            self._sw2s = self._sw2h = None
-            tp = self._tp_w2()  # the TP-layout w2 and what only its tiers read
+            self._w2 = self._hsplit_rows = None
+            self._sw2s = self._sw2d = None
             self._weights = prepare_moe_a8w4_ptpc_weight(
                 w1,
                 w1_scale,
                 w2,
                 w2_scale,
                 **dict(zip(SHARED_NAMES, shared)),
-                shared_c=self._shared_tail(),
                 shared_stream=plan.has_fused(self._model, self.cfg.comm_mode),
-                routed_w2=tp,
                 shuffled=True,
             )
             if has_shared and self._holds()["_shared_full"]:
                 self._shared_rows = shared_slice_rows(*shared)
-            if self._w2h_only:
-                self._hsplit_rows = (w2, w2_scale)  # converted by _hsplit_weights (collective)
+            self._hsplit_rows = (w2, w2_scale)  # converted by _hsplit_weights (collective)
         self._shared = has_shared
         if self._shared_rows is not None and self._comm is not None:
             self._gather_shared()
         if self._hsplit_rows is not None and self._comm is not None:
             self._hsplit_weights()
 
-    def _shared_tail(self):
-        # Whether w2_scale carries the folded shared Down's rows (Down_tp's C_s, prefill SHARED_C): a layer some of
-        # whose batches (M <= world x max_local_tokens) reach its table's c_s rows.
-        cfg, low = self.cfg, plan.first(self._model, self.cfg.comm_mode, "c_s")
-        return low is not None and low <= cfg.world_size * cfg.max_local_tokens
-
-    def _tp_w2(self):
-        # Whether some batch of this layer reads the TP-layout w2 (set_weights converts it, the workspace holds its
-        # tiers' buffers: add_tp): a row of its table that is not the w2h family's (plan.HDecode / HStream / HPrefill).
-        rows = getattr(self._model, self.cfg.comm_mode).rows
-        return not all(isinstance(row, (HDecode, HStream, HPrefill)) for _, row in rows)
-
     def _holds(self):
         # The converted arrays besides _weights the layer's batches read, on set_weights' conditions (_gather_shared:
-        # _shared_full, _sw2s; _hsplit_weights: the rest, an ar layer's _sw2s -- its stream tier the w2h family's):
+        # _shared_full, _sw2s; _hsplit_weights: the rest, an ar layer's _sw2s for its stream tier):
         # weights_from borrows these.
         local = plan.first(self._model, self.cfg.comm_mode, "local") is not None
-        ar = self.cfg.comm_mode == "ar" and self._w2h_only and self._w2h_exec.ar_streams
+        ar = self._exec.ar_streams
         return {
             "_shared_full": local,
             "_sw2s": (local and self._stream_hsplits()) or ar,
-            "_w2h_g": self._w2h_only,
-            "_sw2h": self._w2h_only and self._w2h_exec.decodes,
+            "_w2": True,
+            "_sw2d": self._exec.decodes,
         }
 
     def _check_lender(self, other, group):
@@ -963,10 +724,6 @@ class MegaMoeTPGfx942:
         self._shared = other._shared
         w, holds = other._weights, self._holds()
         lacks = [name for name, on in holds.items() if on and getattr(other, name) is None]
-        if self._tp_w2() and w.w2 is None:
-            lacks.append("TP-layout w2")
-        if self._shared_tail() and (w.w2_scale is None or w.w2_scale.shape[0] == w.experts):
-            lacks.append("w2_scale's shared Down rows")
         if lacks:
             raise ValueError(
                 f"MegaMoeTPGfx942: weights_from ({other.cfg.comm_mode}, max_local_tokens "
@@ -978,18 +735,21 @@ class MegaMoeTPGfx942:
             setattr(self, name, getattr(other, name) if on else None)
 
     def _hsplit_ok(self):
-        # Whether the sorted rows of max_local_tokens keep the H-split's landing [world, rows, its row bytes] and route
-        # sums [rows, H / world] within the kernels' 32-bit offsets (a w2h ag_rs layer: else rejected).
+        # Whether an ag_rs layer's largest batch (max_local_tokens, at most forward's: _check_args) keeps the H-split's
+        # route sums within the kernels' 32-bit offsets: route_sum and Y read the Down output, the batch's sorted rows
+        # of H / world BF16 columns, at 32-bit offsets (else rejected; kernels.md 1.6).
         cfg, world = self.cfg, self.cfg.world_size
-        rows = stream.stream_prep_sizes(cfg.max_local_tokens * world, cfg.topk, cfg.experts, 64)[1]
-        return rows * max(world * gateup_lm.land_row_bytes(cfg.inter_dim), cfg.model_dim // world * 2) < _MAX_BYTES
+        ip = -(-cfg.inter_dim // 64) * 64
+        most = (_MAX_BYTES - 1) // max(cfg.topk * ip * 4, cfg.model_dim * 2) // world  # forward's M_r at most
+        rows = stream.stream_prep_sizes(min(cfg.max_local_tokens, most) * world, cfg.topk, cfg.experts, 64)[1]
+        return rows * (cfg.model_dim // world) * 2 < _MAX_BYTES
 
     def _stream_hsplits(self):
-        # Whether some batch of this layer runs the ag_rs stream tier's H-split (a w2h family layer's,
-        # ModelLayer.w2h_modes, on its table's plan.HStream rows): set_weights builds its shared rows only then.
+        # Whether some batch of this layer runs the ag_rs stream tier's H-split (on its table's plan.Stream rows):
+        # set_weights builds its shared rows only then.
         cfg, end = self.cfg, plan.decode_end(self._model, self.cfg.comm_mode)
         rows = getattr(self._model, cfg.comm_mode).rows
-        h = self._w2h_only and any(isinstance(r, plan.HStream) for _, r in rows)
+        h = any(isinstance(r, plan.Stream) for _, r in rows)
         return h and cfg.comm_mode == "ag_rs" and cfg.world_size * cfg.max_local_tokens > end
 
     def _midag_rows(self):
@@ -1013,24 +773,23 @@ class MegaMoeTPGfx942:
         return cap
 
     def _hsplit_weights(self):
-        # Collective (a comm mode of the w2h family, ModelLayer.w2h_modes): the H-split Downs' w2 of this rank, its rows
+        # Collective: the H-split Downs' w2 of this rank, its rows
         # rank x H / world .. over the whole I (every rank's slice in rank order): each rank sends every other its rows'
-        # slice; in the 16-byte layout, K in weights.w2h_k_order (the full 128-K groups, then the 64-K tails; reordered
+        # slice; in the 16-byte layout, K in weights.w2_k_order (the full 128-K groups, then the 64-K tails; reordered
         # before the conversion, so a 128-K block of the layout is 128 K of that order), read by the prefill's down_lm,
         # the stream tier's Down H and the decode kernel alike. Exchanged and converted a chunk of experts at a time
         # (convert_experts: each chunk's all-to-alls, the same chunks on every rank). Also the shared expert's w2 rows
-        # rank x H / world .. of every rank (_sw2h: the decode kernels'; an ar layer's _sw2s: its stream tier's), in
-        # place of its TP-layout ones (a layer reading no TP-layout w2 -- whose TP-layout shared w2 goes with or
-        # without _sw2h) or besides them.
+        # rank x H / world .. of every rank (_sw2d: the decode kernels'; an ar layer's _sw2s: its stream tier's), in
+        # place of the converted shared w2 (dropped from _weights here, with or without _sw2d).
         (w2, s2), self._hsplit_rows = self._hsplit_rows, None
         cfg, group = self.cfg, self._comm.group
         world, H, E, k2 = cfg.world_size, cfg.model_dim, cfg.experts, cfg.inter_dim // 2
         hn = H // world
         with torch.no_grad():
-            self._w2h_g = None
+            self._w2 = None
             holds = self._holds()
             ar = holds["_sw2s"] and cfg.comm_mode == "ar"  # the ar stream H-split's shared rows: from these rows too
-            if holds["_sw2h"] or ar:
+            if holds["_sw2d"] or ar:
                 w, rows = self._weights, []
                 for t in (w.shared_w2.view(torch.uint8), w.shared_w2_scale):
                     send = t.reshape(H, -1).contiguous()
@@ -1038,23 +797,22 @@ class MegaMoeTPGfx942:
                     dist.all_to_all_single(recv, send, group=group)
                     rows.append(recv.view(world, hn, -1))
                     del send
-                if holds["_sw2h"]:
-                    self._sw2h = (rows[0].view(torch.float8_e4m3fnuz), rows[1].view(world, hn))
+                if holds["_sw2d"]:
+                    self._sw2d = (rows[0].view(torch.float8_e4m3fnuz), rows[1].view(world, hn))
                 if ar:
                     # the ar stream H-split's Down H: the same rows unshuffled, in the stream Down's shared layout (an
                     # ag_rs layer's: _gather_shared)
                     kp, ip = rows[0].shape[2], w.inter_padded
                     plain = unshuffle_experts(rows[0], 0, world, hn, kp)[:, :, :ip].view(torch.float8_e4m3fnuz)
                     self._sw2s = (
-                        torch.cat([shared_stream_w2(plain[p].contiguous(), False) for p in range(world)]),
+                        torch.cat([shared_stream_w2(plain[p].contiguous()) for p in range(world)]),
                         rows[1].reshape(-1).float().contiguous(),
                     )
                     del plain
                 del w, rows
-            if not self._tp_w2():
-                drop = dict.fromkeys(("shared_w2", "shared_w2_scale", "shared_w2_s"))
-                self._weights = dataclasses.replace(self._weights, **drop)
-            order = torch.tensor(w2h_k_order(world, cfg.inter_dim), device=self.device)
+            drop = dict.fromkeys(("shared_w2", "shared_w2_scale"))
+            self._weights = dataclasses.replace(self._weights, **drop)
+            order = torch.tensor(w2_k_order(world, cfg.inter_dim), device=self.device)
 
             def load(a, b):
                 # experts [a, b) of this rank's rows over every rank's I slice (FP4 bytes, E8M0 codes)
@@ -1068,7 +826,7 @@ class MegaMoeTPGfx942:
                 return [t.view(b - a, hn, order.numel(), -1)[:, :, order].reshape(b - a, hn, -1) for t in got]
 
             pool = scratch_pool(self.device)
-            self._w2h_g = convert_experts(load, E, hn, world * k2, _to_w16_layout, self.device, pool=pool)
+            self._w2 = convert_experts(load, E, hn, world * k2, _to_w16_layout, self.device, pool=pool)
 
     def _gather_shared(self):
         # Collective: every rank's shared slice, in rank order -> the whole shared expert (local prefill rows).
@@ -1089,7 +847,7 @@ class MegaMoeTPGfx942:
                 hn = self.cfg.model_dim // world
                 rows = slice(self.cfg.rank * hn, (self.cfg.rank + 1) * hn)
                 self._sw2s = (
-                    torch.cat([shared_stream_w2(q[rows].contiguous(), False) for q in parts[2]]),
+                    torch.cat([shared_stream_w2(q[rows].contiguous()) for q in parts[2]]),
                     torch.cat([t.float().reshape(-1)[rows] for t in parts[3]]).contiguous(),
                 )
 
@@ -1110,8 +868,9 @@ class MegaMoeTPGfx942:
         Routed ids lie in [0, E) or are -1 (masked); the shared expert counts with its weight where the row's first
         id is >= 0 and its last id is E. A wait of a fused kernel on a peer gives up after ``WAIT_S`` seconds
         (``FIRST_WAIT_S`` on this instance's first forward of a batch size), sets ``error_flag()`` and goes on.
-        ar inside CUDA graph capture: batches past their table's ``graph_hi`` (DeepSeek-V4.1: M 10-16) take the
-        stream tier, not the decode tier eager calls take; their outputs agree within the acceptance, not bitwise.
+        ar inside CUDA graph capture: batches past their table's ``graph_hi`` (DeepSeek-V4.1: M 10-16, DeepSeek-V4-Pro:
+        M 10-12) take the stream tier, not the decode tier eager calls take; their outputs agree within the acceptance,
+        not bitwise.
 
         Raises, before any collective: ValueError for a ``tail``, an x that is no contiguous BF16 [M, H], routing of
         another shape, inputs or ``out`` on another device, more rows per rank than ``max_local_tokens``, an ``out``
@@ -1128,21 +887,13 @@ class MegaMoeTPGfx942:
         ids = topk_ids.to(torch.int32).contiguous()
         tw = topk_weights.to(torch.float32).contiguous()
         M = m if cfg.comm_mode == "ar" else cfg.world_size * m
-        # The batch's plan (plan.py): its tier's steps.
+        # The batch's plan (plan.py): its tier's steps, run by the executor (exec.py).
         c = plan.Cursor(self._plan(M))
-        tier = c.plan.tier
         if cfg.comm_mode == "ar":
             part = torch.empty_like(x_local) if out is None else out
             # The kernels store the output in 4-byte words: an output off a 4-byte boundary takes one more copy.
             dst = part if part.data_ptr() % 4 == 0 else torch.empty_like(part)
-            if tier == "decode":
-                self._decode(c, M, x_local, tw, ids, dst)
-            elif tier == "stream":
-                self._stream(c, x_local, tw, ids, dst)
-            elif tier.endswith("_w2h"):  # the w2h family (ModelLayer.w2h_modes)
-                self._w2h_exec.run(c, x_local, tw, ids, dst)
-            else:
-                self._prefill(c, x_local, tw, ids, dst)
+            self._exec.run(c, x_local, tw, ids, dst)
             assert c.done(), c.plan
             if dst is not part:
                 part.copy_(dst)
@@ -1150,9 +901,8 @@ class MegaMoeTPGfx942:
             self._seen.add(m)
             self.last_path = tuple(self._path)
             return part
-        # ag_rs: the w2h family's tiers (plan.check: TP-layout rows on ar tables only)
         home = torch.empty_like(x_local) if out is None else out
-        self._w2h_exec.run(c, x_local, tw, ids, home)
+        self._exec.run(c, x_local, tw, ids, home)
         assert c.done(), c.plan
         self._seen.add(M)
         self.last_path = tuple(self._path)
@@ -1229,7 +979,7 @@ class MegaMoeTPGfx942:
         self._path.append(name)
 
     def _q_sync(self, blocks, attr="_qsyncs"):
-        # The w2h stream Gate/Up's qsync words of `blocks` sorted blocks (stream.QSYNC_WORDS each, carried from call to
+        # The stream Gate/Up's qsync words of `blocks` sorted blocks (stream.QSYNC_WORDS each, carried from call to
         # call): zero when allocated, grown by doubling; the old ones are kept (a captured graph keeps the address).
         # attr "_qsyncs_g": the stream H-split's group pairs' words (ag_rs), apart from the row ones (ar).
         held = getattr(self, attr, None)
@@ -1266,43 +1016,6 @@ class MegaMoeTPGfx942:
         kernel = _kernel(common.compile_row_quant_fp8, dev, cols, dtype)
         self._launch(name, kernel, x, q, s, rows)
         return q, s
-
-    def _decode(self, c, M, x, tw, ids, out):
-        # The decode tier's steps of c (plan.Decode, ar: the batch's rows) -> out [M, H].
-        cfg, w, ws = self.cfg, self._weights, self._ws
-        H = x.shape[1]
-        cols, I, dev = ids.shape[1], w.inter_padded, self.device.index
-        w1, w2 = (w.w1, w.w1_delta, w.w1_scale), (w.w2, w.w2_delta, w.w2_scale)
-        gu_aux, down_aux = self._model.decode_w_aux
-        st = c.take("gateup_decode")
-        tail = (out, M, ws.dtab, ws.parity, self._err, cfg.rank, self._limit_of(M))
-        mid = torch.empty((M, cols, I), dtype=torch.float32, device=self.device)
-        # The shared expert (the last column) runs as one more route in both kernels.
-        sw1, kp = (w.shared_w1, w.shared_w1_scale), w.shared_w2.shape[1]
-        sw2 = (w.shared_w2, w.shared_w2_scale)
-        gateup = {"E": w.experts}
-        if gu_aux:
-            gateup["W_AUX"] = gu_aux
-        launch = _kernel(
-            decode.compile_a8w4_gateup_decode_mixed,
-            dev,
-            N=2 * I,
-            K=H,
-            TOPK=cols,
-            SWIGLU_LIMIT=self._limit,
-            ACT=self._model.act,
-            **gateup,
-        )
-        self._launch(st.label, launch, x, ids, *w1, mid, *sw1, M)
-        st = c.take("down_decode")
-        aux = {"W_AUX": down_aux} if down_aux else {}
-        size = {"N": H, "K": I, "TOPK": cols, "WORLD": cfg.world_size}
-        launch = decode.compile_down_decode_mixed_tp(
-            KP=kp, E=w.experts, **size, **aux
-        )
-        self._launch(st.label, launch, mid, ids, tw, *w2, *sw2, *tail)
-        self._path.append(c.take("mark").label)
-        return out
 
     def _prep(self, c, x, tw, ids, out, xs, loc_ids=None, counts=None):
         # c's prep step: sort the routes into blocks of BM rows and quantize x (xs given: x is FP8 already); the shared
@@ -1365,152 +1078,6 @@ class MegaMoeTPGfx942:
         prep = _kernel(stream.compile_stream_prep, dev.index, **kw)
         self._launch(name, prep, *args)
         return block_m, fused, sort, loc_ids, xq, xs
-
-    def _stream(self, c, x, tw, ids, out):
-        # The TP stream tier's steps of c (plan.Stream lamport / tp: the TP-layout w2, ar) of x into out.
-        cfg, w, ws = self.cfg, self._weights, self._ws
-        M, H = x.shape
-        topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
-        # Fused shared expert (FUSED): the last column of mid, blocks of expert E in both kernels; else _SharedFold.
-        block_m, fused, sort, loc_ids, xq, xs = self._prep(c, x, tw, ids, out, None)
-        cols = topk + int(fused)
-        task_num = sort[2].numel()
-        rows = task_num * block_m
-        fold = None if fused else _SharedFold(self, tw, ids, _side_stream(dev), c)
-        routes = torch.empty(
-            (rows + (M if fold else 0), H), dtype=torch.bfloat16, device=dev
-        )
-        if fold:
-            fold.start(xq, xs, routes[rows:], loc_ids, rows)
-        sw2 = (w.shared_w2_s, w.shared_w2_scale) if fused else ()
-        limit = self._limit_of(M)
-        mid = torch.empty((M, cols, I), dtype=torch.float32, device=dev)
-        aux = self._stream_gateup(c, block_m, fused, xq, xs, mid, sort, M, limit)
-        if fold:
-            fold.fork()
-        mq, ms = self._quantize(mid, M * cols, I, "f32", c.take("row_quant").label)
-        down = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale)
-        if c.next == "fold_join":
-            fold.join()  # the streamed Down_tp reads its rows
-        st = c.take("down_tp" if c.next == "down_tp" else "down_stream")
-        spec = dict(st.kw)["TP"] if st.role == "down_tp" else None  # the streamed Down_tp's DownTP
-        kernel = _stream_down_kernel(
-            H,
-            I,
-            cols,
-            block_m,
-            E,
-            dev.index,
-            spec,
-            self._model.xcds,
-            fused,
-            aux,
-        )
-        if spec is not None:
-            # The streamed Down_tp: the Down with the cross-rank sum of each column block, then the gather.
-            sync = (ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
-            self._launch(
-                st.label, kernel, *down, ms, M, loc_ids, out, *sync, *sw2, task_num
-            )
-            self._gather(M, spec, out, limit, c.take("gather").label)
-            return True
-        self._launch(st.label, kernel, *down, ms, M, *sw2, task_num)
-        if fold:
-            fold.join()
-        if M <= ws.mid_m:
-            # moesum_lamport: the route sum and the cross-rank sum in one kernel.
-            launch = cross_rank.compile_moesum_lamport(
-                WORLD=cfg.world_size,
-                H=H,
-                TOPK=loc_ids.shape[1],
-                UNITS=ws.munits,
-            )
-            nwg = -(-M * (H // 512) // 4)
-            sync = (ws.mtab, ws.mparity, self._err, M, cfg.rank, limit, nwg)
-            name = c.take("moesum").label
-            self._launch(name, launch, loc_ids, routes, out, *sync)
-            return True
-        raise AssertionError("routes written by sorted row need a fused sum")
-
-    def _stream_gateup(self, c, block_m, fused, xq, xs, mid, sort, M, limit):
-        # The stream Gate/Up (c's gateup_stream step: aux) of xq's sorted rows into mid. -> aux
-        cfg, w, model = self.cfg, self._weights, self._model
-        H, E, I, dev = cfg.model_dim, w.experts, w.inter_padded, self.device
-        st = c.take("gateup_stream")
-        aux = dict(st.kw)["aux"]
-        cols = cfg.topk + int(fused)
-        gateup = _stream_gateup_kernel(
-            2 * I, H, cols, block_m, E, self._limit, model.act, dev.index, shared=fused, aux=aux,
-            xcds=model.xcds if fused else 0,
-        )
-        sw1 = (w.shared_w1_s, w.shared_w1_scale) if fused else ()
-        args = (xq, w.w1, w.w1_delta, mid, sort[0], sort[2], sort[3], w.w1_scale, xs)
-        self._launch(st.label, gateup, *args, M, *sw1, sort[2].numel())
-        return aux
-
-    def _prefill(self, c, x, tw, ids, out):
-        # The TP prefill tier's steps of c (plan.Prefill, ar) of x into out: the sort, Gate/Up, row quant, Down_tp and
-        # its gather; the shared expert folded (its chain after the sort; SHARED_C: its Down as more compute tasks of
-        # Down_tp, kernels.md 3.6).
-        cfg, w, ws, model = self.cfg, self._weights, self._ws, self._model
-        M, H = x.shape
-        topk, E, I, dev = cfg.topk, w.experts, w.inter_padded, self.device
-        limit = self._limit_of(M)
-        _, _, sort, loc_ids, xq, xs = self._prep(c, x, tw, ids, out, None)
-        grid = sort[2].numel()
-        rows = grid * 64
-        down = dict(c.peek("down_prefill").kw)  # XCD_CHUNK, TP, SHARED_C (C_s: its rows laid out by XCD_CHUNK)
-        sc = down["SHARED_C"]
-        fold, base, extra = _SharedFold(self, tw, ids, None, c), rows, M
-        if sc:
-            # Shared rows from the padded routed blocks' end, whole blocks (Down_tp's C_s output rows).
-            per = model.xcds * max(down["XCD_CHUNK"], 1)
-            base, extra = -(-grid // per) * per * 64, -(-M // 64) * 64
-            fp8, f32 = torch.float8_e4m3fnuz, torch.float32
-            a2 = torch.empty((M * (topk + 1), I), dtype=fp8, device=dev)
-            s2 = torch.empty((M * (topk + 1),), dtype=f32, device=dev)
-            fold.c_out = (a2[M * topk :], s2[M * topk :])
-        routes = torch.empty((base + extra, H), dtype=torch.bfloat16, device=dev)
-        fold.start(xq, xs, routes[base:], loc_ids, base)
-        mid = torch.empty((M * topk, I), dtype=torch.bfloat16, device=dev)
-        xcds = {} if model.xcds == common.XCDS else {"XCDS": model.xcds}
-        st = c.take("gateup_prefill")  # XCD_CHUNK, PERSIST
-        gateup = _kernel(
-            compile_a8w4_gemm1, dev.index, N=2 * I, K=H, TOPK=topk, E=E, SWIGLU_LIMIT=self._limit, ACT=model.act,
-            **dict(st.kw), **xcds,
-        )
-        self._launch(st.label, gateup, xq, w.w1, w.w1_delta, mid, *sort, w.w1_scale, xs, M, grid)
-        quant = (a2[: M * topk], s2[: M * topk]) if sc else None
-        mq, ms = self._quantize(mid, M * topk, I, "bf16", c.take("row_quant").label, quant)
-        options = {}
-        if sc:
-            options["SHARED_C"] = True
-            mq, ms = a2, s2
-        spec = down["TP"]
-        launch = _kernel(
-            compile_a8w4_gemm2, dev.index, N=H, K=I, TOPK=topk, E=E, XCD_CHUNK=down["XCD_CHUNK"], TP=spec,
-            **xcds, **options,
-        )
-        args = (mq, w.w2, w.w2_delta, routes, *sort, w.w2_scale, ms, loc_ids, M)
-        sync = (out, ws.ctr, ws.tab2, ws.epoch2, self._err, cfg.rank, ws.tpq, limit)
-        self._launch(c.take("down_prefill").label, launch, *args, *sync, grid)
-        self._gather(M, spec, out, limit, c.take("gather").label)
-
-    def _gather(self, M, spec, out, limit, name):
-        # After a Down_tp: copy the rows the other ranks summed; name: the plan's label.
-        cfg, ws = self.cfg, self._ws
-        items = spec.NSPLIT * -(-M // spec.TT)
-        per_wg = GATHER_ITEMS if items >= GATHER_FROM else 1
-        gather = down_tp.compile_tp_gather(
-            WORLD=cfg.world_size,
-            H=cfg.model_dim,
-            TT=spec.TT,
-            NSPLIT=spec.NSPLIT,
-            G=per_wg,
-        )
-        sync = (ws.epoch2, ws.ctr, self._err, M, cfg.rank, ws.tpq, limit)
-        grid = -(-items // per_wg)
-        self._launch(name, gather, out, ws.tab2, *sync, grid)
 
     def _balanced_batch(self, start, m):
         # Rows [start, start + m) of the warm-up batch: x 0, token i's slot j on expert (i * topk + j) % experts.
@@ -1583,8 +1150,9 @@ class MegaMoeTPGfx942:
         return False
 
     def error_flag(self) -> torch.Tensor:
-        """The sticky watchdog bits as a device tensor (no sync): nonzero once a fused wait gave up (1 Down_tp, 2
-        decode, 4 moesum_lamport, 8 the ag_rs entry); the outputs since are invalid.
+        """The sticky watchdog bits as a device tensor (no sync): nonzero once a fused wait gave up (2 the decode tier, 4
+        the ar stream tier's exit, 8 the other waits: the ag_rs entry, the H-splits' landings and transfers); the
+        outputs since are invalid.
         """
         return self._err
 
@@ -1616,7 +1184,7 @@ class MegaMoeTPGfx942:
     def close(self) -> None:
         """Collective: release the weights and this instance's share of the workspace and communicator."""
         self._weights = self._shared_full = self._shared_rows = None
-        self._w2h = self._w2h_g = self._sw2s = self._sw2h = None
+        self._w2 = self._sw2s = self._sw2d = None
         if self._ws is not None:
             host.release(self._ws_key)
             self._ws = None

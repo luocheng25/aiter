@@ -28,9 +28,6 @@ class MoeA8W4PtpcWeight:
     w1: torch.Tensor
     w1_delta: torch.Tensor
     w1_scale: torch.Tensor
-    w2: torch.Tensor
-    w2_delta: torch.Tensor
-    w2_scale: torch.Tensor
     experts: int
     hidden: int
     inter: int
@@ -40,7 +37,6 @@ class MoeA8W4PtpcWeight:
     shared_w2: torch.Tensor | None = None
     shared_w2_scale: torch.Tensor | None = None
     shared_w1_s: torch.Tensor | None = None  # shared_stream_w1
-    shared_w2_s: torch.Tensor | None = None  # shared_stream_w2
 
 
 def _to_w16_layout(q: torch.Tensor, codes: torch.Tensor):
@@ -266,7 +262,7 @@ def _shared_rows(name, w, scale, fmt):
     return _e4m3fn_to_fnuz(folded.view(torch.uint8)), s * 2
 
 
-def _prepare_shared(tensors, fmt, inter, inter_padded, shared_c=False, stream=False, stream_w2=False):
+def _prepare_shared(tensors, fmt, inter, inter_padded, stream=False):
     from aiter.ops.shuffle import shuffle_weight
 
     w1, s1, w2, s2 = tensors
@@ -280,17 +276,15 @@ def _prepare_shared(tensors, fmt, inter, inter_padded, shared_c=False, stream=Fa
         one = t1.new_ones(pad)
         t1 = torch.cat([t1[:inter], one, t1[inter:], one])
         q2 = F.pad(q2.view(torch.uint8), (0, pad)).view(torch.float8_e4m3fnuz)
-    # The (16, 16) shuffle of an FP8 [N, K] (K % 64 == 0) is also the mixed decode kernels' 16-row x 64-K blocks.
+    # The (16, 16) shuffle of an FP8 [N, K] (K % 64 == 0) is also the decode kernel's 16-row x 64-K blocks.
     out = (
         shuffle_weight(q1.contiguous(), layout=(16, 16)),
         t1.reshape(-1, 1).contiguous(),
         shuffle_weight(q2.contiguous(), layout=(16, 16), pad_k_to=128),
         t2.reshape(-1, 1).contiguous(),
     )
-    if shared_c:
-        out = (*out, shared_w2_c(q2, t2))
     if stream:
-        out = (*out, shared_stream_w1(q1), shared_stream_w2(q2, True) if stream_w2 else None)
+        out = (*out, shared_stream_w1(q1))
     return out
 
 
@@ -299,10 +293,9 @@ def _gather(q, ch, kk):
 
 
 def shared_stream_w1(q1):
-    """Shared w1 FP8 [2I, H] -> uint8 [I/16, H/64, 2, 64, 16] for the stream Gate/Ups' shared blocks
-    (stream.compile_a8w4_gateup_stream SHARED, w2h.gateup_s): 16-row block rb, 64-K step kb, chain p, lane 16g + r:
-    the routed layout's decoded operand of that lane, channel r of the gate (p 0) / up block, K 128(kb // 2) + 32g +
-    16(kb % 2) + (0..15)."""
+    """Shared w1 FP8 [2I, H] -> uint8 [I/16, H/64, 2, 64, 16] for the stream Gate/Up's shared blocks (gateup_s):
+    16-row block rb, 64-K step kb, chain p, lane 16g + r: the routed layout's decoded operand of that lane, channel r
+    of the gate (p 0) / up block, K 128(kb // 2) + 32g + 16(kb % 2) + (0..15)."""
     n, k = q1.shape
     inter, dev = n // 2, q1.device
     rb = torch.arange(inter // 16, device=dev).view(-1, 1, 1, 1, 1, 1)
@@ -316,11 +309,10 @@ def shared_stream_w1(q1):
     return _gather(q1, ch, kk)
 
 
-def shared_stream_w2(q2, w16):
-    """Shared w2 FP8 [H, K] (K = I padded) -> uint8 [H/32, K/64, 2, 64, 16] for the stream Downs' shared blocks: 32-row
-    pair P, load kb, half x, lane 16g + r. w16 (stream.compile_a8w4_down_stream SHARED, the 16-byte layout's decoded
-    operand): block kb % 2 of the pair, row r is its channel r, K 128(kb // 2) + 32g + 16x + (0..15); else (the
-    8-byte order, w2h.down_s): chain x, row r is channel 32P + 8(r // 4) + 2(r % 4) + x, K 64kb + 16g + (0..15)."""
+def shared_stream_w2(q2):
+    """Shared w2 FP8 [H, K] (K = I padded) -> uint8 [H/32, K/64, 2, 64, 16] for the stream Down's shared blocks
+    (down_s, the 8-byte order): 32-row pair P, load kb, chain x, lane 16g + r: row r is channel 32P + 8(r // 4) +
+    2(r % 4) + x, K 64kb + 16g + (0..15)."""
     n, k = q2.shape
     dev = q2.device
     pr = torch.arange(n // 32, device=dev).view(-1, 1, 1, 1, 1, 1)
@@ -329,25 +321,9 @@ def shared_stream_w2(q2, w16):
     g = torch.arange(4, device=dev).view(1, 1, 1, -1, 1, 1)
     r = torch.arange(16, device=dev).view(1, 1, 1, 1, -1, 1)
     byte = torch.arange(16, device=dev).view(1, 1, 1, 1, 1, -1)
-    if w16:
-        ch = 32 * pr + 16 * (kb % 2) + r
-        kk = 128 * (kb // 2) + 32 * g + 16 * x + byte
-    else:
-        ch = 32 * pr + 8 * (r // 4) + 2 * (r % 4) + x
-        kk = 64 * kb + 16 * g + byte
+    ch = 32 * pr + 8 * (r // 4) + 2 * (r % 4) + x
+    kk = 64 * kb + 16 * g + byte
     return _gather(q2, ch, kk)
-
-
-def shared_w2_c(q2, t2):
-    """Shared w2 FP8 [N, K] and its float32 [N] factors -> float32 [1 + K / 4, N] rows for w2_scale's end (the prefill
-    Down's C_s, prefill.compile_a8w4_gemm2 SHARED_C; K % 128 == 0): the factors, then the bytes [N/16, K/128, 2, 4,
-    16, 16], half h of 128-K step j, lane 16g + r of 16-row block R holds K 128j + 32g + 16h .. +15 of row 16R + r.
-    """
-    n, k = q2.shape
-    q = q2.view(torch.uint8).view(n // 16, 16, k // 128, 4, 2, 16)
-    q = q.permute(0, 2, 4, 3, 1, 5)
-    q = q.contiguous().view(-1).view(torch.float32)
-    return torch.cat([t2.reshape(1, n).float(), q.view(-1, n)])
 
 
 def shared_slice_rows(shared_w1, shared_w1_scale, shared_w2, shared_w2_scale):
@@ -397,9 +373,7 @@ def prepare_moe_a8w4_ptpc_weight(
     shared_w1_scale=None,
     shared_w2=None,
     shared_w2_scale=None,
-    shared_c=False,
     shared_stream=False,
-    routed_w2=True,
     shuffled=False,
 ) -> MoeA8W4PtpcWeight:
     """Convert standard MXFP4 MoE weights (and an optional FP8 shared expert) to the 16-byte A8W4 layout, once.
@@ -415,16 +389,13 @@ def prepare_moe_a8w4_ptpc_weight(
     scales ([N] or [N, 1]) or, for both, E8M0 scales of 32x32 blocks ([N/32, K/32]) or of 128x128 blocks
     ([N/128, K/128], N and K multiples of 128), folded to one power-of-two scale per row.
 
-    Returns ``MoeA8W4PtpcWeight``: ``w1`` / ``w2`` uint8 FP4 codes [E, bytes], ``w1_delta`` / ``w2_delta`` uint8
-    [E, bytes] (the 16-byte layout of ``common.py``; ``w2`` needs I_padded % 128 == 0), ``w1_scale`` / ``w2_scale``
-    float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a multiple of 64; exact); the shared expert
-    as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K padded to 128) with float32 [N, 1] scales, or
-    None. Each 32-K group is decoded relative to its row's largest E8M0 code; groups more than ``common.MAX_DELTA``
-    codes below it become zero. ``shared_c`` (with a shared expert): ``w2_scale`` [E + 1 + I_padded / 4, N], rows past
-    E ``shared_w2_c``. ``shared_stream`` (with a shared expert): ``shared_w1_s`` / ``shared_w2_s`` for the fused
-    stream kernels (``shared_stream_w1`` / ``shared_stream_w2`` w16 in the routed layout; ``shared_w2_s`` with
-    ``routed_w2`` only, else None). ``routed_w2`` False: ``w2`` / ``w2_delta`` / ``w2_scale`` None (the caller lays
-    ``w2`` out itself).
+    Returns ``MoeA8W4PtpcWeight``: ``w1`` uint8 FP4 codes [E, bytes], ``w1_delta`` uint8 [E, bytes] (the 16-byte
+    layout of ``common.py``), ``w1_scale`` float32 [E, N] per-channel factors, I zero-padded to ``inter_padded`` (a
+    multiple of 64; exact); the shared expert as E4M3FNUZ in ``shuffle_weight(layout=(16, 16))`` (``shared_w2`` K
+    padded to 128) with float32 [N, 1] scales, or None. Each 32-K group is decoded relative to its row's largest E8M0
+    code; groups more than ``common.MAX_DELTA`` codes below it become zero. ``w2`` is checked, not converted (the
+    caller lays it out itself: w2h). ``shared_stream`` (with a shared expert): ``shared_w1_s`` for the fused stream
+    Gate/Up (``shared_stream_w1``).
 
     Raises ValueError for an E8M0 code 255 (NaN), a partial shared set, other shared shapes, dtypes or scale formats,
     mixed scale formats and NaN shared elements or scales; TypeError for a shared argument that is no tensor.
@@ -435,7 +406,7 @@ def prepare_moe_a8w4_ptpc_weight(
     shared = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
     shared_format = _shared_inputs(shared, H, I)
     q1, c1 = _experts(w1, w1_scale, n1, half_h, shuffled)
-    q2, c2 = _experts(w2, w2_scale, H, I // 2, shuffled)
+    _, c2 = _experts(w2, w2_scale, H, I // 2, shuffled)
     pool = scratch_pool(dev)
     _check_codes(c1, E, n1, H // 32, dev, pool)
     _check_codes(c2, E, H, I // 32, dev, pool)
@@ -449,40 +420,22 @@ def prepare_moe_a8w4_ptpc_weight(
             q, c = torch.cat([q[:, :I], zq, q[:, I:], zq], 1), torch.cat([c[:, :I], zc, c[:, I:], zc], 1)
         return q, c
 
-    def load2(a, b):
-        q, c = q2(a, b), c2(a, b)
-        return (F.pad(q, (0, pad // 2)), F.pad(c, (0, pad // 32))) if pad else (q, c)
-
-    shared_c = shared_c and shared_format is not None
     stream = shared_stream and shared_format is not None
     shared = (
         ()
         if shared_format is None
-        else _prepare_shared(shared, shared_format, I, ip, shared_c, stream, routed_w2)
+        else _prepare_shared(shared, shared_format, I, ip, stream)
     )
     stream_s = {}
     if stream:
-        *shared, s1, s2 = shared
-        stream_s = {"shared_w1_s": s1, "shared_w2_s": s2}
+        *shared, s1 = shared
+        stream_s = {"shared_w1_s": s1}
     w1q, w1d, w1s = convert_experts(load1, E, 2 * ip, half_h, _to_w16_layout, dev, pool=pool)
-    if not routed_w2:
-        w2 = (None, None, None)
-    else:
-        assert ip % 128 == 0, f"the 16-byte w2 layout needs I % 128 == 0, got {ip}"
-        w2 = convert_experts(load2, E, H, ip // 2, _to_w16_layout, dev, pool=pool)
     del pool
-    w2q, w2d, w2s = w2
-    assert routed_w2 or not shared_c, "shared_c: rows of w2_scale"
-    if shared_c:
-        *shared, tail = shared
-        w2s = torch.cat([w2s, tail])
     return MoeA8W4PtpcWeight(
         w1q,
         w1d,
         w1s,
-        w2q,
-        w2d,
-        w2s,
         E,
         H,
         I,
@@ -492,8 +445,8 @@ def prepare_moe_a8w4_ptpc_weight(
     )
 
 
-def w2h_k_order(world, inter):
-    """The w2h family's K order of w2h (this rank's H / world rows over every rank's ``inter`` slice, kernels.md 2.1)
+def w2_k_order(world, inter):
+    """The K order of w2h (this rank's H / world rows over every rank's ``inter`` slice, kernels.md 2.1)
     in 64-K units: every rank's full 128-K groups in rank order, then -- ``inter`` % 128 == 64 -- the ranks' 64-K tail
     groups (rank 2 t's and 2 t + 1's in 128-K block t of the tail); the identity when ``inter`` % 128 == 0."""
     assert inter % 64 == 0 and (inter % 128 == 0 or world % 2 == 0), (world, inter)

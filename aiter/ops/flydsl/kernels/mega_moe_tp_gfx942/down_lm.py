@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""a8w4_down_lm<64 P>_w2h: the w2h family's prefill Down (kernels.md 3.4 E), large row tiles x CB columns of this rank's
+"""a8w4_down_lm<64 P>_rs: the prefill Down (kernels.md 3.4 E), large row tiles x CB columns of this rank's
 H / W over the whole K = W I, x the mid all-gather's landing (xfer.compile_send)."""
 
 import flydsl.compiler as flyc
@@ -13,8 +13,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from ...communication_ops_utils import atomic_or_global_at
-from ..common import (
+from ..communication_ops_utils import atomic_or_global_at
+from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
@@ -39,7 +39,7 @@ from ..common import (
     launcher,
     weight_bytes,
 )
-from ..stream import _lds_base, _lds_store, _lds_vec
+from .stream import _lds_base, _lds_store, _lds_vec
 from .spec import CB_CHOICES, CHB
 from .xfer import CH_MAX
 
@@ -111,20 +111,21 @@ WHOLES = ("", "extra", "trim")
 
 
 def kernel_name(P, CB, CB0, NCB):
-    """Symbol of a8w4_down_lm<64 P>_w2h, also the layer's path label of its launch."""
-    return f"a8w4_down_lm{64 * P}_w2h_bn{CB}_c{CB0}{NCB}"
+    """Symbol of a8w4_down_lm<64 P>_rs, also the layer's path label of its launch."""
+    return f"a8w4_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
 
 
 def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE=""):
     """Launcher (land, w, w_delta, out, sorted_ids, sorted_expert_ids, w_scale, tiles, n_tiles, flags, epoch, err, M,
-    rank, rows, limit, stream) of a8w4_down_lm<64 P>_w2h_bn<CB>_c<CB0><NCB> on spec.CUS persistent workgroups of 512
+    rank, rows, limit, stream) of a8w4_down_lm<64 P>_rs_bn<CB>_c<CB0><NCB> on spec.CUS persistent workgroups of 512
     threads: one column group of the prefill Down (n_tiles int32 [1] on the device: hsplit.compile_lm_tiles' count;
     sorted_ids and M not read).
 
     land: the mid all-gather's landing uint8 [W, rows / 64 blocks, 64 (I + 4 NG)] (xfer.compile_send; slot q: rank
     q's I slice by sorted row, in blocks of 64 rows: the block's FP8 rows of I bytes, then their f32 scales of its NG
     1 x 128 groups, group-major [NG][64 rows], gateup_lm's; a slot addressed from its 64-bit base); w / w_delta: w2h,
-    the 16-byte A8W4 layout of [E, H / W, W I], K in weights.w2h_k_order (128-K block kb: spec.k_groups); w_scale f32
+    the 16-byte A8W4 layout of [E, H / W, W I], K in weights.w2_k_order (128-K block kb < W NF: group kb % NF of rank
+    slot kb // NF; past those, rank slots 2 t and 2 t + 1's 64-K tail groups, t = kb - W NF); w_scale f32
     [E, H / W]; sorted_expert_ids int32 per 64-row sorted block; tiles int32 [n_tiles]: first sorted block | blocks <<
     24 (1 .. P consecutive blocks of one expert).
     Writes the tiles' rows of out BF16 [rows, H / W] (by sorted row): out[r, n] = bf16_rta(sum_g s_g[r] sum_(k in g)

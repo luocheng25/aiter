@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The w2h family's executor (kernels.md 1.1): the tiers ``plan.plan`` names ``*_w2h`` of a MegaMoeTPGfx942 layer whose
-ModelLayer.w2h_modes holds its comm mode, launched through the layer (its _launch, workspace, weights, error bits and
-wait limits): the decode (plan.HDecode), stream (plan.HStream; ar: in chunks) and prefill (plan.HPrefill) tiers."""
+"""The executor (kernels.md 1.1): the tiers ``plan.plan`` names of a MegaMoeTPGfx942 layer,
+launched through the layer (its _launch, workspace, weights, error bits and wait limits): the decode (plan.Decode),
+stream (plan.Stream; ar: in chunks) and prefill (plan.Prefill) tiers."""
 
 import importlib
 
 import torch
 
-from .. import cross_rank, plan, stream
-from ..plan import HDecode, HStream
-from . import decode, down_lm, down_s, gateup_lm, gateup_s, hsplit, xfer
-from . import entry as w2h_entry
+from . import cross_rank, plan, stream
+from .plan import Decode, Stream
+from . import decode, down_lm, down_s, entry, gateup_lm, gateup_s, hsplit, xfer
 from .spec import CHB, CHB_S, Spec, device_premises
 
 _LAYER = "aiter.ops.flydsl.mega_moe_tp_gfx942"
 
 
 class Executor:
-    """The w2h tiers of ``layer`` (a MegaMoeTPGfx942 whose comm mode its ModelLayer.w2h_modes holds). Raises
-    ValueError for a device its kernels cannot run on (device_premises)."""
+    """The tiers of ``layer`` (a MegaMoeTPGfx942). Raises ValueError for a device its kernels cannot run on
+    (device_premises)."""
 
     def __init__(self, layer):
         self.layer, self.lm = layer, importlib.import_module(_LAYER)
@@ -30,30 +29,30 @@ class Executor:
             raise ValueError(f"MegaMoeTPGfx942: {layer._model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
         self._spec = None
         rows = getattr(layer._model, layer.cfg.comm_mode).rows
-        self.decodes = any(isinstance(row, HDecode) for _, row in rows)  # its table's decode tier is the family's
-        # its ar table's stream tier is the family's
-        self.ar_streams = layer.cfg.comm_mode == "ar" and any(isinstance(row, HStream) for _, row in rows)
+        self.decodes = any(isinstance(row, Decode) for _, row in rows)  # its table has a decode tier
+        # its ar table has a stream tier
+        self.ar_streams = layer.cfg.comm_mode == "ar" and any(isinstance(row, Stream) for _, row in rows)
         self._dh = self._de = self._har = None
 
     def workspace(self):
         """Collective, once the layer has its workspace (after Workspace.add_entry): the buffers its tiers keep from
-        the start -- the decode tier's state (ag_rs: Workspace.add_w2h_decode; ar: add_dhsplit's of DEST ("w2h_ar",
-        topk + 1, I), no entry), the ar stream tier's (Workspace.add_w2h_ar: no first-batch collective, so CUDA graph
+        the start -- the decode tier's state (ag_rs: Workspace.add_decode_entry; ar: add_dhsplit's of DEST ("ar",
+        topk + 1, I), no entry), the ar stream tier's (Workspace.add_stream_ar: no first-batch collective, so CUDA graph
         capture needs no eager batch first)."""
         L = self.layer
         if self.decodes and L.cfg.comm_mode == "ar":
             key = (L._width(), L._weights.inter_padded)
-            self._dh = L._ws.add_dhsplit(*key, ("w2h_ar", *key))
+            self._dh = L._ws.add_dhsplit(*key, ("ar", *key))
         elif self.decodes:
             # a state of its own: the decode kernels of the workspace's other layers count their Gate/Up tasks by their
             # own topk
-            self._dh, self._de = L._ws.add_w2h_decode(L._width(), L._weights.inter_padded)
+            self._dh, self._de = L._ws.add_decode_entry(L._width(), L._weights.inter_padded)
         if self.ar_streams:
-            # a chunk's rows (its table's last stream row): the landing's routes, the exit's units of 256 columns
+            # a chunk's rows (its table's last stream row): the landing's routes, the exit's units (cat_unit_cols)
             sp = self.spec
             tokens = min(L.cfg.max_local_tokens * sp.W, L._stream_end)
-            units = tokens * (sp.HN // hsplit.CAT_UNIT_COLS)
-            self._har = L._ws.add_w2h_ar(sp.COLS, sp.I, tokens * sp.COLS, sp.AROWB, units)
+            units = tokens * (sp.HN // hsplit.cat_unit_cols(sp.HN))
+            self._har = L._ws.add_stream_ar(sp.COLS, sp.I, tokens * sp.COLS, sp.AROWB, units)
 
     @property
     def spec(self):
@@ -69,13 +68,13 @@ class Executor:
         """The batch of plan cursor c: this rank's M_r rows x BF16 [M_r, H], routing tw f32 / ids int32 [M_r, topk + 1]
         -> home BF16 [M_r, H] (their output); ar: the batch's M rows, the same on every rank -> home [M, H]."""
         tier = c.plan.tier
-        if tier == "decode_w2h":
+        if tier == "decode":
             return self._decode(c, x, tw, ids, home)
-        if tier == "stream_w2h":
+        if tier == "stream":
             return (self._stream_ar if self.layer.cfg.comm_mode == "ar" else self._stream)(c, x, tw, ids, home)
-        if tier == "prefill_w2h":
+        if tier == "prefill":
             return self._prefill(c, x, tw, ids, home)
-        raise NotImplementedError(f"MegaMoeTPGfx942: the w2h family's {tier} tier")
+        raise NotImplementedError(f"MegaMoeTPGfx942: no {tier} tier")
 
     def _kernel(self, compile_fn, *args, **kw):
         return self.lm._kernel(compile_fn, self.layer.device.index, *args, **kw)
@@ -90,24 +89,24 @@ class Executor:
                    * Spec(W=m.world, H=m.hidden, I=m.inter, E=m.experts, TOPK=m.topk).SROWB for m in L._ws_mates())
 
     def _decode(self, c, x, tw, ids, home):
-        # plan.HDecode (kernels.md 3.2 B): the whole layer in one launch (decode.compile_decode): ag_rs this rank's
+        # plan.Decode (kernels.md 3.2 B): the whole layer in one launch (decode.compile_decode): ag_rs this rank's
         # rows in (the entry fused in), their outputs into home; ar the batch's rows, its output into home.
         L, sp = self.layer, self.spec
         cfg, w, dh, e = L.cfg, L._weights, self._dh, self._de
         m, ar = x.shape[0], cfg.comm_mode == "ar"
         M = m if ar else sp.W * m
-        assert L._sw2h[0].shape[2] == decode.shared_kp(sp.I), (L._sw2h[0].shape, sp.I)
+        assert L._sw2d[0].shape[2] == decode.shared_kp(sp.I), (L._sw2d[0].shape, sp.I)
         st = c.take("decode")
         kernel = self._kernel(decode.compile_decode, sp, **({"MODE": "ar", **dict(st.kw)} if ar else {}))  # PRE
         w1 = (w.w1, w.w1_delta, w.w1_scale, w.shared_w1, w.shared_w1_scale)
         sync = (dh.land, dh.ltab, dh.xtab, L._err, cfg.rank, L._limit_of(M), dh.gpar, dh.dpar)
         entry = () if ar else (e.etab, e.ecnt, e.pcnt, m)
-        L._launch(st.label, kernel, x, ids, tw, *w1, *L._w2h_g, *L._sw2h, home, M, *sync, *entry)
+        L._launch(st.label, kernel, x, ids, tw, *w1, *L._w2, *L._sw2d, home, M, *sync, *entry)
         L._path.append(c.take("mark").label)
         return home
 
     def _stream(self, c, x_local, tw, ids, home):
-        # plan.HStream (kernels.md 3.5 E): the entry (quant_ag) in the launch of the deterministic sort with
+        # plan.Stream (kernels.md 3.5 E): the entry (quant_ag) in the launch of the deterministic sort with
         # compact block starts (zeroing the chunk counters); gateup_s (the mid per 1 x 128 group into this rank's slot,
         # counting the chunks; its first workgroup submits the send: an SDMA queue to each peer POLLs the chunk counts,
         # COPYs this rank's compact rows of its landing slot to theirs, FENCEs their chunk flags); down_s (every rank's
@@ -143,9 +142,9 @@ class Executor:
         grid = cross_rank.ag_grid(m, kw["WGS"])
         shared_wgs = -(-(-(-M // block_m) * block_m) // 256)
         assert grid <= cross_rank.AG_SORT_NWG and n_sort + shared_wgs < cross_rank.AG_SORT_GEN, (grid, n_sort, M)
-        entry = self._kernel(w2h_entry.compile_entry_sort, sp, BM=block_m, HEAD=head)
+        ent = self._kernel(entry.compile_entry_sort, sp, BM=block_m, HEAD=head)
         args = (ido, two, xq, *sort, loc, xq, xs, home, M, n_sort, rows, x_local, ids, tw, ws.qtab, ws.qepoch, L._err)
-        L._launch(st.label, entry, *args, m, rank, limit, grid, cs, ws.gcnt, chunks)
+        L._launch(st.label, ent, *args, m, rank, limit, grid, cs, ws.gcnt, chunks)
         task_num = blocks
         land = ws.hland.view(-1)[rank * cap * sp.SROWB :]
         st = c.take("gateup_s")
@@ -159,15 +158,12 @@ class Executor:
         st = c.take("down_s")
         down = self._kernel(down_s.compile_down_s, sp, BM=block_m, **dict(st.kw))  # DOWN_H, RXCD, AUX
         routes = torch.empty((task_num * block_m, hn), dtype=torch.bfloat16, device=dev)
-        w2h = L._w2h_g
-        args = (ws.hland, w2h[0], w2h[1], routes, *sort, w2h[2], M, ws.gflags, ws.gepoch, L._err, rank,
+        w2 = L._w2
+        args = (ws.hland, w2[0], w2[1], routes, *sort, w2[2], M, ws.gflags, ws.gepoch, L._err, rank,
                 cap * sp.SROWB, limit, cs, *L._sw2s, task_num)
         L._launch(st.label, down, *args)
         ws.add_push(cfg.max_local_tokens * hn * 2)
-        need = cfg.max_local_tokens * world * hn
-        if getattr(L, "_hs_stage", None) is None or L._hs_stage.numel() < need:
-            L._hs_stage = torch.empty((need,), dtype=torch.bfloat16, device=dev)
-        stage, wgs, stride = L._hs_stage[: M * hn].view(M, hn), 4 * sp.CUS, ws.gpush.shape[1]
+        stage, wgs, stride = ws.gstage[: M * hn].view(M, hn), 4 * sp.CUS, ws.gpush.shape[1]
         rs = self._kernel(hsplit.compile_route_sum, N=hn, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, TW=False)
         L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
         push = self._kernel(xfer.compile_push, sp, GROUP=0)
@@ -180,7 +176,7 @@ class Executor:
         return home
 
     def _stream_ar(self, c, x, tw, ids, out):
-        # plan.HStream on an ar table (kernels.md 3.5 F): c's chunks of the batch's rows (past its table's last row,
+        # plan.Stream on an ar table (kernels.md 3.5 F): c's chunks of the batch's rows (past its table's last row,
         # equal chunks of at most that many) -> out BF16 [M, H] on every rank. A chunk: stream_prep's sort (the shared
         # expert's blocks first) quantizing x; gateup_s ar (each route's mid row quantized per row into every rank's
         # landing slot of the call's parity, by route); down_s ar (every rank's rows by route as they land, this rank's
@@ -207,8 +203,8 @@ class Executor:
         st = c.take("down_s")
         down = self._kernel(down_s.compile_down_s, sp, BM=block_m, MODE="ar", **dict(st.kw))  # DOWN_H, RXCD, AUX
         routes = torch.empty((task_num * block_m, sp.HN), dtype=torch.bfloat16, device=dev)
-        w2h, par = L._w2h_g, har.lpar
-        args = (har.land, w2h[0], w2h[1], routes, *sort, w2h[2], M, par, par, L._err, rank, slot, limit, sort[2])
+        w2, par = L._w2, har.lpar
+        args = (har.land, w2[0], w2[1], routes, *sort, w2[2], M, par, par, L._err, rank, slot, limit, sort[2])
         L._launch(st.label, down, *args, *L._sw2s, task_num)
         cat = self._kernel(hsplit.compile_cat_lamport, WORLD=sp.W, NP=sp.HN, COLS=sp.COLS, UNITS=har.upar.numel(),
                            ROWB=sp.AROWB)
@@ -243,7 +239,7 @@ class Executor:
         return xq, xs, ido, two
 
     def _prefill(self, c, x_local, tw, ids, home):
-        # plan.HPrefill (kernels.md 3.5 D): the entry (x all-gathered by SDMA in least-expert order); the whole shared
+        # plan.Prefill (kernels.md 3.5 D): the entry (x all-gathered by SDMA in least-expert order); the whole shared
         # expert of this rank's rows on the side stream (_SharedLocal); the deterministic sort; send (an SDMA queue to
         # each peer POLLs the chunk counts, COPYs this rank's rows of its landing slot to theirs, FENCEs their flags);
         # gateup_lm (items of 2 sorted blocks of an expert x one 128-column group in sorted order, each once its
@@ -282,14 +278,12 @@ class Executor:
         L._launch(st.label, self._kernel(hsplit.compile_lm_tiles, E=sp.E, P=P), sort[2], sort[3], tiles, n_tiles)
         local.down()
         cout = routes[:rows].view(-1)[: rows * hn].view(rows, hn)
-        w2h, sync = L._w2h_g, (ws.gflags, ws.gepoch, L._err)
+        w2, sync = L._w2, (ws.gflags, ws.gepoch, L._err)
         ws.add_push(cfg.max_local_tokens * hn * 2)
         stride = ws.gpush.shape[1]
-        # The route sums' stage outlives the call: this rank's pushes may still read it when the call returns (the
-        # peers wait for them, this rank does not); the next call writes it only after every peer's next Gate/Up.
-        need = cfg.max_local_tokens * world * hn
-        if getattr(L, "_hs_stage", None) is None or L._hs_stage.numel() < need:
-            L._hs_stage = torch.empty((need,), dtype=torch.bfloat16, device=dev)
+        # The route sums' stage (ws.gstage) outlives the call: this rank's pushes may still read it when the call
+        # returns (the peers wait for them, this rank does not); the next call of any of the workspace's layers writes
+        # it only after every peer's next Gate/Up.
         landed, off, cus = [], 0, sp.CUS
         groups = c.plan.row.groups
         # A group's route sums and push before the last on the side stream, beside the next group's Down (its columns
@@ -301,9 +295,9 @@ class Executor:
             kw = dict(st.kw)  # CB, CB0, NCB, WHOLE
             gi, col0, cols = len(landed), kw["CB0"] * kw["CB"], kw["NCB"] * kw["CB"]
             lm = self._kernel(down_lm.compile_down_lm, sp, P=P, **kw)
-            args = (ws.gland, w2h[0], w2h[1], cout, sort[0], sort[2], w2h[2], tiles, n_tiles, *sync, M, rank, ws.grows)
+            args = (ws.gland, w2[0], w2[1], cout, sort[0], sort[2], w2[2], tiles, n_tiles, *sync, M, rank, ws.grows)
             L._launch(st.label, lm, *args, limit)
-            stage = L._hs_stage[M * col0 : M * (col0 + cols)].view(M, cols)
+            stage = ws.gstage[M * col0 : M * (col0 + cols)].view(M, cols)
             rs = self._kernel(hsplit.compile_route_sum, N=cols, TOPK=sp.TOPK, COLS=loc.shape[1], WGS=4 * cus,
                               WORLD=world, PITCH=hn, COL0=col0)
             nb = m * cols * 2

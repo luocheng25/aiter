@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Cross-rank kernels (kernels.md 3.5 B, 3.1 A, 2.3): route + cross-rank sum a8w4_moesum_ar_lamport and the DP entry
-a8w4_quant_ag (its body also the w2h family's stream entry's)."""
+"""Cross-rank kernels (kernels.md 3.1 A, 2.3): the DP entry a8w4_quant_ag (its body also the stream
+entry's), and the all-ones sentinel's helpers of the ar stream tier's exit (hsplit.compile_cat_lamport)."""
 
 import functools
 
@@ -14,7 +14,6 @@ from .common import (
     _DROP,
     _EPOCH_BITS,
     ERR_ENTRY,
-    ERR_SUM,
     SYS,
     WORLDS,
     _abs_bits_max,
@@ -25,46 +24,21 @@ from .common import (
     _flag_peers,
     _fp8_byte,
     _fp8_word_q,
-    _keep,
     _lanes_max,
     _load,
     _load_if,
     _loop,
-    _pack64,
     _pack_bytes,
     _peers_pending,
-    _pick,
     _quant_fast,
-    _report_timeout,
     _row_scale,
     _rsrc,
-    _s_load,
-    _spin,
-    _store,
     _store_if,
-    _sum_bf16,
-    _token_rows,
     _uniform,
     _uniform_if,
     _wave0_wait,
-    _when,
     launcher,
-    tp_name,
 )
-
-SENTINEL = -1  # 0xFFFFFFFF: two sentinel half-words
-_UNIT_BYTES = 64 * 16
-
-
-def inbox_words(UNITS, WORLD):
-    return 2 * WORLD * UNITS * (_UNIT_BYTES // 4)
-
-
-def landing_words(UNITS):
-    return 2 * UNITS * (_UNIT_BYTES // 4)
-
-
-MOESUM_LAMPORT_NAME = tp_name("a8w4_moesum", "ar", "_lamport")
 
 
 def _missing(words):
@@ -89,132 +63,9 @@ def _canonical(words):
     return out
 
 
-@functools.cache
-def compile_moesum_lamport(*, WORLD, H, TOPK, UNITS):
-    """Launcher (loc, src, out, tab, parity, err, M, rank, limit, nwg, stream): out = the sum over WORLD (2, 4 or 8)
-    ranks of their BF16 route sums sum_k src[loc[t, k]] (loc int32 [M, TOPK], < 0: no route), rounded once, on every
-    rank. H % 512 == 0; out BF16 [M, H]; tab int64 [2, WORLD] (as int32) inbox / landing addresses; parity int32
-    [UNITS] (zeroed once); err int32 [1]; limit in LIMIT_TICKS; nwg = ceil(M * H / 2048). Each rank owns a unit per
-    call (M * H >= 512 * WORLD); M * H <= 512 * UNITS."""
-    assert WORLD in WORLDS, WORLD
-    assert H % 512 == 0, H
-    assert 0 < TOPK <= 64, TOPK
-    CB = H // 512
-    ROW = 2 * H
-    INBOX = inbox_words(UNITS, WORLD) * 4
-    LANDING = landing_words(UNITS) * 4
-    TABLES = 2
-    ONES = [fx.Uint32(0xFFFFFFFF)] * 4
-
-    def body(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit):
-        tid = fx.Int32(gpu.thread_id("x"))
-        lane = tid & 63
-        u = _uniform(fx.Int32(gpu.block_id("x")) * 4 + (tid >> 6))
-
-        def unit():
-            t = u // CB
-            col2 = (u - t * CB) * 1024 + lane * 16
-            pack = u * _UNIT_BYTES + lane * 16
-            state = [_s_load(p_parity, u), _s_load(p_err, 0)]
-            for q in range(0, 2 * WORLD * TABLES, 4):
-                row = _s_load(p_tab, q, count=4)
-                state += [fx.Int32(row[i]) for i in range(4)]
-            src_base = _address(p_src)
-            loc_rsrc = _rsrc(_address(p_loc), M * (TOPK * 4))
-            rows = _token_rows(src_base, loc_rsrc, None, lane, t, col2, TOPK, ROW)
-            _keep(state)
-            partial = _sum_bf16(rows)
-            # Sentinel-free (0xFFFF -> 0x7FFF) as sent and as every rank adds it: no pack looks missing, sums match.
-            sent = _canonical(partial)
-            buf, err = state[0], state[1]
-            bases = [
-                _pack64(fx.Uint32(state[2 + 2 * i]), fx.Uint32(state[3 + 2 * i]))
-                for i in range(WORLD * TABLES)
-            ]
-            own_inbox = _rsrc(_pick(bases[:WORLD], rank), INBOX)
-            wait_limit = (err != fx.Int32(0)).select(fx.Int32(0), limit)
-
-            def slot(s):
-                return (buf * WORLD + s) * (UNITS * _UNIT_BYTES) + pack
-
-            def receive():
-                def poll():
-                    words, miss = [], None
-                    for s in range(WORLD):
-                        got = _load_if(own_inbox, rank != s, slot(s), 4, aux=SYS)
-                        words += got
-                        m = _missing(got)
-                        miss = m if miss is None else miss | m
-                    return _ballot_any(miss), words
-
-                late, words = _spin(poll, wait_limit, carry=4 * WORLD, cast=fx.Uint32)
-                for s in range(WORLD):
-                    _store_if(own_inbox, ONES, rank != s, slot(s), SYS)
-                _report_timeout(late & (lane == 0), p_err, ERR_SUM)
-                return [
-                    [(rank == s).select(w, g) for w, g in zip(sent, words[4 * s :])]
-                    for s in range(WORLD)
-                ]
-
-            def send(owner):
-                inbox = _rsrc(_pick(bases[:WORLD], owner), INBOX)
-                _store(inbox, sent, slot(rank), SYS)
-
-            owner = u & (WORLD - 1)
-            landing = [_rsrc(b, LANDING) for b in bases[WORLD:]]
-            own_landing = _rsrc(_pick(bases[WORLD:], rank), LANDING)
-            at = buf * (UNITS * _UNIT_BYTES) + pack
-            out = _rsrc(_address(p_out), M * ROW)
-
-            def as_owner():
-                total = _canonical(_sum_bf16(receive()))
-                _store(out, total, t * ROW + col2)
-                for p in range(WORLD):
-                    _store_if(landing[p], total, rank != p, at, SYS)
-
-            def as_peer():
-                send(owner)
-
-                def poll():
-                    got = _load(own_landing, at, 0, 4, aux=SYS)
-                    return _ballot_any(_missing(got)), got
-
-                late, got = _spin(poll, wait_limit, carry=4, cast=fx.Uint32)
-                _store(own_landing, ONES, at, SYS)
-                _store(out, got, t * ROW + col2)
-                _report_timeout(late & (lane == 0), p_err, ERR_SUM)
-
-            _when(owner == rank, as_owner)
-            _when(owner != rank, as_peer)
-            _store_if(
-                _rsrc(_address(p_parity), UNITS * 4),
-                [buf ^ fx.Int32(1)],
-                lane == 0,
-                u * 4,
-            )
-
-        _when(u < M * CB, unit)
-
-    @flyc.kernel(name=MOESUM_LAMPORT_NAME, known_block_size=[256, 1, 1])
-    def kernel(
-        p_loc: fx.Pointer,
-        p_src: fx.Pointer,
-        p_out: fx.Pointer,
-        p_tab: fx.Pointer,
-        p_parity: fx.Pointer,
-        p_err: fx.Pointer,
-        M: fx.Int32,
-        rank: fx.Int32,
-        limit: fx.Int32,
-    ):
-        body(p_loc, p_src, p_out, p_tab, p_parity, p_err, M, rank, limit)
-
-    return launcher(kernel, lambda a: (a["nwg"], 1, 1), (256, 1, 1), extra=("nwg",))
-
-
 def ag_push(x_rsrc, ids_rsrc, tw_rsrc, inbox, m, rank, lane, wave, H, WIDTH):
     """One workgroup: this rank's m rows (x BF16, ids / tw [m, WIDTH]) into an inbox (a peer's or its own) as records
-    of H + AG_META bytes (the w2h family's ag_rs decode entry): the bytes of compile_stream_prep at row rank * m + r,
+    of H + AG_META bytes (the ag_rs decode entry): the bytes of compile_stream_prep at row rank * m + r,
     then the scale, ids and weights."""
     REC = H + AG_META
     MW = 1 + 2 * WIDTH
@@ -283,7 +134,7 @@ def ag_decode_flag0(WORLD):
     return ag_flag_words(WORLD)
 
 
-# The stream Gate/Up's fused entry (stream.compile_a8w4_gateup_stream AG): flag words [chunk][source][pusher] after
+# The stream Gate/Up's fused entry (gateup_s HEAD): flag words [chunk][source][pusher] after
 # the decode entry's, at most 8 chunks of 64 (source, pusher) words.
 AG_STREAM_WORDS = 8 * 64
 
@@ -336,7 +187,7 @@ def _ag_fp8_words(values, scale, recip, odd):
 
 def quant_ag_body(*, WORLD, H, WIDTH, PREQ=False, HEAD=None, SORT=False):
     """compile_quant_ag's workgroup: body(x, ids, tw, xq, xs, ido, two, tab, epoch, err, m, rank, limit, nwg[, w])
-    (w: the push workgroup, default the block id). SORT (no PREQ; w2h/entry.compile_entry_sort): the rows' ids and
+    (w: the push workgroup, default the block id). SORT (no PREQ; entry.compile_entry_sort): the rows' ids and
     weights first, written through on every rank and flagged R[w][rank] = this call's epoch on every rank (this one
     too: the same kernel's sorting workgroups wait for them); the epoch stored back only once those workgroups arrived
     (AG_SORT_GEN on the count at AG_SDONE of epoch [AG_EPOCH_WORDS]), so that they read every push workgroup's epoch

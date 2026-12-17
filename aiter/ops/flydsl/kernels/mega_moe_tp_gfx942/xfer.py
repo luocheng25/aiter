@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""SDMA transfers of the w2h family (kernels.md 3.5 D, E): x_send (this rank's x rows into every peer's entry
+"""SDMA transfers (kernels.md 3.5 D, E): x_send (this rank's x rows into every peer's entry
 inbox, in the order of x_order: their least routed expert, with the tables gateup_lm takes them by), send (the mid
 all-gather: each chunk of sorted blocks once the Gate/Up counted it; the stream tier's, send_stream, inside its
 Gate/Up), push (route sums to their home ranks).
@@ -14,11 +14,11 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, rocdl
 
-from ...communication_ops_utils import atomic_or_global_at
-from .. import sdma
-from ..common import _EPOCH_BITS, ERR_ENTRY, SYS, _address, _bpermute, _entry, _load, _load_if, _loop, _rsrc, _spin
-from ..common import _store_if, _uniform, _when, _when_int, launcher
-from ..stream import _lds_base, _lds_inc, _lds_put, _lds_word
+from ..communication_ops_utils import atomic_or_global_at
+from . import sdma
+from .common import _EPOCH_BITS, ERR_ENTRY, SYS, _address, _bpermute, _entry, _load, _load_if, _loop, _rsrc, _spin
+from .common import _store_if, _uniform, _when, _when_int, launcher
+from .stream import _lds_base, _lds_inc, _lds_put, _lds_word
 from .spec import CHB, CHB_S, WORLDS
 
 ROWS = 64  # rows of a sorted block
@@ -76,9 +76,9 @@ def _idle_wait(ring, wptr, p_err, first, limit):
     return late.select(fx.Int32(1), fx.Int32(0))
 
 
-XSEND_NAME = "a8w4_w2h_xsend"
-SEND_NAME = "a8w4_w2h_send"
-PUSH_NAME = "a8w4_w2h_push"
+XSEND_NAME = "a8w4_xag_sdma"
+SEND_NAME = "a8w4_midag_sdma"
+PUSH_NAME = "a8w4_sum_push"
 PER = 3  # ring slots of a send chunk: POLL, COPY, FENCE
 POLL_IV = 4  # a POLL every 4 x 16 engine clocks
 # The stream send's chunks but its last: a POLL every 256 x 16 engine clocks (a queue's POLLs slow the Gate/Up's weight
