@@ -118,7 +118,7 @@ def gateup_name(BM, HEAD=None, MODE="ag_rs"):
 
 
 @functools.cache
-def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
+def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=True):
     AR = MODE == "ar"
     assert MODE in ("ag_rs", "ar") and (HEAD is None or not AR), (MODE, HEAD)
     I, K, TOPK, E, NF, T = spec.I, spec.H, spec.COLS, spec.E, spec.NF, spec.T
@@ -591,7 +591,8 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs"):
             blk = blk - PROWS
         if const_expr(RXCD):
             group, blk = _xcd_routed(group, blk, M, BM, G, RXCD, XCDS, True)
-        group, blk = _xcd_shared(group, blk, M, BM, G, XCDS)
+        if const_expr(SXCD):
+            group, blk = _xcd_shared(group, blk, M, BM, G, XCDS)
         lut_bytes = _LUT_LDS if LUT_LDS else 0
         lds = _lds_base(lut_bytes + ACT_LDS)
         if const_expr(LUT_LDS):

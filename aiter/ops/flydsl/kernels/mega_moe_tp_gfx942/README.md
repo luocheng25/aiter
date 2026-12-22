@@ -1,7 +1,7 @@
 # mega_moe_tp_gfx942：gfx942 上的 TP MoE 层
 
 <!-- mf:summary -->
-> 由 mf 生成（12-18 01:37）· 目标：把 DeepSeek-V4.1-Flash TP4 的 AR 与 DP 各档都切到 w2h 新族，输出与基线逐位相同、不慢；Flash MTP TP4 当作换参数的 Flash（w1 改 16 B、只存 w2h，AR 与 DP 都切新族，不要求逐位、过 FP32 判据、不慢）；删 Flash / MTP 独用的旧 kernel 与 8 B 布局，重写 kernels.md 并过听讲（M1–M3）；M4：Pro AR 也切 w2h 新族、ar 借 ag_rs 的权重（单节点可同时部署），删整个 TP 排法族；Pro AR 对 M4 不逐位（FP32 + 各卡与两次调用逐位），部署范围（eager ≤ 256、graph ≤ 136）几何不慢、单例最多慢 5%；Flash、MTP、Pro DP 对 M3 逐位（1× 相对冻结基线）· 已完成 8 个里程碑（含本提交 M6） · 累计 1.000× · 下一步：M7 CUDA graph 小批与 Pro g128 调优：剖析 Flash / MTP / Pro 的 graph M4 与 Pro g128，调 decode 档的先解码与界、Pro AR stream 行参数，单例对基线 31745ad754 最多慢 5%
+> 由 mf 生成（12-22 06:31）· 目标：在 luocheng/mega-tp-w2h-v3（bbcff1117，按 MI300X 调参的 w2h 设计）上为 MegaMoeTPGfx942 增加 MI308X（gfx942，80 CU / 4 XCD）支持：DeepSeek-V4.1-Flash TP4、Flash MTP TP4、DeepSeek-V4-Pro TP8 的 AR 与 DP（ag_rs）各档在 MI308X 上功能正确，逐 case 耗时不高于两个对照中较快者——PR #9 的 MegaMoeTPGfx942（luocheng/mega-tp-a8w4-roofline d1c0aa358，Flash / MTP 的 AR 与 DP）与 tingqli 的 mega EP MegaMoEGfx942（tq/mega-gfx942-dsv41 b28959fd9，对应 DP）；MI300X 上的档表与 kernel 不变（1× 相对冻结基线）· 已完成 1 个里程碑（含本提交 M0） · 累计 — · 下一步：M1 MI308X 档表调参：三种模型 AR / DP 的 decode / stream / prefill 交界与各档参数
 
 <!-- /mf:summary -->
 
@@ -144,54 +144,13 @@ DP 对 hybrid-eval + 同一份 shared：`M_r` ≤ 256 快 1.132–3.012×，≥ 
 - 带 \* 的两例：hybrid + shared 这一臂的输出没过 FP32 判据（hybrid 单独一臂过）。
 - ×基线：基线里 Flash 与 Pro DP 已是读 w2h 的 H 切（与本实现逐位相同），MTP 与 Pro AR 还读按 I 切的 TP 排法（不逐位，过 FP32 判据）；
   同一 bench（测试文件的性能入口，第 5 节的协议）两树交替 4 轮（ABBA，每轮两树同一种子），逐例取比值的中位、µs 取本实现的中位（run 20261217-235144-_task-run-35b6）。
-- ×hybrid = ([hybrid-eval](https://github.com/tingqli/aiter/commits/tmp/mega-gfx942-hybrid-eval/) 5377daea3a + 本实现的 shared 链) ÷ 本实现，由 [bench_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/bench_mega_moe_tp_gfx942.py) 同进程按调用轮换计时（选路径见第 5 节）；
+- ×hybrid = ([hybrid-eval](https://github.com/tingqli/aiter/commits/tmp/mega-gfx942-hybrid-eval/) 5377daea3a + 本实现的 shared 链) ÷ 本实现，同进程按调用轮换计时（选路径见第 5 节；EP 对比现并进测试文件的 bench：`python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py`，`MF_REFS=1` 时同进程测 pr9 / ep / ep_routed 臂）；
   Pro 与 ×基线同一 run，Flash、MTP 只露 4 张卡测（run 20261218-003211-_task-run-a1a5）；MTP 不在 hybrid-eval 的受理表里，用补了受理表的副本测。
 - mf 复核：M5 对「M4 + 新测试文件」（`4fe9041125`）重新冻结的基线 30 例几何 1.000×；逐 case 的 TB/s、TFLOPS 见下面的生成块，各档离峰值见 3.1。
 - 精度：r 为独立 FP32 参考，o 全有限、calc_diff = 1 − 2Σ(o·r)/Σ(o²+r²) ≤ 1e-3、err_ratio = max|o−r|/max|r| ≤ 4.5%。
 
 <!-- mf:perf -->
-基线来源（mf 记录）：12-17 16:38 冻结于提交 `4fe9041125`，bench 跑 3 次取中位数，GPU0,1,2,3,4,5,6,7，噪声 ±0.30%；bench 命令 `{task_dir}/venv/bin/python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py --cases pro_layer_tp8_m1 pro_layer_tp8_m2 pro_layer_tp8_m4 pro_layer_tp8_m8 pro…`。对照实现与精度参考的来源见本节手写部分。
-
-最近的性能里程碑 M5：相对冻结基线 1.000×，相对 M5a 0.998×（mf 复核 V18：同卡 ABBA 4 对，GPU0,1,2,3,4,5,6,7，噪声 ±0.43%）。
-
-<details><summary>逐 case（30 个，mf 生成）</summary>
-
-| case | 基线 | 当前 | 累计加速 | 增量加速 | 基线 TB/s | 当前 TB/s | 基线 TFLOPS | 当前 TFLOPS |
-|---|---|---|---|---|---|---|---|---|
-| ds_dp4_m1 | 50.92 | 51.08 | 0.999× | 0.996× | 2.38 (44.8%) | 2.37 (44.7%) | 9.73 (0.4%) | 9.70 (0.4%) |
-| ds_dp4_m4096 | 3319.25 | 3329.27 | 0.997× | 0.998× | 0.58 (10.9%) | 0.58 (10.9%) | 611 (23.4%) | 610 (23.3%) |
-| ds_layer_tp4_g1 | 19.945 | 19.96 | 0.999× | 1.001× | 1.89 (35.7%) | 1.89 (35.7%) | 6.21 (0.2%) | 6.21 (0.2%) |
-| ds_layer_tp4_g136 | 471.705 | 473.405 | 0.996× | 0.997× | 3.43 (64.8%) | 3.42 (64.5%) | 35.7 (1.4%) | 35.6 (1.4%) |
-| ds_layer_tp4_m1 | 20.78 | 20.84 | 0.997× | 1.007× | 1.82 (34.3%) | 1.81 (34.2%) | 5.96 (0.2%) | 5.94 (0.2%) |
-| ds_layer_tp4_m16 | 151.55 | 152.28 | 0.997× | 0.999× | 2.79 (52.7%) | 2.78 (52.4%) | 13.1 (0.5%) | 13.0 (0.5%) |
-| ds_layer_tp4_m256 | 500.1 | 498.9 | 1.001× | 0.999× | 3.61 (68.2%) | 3.62 (68.4%) | 63.4 (2.4%) | 63.6 (2.4%) |
-| mtp_dp4_m1 | 36.87 | 36.69 | 1.004× | 0.998× | 1.77 (33.3%) | 1.77 (33.5%) | 7.68 (0.3%) | 7.72 (0.3%) |
-| mtp_layer_tp4_m1 | 15.27 | 15.29 | 0.999× | 0.997× | 1.54 (29.0%) | 1.54 (29.0%) | 4.64 (0.2%) | 4.63 (0.2%) |
-| mtp_layer_tp4_m64 | 161.09 | 160.59 | 1.004× | 1.001× | 3.05 (57.5%) | 3.06 (57.7%) | 28.1 (1.1%) | 28.2 (1.1%) |
-| pro_dp8_m1 | 80.12 | 79.99 | 1.002× | 1.000× | 2.62 (49.4%) | 2.62 (49.4%) | 11.5 (0.4%) | 11.6 (0.4%) |
-| pro_dp8_m2 | 145.02 | 145.6 | 0.996× | 0.999× | 2.72 (51.3%) | 2.71 (51.1%) | 12.8 (0.5%) | 12.7 (0.5%) |
-| pro_dp8_m8 | 316.75 | 317.81 | 0.997× | 0.998× | 3.46 (65.3%) | 3.45 (65.1%) | 23.4 (0.9%) | 23.3 (0.9%) |
-| pro_dp8_m32 | 474.43 | 474.52 | 0.999× | 0.997× | 3.56 (67.1%) | 3.56 (67.1%) | 62.4 (2.4%) | 62.4 (2.4%) |
-| pro_dp8_m512 | 1254.88 | 1261.26 | 0.995× | 0.997× | 1.38 (26.0%) | 1.37 (25.9%) | 377 (14.4%) | 375 (14.4%) |
-| pro_dp8_m4096 | 5681.6 | 5691.82 | 0.998× | 0.999× | 0.32 (6.1%) | 0.32 (6.1%) | 667 (25.5%) | 666 (25.5%) |
-| pro_layer_tp8_g1 | 19.745 | 19.73 | 1.004× | 0.960× | 1.77 (33.4%) | 1.77 (33.5%) | 5.85 (0.2%) | 5.86 (0.2%) |
-| pro_layer_tp8_g8 | 84.925 | 85.14 | 1.001× | 1.004× | 2.51 (47.3%) | 2.50 (47.2%) | 10.9 (0.4%) | 10.9 (0.4%) |
-| pro_layer_tp8_g16 | 137.745 | 138.665 | 0.994× | 0.997× | 2.82 (53.3%) | 2.81 (52.9%) | 13.4 (0.5%) | 13.3 (0.5%) |
-| pro_layer_tp8_g64 | 353.34 | 356.835 | 0.991× | 0.993× | 3.08 (58.1%) | 3.05 (57.6%) | 20.9 (0.8%) | 20.7 (0.8%) |
-| pro_layer_tp8_g136 | 470.335 | 471.365 | 0.997× | 1.007× | 3.21 (60.5%) | 3.20 (60.3%) | 33.4 (1.3%) | 33.4 (1.3%) |
-| pro_layer_tp8_m1 | 20.885 | 20.32 | 1.033× | 1.012× | 1.68 (31.6%) | 1.72 (32.5%) | 5.54 (0.2%) | 5.69 (0.2%) |
-| pro_layer_tp8_m2 | 29.62 | 29.64 | 0.999× | 0.994× | 2.08 (39.3%) | 2.08 (39.3%) | 7.81 (0.3%) | 7.80 (0.3%) |
-| pro_layer_tp8_m4 | 43.85 | 43.97 | 1.003× | 0.994× | 2.63 (49.5%) | 2.62 (49.4%) | 10.5 (0.4%) | 10.5 (0.4%) |
-| pro_layer_tp8_m8 | 77.42 | 77.64 | 0.998× | 0.998× | 2.75 (51.9%) | 2.74 (51.8%) | 11.9 (0.5%) | 11.9 (0.5%) |
-| pro_layer_tp8_m16 | 128.595 | 128.225 | 1.000× | 1.005× | 3.02 (57.1%) | 3.03 (57.2%) | 14.4 (0.6%) | 14.4 (0.6%) |
-| pro_layer_tp8_m32 | 202.1 | 202.44 | 0.998× | 0.997× | 3.37 (63.6%) | 3.36 (63.4%) | 18.3 (0.7%) | 18.3 (0.7%) |
-| pro_layer_tp8_m64 | 307.46 | 309.33 | 0.994× | 0.994× | 3.54 (66.8%) | 3.52 (66.4%) | 24.1 (0.9%) | 23.9 (0.9%) |
-| pro_layer_tp8_m128 | 410.67 | 411.29 | 0.998× | 1.002× | 3.65 (68.8%) | 3.64 (68.7%) | 36.0 (1.4%) | 36.0 (1.4%) |
-| pro_layer_tp8_m256 | 478.75 | 478.365 | 1.001× | 1.001× | 3.54 (66.8%) | 3.54 (66.8%) | 61.8 (2.4%) | 61.9 (2.4%) |
-
-TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，括号内占峰值（带宽 5.3 TB/s、算力 2614.9 TFLOPS）
-
-</details>
+（尚无验收测量数据）
 
 <!-- /mf:perf -->
 
@@ -208,7 +167,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 | 性能：同一文件 `python <文件> --cases <例>`，只测本实现（`commands.bench` 在 8 卡上跑 30 例：Pro AR eager M 1–256 的 2 的幂（9）、CUDA graph M 1 / 8 / 16 / 64 / 136（5，sglang 的 Pro decode 在 graph 里跑 M ≤ 136）；守护 Pro DP `M_r` 1 / 2 / 8 / 32 / 512 / 4096（6），Flash AR M 1 / 16 / 256、DP `M_r` 1 / 4096、graph M 1 / 136（7），MTP AR M 1 / 64、DP `M_r` 1（3）） | case | 结果 |
 |---|---|---|
 | eager：每次调用前冲 512 MiB 缓存、空等 max(200 µs, 2 × 主机下发)、各卡对齐，30 次（4 组输入轮换）取每次最慢卡的中位；graph：`prepare`、预热后把 4 组输入捕获进一张图，背靠背重放 120 次；4 组输入的输出都过 FP32 判据与逐位检查（AR 各卡逐位，DP 再调一次逐位），不过不出数；起池时先自检 shared 侧流与主流并发，否则退出；其余例同法另跑 | `<形状>_m<M>`（eager）、AR 形状的 `<形状>_g<M>`（graph），形状：ds_layer_tp4、mtp_layer_tp4、pro_layer_tp8、ds_dp4、mtp_dp4、pro_dp8；第 4 节的全范围对比用同一入口跑 2 的幂（AR M 1–16384、graph M 1–128 与 136、DP `M_r` 1–4096，三种层共 111 例），本实现与基线两棵树交替 | 30 例都过判据与逐位检查；对冻结基线 1.000×（逐例 0.990–1.028×），逐 case 的 µs、TB/s、TFLOPS 见第 4 节生成块；全范围 111 例在两棵树上各 4 轮都过判据与逐位检查 |
-| 对 EP 实现 [hybrid-eval](https://github.com/tingqli/aiter/commits/tmp/mega-gfx942-hybrid-eval/)（提交 5377daea3a，EP a8w4 over MORI，不含 shared；Pro 8 卡，Flash 与 MTP 4 卡）：另一个文件 [bench_mega_moe_tp_gfx942.py](../../../../../op_tests/multigpu_tests/bench_mega_moe_tp_gfx942.py)，`MEGA_TP_HYBRID_SRC` 指它的树（MTP 不在它的受理表里，用补了受理表的副本）；DP 例、同一冷缓存协议，三臂按调用轮换：本实现、hybrid-eval 最快的过判据路径（每例先各跑 8 次挑：small_M 到 `M_r` 256、MTP 到 512，之后 main / hybrid）、hybrid-eval 串上本实现的 shared 链 | ds_dp4、mtp_dp4、pro_dp8 的 `M_r` 1–4096 的 2 的幂（39 例） | 本实现与 hybrid-eval 两臂全过 FP32 判据；hybrid + shared 一臂 Flash `M_r` 1、128 没过（第 4 节带 \* 的两例）；速度比见第 4 节 |
+| 对 EP 实现 [hybrid-eval](https://github.com/tingqli/aiter/commits/tmp/mega-gfx942-hybrid-eval/)（提交 5377daea3a，EP a8w4 over MORI，不含 shared；Pro 8 卡，Flash 与 MTP 4 卡）：测试文件的 bench（`python op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py`，`MF_REFS=1` 时同进程测 pr9 / ep / ep_routed 臂，参照树由 `MEGA_TP_PR9_SRC` / `MEGA_TP_EP_SRC` 指定）；DP 例、同一冷缓存协议，三臂按调用轮换：本实现、hybrid-eval 最快的过判据路径（每例先各跑 8 次挑：small_M 到 `M_r` 256、MTP 到 512，之后 main / hybrid）、hybrid-eval 串上本实现的 shared 链 | ds_dp4、mtp_dp4、pro_dp8 的 `M_r` 1–4096 的 2 的幂（39 例） | 本实现与 hybrid-eval 两臂全过 FP32 判据；hybrid + shared 一臂 Flash `M_r` 1、128 没过（第 4 节带 \* 的两例）；速度比见第 4 节 |
 
 | 其他覆盖：同一文件 `-m "not basic"`（`commands.verify_extra`，35 例，8 卡） | 为什么前两类覆盖不了 | 用例 | 结果 |
 |---|---|---|---|
@@ -226,6 +185,7 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - 代表性：调参只按 MI300X；用例与 bench 只用均匀路由（Flash 的 H 切界另按 Zipf 0.7 定）；x 全为 ±inf 的行在 decode 档出有限值、DP 与 AR 不同 → 复测或按设备分行、定语义。
 - 32 位偏移：只 route_sum / Y 按排序行读 Down 输出这一处受限，Flash 的 DP `max_local_tokens` ≤ 33946（MTP、Pro 不会多拒）→ 可选：分块 64 位偏移放宽。
 - 平台依赖：跨卡等待与整层单 kernel 不卡死靠各 XCD 内按 WG 编号派发，失效即超时报错；launcher 靠 FlyDSL 0.5.3 内部实现 → 换卡、升级时复跑超时用例。
+  MI308X（80 CU）按 `DEVICES` 另选：档表 `MODELS_MI308X`（M0 只把 `xcds` 改 4）、SDMA 只用偶数号 xGMI 引擎、stream Gate/Up 不重排 shared 块（[kernels.md 2.3](kernels.md#23-跨卡同步)、3.2 B）。
 
 ## 7. 代码与文档索引
 
@@ -239,16 +199,9 @@ TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时
 - kernel 设计（任务划分、流水线、理由与实测）见 [kernels.md](kernels.md)，接口契约见公开方法的 docstring；里程碑（每个提交写了改了什么、为什么）：
 
 <!-- mf:roadmap -->
-- M1 ✅ 已推送 · 维护 · Flash DP 与 MTP DP 切到 w2h 新族：Flash 换档表（逐… · 1.053× 对基线 · [提交](https://github.com/luocheng25/aiter/commit/a1b9495676376c77c44d9ff40bf0edf79d96394b)
-- M2 ✅ 已推送 · 维护 · 新族加 AR 模式：Flash AR 与 MTP AR 切到 w2h 新族（d… · 1.021× 对 M1 · [提交](https://github.com/luocheng25/aiter/commit/f2cf539e37f61661ac97bb5ecaecd1aa36fb67c6)
-- M3 ✅ 已推送 · 维护 · 搬家与删旧：新族复用的旧工具搬进 w2h/、删掉只有 Flash / MTP … · 1.001× 对 M2 · [提交](https://github.com/luocheng25/aiter/commit/dded76874683793d1468174220f8aef61217d504)
-- M4 ✅ 已推送 · 维护 · Pro AR 切 w2h 新族并删整个 TP 排法族：8 卡 decode A… · 1.007× 对 M4a（预期 1×） · [提交](https://github.com/luocheng25/aiter/commit/a55a436f77a5e910d3ec81ddbaa0abb8071f4dfb)
-- M4a ✅ 已推送 · 维护 · bench 加 Pro AR 的 CUDA graph 例（g1 / g8 /… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/71d8aa76cc709ad643dafef6ab5cadad3db95457)
-- M5 ✅ 已推送 · 维护 · 等价重构精简代码：删死参数与死分支、去重、提公共构件（IR 不变）、删全部注释… · 0.998× 对 M5a（预期 1×） · [提交](https://github.com/luocheng25/aiter/commit/b6714d23634b4fd10011b9fdb8c849904411f38a)
-- M5a ✅ 已推送 · 维护 · 测试与 bench 重排：测试文件 2754 → 997 行（本分支 benc… · 预期 1× · [提交](https://github.com/luocheng25/aiter/commit/5a4c423db39494d867a22bac6b7321145b343ef8)
-- M6 ✅ 本提交 · 维护 · README 第 4 节全范围性能对比：TP（AR）M 1–16384、DP … · 预期 1×
-- M7 ⏳ 承诺 · 维护 · CUDA graph 小批与 Pro g128 调优：剖析 Flash / M… · 预期 1.005×
+- M0 ✅ 本提交 · 功能 · MI308X 功能版：跨卡等待 / 卡死修复、按设备选 XCD 数与档表骨架；…
+- M1 ⏳ 承诺 · 性能 · MI308X 档表调参：三种模型 AR / DP 的 decode / str… · 预期 1.03×
 
-下一步（本提交的承诺）：M7 CUDA graph 小批与 Pro g128 调优：剖析 Flash / MTP / Pro 的 graph M4 与 Pro g128，调 decode 档的先解码与界、Pro AR stream 行参数，单例对基线 31745ad754 最多慢 5%
+下一步（本提交的承诺）：M1 MI308X 档表调参：三种模型 AR / DP 的 decode / stream / prefill 交界与各档参数
 
 <!-- /mf:roadmap -->

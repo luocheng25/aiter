@@ -233,9 +233,14 @@ def recommended(gpu_id, peer_gpu_id):
     return []
 
 
-def push_engines(gpu_id, peer_gpu_ids):
-    xgmi = _nodes()[gpu_id][1].get("num_sdma_xgmi_engines", 0)
+def push_engines(gpu_id, peer_gpu_ids, engines=None):
     used = []
+    if engines:
+        for peer in peer_gpu_ids:
+            rec = [e for e in recommended(gpu_id, peer) if e in engines]
+            used.append(min(rec + list(engines), key=lambda e: (used.count(e), e not in rec)))
+        return used
+    xgmi = _nodes()[gpu_id][1].get("num_sdma_xgmi_engines", 0)
     for peer in peer_gpu_ids:
         rec = [e for e in recommended(gpu_id, peer) if e not in used]
         free = [e for e in range(2, 2 + xgmi) if e not in used]

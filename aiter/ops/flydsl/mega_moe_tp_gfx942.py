@@ -133,6 +133,22 @@ MODELS = (
         (None, Prefill(4, ((256, 3), (128, 1)))),
     ))),
 )
+MODELS_MI308X = tuple(dataclasses.replace(m, xcds=4) for m in MODELS)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceConfig:
+    models: tuple
+    sdma_engines: tuple = ()
+    shared_xcd: bool = True
+
+
+DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False)}
+
+
+def device_config(cus: int) -> DeviceConfig:
+    """The model layers (``MODELS`` rows: shapes, hooks, tables) and launch settings of a gfx942 with ``cus`` CUs."""
+    return DEVICES.get(cus) or DeviceConfig(MODELS)
 
 
 def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
@@ -140,13 +156,13 @@ def mega_moe_tp_gfx942_supported(gfx: str | None = None) -> bool:
     return (get_gfx_runtime() if gfx is None else gfx) == "gfx942"
 
 
-def _model_of(cfg, shared):
+def _model_of(cfg, shared, models):
     shape = (cfg.world_size, cfg.model_dim, cfg.experts, cfg.topk, cfg.inter_dim, shared)
     act = ACTIVATIONS[cfg.activation]
-    for model in MODELS:
+    for model in models:
         if model.shape == shape and model.act == act and cfg.comm_mode in model.modes:
             return model
-    listed = "; ".join(f"{m.name} {m.shape} -> {' / '.join(m.modes)}, {m.act}" for m in MODELS)
+    listed = "; ".join(f"{m.name} {m.shape} -> {' / '.join(m.modes)}, {m.act}" for m in models)
     raise ValueError(
         f"MegaMoeTPGfx942: unsupported layer world_size={cfg.world_size}, model_dim={cfg.model_dim}, "
         f"experts={cfg.experts}, topk={cfg.topk}, inter_dim={cfg.inter_dim}, shared expert={shared}, "
@@ -333,7 +349,11 @@ class MegaMoeTPGfx942:
                 raise ValueError("MegaMoeTPGfx942: weights_from must be an open MegaMoeTPGfx942 (not closed)")
         elif any(t is None for t in routed):
             raise TypeError("MegaMoeTPGfx942: w1, w1_scale, w2 and w2_scale are required (or weights_from)")
-        self._model = _model_of(cfg, weights_from is not None or any(t is not None for t in shared))
+        device = torch.device(device if device is not None else "cuda")
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        models = device_config(_cu_count(device)).models
+        self._model = _model_of(cfg, weights_from is not None or any(t is not None for t in shared), models)
         rank, world = dist.get_rank(group=group), dist.get_world_size(group=group)
         if (cfg.rank, cfg.world_size) != (rank, world):
             raise ValueError(f"MegaMoeTPGfx942: cfg rank / world_size {cfg.rank} / {cfg.world_size} do not match the "
@@ -346,9 +366,6 @@ class MegaMoeTPGfx942:
                 f"max_local_tokens rows of {cfg.model_dim} + {entry.AG_META} bytes) past 32-bit byte offsets "
                 f"(at most {most})"
             )
-        device = torch.device(device if device is not None else "cuda")
-        if device.index is None:
-            device = torch.device(device.type, torch.cuda.current_device())
         self.cfg, self.device = cfg, device
         self._exec = Executor(self)
         if cfg.comm_mode == "ag_rs" and not self._hsplit_ok():
@@ -372,7 +389,9 @@ class MegaMoeTPGfx942:
         self._comm = host.acquire(self._comm_key, lambda: host.Comm(group, cpu_group, device))
         try:
             self._ws_key = (self._comm_key, cfg.model_dim, cfg.max_local_tokens * world)
-            self._ws = host.acquire(self._ws_key, lambda: host.Workspace(self._comm, rank, world, *self._ws_key[1:]))
+            engines = self._exec.sdma_engines
+            self._ws = host.acquire(self._ws_key, lambda: host.Workspace(self._comm, rank, world, *self._ws_key[1:],
+                                                                         engines))
             if cfg.comm_mode == "ag_rs":
                 self._ws.add_entry()
             self._exec.workspace()
@@ -690,6 +709,8 @@ class Executor:
     def __init__(self, layer):
         self.layer, cfg, model = layer, layer.cfg, layer._model
         cus, xcds = _cu_count(layer.device), model.xcds
+        dev = device_config(cus)
+        self.sdma_engines, self.gateup = dev.sdma_engines, {} if dev.shared_xcd else {"SXCD": False}
         unmet = [premise for ok, premise in device_premises(cus, xcds) if not ok]
         if unmet:
             raise ValueError(f"MegaMoeTPGfx942: {model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
@@ -700,7 +721,7 @@ class Executor:
         self.streams = any(isinstance(row, Stream) for row in rows)
         self.stream_end = plan.tier_end(model, cfg.comm_mode, Stream)
         mine = (cfg.world_size, cfg.model_dim, True)
-        self.mates = [m for m in MODELS if (m.world, m.hidden, "ag_rs" in m.modes) == mine]
+        self.mates = [m for m in dev.models if (m.world, m.hidden, "ag_rs" in m.modes) == mine]
         M = cfg.max_local_tokens * cfg.world_size
         self.midag_rows = max(entry.stream_prep_sizes(M, m.topk, m.experts, 64)[1] for m in self.mates)
         self._dh = self._de = self._har = None
@@ -768,7 +789,7 @@ class Executor:
         L._launch(st.label, ent, *args, m, rank, limit, grid, cs, ws.gcnt, chunks)
         land = ws.hland.view(-1)[rank * cap * sp.SROWB :]
         st = c.take("gateup_s")
-        gu = self._kernel(stream.compile_gateup_s, sp, BM=bm, **dict(st.kw))
+        gu = self._kernel(stream.compile_gateup_s, sp, BM=bm, **dict(st.kw), **self.gateup)
         args = (xq, w.w1, w.w1_delta, land, sort[0], sort[2], sort[3], w.w1_scale, xs, M, w.shared_w1_s,
                 w.shared_w1_scale)
         qsync = L._q_sync(blocks * sp.NF, "_qsyncs_g")
@@ -813,7 +834,7 @@ class Executor:
             prep = self._kernel(entry.compile_stream_prep, H=sp.H, TOPK=cols, E=sp.E, BM=bm)
             L._launch(st.label, prep, ids, tw, x, *sort, loc, xq, xs, out, M, n_sort, rows)
             st = c.take("gateup_s")
-            gu = self._kernel(stream.compile_gateup_s, sp, BM=bm, MODE="ar", **dict(st.kw))
+            gu = self._kernel(stream.compile_gateup_s, sp, BM=bm, MODE="ar", **dict(st.kw), **self.gateup)
             qsync = L._q_sync(blocks)
             args = (xq, w.w1, w.w1_delta, har.land[0, rank], sort[0], sort[2], sort[3], w.w1_scale, xs, M,
                     w.shared_w1_s, w.shared_w1_scale)

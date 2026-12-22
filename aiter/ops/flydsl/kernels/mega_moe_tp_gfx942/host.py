@@ -54,9 +54,9 @@ def _table(heap, *bufs):
 
 
 class Workspace:
-    def __init__(self, comm, rank, world, H, m_max):
+    def __init__(self, comm, rank, world, H, m_max, sdma_engines=None):
         self.comm, self.rank, self.world = comm, rank, world
-        self.H, self.m_max = H, m_max
+        self.H, self.m_max, self.sdma_engines = H, m_max, sdma_engines
         self.qheap = self.qinbox = self.qflags = self.qtab = self.qepoch = None
         self.gheap = self.gland = self.gflags = self.gcnt = self.gtab = self.gepoch = None
         self.glheap = self.grows = self.growb = self.gsdma = self.gcheap = None
@@ -160,7 +160,7 @@ class Workspace:
         ids = [None] * self.world
         dist.all_gather_object(ids, sdma.kfd_gpu_id(dev.index), group=self.comm.cpu_group)
         peers = [ids[(self.rank + 1 + k) % self.world] for k in range(self.world - 1)]
-        self.gsdma = sdma.SdmaQueues(dev, sdma.push_engines(ids[self.rank], peers))
+        self.gsdma = sdma.SdmaQueues(dev, sdma.push_engines(ids[self.rank], peers, self.sdma_engines))
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.comm.cpu_group)
 
