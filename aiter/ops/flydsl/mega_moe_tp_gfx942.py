@@ -133,7 +133,52 @@ MODELS = (
         (None, Prefill(4, ((256, 3), (128, 1)))),
     ))),
 )
-MODELS_MI308X = tuple(dataclasses.replace(m, xcds=4) for m in MODELS)
+MODELS_MI308X = (
+    ModelLayer("DeepSeek-V4.1-Flash TP4", 4, 5120, 384, 6, 576, True, ("ar", "ag_rs"), ar=Table((
+        (4, Decode()),
+        (R(10), Stream(16, (4, 2, 4))),
+        (R(29), Stream(32, (4, 2, 4))),
+        (R(44), Stream(64, (8, 2, 8), rxcd=4)),
+    ), graph_hi=2, chunks=True), ag_rs=Table((
+        (1, Decode()),
+        (64, Stream(16, (4, 2, 4))),
+        (R(9), Stream(16, (4, 2, 4), head=1)),
+        (R(27), Stream(32, (4, 2, 4), head=1)),
+        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
+        (2048, Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
+    ))),
+    ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), ar=Table((
+        (1, Decode(pre=True)),
+        (4, Decode()),
+        (136, Stream(16, (4, 2, 4))),
+        (R(6), Stream(16, (4, 2, 4), rxcd=4)),
+        (R(32), Stream(32, (4, 2, 4))),
+        (R(96), Stream(64, (8, 2, 8), rxcd=4)),
+    ), graph_hi=3, chunks=True), ag_rs=Table((
+        (1, Decode()),
+        (R(6), Stream(16, (4, 2, 4))),
+        (R(25), Stream(32, (4, 2, 4), rxcd=4, head=1)),
+        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
+        (R(138), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
+    ))),
+    ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), ar=Table((
+        (1, Decode(pre=True)),
+        (4, Decode()),
+        (64, Stream(16, (4, 2, 4))),
+        (136, Stream(16, (4, 2, 4), rxcd=4)),
+        (R(13), Stream(32, (4, 2, 4), rxcd=2)),
+        (R(44), Stream(64, (4, 2, 4), rxcd=4)),
+    ), graph_hi=3, chunks=True), ag_rs=Table((
+        (2, Decode()),
+        (32, Stream(16, (4, 2, 4))),
+        (R(25), Stream(32, (4, 2, 4), rxcd=4)),
+        (576, Stream(64, (4, 2, 4), rxcd=4, head=1)),
+        (1152, Prefill(2, ((256, 3), (128, 1)))),
+        (None, Prefill(4, ((256, 3), (128, 1)))),
+    ))),
+)
 
 
 @dataclasses.dataclass(frozen=True)

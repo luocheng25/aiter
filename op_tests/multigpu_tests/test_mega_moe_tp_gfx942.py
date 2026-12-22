@@ -59,9 +59,10 @@ DEFAULT_GROUPS, LATER = ("mtp_layer_tp4", "pro_layer_tp8"), ("mtp_layer_tp4", "m
 PARTS = {"DAR": "a8w4_decode_ar>shared_mixed", "DRS": "a8w4_decode_rs>shared_mixed"} | {
     f"HAR{b}": f"a8w4_stream_prep>a8w4_gateup_stream_h_ar_bm{b}_sh_q>a8w4_down_stream_h_ar_bm{b}_sh>"
     "a8w4_hsplit_cat_lamport" for b in (16, 32, 64)} | {
-    f"WS{b}": f"a8w4_quant_ag_stream{h}_sort_det>a8w4_gateup_stream_h_rs_bm{b}_sh{a}_q>a8w4_down_stream_h_rs_bm{b}"
-    "_sh_g128>a8w4_route_sum_h_s>a8w4_sum_push>a8w4_hsplit_y_s" for b, h, a in ((16, "", ""), (32, "", ""),
-                                                                                (64, "_head", "_ag"))} | {
+    f"WS{b}{k}": f"a8w4_quant_ag_stream{h}_sort_det>a8w4_gateup_stream_h_rs_bm{b}_sh{a}_q>a8w4_down_stream_h_rs_bm{b}"
+    "_sh_g128>a8w4_route_sum_h_s>a8w4_sum_push>a8w4_hsplit_y_s" for b, k, h, a in (
+        (16, "", "", ""), (32, "", "", ""), (64, "", "_head", "_ag"), (16, "H", "_head", "_ag"),
+        (32, "H", "_head", "_ag"))} | {
     "WP": "a8w4_row_quant_fp8>a8w4_xag_order>a8w4_xag_sdma>a8w4_quant_ag_pq_head>shared_local_fork>"
     "shared_local_gemm_gateup>shared_local_mid>a8w4_stream_sort_det_count>a8w4_stream_sort_det>a8w4_midag_sdma>"
     "a8w4_gateup_lm128_rs_g128>a8w4_lm_tiles>shared_local_after>shared_local_gemm_down"} | {
@@ -79,11 +80,28 @@ pro_layer_tp8  2:bgl:DAR 5:gz:DAR 11:g:DAR 77:bglz:HAR16 133:gl:HAR16 201:b:HAR3
 pro_layer_tp8  2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
 pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.WPD 2049:b:WP.WPD4
 """
-ROWS = [(s, int(m), f, ">".join(PARTS[k] for k in p.split("."))) for s, *rs in map(str.split, ROWS.strip().splitlines())
-        for m, f, p in (r.split(":") for r in rs)]
-ROWS = [r for rs in itertools.zip_longest(*([r for r in ROWS if r[0] == s] for s in dict.fromkeys(r[0] for r in ROWS)))
-        for r in rs if r]
-PATH_OF = {(s, m): p for s, m, _, p in ROWS}
+ROWS_MI308X = """
+ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32
+ds_layer_tp4   2048::HAR64 2817:bg:HAR32.HAR32 3713::HAR64.HAR32 4096::HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
+ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgz:WS64 1500:b:WP.WFD
+ds_dp4         2049:bG701z:WP.WFD4 4097:bz:WP.WFD4
+mtp_layer_tp4  1:b:DAR 4:g:DAR 7:blz:HAR16 29:bglz:HAR16 61::HAR16 133::HAR16 201::HAR16 333::HAR32 1195::HAR32
+mtp_layer_tp4  4096::HAR64 4097:g:HAR64.HAR64
+mtp_dp4        1:bgdz:DRS 3:bgz:WS16 23::WS16 37::WS16 53::WS16 129::WS32H 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
+pro_layer_tp8  1:bg:DAR 2:bgl:DAR 4:g:DAR 5:gz:HAR16 11:g:HAR16 77:bglz:HAR16 133:gl:HAR16 201:b:HAR32 611::HAR32
+pro_layer_tp8  1500:b:HAR64 2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
+pro_dp8        1:bgz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.WPD 2049:b:WP.WPD4
+"""
+
+
+def _rows(text):
+    rows = [(s, int(m), f, ">".join(PARTS[k] for k in p.split(".")))
+            for s, *rs in map(str.split, text.strip().splitlines()) for m, f, p in (r.split(":") for r in rs)]
+    shapes = dict.fromkeys(r[0] for r in rows)
+    return [r for rs in itertools.zip_longest(*([r for r in rows if r[0] == s] for s in shapes)) for r in rs if r]
+
+
+ROWS, ROWS_MI308X = _rows(ROWS), _rows(ROWS_MI308X)
 GRAPH_PATH = {("ds_layer_tp4", 13): PARTS["HAR16"], ("pro_layer_tp8", 11): PARTS["HAR16"]}
 BOUNDS = {"ds_layer_tp4": ((1, 16, 64, 136, 256, 832, 2816), (1, 9, 64, 136, 256, 832, 2816)),
           "pro_layer_tp8": ((2, 12, 128, 136, 256, 832, 2816), (2, 9, 128, 136, 256, 832, 2816)),
@@ -93,6 +111,18 @@ PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2), ("ds_dp4", 
 PEER |= {("ds_dp4", 2049): (8, 8), ("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8), ("ds_layer_tp4+l", 17): (12, 12)}
 PEER |= {("mtp_dp4", 1): (8, 10), ("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 13): (12, 12)}
 PEER |= {("pro_layer_tp8", 2817): (12, 12), ("pro_dp8", 1): (8, 10), ("pro_dp8", 10): (8, 8), ("pro_dp8", 2049): (8, 8)}
+GRAPH_PATH_MI308X = {(s, 4): PARTS["HAR16"] for s in ("ds_layer_tp4", "mtp_layer_tp4", "pro_layer_tp8")}
+BOUNDS_MI308X = {"ds_layer_tp4": ((4, 128, 640, 1856, 2816, 3712, 3713), (2, 128, 640, 1856, 2816, 3712, 3713)),
+                 "pro_layer_tp8": ((1, 4, 64, 128, 136, 256, 832, 2816), (1, 3, 64, 128, 136, 256, 832, 2816)),
+                 "ds_dp4": ((1, 32, 64, 144, 432, 1120, 2048),) * 2,
+                 "mtp_layer_tp4": ((1, 4, 128, 136, 256, 1365, 4096), (1, 3, 128, 136, 256, 1365, 4096)),
+                 "mtp_dp4": ((1, 32, 64, 266, 746, 1472),) * 2, "pro_dp8": ((2, 16, 32, 200, 576, 1152),) * 2}
+PEER_MI308X = PEER | {("ds_dp4", 256): (8, 9), ("pro_layer_tp8", 5): (12, 12)}
+Expect = collections.namedtuple("Expect", "rows graph_path bounds peer")
+EXPECT = {304: Expect(ROWS, GRAPH_PATH, BOUNDS, PEER),
+          80: Expect(ROWS_MI308X, GRAPH_PATH_MI308X, BOUNDS_MI308X, PEER_MI308X)}
+BASIC = {(s, m): "".join(f for s2, m2, f, _ in ROWS + ROWS_MI308X if (s2, m2) == (s, m))
+         for s, m, _, _ in ROWS + ROWS_MI308X}
 
 
 def parse_case(name):
@@ -414,6 +444,16 @@ def pool():
         p.close()
 
 
+def _job_cus(state):
+    return torch.cuda.get_device_properties(state.device).multi_processor_count
+
+
+@pytest.fixture(scope="session")
+def expect(pool):
+    """The rows, paths and bits of this device's tables: an MI308X's (80 CUs, MODELS_MI308X), else MODELS'."""
+    return EXPECT.get(pool.run("cus")[0], EXPECT[304])
+
+
 def _run(pool, job, of, **kw):
     world = SHAPES[of].world
     if world > pool.world:
@@ -593,12 +633,17 @@ def _job_basic(state, shape, M, flags):
     return {**row, "err": row["err"] | layer.poll_errors()}
 
 
-@pytest.mark.parametrize("shape,M,flags,path", [pytest.param(*r, id=f"{r[0]}_m{r[1]}", marks=[pytest.mark.basic] * (
-    "b" in r[2])) for r in ROWS])
-def test_basic(pool, shape, M, flags, path):
-    """ROWS (shape M:columns:path), one per kernel set: path, FP32 acceptance, ar ranks equal, call 2 (int64 ids, BF16
-    weights, out) bitwise call 1, padding 0. Columns: b -m basic, z workspace garbage, d DP decode bitwise ar, l
-    weights_from (also after the lender's set_weights / close), g CUDA graph, G<n> on a new layer after capturing n."""
+@pytest.mark.parametrize("shape,M", [pytest.param(s, m, id=f"{s}_m{m}", marks=[pytest.mark.basic] * ("b" in f))
+                                     for (s, m), f in BASIC.items()])
+def test_basic(pool, expect, shape, M):
+    """ROWS (shape M:columns:path; on MI308X ROWS_MI308X), one per kernel set: path, FP32 acceptance, ar ranks equal,
+    call 2 (int64 ids, BF16 weights, out) bitwise call 1, padding 0. Columns: b -m basic, z workspace garbage, d DP
+    decode bitwise ar, l weights_from (also after the lender's set_weights / close), g CUDA graph, G<n> on a new layer
+    after capturing n."""
+    row = next((r for r in expect.rows if r[:2] == (shape, M)), None)
+    if row is None:
+        pytest.skip(f"{shape} M{M}: a row of the other device's tables")
+    (flags, path), path_of = row[2:], {(s, m): p for s, m, _, p in expect.rows}
     res, ar = _run(pool, "basic", shape, shape=shape, M=M, flags=flags), SHAPES[shape].mode == "ar"
     for r in res:
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"] and r["pad"], r
@@ -608,9 +653,9 @@ def test_basic(pool, shape, M, flags, path):
             gr = r["graph"]
             assert gr["err"] == 0 and gr["refused"] is ("G" in flags or None), r
             for x in gr["rows"]:
-                want = GRAPH_PATH.get((shape, x["M"])) or PATH_OF[shape, x["M"]]
+                want = expect.graph_path.get((shape, x["M"])) or path_of[shape, x["M"]]
                 assert x["ok"] and x["identical"] and x["err"] == 0 and x["path"] == want, r
-            assert gr["eager"] == path and (gr["bits"] or (shape, M) in GRAPH_PATH), r
+            assert gr["eager"] == path and (gr["bits"] or (shape, M) in expect.graph_path), r
     golden(f"test_basic[{shape}_m{M}]", res, ar)
     for rows in zip(*([{**x, "rank": r["rank"]} for x in r["graph"]["rows"]] for r in res if "graph" in r)):
         golden(f"test_basic[{shape}_m{M}]/graph/m{rows[0]['M']}/g{rows[0]['g']}", rows, ar)
@@ -629,38 +674,44 @@ def _signature(path):
 
 @pytest.mark.basic
 def test_tables():
-    """CPU: each kernel set (eager, captured) has a ROWS row; they change at BOUNDS (ar M, ag_rs M_r), the paths on
-    both sides the rows'; path budget; 32-bit offset limits; tables or shapes breaking a rule or premise raise."""
+    """CPU, per device (MI300X: MODELS, MI308X: MODELS_MI308X, ROWS_MI308X ...): each kernel set (eager, captured) has a
+    ROWS row; they change at BOUNDS (ar M, ag_rs M_r), the paths on both sides the rows'; path budget; 32-bit offset
+    limits; tables or shapes breaking a rule or premise raise."""
     from aiter.ops.flydsl import mega_moe_tp_gfx942 as L
     from aiter.ops.flydsl.kernels.mega_moe_tp_gfx942 import plan
     D, R, T, Prefill, Stream = plan.Decode, plan.R, plan.Table, plan.Prefill, plan.Stream
-    def _model(shape):
+    def _model(shape, models=L.MODELS):
         s = SHAPES[shape]
-        return next(x for x in L.MODELS if x.shape == (s.world, s.H, s.E, s.topk, s.I, s.ds))
-    def _plan(shape, M, graph=False):
+        return next(x for x in models if x.shape == (s.world, s.H, s.E, s.topk, s.I, s.ds))
+    def _plan(shape, M, graph, models):
         s = SHAPES[shape]
-        return plan.plan(_model(shape), s.mode, M * (s.world if s.mode == "ag_rs" else 1), graph=graph, mlt=MAX_TOKENS)
+        return plan.plan(_model(shape, models), s.mode, M * (s.world if s.mode == "ag_rs" else 1), graph=graph,
+                         mlt=MAX_TOKENS)
     def _spec(p):
         steps = frozenset((t.role, t.label, t.kw) for t in p.steps if t.role != "chunk")
         return steps, min(2, sum(t.role == "chunk" for t in p.steps))
-    rows = {}
-    for shape, M, flags, path in ROWS:
-        for graph in (False, True)[: 1 + bool(re.search("[gG]", flags))]:
-            p = _plan(shape, M, graph)
-            assert ">".join(p.path) == (GRAPH_PATH.get((shape, M), path) if graph else path), (shape, M, graph, p.path)
-            rows.setdefault((shape, _spec(p)), ">".join(p.path))
-    for shape, points in BOUNDS.items():
-        s, sigs = SHAPES[shape], collections.defaultdict(set)
-        for graph, want in zip((False, True), points):
-            plans = [_plan(shape, m, graph) for m in range(1, MAX_TOKENS // (s.world if s.mode == "ag_rs" else 1) + 1)]
-            specs = [_spec(p) for p in plans]
-            assert [m for m in range(1, len(specs)) if specs[m - 1] != specs[m]] == list(want), (shape, graph)
-            for m in {1, *want, *(b + 1 for b in want)}:
-                hit = rows.get((shape, specs[m - 1]))
-                assert hit == ">".join(plans[m - 1].path), (shape, graph, m, hit or "no test_basic row")
-            for p in dict(zip(specs, plans)).values():
-                sigs[next((t for t in ("decode", "prefill") if p.tier.startswith(t)), "stream")].add(_signature(p.path))
-        assert all(len(found) <= 2 for found in sigs.values()), (shape, sigs)
+    for cus, exp in EXPECT.items():
+        models, rows = L.device_config(cus).models, {}
+        for shape, M, flags, path in exp.rows:
+            for graph in (False, True)[: 1 + bool(re.search("[gG]", flags))]:
+                p = _plan(shape, M, graph, models)
+                want = exp.graph_path.get((shape, M), path) if graph else path
+                assert ">".join(p.path) == want, (cus, shape, M, graph, p.path)
+                rows.setdefault((shape, _spec(p)), ">".join(p.path))
+        for shape, points in exp.bounds.items():
+            s, sigs = SHAPES[shape], collections.defaultdict(set)
+            for graph, want in zip((False, True), points):
+                tops = range(1, MAX_TOKENS // (s.world if s.mode == "ag_rs" else 1) + 1)
+                plans = [_plan(shape, m, graph, models) for m in tops]
+                specs = [_spec(p) for p in plans]
+                assert [m for m in range(1, len(specs)) if specs[m - 1] != specs[m]] == list(want), (cus, shape, graph)
+                for m in {1, *want, *(b + 1 for b in want)}:
+                    hit = rows.get((shape, specs[m - 1]))
+                    assert hit == ">".join(plans[m - 1].path), (cus, shape, graph, m, hit or "no test_basic row")
+                for p in dict(zip(specs, plans)).values():
+                    tier = next((t for t in ("decode", "prefill") if p.tier.startswith(t)), "stream")
+                    sigs[tier].add(_signature(p.path))
+            assert all(len(found) <= 2 for found in sigs.values()), (cus, shape, sigs)
     def ok(name, mlt):
         cfg = dict(zip(("world_size", "model_dim", "experts", "topk", "inter_dim"), _model(name).shape))
         return L.MegaMoeTPGfx942._hsplit_ok(SimpleNamespace(cfg=SimpleNamespace(**cfg, max_local_tokens=mlt)))
@@ -835,14 +886,15 @@ def _job_peer(state, key, M):
 
 
 @pytest.mark.parametrize("case", ["args", *(f"peer:{k}:{m}" for k, m in PEER)])
-def test_errors(pool, case):
+def test_errors(pool, expect, case):
     """Rejected arguments (rank 0 alone, before any collective; the layers then compute as before), a layer's own gloo
-    group closed with it, a rank missing a call (the others' waits give up with PEER's bits, reset restores)."""
+    group closed with it, a rank missing a call (the others' waits give up with PEER's bits, on MI308X PEER_MI308X's,
+    reset restores)."""
     if case == "args":
         assert not any(got := pool.run("errors")), "\n".join(itertools.chain(*got))
         return
     key, M = case.split(":")[1], int(case.split(":")[2])
-    shape, (need, may) = key.removesuffix("+l"), PEER[key, M]
+    shape, (need, may) = key.removesuffix("+l"), expect.peer[key, M]
     res = _run(pool, "peer", shape, key=key, M=M)
     for r in res:
         for v in (r["warm"], r["late"], r["reset"]):
@@ -866,15 +918,23 @@ def test_errors(pool, case):
 # #9's MegaMoeTPGfx942 from $MEGA_TP_PR9_SRC: Flash / MTP), ep_routed (tingqli's EP MegaMoEGfx942 from $MEGA_TP_EP_SRC,
 # x per token, DP cases: its fastest path of small_M / main / hybrid passing the FP32 acceptance after SELECT_ITERS
 # calls each) and ep (ep_routed + our shared expert chain); MF_REF impl=ref_best: the faster passing one of pr9 and ep.
+# A reference arm failing on any rank (e.g. out of memory beside other tenants): left out on every rank (agreed over
+# the gloo group first, so no rank waits in a device collective), an INFO line and no MF_REF line, the case measured on
+# the other arms; ours failing: FAIL. Device memory, ours first: its layers, buffers and (MF_REFS=1, eager) workspace
+# for every case before a reference arm, which is built (and run in a case) only with room left for ours' cases
+# (_case_room); references in bounded memory: the routed weights and DP's whole batches in host memory, REF_ROWS rows
+# of the batch at a time, only this rank's rows kept, one reference alive at a time; INFO mem_gib: per case the least
+# free at its start, the most torch reserved and the most this process holds (vram, KFD's count) over the ranks.
 BENCH_AR, BENCH_DP = ("ds_layer_tp4", "mtp_layer_tp4", "pro_layer_tp8"), ("ds_dp4", "mtp_dp4", "pro_dp8")
 CASES = [f"{s}_m{1 << i}" for s in BENCH_AR for i in range(15)]
 CASES += [f"{s}_g{m}" for s in BENCH_AR for m in (*(1 << i for i in range(8)), 136)]
 CASES += [f"{s}_m{1 << i}" for s in BENCH_DP for i in range(13)] + ["ds_dp4_m8192"]
 BENCH_ORDER = ("ds_layer_tp4", "ds_dp4", "mtp_layer_tp4", "mtp_dp4", "pro_layer_tp8", "pro_dp8")
 GRAPH_LAYERS, SELECT_ITERS, SMALL_M_MAX, SETUP_TIMEOUT, CASE_TIMEOUT = 8, 8, 512, 3600, 1800
+REF_ROWS, ROOM, MORI_HEAP = 4096, 2 << 30, 4 << 30
 REFS = {"pr9": ("MEGA_TP_PR9_SRC", r"mega_moe_tp_gfx942|kernels\.mega_moe_tp_gfx942(\.\w+)*"),
         "ep": ("MEGA_TP_EP_SRC", r"kernels\.mega_moe_gfx942(\.\w+)*")}
-PR9_SHAPES = ("ds_layer_tp4", "mtp_layer_tp4", "ds_dp4", "mtp_dp4")
+PR9_SHAPES, REF_ARMS = ("ds_layer_tp4", "mtp_layer_tp4", "ds_dp4", "mtp_dp4"), ("pr9", "ep_routed", "ep")
 
 
 def _cycles_per_us(device):
@@ -967,80 +1027,223 @@ def ref_module(ref, name):
     return importlib.import_module(f"{package}.{name}")
 
 
-def tree_layer(state, shape, mod, raw, shared):
-    """This rank's layer of a shape from `mod`, a MegaMoeTPGfx942 module of another tree (ref_module, TreeLoader)."""
+def tree_layer(state, shape, mod, weights):
+    """This rank's layer of a shape from `mod`, a MegaMoeTPGfx942 module of another tree (ref_module, TreeLoader), on
+    `weights` (its routed weights in to_megamoe_layout, shared_kwargs)."""
     s, (group, cpu) = SHAPES[shape], state.tp[SHAPES[shape].world]
     cfg = mod.MegaMoeTPConfig(rank=state.rank, world_size=s.world, model_dim=s.H, topk=s.topk, inter_dim=s.I,
                               experts=s.E, comm_mode=s.mode, swiglu_limit=LIMIT, max_local_tokens=MAX_TOKENS // s.world)
-    weights = {**to_megamoe_layout(raw), **shared_kwargs(shared)}
     return mod.MegaMoeTPGfx942(cfg, **weights, group=group, device=state.device, cpu_group=cpu)
 
 
-def _ep_setup(state, shape, raw):
-    """tingqli's EP layer on this rank's E / world experts at full I (the ranks' TP slices put together), its layer
-    table taking the shape; MORI shmem initialized once per process -> (layer, routes module, small_M tokens, full)."""
+def _gather(state, shape, obj):
+    """obj of every rank of the shape, over its gloo group (no rank left waiting in a device collective)."""
+    out = [None] * SHAPES[shape].world
+    dist.all_gather_object(out, obj, group=state.tp[SHAPES[shape].world][1])
+    return out
+
+
+def _agree(state, shape, err=None):
+    """None if no rank of the shape failed (err: this rank's error or None), else the first as 'rank <r>: <err>'."""
+    return next((f"rank {r}: {e}" for r, e in enumerate(_gather(state, shape, err)) if e), None)
+
+
+def _error(e):
+    return f"{type(e).__name__}: {e}"[:400]
+
+
+def _attempt(state, shape, fn):
+    """fn() on every rank of the shape, then their agreement -> (its result, None), or on every rank (None, the first
+    failing rank's error) if it raised on any (fn: no collective a failing rank could skip)."""
+    try:
+        out, err = fn(), None
+    except Exception as e:  # noqa: BLE001  out of memory above all
+        out, err = None, _error(e)
+    if err := _agree(state, shape, err):
+        out = None
+        torch.cuda.empty_cache()
+    return out, err
+
+
+def _room(state, shape, need):
+    """None if every rank of the shape has `need` bytes of device memory free, else the first short rank's error
+    (torch's cached blocks not counted: those of ours' calls stay ours)."""
+    free = torch.cuda.mem_get_info(state.device)[0]
+    return _agree(state, shape, None if free >= need else f"{free / 2**30:.1f} GiB free, {need / 2**30:.1f} needed")
+
+
+def _case_room(s, M):
+    """Bytes a case of M rows a rank needs beside the arms' buffers: its outputs kept and checked, a reference's
+    chunk; a reference arm runs only with this much to spare (ours' checks come later)."""
+    return M * s.H * (4 * GROUPS * 2 + 40) + REF_ROWS * s.H * 16 + (1 << 30)
+
+
+def _vram():
+    """This process's device memory, bytes (the KFD count, by its PID outside a container: every allocation, not only
+    torch's; 0 if unreadable)."""
+    try:
+        pid = re.match(r".*\((\d+),", Path("/proc/self/sched").read_text())[1]
+        return sum(int(f.read_text()) for f in Path(f"/sys/class/kfd/kfd/proc/{pid}").glob("vram_*"))
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+class _OnDevice:
+    """t[i] copied to a device when taken: reference() on routed weights kept in host memory."""
+
+    def __init__(self, t, device):
+        self.t, self.device, self.shape = t, device, t.shape
+
+    def __getitem__(self, i):
+        return self.t[i].to(self.device)
+
+
+def _ref_layer(state, shape, mod, raw, shared, reserve):
+    """pr9's layer on (raw: in host memory, shared) -> (it, None) if built on every rank, else (None, the first failing
+    rank's error): every rank with room for it and `reserve` bytes more (ours' cases), its weights converted first
+    (agreed), then the constructor (collective; its workspace heaps vote on a failure, every rank raising)."""
+    if err := _room(state, shape, 2 * sum(t.nbytes for t in raw.values()) + ROOM + reserve):
+        return None, f"no room beside ours: {err}"
+
+    def convert():
+        return {**to_megamoe_layout({k: t.to(state.device) for k, t in raw.items()}), **shared_kwargs(shared)}
+
+    weights, err = _attempt(state, shape, convert)
+    if err:
+        return None, err
+    layer = None
+    try:
+        layer = tree_layer(state, shape, mod, weights)
+    except Exception as e:  # noqa: BLE001
+        err = _error(e)
+    if err := _agree(state, shape, err):
+        return None, err
+    return layer, None
+
+
+def _ep_setup(state, shape, raw, reserve):
+    """tingqli's EP layer on this rank's E / world experts at full I (the ranks' TP slices of raw, in host memory, put
+    together one tensor at a time), its layer table taking the shape, MORI shmem initialized once per process, if
+    every rank has room for it and `reserve` bytes more (ours' cases) -> ((layer, routes module, small_M tokens, its
+    experts' unshuffled weights in host memory), None), else (None, the first failing rank's error)."""
     import mori.shmem as ms
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
-    s = SHAPES[shape]
-    (group, cpu), e, full = state.tp[s.world], s.E // s.world, {}
-    for name in ("w1", "w1_scale", "w2", "w2_scale"):
-        t = raw[name].view(torch.uint8)
-        got = [torch.empty_like(t[:e]) for _ in range(s.world)]
+    s, dev, names = SHAPES[shape], state.device, ("w1", "w1_scale", "w2", "w2_scale")
+    (group, cpu), e, full, shuffled = state.tp[s.world], s.E // s.world, {}, {}
+    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
+    raw_bytes = sum(t.nbytes for t in raw.values())  # its weights' (prepared; twice while being converted)
+    need = max((0 if state.mori else MORI_HEAP) + raw_bytes, 2 * raw_bytes) + (1 << 30) + reserve
+    if err := _room(state, shape, need):
+        return None, f"no room beside ours: {err}"
+
+    def exchange(name):  # this rank's slices of every expert -> the ranks' slices of its experts
+        t, err = _attempt(state, shape, lambda: raw[name].view(torch.uint8).to(dev))
+        if not err:
+            got, err = _attempt(state, shape, lambda: [torch.empty_like(t[:e]) for _ in range(s.world)])
+        if err:
+            return None, err
         dist.all_to_all(got, list(t.reshape(s.world, e, *t.shape[1:]).unbind(0)), group=group)
-        half = t.shape[1] // 2
-        full[name] = torch.cat([g[:, :half] for g in got] + [g[:, half:] for g in got], 1) if name[1] == "1" else \
-            torch.cat(got, 2)
+        return got, None
+
+    for name in names:
+        got, err = exchange(name)
+        if err:
+            return None, err
+
+        def put_together(name=name, got=got):
+            half = got[0].shape[1] // 2
+            f = torch.cat([g[:, :half] for g in got] + [g[:, half:] for g in got], 1) if name[1] == "1" else \
+                torch.cat(got, 2)
+            got.clear()
+            return f.cpu(), (shuffle_scale_a16w4(f.flatten(0, 1).view(e8m0), e, False) if "scale" in name else
+                             shuffle_weight_a16w4(f.view(fp4), 16, False))
+
+        made, err = _attempt(state, shape, put_together)
+        got = None
+        if err:
+            return None, err
+        full[name], shuffled[name] = made
+    pkg = "kernels.mega_moe_gfx942"
+    Mega, routes = ref_module("ep", f"{pkg}.mega_moe").MegaMoEGfx942, ref_module("ep", f"{pkg}.routes")
+    w, err = _attempt(state, shape, lambda: Mega.prepare_weights(*(shuffled.pop(k) for k in names)))
+    shuffled.clear()
+    torch.cuda.empty_cache()
+    if err:
+        return None, err
     if state.mori is None:
-        os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "8G")
+        os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", f"{MORI_HEAP >> 30}G")
         uid = [ms.shmem_get_unique_id() if state.rank == 0 else None]
         dist.broadcast_object_list(uid, src=0, group=cpu)
         ms.shmem_init_attr(ms.MORI_SHMEM_INIT_WITH_UNIQUEID, state.rank, s.world, uid[0])
         state.mori = ms
-    pkg = "kernels.mega_moe_gfx942"
     ref_module("ep", f"{pkg}.protocol").LAYERS[s.H, s.I * s.world] = (s.E, (s.topk,))
-    Mega, routes = ref_module("ep", f"{pkg}.mega_moe").MegaMoEGfx942, ref_module("ep", f"{pkg}.routes")
-    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
-    w = Mega.prepare_weights(shuffle_weight_a16w4(full["w1"].view(fp4), 16, False),
-                             shuffle_scale_a16w4(full["w1_scale"].flatten(0, 1).view(e8m0), e, False),
-                             shuffle_weight_a16w4(full["w2"].view(fp4), 16, False),
-                             shuffle_scale_a16w4(full["w2_scale"].flatten(0, 1).view(e8m0), e, False))
-    kw = dict(zip(("w1", "w1_scale", "w2", "w2_scale"), w), rank=state.rank, world_size=s.world, model_dim=s.H)
-    kw |= {"inter_dim": s.I * s.world, "experts": s.E, "topk": s.topk, "max_tok_per_rank": MAX_TOKENS // s.world}
-    small = SMALL_M_MAX
-    while True:
-        try:
+    kw = dict(zip(names, w), rank=state.rank, world_size=s.world, model_dim=s.H, inter_dim=s.I * s.world)
+    kw |= {"experts": s.E, "topk": s.topk, "max_tok_per_rank": MAX_TOKENS // s.world}
+    small, mega = SMALL_M_MAX, None
+    while mega is None and err is None:
+        try:  # collective
             mega = Mega(**kw, swiglu_limit=LIMIT, small_m_mtprs=(small,) if small else (), x_quant="per_token")
-            return mega, routes, small, full
-        except ValueError:
-            if not small:
-                raise
-            small //= 2
+        except ValueError as ex:  # a capacity its kernels cannot address: refused on every rank before allocating
+            err, small = (None, small // 2) if small else (_error(ex), small)
+        except Exception as ex:  # noqa: BLE001
+            err = _error(ex)
+    if err := _agree(state, shape, err):
+        return None, err
+    return (mega, routes, small, full), None
 
 
-def _job_bench_setup(state, shape, seed, graph, refs):
-    """This rank's arms of a shape's cases: ours (graph: GRAPH_LAYERS layers, each on its own weights), with refs pr9 on
-    the same weights and on DP shapes ep."""
+def _job_bench_setup(state, shape, seed, graph, refs, Ms=()):
+    """This rank's arms of a shape's cases (Ms: their M): ours (graph: GRAPH_LAYERS layers, each on its own weights),
+    with refs pr9 on the same weights and on DP shapes ep; the weight variants made one at a time, their routed weights
+    then in host memory (the references'). Ours first: its layers, the flush buffer and the ranks' alignment, the BLAS
+    handle of the references and, before an eager reference arm, its workspace for every case (a call each); then a
+    reference arm, only if built on every rank with room left for ours' cases (else left out, the reason in the
+    result)."""
     state.release()
     if not state.member(shape):
         return None
-    began, s, info = time.time(), SHAPES[shape], {}
+    began, s, info, ep, dev = time.time(), SHAPES[shape], {}, None, state.device
     state.seed = seed
-    weights = [state.weights(shape, variant=v) for v in range(GRAPH_LAYERS if graph else 1)]
-    arms = {"ours": [new_layer(state, shape, {**to_megamoe_layout(r), **shared_kwargs(sh)}) for r, sh in weights]}
-    if refs and shape in PR9_SHAPES:
-        arms["pr9"] = [tree_layer(state, shape, ref_module("pr9", "mega_moe_tp_gfx942"), r, sh) for r, sh in weights]
+    arms, weights = {"ours": []}, []
+    for v in range(GRAPH_LAYERS if graph else 1):
+        raw, shared = state.weights(shape, variant=v)
+        arms["ours"].append(new_layer(state, shape, {**to_megamoe_layout(raw), **shared_kwargs(shared)}))
+        weights.append(({k: t.cpu() for k, t in raw.items()}, shared))
+        del raw
+    torch.cuda.empty_cache()
     bench_state(state, shape, arms, weights)
+    (torch.ones(256, 256, device=dev) @ torch.ones(256, 256, device=dev)).sum().item()
+    reserve = _case_room(s, max(Ms, default=1))
+    if refs and not graph and (shape in PR9_SHAPES or s.mode == "ag_rs"):
+        for M in sorted(set(Ms)):
+            arms["ours"][0].forward(*make_inputs(shape, M, seed=seed, device=dev))
+        torch.cuda.synchronize(dev)
+        _gave_up(state, shape, {"ours": arms["ours"]})  # its calls' buffers stay cached: ours, not a reference's room
+    if refs and shape in PR9_SHAPES:
+        pr9, layers, err = ref_module("pr9", "mega_moe_tp_gfx942"), [], None
+        for raw, shared in weights:
+            layer, err = _ref_layer(state, shape, pr9, raw, shared, reserve)
+            if err:
+                break
+            layers.append(layer)
+        if err:
+            for f in layers:
+                f.close()
+            info["pr9"] = f"left out: {err}"
+        else:
+            arms["pr9"] = layers
     if refs and s.mode == "ag_rs":
-        try:
-            state.bench["ep"] = _ep_setup(state, shape, weights[0][0])
-            info["ep"] = f"policy={state.bench['ep'][0].route_policy} small_M<={state.bench['ep'][2]}"
-        except Exception as e:  # noqa: BLE001
-            info["ep"] = f"unavailable: {e!r}"[:400]
-    return {"took": round(time.time() - began, 1), "cycles_per_us": round(state.bench["cycles"], 1), **info}
+        ep, err = _ep_setup(state, shape, weights[0][0], reserve)
+        info["ep"] = f"policy={ep[0].route_policy} small_M<={ep[2]}" if ep else f"unavailable: {err}"
+    state.bench["ep"] = ep
+    vram = max(_gather(state, shape, _vram())) / 2**30
+    return {"took": round(time.time() - began, 1), "cycles_per_us": round(state.bench["cycles"], 1), **info,
+            "vram_gib": round(vram, 1)}
 
 
 def bench_state(state, shape, arms, weights):
-    """state.bench of the arms ({name: layers}) on `weights`: the ranks' aligning all-reduce, the flush buffer."""
+    """state.bench of the arms ({name: layers}) on `weights` (routed in host memory, shared): the ranks' aligning
+    all-reduce, the flush buffer."""
     from aiter.dist.device_communicators import custom_all_reduce as car
     dev, cpu = state.device, state.tp[SHAPES[shape].world][1]
     seq = torch.tensor([car.IPCBufferPool._pool_seq], dtype=torch.int64)
@@ -1076,24 +1279,47 @@ def _shared_chain(layer, args, M):
     return chain
 
 
-def _ep_reference(state, shape, full, inputs, shared=None):
-    """FP32 reference of ep_routed (with this rank's shared expert slice: ep) on the whole batch: this rank's experts
-    at full I, the intermediate per 1 x 128 group of the full I, summed over the ranks."""
-    ids, s, parts = inputs[2], SHAPES[shape], []
-    k, e = ids[:, : s.topk] - state.rank * (s.E // s.world), s.E // s.world
-    local, w = torch.where((k >= 0) & (k < e), k, -1), (full["w1"], full["w1_scale"], full["w2"], full["w2_scale"])
-    for r in range(0, ids.shape[0], 2048):  # rows apart: the full I's intermediates in bounded memory
-        rows = tuple(t[r : r + 2048] for t in inputs)
-        y = reference(rows[0], *w, rows[1][:, : s.topk], local[r : r + 2048], "f32g")
-        parts.append(y if shared is None else y + _shared_ref(shape, shared, rows))
-    out = torch.cat(parts)
-    dist.all_reduce(out, group=state.tp[s.world][0])
-    return out
+def _reference(state, shape, full, mine, w, shared, mid, shared_mid=None, local=0):
+    """FP32 reference of this rank's output rows `mine` of the whole batch `full` (DP: in host memory), REF_ROWS rows at
+    a time, each agreed on: this rank's part (w: routed weights in host memory, its TP slices of every expert or, with
+    `local` experts a rank, its experts at full I; mid: the intermediate's quantization; shared: its shared expert
+    slice or None, shared_mid its) summed over the ranks -> (it, None), or on every rank (None, the first failing
+    rank's error)."""
+    s, dev, group = SHAPES[shape], state.device, state.tp[SHAPES[shape].world][0]
+    w = [_OnDevice(w[k], dev) for k in ("w1", "w1_scale", "w2", "w2_scale")]
+    out, err = _attempt(state, shape, lambda: torch.empty((mine.stop - mine.start, s.H), device=dev))
+    for r in range(0, full[0].shape[0], REF_ROWS):
+        if err:
+            return None, err
+
+        def part(r=r):
+            x, tw, ids = (t[r : r + REF_ROWS].to(dev) for t in full)
+            k = ids[:, : s.topk]
+            if local:
+                k = k - state.rank * local
+                k = torch.where((k >= 0) & (k < local), k, -1)
+            y = reference(x, *w, tw[:, : s.topk], k, mid)
+            return y if shared is None else y + _shared_ref(shape, shared, (x, tw, ids), shared_mid or mid)
+
+        y, err = _attempt(state, shape, part)
+        if not err:
+            dist.all_reduce(y, group=group)
+            lo, hi = max(r, mine.start), min(r + y.shape[0], mine.stop)
+            if lo < hi:
+                out[lo - mine.start : hi - mine.start] = y[lo - r : hi - r]
+            del y
+    return (None, err) if err else (out, None)
+
+
+def _same(state, shape, y):
+    """Whether y is bitwise the same on every rank of the shape (its bytes' hash, gathered over the gloo group)."""
+    return len(set(_gather(state, shape, _digest(y)))) == 1
 
 
 def _timed(state, shape, arms, n, kept=None):
     """n rounds, each arm once a round in rotating order: flush, idle gap, the ranks' alignment, a timed call ->
-    ({arm: per call the slowest rank's us}, host us, idle us); kept[arm][g]: the output of a call on group g."""
+    ({arm: per call the slowest rank's us}, host us, idle us); kept[arm][g]: the output of a call on group g (the
+    groups its list holds)."""
     b, (group, cpu), names = state.bench, state.tp[SHAPES[shape].world], list(arms)
     host = {a: host_us(lambda g, f=f: (b["barrier"](), f(g)), b["cycles"]) for a, f in arms.items()}
     idle = torch.tensor([max(IDLE_US, 2 * max(host.values()))], dtype=torch.float64)
@@ -1109,7 +1335,7 @@ def _timed(state, shape, arms, n, kept=None):
             start.record()
             y = arms[a](i % GROUPS)
             end.record()
-            if kept is not None:
+            if kept is not None and i % GROUPS < len(kept[a]):
                 kept[a][i % GROUPS] = y if a == "ours" else y.clone()
             events[a].append((start, end))
     torch.cuda.synchronize(state.device)
@@ -1131,16 +1357,78 @@ def _gave_up(state, shape, arms):
     return out
 
 
-def _warm(state, shape, arms, warmup):
+def _warm(state, shape, arms, warmup, guard=()):
+    """warmup rounds of the arms, the ranks settled after each -> {arm: the first failing rank's error} of the arms in
+    `guard` raising on any rank (not called again; the other arms' errors raised)."""
+    failed = {}
     for i in range(warmup):
-        for f in arms.values():
+        errs = {}
+        for a, f in arms.items():
+            if a in failed:
+                continue
             state.bench["barrier"]()
-            f(i % GROUPS)
-        state.settle(shape)
+            try:
+                f(i % GROUPS)
+            except Exception as e:  # noqa: BLE001
+                if a not in guard:
+                    raise
+                errs[a] = _error(e)
+        torch.cuda.synchronize(state.device)
+        for r, got in enumerate(_gather(state, shape, errs)):
+            for a, err in got.items():
+                failed.setdefault(a, f"rank {r}: {err}")
+    return failed
+
+
+def _ep_arms(state, shape, M, args, fulls, mine, warmup, info, skipped):
+    """-> ({ep_routed: tingqli's EP layer on its fastest path passing the FP32 acceptance (of small_M / main / hybrid,
+    each timed SELECT_ITERS calls, checked on group 0), ep: ep_routed + our shared expert chain}, the path); none if no
+    path passes, or a step failed on any rank (skipped[arm]: why)."""
+    b, s = state.bench, SHAPES[shape]
+    mega, routes, small, full = b["ep"]
+
+    def left_out(err):
+        skipped.update(dict.fromkeys(("ep_routed", "ep"), err))
+        return {}, None
+
+    def inputs():
+        return [(x, tw[:, : s.topk].contiguous(), ids[:, : s.topk].contiguous()) for x, tw, ids in args]
+
+    eargs, err = _attempt(state, shape, inputs)
+    if not err and (room := _room(state, shape, _case_room(s, M))):
+        err = f"no room beside ours: {room}"
+    if err:
+        return left_out(err)
+    cands = {p: (lambda g, p=p: mega.forward(*eargs[g], route=p)) for p in (routes.MAIN, routes.HYBRID)}
+    if M <= small:
+        cands[routes.SMALL_M] = lambda g: mega.forward_small_m(*eargs[g], max_tokens=M)
+    for p, err in _warm(state, shape, cands, warmup, guard=cands).items():
+        info.setdefault("ep_failed", {})[str(p)] = err
+        cands.pop(p)
+    if not cands:
+        return left_out(f"every path failed: {info['ep_failed']}")
+    kept = {p: [None] for p in cands}
+    sel = _timed(state, shape, cands, SELECT_ITERS, kept)[0]
+    want, err = _reference(state, shape, fulls[0], mine, full, None, "f32g", local=s.E // s.world)
+    oks, err = _attempt(state, shape, lambda: [check(kept[p][0], want)["ok"] for p in cands]) if not err else \
+        (None, f"reference: {err}")
+    want = kept = None
+    if err:
+        return left_out(err)
+    good = [p for p, *ok in zip(cands, *_gather(state, shape, oks)) if all(ok)]
+    info["ep_select"] = " ".join(f"{p}={statistics.median(v):.1f}{'!' * (p not in good)}" for p, v in sel.items())
+    if not good:
+        return {}, None
+    path = min(good, key=lambda p: statistics.median(sel[p]))
+    chain, err = _attempt(state, shape, lambda: _shared_chain(b["arms"]["ours"][0], args, M))
+    if err:
+        return left_out(f"shared chain: {err}")
+    return {"ep_routed": cands[path], "ep": lambda g: cands[path](g) + chain(g)}, path
 
 
 def _job_bench(state, case, warmup, iters):
-    """One case on state.bench's arms (every arm but pr9 / ep / ep_routed: this layer, e.g. two trees' in tools/ab.py).
+    """One case on state.bench's arms (every arm but pr9 / ep / ep_routed: this layer, e.g. two trees' in tools/ab.py;
+    a reference arm failing a step on any rank: left out of the case on every rank, why in the result's "skipped").
     Bytes per call: the weights the batch selects in each arm's layout (ours: the 8-byte A8W4 one; pr9 and ep: their
     tensors'), the shared expert's, x read and y written."""
     shape, M = parse_case(case)
@@ -1150,66 +1438,105 @@ def _job_bench(state, case, warmup, iters):
     group, dp, n = state.tp[s.world][0], s.mode == "ag_rs", GRAPH_LAYERS if graph else 1
     rows = s.world * M if dp else M
     mine = slice(state.rank * M, (state.rank + 1) * M) if dp else slice(0, M)
-    fulls = [state.inputs(shape, rows, g) for g in range(GROUPS)]
-    args = [tuple(t[mine] for t in full) for full in fulls]
-    arms, outs, paths, info, graphs, statics = {}, {}, {}, {}, [], {}
-    for name, layers in b["arms"].items():
-        if graph:
-            static = statics[name] = [[t.clone() for t in args[l % GROUPS]] for l in range(n)]
-            o = outs[name] = [torch.empty_like(t[0]) for t in static]
-            for layer in layers:
-                layer.prepare([-(-M // s.world)])
-            calls = [lambda l=l, f=f, st=static, o=o: f.forward(*st[l], out=o[l]) for l, f in enumerate(layers)]
-            graphs.append(_capture(dev, calls)[0])
-            arms[name], paths[name] = (lambda g, gr=graphs[-1]: gr.replay()), ">".join(layers[0].last_path)
-        else:
-            arms[name] = lambda g, f=layers[0]: f.forward(*args[g])
-    _warm(state, shape, arms, warmup)
+    torch.cuda.empty_cache()  # the last case's buffers: device memory for our layers' workspace heaps
+    free = torch.cuda.mem_get_info(dev)[0]
+    torch.cuda.reset_peak_memory_stats(dev)
+    fulls, args = [], []
+    for g in range(GROUPS):  # DP: the whole batches in host memory (the references'), this rank's rows on the device
+        full = state.inputs(shape, rows, g)
+        fulls.append(tuple(t.cpu() for t in full) if dp else full)
+        args.append(tuple(t[mine].clone() for t in full) if dp else full)
+    del full
+    arms, outs, paths, info, graphs, statics, skipped = {}, {}, {}, {}, {}, {}, {}
+    for name, layers in b["arms"].items():  # ours first: set up and warmed before a reference arm takes its room
+        ref = name in REF_ARMS
+        if ref and (err := _room(state, shape, _case_room(s, M))):
+            skipped[name] = f"no room beside ours: {err}"
+            continue
+        err = None
+        try:
+            if graph:
+                static = statics[name] = [[t.clone() for t in args[l % GROUPS]] for l in range(n)]
+                o = outs[name] = [torch.empty_like(t[0]) for t in static]
+                for layer in layers:
+                    layer.prepare([-(-M // s.world)])
+                calls = [lambda l=l, f=f, st=static, o=o: f.forward(*st[l], out=o[l]) for l, f in enumerate(layers)]
+                graphs[name] = _capture(dev, calls)[0]
+                arms[name], paths[name] = (lambda g, gr=graphs[name]: gr.replay()), ">".join(layers[0].last_path)
+            else:
+                arms[name] = lambda g, f=layers[0]: f.forward(*args[g])
+        except Exception as e:  # noqa: BLE001
+            if not ref:
+                raise
+            err = _error(e)
+        if ref and (err := _agree(state, shape, err)):
+            skipped[name] = err
+            for d in (arms, statics, outs):
+                d.pop(name, None)
+            if name in graphs:
+                graphs.pop(name).reset()
+            continue
+        skipped |= _warm(state, shape, {name: arms[name]}, warmup, guard=REF_ARMS)
+    arms = {a: f for a, f in arms.items() if a not in skipped}
     gave_up = _gave_up(state, shape, b["arms"])
     for a in gave_up:
-        arms.pop(a)
-    if b["ep"] is not None:
-        mega, routes, small, full = b["ep"]
-        eargs = [(x, tw[:, : s.topk].contiguous(), ids[:, : s.topk].contiguous()) for x, tw, ids in args]
-        cands = {p: (lambda g, p=p: mega.forward(*eargs[g], route=p)) for p in (routes.MAIN, routes.HYBRID)}
-        if M <= small:
-            cands[routes.SMALL_M] = lambda g: mega.forward_small_m(*eargs[g], max_tokens=M)
-        _warm(state, shape, cands, warmup)
-        kept = {p: [None] * GROUPS for p in cands}
-        sel, want = _timed(state, shape, cands, SELECT_ITERS, kept)[0], _ep_reference(state, shape, full, fulls[0])
-        bad = torch.tensor([float(not check(kept[p][0], want[mine])["ok"]) for p in cands], device=dev)
-        dist.all_reduce(bad, op=dist.ReduceOp.MAX, group=group)
-        good = [p for p, x in zip(cands, bad.tolist()) if not x]
-        info["ep_select"] = " ".join(f"{p}={statistics.median(v):.1f}{'!' * (p not in good)}" for p, v in sel.items())
-        if good:
-            path = min(good, key=lambda p: statistics.median(sel[p]))
-            chain = _shared_chain(b["arms"]["ours"][0], args, M)
-            arms["ep_routed"], arms["ep"] = cands[path], lambda g: cands[path](g) + chain(g)
-            paths["ep_routed"] = paths["ep"] = path
-            _warm(state, shape, {"ep": arms["ep"]}, warmup)
+        arms.pop(a, None)
+    if b["ep"]:
+        ep, path = _ep_arms(state, shape, M, args, fulls, mine, warmup, info, skipped)
+        skipped |= _warm(state, shape, ep, warmup, guard=REF_ARMS) if ep else {}
+        arms |= {a: f for a, f in ep.items() if a not in skipped}
+        paths |= dict.fromkeys(ep, path)
     for name, layers in b["arms"].items():
         paths.setdefault(name, ">".join(layers[0].last_path))
     kept = None if graph else {a: [None] * GROUPS for a in arms}
     t, host, idle = _timed(state, shape, arms, iters, kept) if arms else ({}, {}, 0.0)
     info |= {"host_us": {a: round(v) for a, v in host.items()}, "idle_us": round(idle)} if not graph else {}
-    checks = [(a, l, l % GROUPS, outs[a][l]) for a in arms for l in range(n)] if graph else \
-        [(a, 0, g, kept[a][g]) for a in arms for g in range(GROUPS)]
-    refs, flags = {}, {a: [0.0] * 5 for a in arms}
-    for a, l, g, y in checks:
-        if a.startswith("ep"):
-            key = (a, g)
-            if key not in refs:
-                shared = b["weights"][0][1] if a == "ep" else None
-                refs[key] = _ep_reference(state, shape, b["ep"][3], fulls[g], shared)[mine]
+    vram = _vram()
+    todo = collections.defaultdict(list)  # reference -> the outputs checked on it: one reference alive at a time
+    for a in arms:
+        for l, g, y in [(l, l % GROUPS, outs[a][l]) for l in range(n)] if graph else \
+                [(0, g, kept[a][g]) for g in range(GROUPS)]:
+            mid = ("bf16" if "prefill" in paths[a] else "row") if a == "pr9" else _mid(paths[a])
+            todo[(a, 0, g) if a.startswith("ep") else (mid, l, g)].append((a, g, y))
+    flags = {a: [0.0] * 5 for a in arms}
+
+    def fail(arm, err):  # this layer's arm: the case fails (on every rank), a reference arm: left out
+        if arm not in REF_ARMS:
+            raise RuntimeError(f"case {case}, {arm}: {err}")
+        skipped[arm] = err
+
+    for (mid, l, g), checked in todo.items():
+        if all(a in skipped for a, _, _ in checked):
+            continue
+        if mid.startswith("ep"):
+            shared = b["weights"][0][1] if mid == "ep" else None
+            ref, err = _reference(state, shape, fulls[g], mine, b["ep"][3], shared, "f32g", "row", s.E // s.world)
         else:
-            key = (("bf16" if "prefill" in paths[a] else "row") if a == "pr9" else _mid(paths[a]), l, g)
-            if key not in refs:
-                refs[key] = group_reference(state, shape, *b["weights"][l], fulls[g], key[0])[mine]
-        r, same = check(y, refs[key]), True
-        if a in b["arms"]:
-            same = identical(y, group) if not dp else graph or torch.equal(arms[a](g), y)
-        new = (not r["ok"], not same, r["calc_diff"], r["err_ratio"], 0)
-        flags[a] = [max(f, float(v)) for f, v in zip(flags[a], new)]
+            ref, err = _reference(state, shape, fulls[g], mine, *b["weights"][l], mid)
+        for a, g, y in checked:
+            if a in skipped:
+                continue
+            if err:
+                fail(a, f"reference: {err}")
+                continue
+            r, why = _attempt(state, shape, lambda: check(y, ref))
+            if why:
+                fail(a, f"check: {why}")
+                continue
+            same = True
+            if a in b["arms"] and not dp:
+                same = _same(state, shape, y)
+            elif a in b["arms"] and not graph:
+                again = arms[a](g)
+                same, why = _attempt(state, shape, lambda: torch.equal(again, y))
+                again = None
+                if why:
+                    fail(a, f"second call: {why}")
+                    continue
+            new = (not r["ok"], not same, r["calc_diff"], r["err_ratio"], 0)
+            flags[a] = [max(f, float(v)) for f, v in zip(flags[a], new)]
+        ref = None
+    arms = {a: f for a, f in arms.items() if a not in skipped}
     late = _gave_up(state, shape, {a: f for a, f in b["arms"].items() if a in arms})
     for a, bits in late.items():
         flags[a][4] = bits
@@ -1226,25 +1553,29 @@ def _job_bench(state, case, warmup, iters):
         sizes = {k: v.nbytes for k, v in vars(w).items() if torch.is_tensor(v)}
         shared = sum(v for k, v in sizes.items() if k.startswith("shared_"))
         per["pr9"] = ((sum(sizes.values()) - shared) / w.experts, shared)
-    if "ep" in arms:
+    if b["ep"] and {"ep_routed", "ep"} & set(arms):
         ew = sum(b["ep"][0]._W[k].nbytes for k in ("w1", "w1_scale", "w2", "w2_scale")) / (s.E // s.world) / s.world
         per["ep_routed"] = (ew, 0)
         per["ep"] = (ew, sum(x.nbytes for x in b["arms"]["ours"][0]._shared_full))
     flops = 6 * rows * s.H * (s.topk + 1) * s.I
     res = {a: {"us": float("nan"), "p10": float("nan"), "p90": float("nan"), "ok": False, "all": [], "same": False,
                "calc_diff": float("nan"), "err_ratio": float("nan"), "error_flag": bits, "path": paths.get(a, ""),
-               "flops": flops, "bytes": 0} for a, bits in gave_up.items() if a not in t}
-    for a, v in t.items():
+               "flops": flops, "bytes": 0} for a, bits in gave_up.items() if a not in t and a not in skipped}
+    for a in arms:
         bad, differs, diff, ratio, bits = flags[a]
-        us = [x / n for x in v]
+        us = [x / n for x in t[a]]
         q = statistics.quantiles(us, n=10, method="inclusive")
         res[a] = {"us": statistics.median(us), "p10": q[0], "p90": q[-1], "ok": not (bad or differs or bits), "all": us,
                   "same": not differs, "calc_diff": diff, "err_ratio": ratio, "error_flag": int(bits), "path": paths[a],
                   "flops": flops * s.topk // (s.topk + 1) if a == "ep_routed" else flops,
                   "bytes": statistics.mean(c * per[a][0] + per[a][1] + io for c in picked)}
-    for gr in graphs:
+    for gr in graphs.values():
         gr.reset()
-    return {"arms": res, "info": info | ({"graph": f"{n} layers"} if graph else {})}
+    mem = [[x / 2**30 for x in m] for m in _gather(state, shape, (free, torch.cuda.max_memory_reserved(dev),
+                                                                   max(vram, _vram())))]
+    info["mem_gib"] = "free>={:.1f} torch<={:.1f} vram<={:.1f}".format(min(m[0] for m in mem),
+                                                                       *(max(m[i] for m in mem) for i in (1, 2)))
+    return {"arms": res, "info": info | ({"graph": f"{n} layers"} if graph else {}), "skipped": skipped}
 
 
 def bench_main(argv=None):
@@ -1283,7 +1614,8 @@ def bench_main(argv=None):
                     if beside > 1.5:
                         raise SystemExit("the side stream runs behind the main stream")
                 if (shape, graph) != setup:
-                    got = p.run("bench_setup", SETUP_TIMEOUT, shape=shape, seed=SEED, graph=graph, refs=refs)[0]
+                    Ms = sorted(k[2] for k in key.values() if k[:2] == (graph, shape))
+                    got = p.run("bench_setup", SETUP_TIMEOUT, shape=shape, seed=SEED, graph=graph, refs=refs, Ms=Ms)[0]
                     setup, mori = (shape, graph), ep_world or mori
                     print(f"INFO setup shape={shape} graph={graph} {got}", flush=True)
                 r = p.run("bench", CASE_TIMEOUT, case=case, warmup=args.warmup, iters=args.iters)[0]
@@ -1323,6 +1655,8 @@ def report(case, r, failures, took):
         print(f"{bad} case={case} impl={a} us={v['us']:.2f} p10={v['p10']:.2f} p90={v['p90']:.2f} ok={int(v['ok'])} "
               f"same={int(v['same'])} calc_diff={v['calc_diff']:.2e} err_ratio={v['err_ratio']:.2%} "
               f"error_flag={v['error_flag']} path={v['path']}")
+    for a, why in r["skipped"].items():
+        print(f"INFO case={case} impl={a} left out on every rank (no MF_REF): {why}")
     print(f"INFO case={case} {r['info']} took={took:.0f}s", flush=True)
 
 
