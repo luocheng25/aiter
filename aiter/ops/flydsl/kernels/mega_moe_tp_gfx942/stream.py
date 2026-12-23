@@ -118,7 +118,7 @@ def gateup_name(BM, HEAD=None, MODE="ag_rs"):
 
 
 @functools.cache
-def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=True):
+def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=True, SH2=False):
     AR = MODE == "ar"
     assert MODE in ("ag_rs", "ar") and (HEAD is None or not AR), (MODE, HEAD)
     I, K, TOPK, E, NF, T = spec.I, spec.H, spec.COLS, spec.E, spec.NF, spec.T
@@ -143,6 +143,12 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
     assert SYNC <= PREFETCH and SYNC % 2 == 0, SYNC
     RING = 2 * SYNC
     ACT_LDS = RING * SLOT
+    assert not SH2 or (AR and BM == 16), (SH2, MODE, BM)
+    # SH2: the shared expert's 16-row blocks paired (the even block's WG takes the next one too, the odd one's has no
+    # work): one read of the shared weights for 32 rows, staged with the 32-row block's ring in the same LDS.
+    STEPS2 = max(ACT_BYTES * PAIR_WAVES // 32, 1)
+    GEO2 = (64 * 32, STEPS2, STEPS2, 2 * STEPS2, STEPS2 * 64 * 32 // (64 * PAIR_WAVES))
+    assert not SH2 or GEO2[3] * GEO2[0] == ACT_LDS, (GEO2, ACT_LDS)
     KC, KD = K // 128, delta_dwords_w16(K)
     D_BYTES = delta_bytes_w16(N, K)
     UP16 = UP * KC * W16_BLOCK_BYTES
@@ -366,8 +372,9 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
 
             _when(wave == s % W, put)
 
-    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None, qargs=None):
+    def body(S, lut_lds, act_lds, block, lane, wave, group, M, ptrs, shared=False, ag=None, qargs=None, geo=None):
         p_x, p_w, p_d, p_out, p_w_scale, p_x_scale = ptrs
+        SLOT_, ACT_STEPS_, SYNC_, RING_, LOADER_ = geo or (SLOT, ACT_STEPS, SYNC, RING, LOADER)
         qs = q_sync(qargs, qargs[6], group) if PAIRED else q_sync_ar(qargs, qargs[6]) if AR else None
         expert = block.expert
         w_rsrc = _rsrc(_address(p_w) + fx.Int64(expert) * W_BYTES, W_BYTES)
@@ -392,10 +399,10 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
                 off = (rb * KB + kb) * 2048
                 return [_load(w_rsrc, lane * 16, off + p * 1024, 4, AUX) for p in range(2)], None
 
-        span_log2 = (ACT_STEPS * 64).bit_length() - 1
-        chunk = min(LOADER, 16)
+        span_log2 = (ACT_STEPS_ * 64).bit_length() - 1
+        chunk = min(LOADER_, 16)
         parts = []
-        for q in range(max(LOADER // 16, 1)):
+        for q in range(max(LOADER_ // 16, 1)):
             idx = ((q * W + wave) * 64 + lane) * chunk
             ld_sub = idx >> (span_log2 + 4)
             ld_row = (idx >> span_log2) & 15
@@ -408,7 +415,7 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
             ld_voff = (ld_sub < S).select(token * K + off, fx.Int32(_DROP))
             ld_lds = (
                 act_lds
-                + (off >> 6) * SLOT
+                + (off >> 6) * SLOT_
                 + ld_sub * 1024
                 + ld_row * 64
                 + (((within >> 4) ^ ((ld_row >> 1) & 3)) << 4)
@@ -422,16 +429,16 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
 
         def write_a(kb, loads):
             for (_, address), words in zip(parts, loads):
-                _lds_store(address + (kb % RING) * SLOT, words)
+                _lds_store(address + (kb % RING_) * SLOT_, words)
 
         row = lane & 15
         rd16 = [
-            act_lds + (lane >> 5) * SLOT + row * 64 + (((((lane >> 4) & 1) * 2 + h) ^ ((row >> 1) & 3)) << 4)
+            act_lds + (lane >> 5) * SLOT_ + row * 64 + (((((lane >> 4) & 1) * 2 + h) ^ ((row >> 1) & 3)) << 4)
             for h in range(2)
         ]
 
         def read_a(kb):
-            base = rd16[kb % 2] + ((kb - kb % 2) % RING) * SLOT
+            base = rd16[kb % 2] + ((kb - kb % 2) % RING_) * SLOT_
             xs = [_lds_vec(base + s * 1024, 4) for s in range(S)]
             return [(_pack64(x[0], x[1]), _pack64(x[2], x[3])) for x in xs]
 
@@ -464,10 +471,10 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
                 return plain_load_a(kb)
 
             stages = [load_w(kb) for kb in range(PW)]
-        acts = {kb: load_a(kb) for kb in range(0, min(2 * ACT_STEPS, KB), ACT_STEPS)}
+        acts = {kb: load_a(kb) for kb in range(0, min(2 * ACT_STEPS_, KB), ACT_STEPS_)}
         if not AG:
             stages = [load_w(kb) for kb in range(PW)]
-        for kb in range(0, min(SYNC, KB), ACT_STEPS):
+        for kb in range(0, min(SYNC_, KB), ACT_STEPS_):
             write_a(kb, acts.pop(kb))
         _lds_barrier()
         acc = [[_zeros() for _ in range(S)] for _ in range(2)]
@@ -494,8 +501,8 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
         AHEAD = S == 4
         ahead = None
         for kb in range(KB):
-            if kb % ACT_STEPS == 0 and kb + 2 * ACT_STEPS < KB:
-                acts[kb + 2 * ACT_STEPS] = load_a(kb + 2 * ACT_STEPS)
+            if kb % ACT_STEPS_ == 0 and kb + 2 * ACT_STEPS_ < KB:
+                acts[kb + 2 * ACT_STEPS_] = load_a(kb + 2 * ACT_STEPS_)
             if kb + PW < KB:
                 stages.append(load_w(kb + PW))
             if AHEAD:
@@ -516,9 +523,9 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
                             acc[p][s] = _mfma(row[c], b[s][c], acc[p][s])
             if kb % 2:
                 stages[kb - 1] = stages[kb] = None
-            if (kb + 1) % ACT_STEPS == 0 and kb + 1 < KB:
+            if (kb + 1) % ACT_STEPS_ == 0 and kb + 1 < KB:
                 write_a(kb + 1, acts.pop(kb + 1))
-            if kb + 1 < KB and (kb + 1) % SYNC == 0:
+            if kb + 1 < KB and (kb + 1) % SYNC_ == 0:
                 _lds_barrier()
             if AHEAD:
                 for _ in range(4 * S):
@@ -607,11 +614,22 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
             qargs = (*qargs[:7], p_ptab, p_ppar, qpar)
         ptrs_s = (p_x, p_sw, p_sw, p_out, p_ss, p_x_scale)
         routed = block.expert != E
-        for subs in range_constexpr(1, BM // 16 + 1):
-            if (live == subs) & routed:
-                body(subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs, ag=ag, qargs=qargs)
-            if (live == subs) & (block.expert == E):
-                body(subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs_s, True, ag=ag, qargs=qargs)
+        if const_expr(SH2):
+            if (live == 1) & routed:
+                body(1, lds, act_lds, block, lane, wave, group, M, ptrs, ag=ag, qargs=qargs)
+            if (live == 1) & (block.expert == E) & ((blk & 1) == 0):
+                _, nxt = _block_head(blk + 1, BM, M, lane, p_sorted_ids, p_sorted_experts, p_num_valid, rows)
+                two = nxt.expert == E
+                pair = _Block(block.position + nxt.position, block.token + [two.select(t, M) for t in nxt.token],
+                              block.slot + nxt.slot, E)
+                body(2, lds, act_lds, pair, lane, wave, group, M, ptrs_s, True, ag=ag, qargs=qargs, geo=GEO2)
+        else:
+            for subs in range_constexpr(1, BM // 16 + 1):
+                if (live == subs) & routed:
+                    body(subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs, ag=ag, qargs=qargs)
+                if (live == subs) & (block.expert == E):
+                    body(subs, lds, act_lds, _first(block, subs), lane, wave, group, M, ptrs_s, True, ag=ag,
+                         qargs=qargs)
 
     def grid(a):
         blocks = sorted_blocks(a["M"], a["task_num"], TOPK, E)
@@ -629,8 +647,15 @@ def compile_gateup_s(spec, *, BM, HEAD=None, RXCD=0, AUX=0, MODE="ag_rs", SXCD=T
     )
 
 
-def down_name(BM, MODE="ag_rs"):
-    return f"a8w4_down_stream_h_{'ar' if MODE == 'ar' else 'rs'}_bm{BM}_sh" + ("" if MODE == "ar" else "_g128")
+def down_name(BM, MODE="ag_rs", G0=0, NG=0):
+    name = f"a8w4_down_stream_h_{'ar' if MODE == 'ar' else 'rs'}_bm{BM}_sh" + ("" if MODE == "ar" else "_g128")
+    return name + (f"_c{G0}{NG}" if NG else "")
+
+
+def down_groups(spec, DOWN_H):
+    """The number of column groups (16 * R * W columns each) of compile_down_s's grid."""
+    W, R, _ = DOWN_H
+    return spec.HN // (16 * R * W)
 
 
 def lds_bytes(spec, BM, MODE="ag_rs"):
@@ -638,7 +663,8 @@ def lds_bytes(spec, BM, MODE="ag_rs"):
 
 
 @functools.cache
-def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
+def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs", G0=0, NG=0):
+    """NG > 0 (ag_rs): only the column groups [G0, G0 + NG) (the grid's x), so a launch per column range."""
     AR = MODE == "ar"
     assert MODE in ("ag_rs", "ar"), MODE
     W, R, LA = DOWN_H
@@ -653,6 +679,8 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
     LDS = lds_bytes(spec, BM, MODE)
     assert LDS <= LDS_BYTES, LDS
     G = N // (16 * R * W)
+    assert NG == 0 or (not AR and 0 <= G0 and 0 < NG and G0 + NG <= G), (G0, NG, G)
+    GL = NG or G
     NKC, KDW = spec.KBLK, delta_dwords_w16(WORLD * K)
     LAG = max(1, LA // 2)
     ar = {}
@@ -933,7 +961,7 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
         lut_lds, act_lds, dummy, block, *rest = args
         (body_shared if shared else body)(subs, lut_lds, act_lds, dummy, _first(block, subs), *rest)
 
-    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=down_name(BM, MODE))
+    @flyc.kernel(known_block_size=[64 * W, 1, 1], name=down_name(BM, MODE, G0, NG))
     def a8w4_down_stream_h(p_land: fx.Pointer, p_w: fx.Pointer, p_d: fx.Pointer, p_out: fx.Pointer,
                            p_sorted_ids: fx.Pointer, p_sorted_weights: fx.Pointer, p_sorted_experts: fx.Pointer,
                            p_num_valid: fx.Pointer, p_w_scale: fx.Pointer, M: fx.Int32, p_flags: fx.Pointer,
@@ -943,8 +971,10 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
         group = fx.Int32(gpu.block_id("x"))
         blk = fx.Int32(gpu.block_id("y"))
         if const_expr(RXCD):
-            group, blk = _xcd_routed(group, blk, M, BM, G, RXCD, XCDS, True)
-        group, blk = _xcd_shared(group, blk, M, BM, G, XCDS)
+            group, blk = _xcd_routed(group, blk, M, BM, GL, RXCD, XCDS, True)
+        group, blk = _xcd_shared(group, blk, M, BM, GL, XCDS)
+        if const_expr(G0):
+            group = group + G0
         lut_lds = _lds_base(LDS)
         _lut_table(lut_lds, lane)
         act_lds = lut_lds + _LUT_LDS
@@ -987,8 +1017,8 @@ def compile_down_s(spec, *, BM, DOWN_H, RXCD=0, AUX=0, MODE="ag_rs"):
 
     def grid(a):
         if RXCD:
-            return (G, _routed_rows(blocks(a), a["M"], BM, RXCD, XCDS, True), 1)
-        return (G, blocks(a), 1)
+            return (GL, _routed_rows(blocks(a), a["M"], BM, RXCD, XCDS, True), 1)
+        return (GL, blocks(a), 1)
 
     return launcher(
         a8w4_down_stream_h,

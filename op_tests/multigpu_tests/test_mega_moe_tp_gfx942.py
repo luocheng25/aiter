@@ -69,6 +69,10 @@ PARTS = {"DAR": "a8w4_decode_ar>shared_mixed", "DRS": "a8w4_decode_rs>shared_mix
     k + "4" * (lm == 256): f"a8w4_down_lm{lm}_rs_bn256_{c}>a8w4_route_sum_h_wt_rs_c0>a8w4_sum_push>a8w4_down_lm{lm}"
     f"_rs_bn{cb}_{c1}>a8w4_route_sum_h_wt_rs_c{c0}>a8w4_sum_push_g1>shared_join>a8w4_hsplit_y>hsplit_y"
     for k, cb, c, c1, c0 in (("WPD", 128, "c03", "c61", 768), ("WFD", 256, "c04", "c41", 1024)) for lm in (128, 256)}
+PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh_ag_q>a8w4_down_stream_h_rs_bm64_sh_"
+          f"g128_{c}>a8w4_route_sum_h_s_c0>a8w4_sum_push>a8w4_down_stream_h_rs_bm64_sh_g128_{c1}>a8w4_route_sum_h_s_"
+          f"c{c0}>a8w4_sum_push_g1>a8w4_hsplit_y_s"
+          for k, c, c1, c0 in (("WS64P", "c06", "c61", 768), ("WS64F", "c04", "c41", 1024))}
 ROWS = """
 ds_layer_tp4   1:bg:DAR 7:bglz:DAR 13:g:DAR 37:bglz:HAR16 101:bg:HAR32 201::HAR32 611::HAR32 1500:bg:HAR64
 ds_layer_tp4   2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
@@ -83,14 +87,14 @@ pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.W
 ROWS_MI308X = """
 ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32
 ds_layer_tp4   2048::HAR64 2817:bg:HAR32.HAR32 3713::HAR64.HAR32 4096::HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgz:WS64 1500:b:WP.WFD
+ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgz:WS64F 1500:b:WP.WFD
 ds_dp4         2049:bG701z:WP.WFD4 4097:bz:WP.WFD4
 mtp_layer_tp4  1:b:DAR 4:g:DAR 7:blz:HAR16 29:bglz:HAR16 61::HAR16 133::HAR16 201::HAR16 333::HAR32 1195::HAR32
 mtp_layer_tp4  4096::HAR64 4097:g:HAR64.HAR64
 mtp_dp4        1:bgdz:DRS 3:bgz:WS16 23::WS16 37::WS16 53::WS16 129::WS32H 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
 pro_layer_tp8  1:bg:DAR 2:bgl:DAR 4:g:DAR 5:gz:HAR16 11:g:HAR16 77:bglz:HAR16 133:gl:HAR16 201:b:HAR32 611::HAR32
 pro_layer_tp8  1500:b:HAR64 2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-pro_dp8        1:bgz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.WPD 2049:b:WP.WPD4
+pro_dp8        1:bgz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64P 577:bgz:WP.WPD 2049:b:WP.WPD4
 """
 
 
@@ -111,12 +115,12 @@ PEER = {("ds_layer_tp4", 17): (12, 12), ("ds_layer_tp4", 4): (2, 2), ("ds_dp4", 
 PEER |= {("ds_dp4", 2049): (8, 8), ("ds_dp4", 256): (8, 8), ("ds_dp4", 5): (8, 8), ("ds_layer_tp4+l", 17): (12, 12)}
 PEER |= {("mtp_dp4", 1): (8, 10), ("pro_layer_tp8", 5): (2, 2), ("pro_layer_tp8", 13): (12, 12)}
 PEER |= {("pro_layer_tp8", 2817): (12, 12), ("pro_dp8", 1): (8, 10), ("pro_dp8", 10): (8, 8), ("pro_dp8", 2049): (8, 8)}
-GRAPH_PATH_MI308X = {(s, 4): PARTS["HAR16"] for s in ("ds_layer_tp4", "mtp_layer_tp4", "pro_layer_tp8")}
+GRAPH_PATH_MI308X = {(s, 4): PARTS["HAR16"] for s in ("ds_layer_tp4", "pro_layer_tp8")}
 BOUNDS_MI308X = {"ds_layer_tp4": ((4, 128, 640, 1856, 2816, 3712, 3713), (2, 128, 640, 1856, 2816, 3712, 3713)),
                  "pro_layer_tp8": ((1, 4, 64, 128, 136, 256, 832, 2816), (1, 3, 64, 128, 136, 256, 832, 2816)),
-                 "ds_dp4": ((1, 32, 64, 144, 432, 1120, 2048),) * 2,
-                 "mtp_layer_tp4": ((1, 4, 128, 136, 256, 1365, 4096), (1, 3, 128, 136, 256, 1365, 4096)),
-                 "mtp_dp4": ((1, 32, 64, 266, 746, 1472),) * 2, "pro_dp8": ((2, 16, 32, 200, 576, 1152),) * 2}
+                 "ds_dp4": ((1, 32, 64, 144, 432, 1120, 2000),) * 2,
+                 "mtp_layer_tp4": ((1, 4, 128, 136, 256, 1365, 4096),) * 2,
+                 "mtp_dp4": ((1, 32, 64, 266, 746, 1333),) * 2, "pro_dp8": ((2, 16, 32, 200, 576, 1000),) * 2}
 PEER_MI308X = PEER | {("ds_dp4", 256): (8, 9), ("pro_layer_tp8", 5): (12, 12)}
 Expect = collections.namedtuple("Expect", "rows graph_path bounds peer")
 EXPECT = {304: Expect(ROWS, GRAPH_PATH, BOUNDS, PEER),
@@ -747,9 +751,15 @@ def test_tables():
         (pro, {"ag_rs": T((pr[0], (pr[1][0], rep(hs, down_h=(8, 2, 8))), *pr[2:]))}, "Stream's down_h"),
         (pro, srow[1], "Stream's head"),
         (ds, {"ar": T((*ds.ar.rows[:2], (R(1), rep(hs, head=0))), chunks=True)}, "Stream's head on ag_rs"),
+        (ds, {"ar": T((*ds.ar.rows[:2], (R(1), rep(hs, sh2=True))), chunks=True)}, "Stream's sh2 (shared rows paired)"),
+        (ds, {"ar": T((*ds.ar.rows[:2], (R(1), rep(hs, split=1))), chunks=True)}, "Stream's split: on ag_rs"),
+        (pro, {"ag_rs": T((pr[0], (pr[1][0], rep(hs, split=7)), *pr[2:]))}, "Stream's split: on ag_rs, fewer Down"),
         (pro, {"inter": 1024}, "Stream: a block's landing rows in LDS"),
         (pro, {**ag, "inter": 1088, "ag_rs": T(pr[:3] + pr[-1:])}, "stream: I at most 1024"),
         (pro, {"ag_rs": T(((2, D(pre=True)), *pr[1:]))}, "Decode's pre on ar only"),
+        (mtp, {"ar": T(((6, D(jb=3)),))}, "Decode's jb: 2 / 4 16-column blocks a Down WG"),
+        (mtp, {"ar": T(((1, D(pre=True, jb=2)), (4, D())))}, "Decode rows of one jb"),
+        (ds, {"ag_rs": T(((4, D(eu=9)),))}, "Decode's eu: the waves per SIMD"),
         (pro, {"ag_rs": T(((5, D()), *pr[1:]))}, "at most decode.MAX_M (32) rows"),
         (pro, {"inter": 64}, "decode: I / 16 >= world"),
         (pro, {**ag, "inter": 9216, "ag_rs": T(pr[:1] + pr[-1:])}, "decode: its LDS within common.LDS_BYTES (65536)"),

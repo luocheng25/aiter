@@ -23,6 +23,8 @@ class R:
 @dataclasses.dataclass(frozen=True)
 class Decode:
     pre: bool = False
+    jb: int = 0
+    eu: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -31,6 +33,8 @@ class Stream:
     down_h: tuple
     rxcd: int = 0
     head: int | None = None
+    split: int = 0
+    sh2: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,10 +111,12 @@ def plan(model, mode, M, *, graph, mlt):
     row = _row(model, mode, M // _unit(model, mode), graph)
     if isinstance(row, Decode):
         name = decode.NAME_AR if mode == "ar" else decode.NAME
-        steps = (Step("decode", name, (("PRE", True),) if row.pre else ()), Step("mark", "shared_mixed"))
+        kw = ((("PRE", True),) if row.pre else ()) + ((("JB", row.jb),) if row.jb else ())
+        kw += (("EU", row.eu),) if row.eu else ()
+        steps = (Step("decode", name, kw), Step("mark", "shared_mixed"))
         return Plan("decode", row, steps)
     if isinstance(row, Stream):
-        return Plan("stream", row, _stream_ar_steps(row, 0, M) if mode == "ar" else _stream_steps(M, row))
+        return Plan("stream", row, _stream_ar_steps(row, 0, M) if mode == "ar" else _stream_steps(M, row, model))
     if isinstance(row, Prefill):
         return Plan("prefill", row, _prefill_steps(row))
     cap = bound(getattr(model, mode).rows[-1][0], model, mode)
@@ -132,16 +138,24 @@ def _aux(M, block):
     return 2 if -(-M // block) <= SHARED_NT_MAX_BLOCKS else 0
 
 
-def _stream_steps(M, row):
+def _stream_steps(M, row, model):
     B, head, aux = row.block, row.head, _aux(M, row.block)
-    return (
+    steps = (
         Step("entry_sort", entry.kernel_name(head), (("WGS", 64), ("HEAD", head), ("BM", B))),
         Step("gateup_s", stream.gateup_name(B, head), (("HEAD", head), ("RXCD", row.rxcd), ("AUX", aux))),
-        Step("down_s", stream.down_name(B), (("DOWN_H", row.down_h), ("RXCD", row.rxcd), ("AUX", aux))),
-        Step("route_sum", xfer.ROUTE_SUM_NAME + "_s"),
-        Step("push", xfer.PUSH_NAME),
-        Step("y", xfer.Y_NAME + "_s"),
     )
+    kw = (("DOWN_H", row.down_h), ("RXCD", row.rxcd), ("AUX", aux))
+    if not row.split:
+        return (*steps, Step("down_s", stream.down_name(B), kw), Step("route_sum", xfer.ROUTE_SUM_NAME + "_s"),
+                Step("push", xfer.PUSH_NAME), Step("y", xfer.Y_NAME + "_s"))
+    groups = stream.down_groups(model_spec(model), row.down_h)
+    cols = model.hidden // model.world // groups
+    parts = ((0, groups - row.split), (groups - row.split, row.split))
+    for gi, (g0, ng) in enumerate(parts):
+        steps += (Step("down_s", stream.down_name(B, "ag_rs", g0, ng), (*kw, ("G0", g0), ("NG", ng))),
+                  Step("route_sum", f"{xfer.ROUTE_SUM_NAME}_s_c{g0 * cols}"),
+                  Step("push", xfer.PUSH_NAME + f"_g{gi}" * (gi > 0)))
+    return (*steps, Step("y", xfer.Y_NAME + "_s"))
 
 
 def _stream_ar_steps(row, lo, hi):
@@ -149,7 +163,8 @@ def _stream_ar_steps(row, lo, hi):
     return (
         Step("chunk", "", (("rows", (lo, hi)),)),
         Step("prep", "a8w4_stream_prep", (("BM", B),)),
-        Step("gateup_s", stream.gateup_name(B, MODE="ar"), (("RXCD", row.rxcd), ("AUX", aux))),
+        Step("gateup_s", stream.gateup_name(B, MODE="ar"),
+             (("RXCD", row.rxcd), ("AUX", aux)) + ((("SH2", True),) if row.sh2 else ())),
         Step("down_s", stream.down_name(B, "ar"), (("DOWN_H", row.down_h), ("RXCD", row.rxcd), ("AUX", aux))),
         Step("cat", xfer.CAT_NAME),
     )
@@ -179,7 +194,10 @@ def _rules(model, mode, row, hi):
     hn = model.hidden // model.world
     if isinstance(row, Decode):
         return ((_unit(model, mode) * hi <= decode.MAX_M, f"at most decode.MAX_M ({decode.MAX_M}) rows"),
-                (not row.pre or mode == "ar", "Decode's pre on ar only"))
+                (not row.pre or mode == "ar", "Decode's pre on ar only"),
+                (not row.jb or row.jb in (2, 4) and hn % (16 * row.jb) == 0,
+                 "Decode's jb: 2 / 4 16-column blocks a Down WG, dividing H / world"),
+                (0 <= row.eu <= 8, "Decode's eu: the waves per SIMD its registers are fitted to (0: the compiler's)"))
     if isinstance(row, Stream):
         waves, blocks, la = row.down_h if len(row.down_h) == 3 else (0, 0, 0)
         lds = stream.lds_bytes(model_spec(model), row.block, mode)
@@ -190,7 +208,10 @@ def _rules(model, mode, row, hi):
             (row.head is None or 0 <= row.head < model.hidden // entry.AG_CHUNK,
              "Stream's head: fewer 1024-byte chunks than H has"),
             (row.head is None or mode == "ag_rs", "Stream's head on ag_rs (the entry's) only"),
+            (not row.sh2 or mode == "ar" and row.block == 16, "Stream's sh2 (shared rows paired): ar, block 16"),
             (lds <= common.LDS_BYTES, "Stream: a block's landing rows in LDS"),
+            (row.split == 0 or (mode == "ag_rs" and waves and 0 < row.split < hn // (16 * blocks * waves)),
+             "Stream's split: on ag_rs, fewer Down column groups than H / world has"),
         )
     groups = row.groups
     starts = [sum(cb * n for cb, n in groups[:i]) for i in range(len(groups))]
@@ -229,6 +250,8 @@ def check(model):
             raise ValueError(f"{model.name}: a table for each of the comm modes {model.modes}, {mode}: {t}")
         if t is None:
             continue
+        if len({row.jb for _, row in t.rows if isinstance(row, Decode)}) > 1:
+            raise ValueError(f"{model.name} {mode}: Decode rows of one jb (the Down WGs' parity words are per WG)")
         last, kinds = 0, (Decode, Stream, Prefill)
         for i, (b, row) in enumerate(t.rows):
             hi, kind = bound(b, model, mode), next((k for k in kinds if isinstance(row, k)), None)

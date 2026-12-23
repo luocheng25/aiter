@@ -136,31 +136,31 @@ MODELS = (
 MODELS_MI308X = (
     ModelLayer("DeepSeek-V4.1-Flash TP4", 4, 5120, 384, 6, 576, True, ("ar", "ag_rs"), ar=Table((
         (4, Decode()),
-        (R(10), Stream(16, (4, 2, 4))),
+        (R(10), Stream(16, (4, 2, 4), sh2=True)),
         (R(29), Stream(32, (4, 2, 4))),
         (R(44), Stream(64, (8, 2, 8), rxcd=4)),
     ), graph_hi=2, chunks=True), ag_rs=Table((
-        (1, Decode()),
+        (1, Decode(eu=4)),
         (64, Stream(16, (4, 2, 4))),
         (R(9), Stream(16, (4, 2, 4), head=1)),
         (R(27), Stream(32, (4, 2, 4), head=1)),
-        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
-        (2048, Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1, split=1)),
+        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
         (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
     ModelLayer("DeepSeek-V4.1-Flash MTP TP4", 4, 5120, 128, 3, 576, True, ("ar", "ag_rs"), ar=Table((
-        (1, Decode(pre=True)),
-        (4, Decode()),
+        (1, Decode(pre=True, jb=2)),
+        (4, Decode(jb=2)),
         (136, Stream(16, (4, 2, 4))),
-        (R(6), Stream(16, (4, 2, 4), rxcd=4)),
+        (R(6), Stream(16, (4, 2, 4), rxcd=4, sh2=True)),
         (R(32), Stream(32, (4, 2, 4))),
         (R(96), Stream(64, (8, 2, 8), rxcd=4)),
-    ), graph_hi=3, chunks=True), ag_rs=Table((
-        (1, Decode()),
+    ), chunks=True), ag_rs=Table((
+        (1, Decode(jb=2)),
         (R(6), Stream(16, (4, 2, 4))),
         (R(25), Stream(32, (4, 2, 4), rxcd=4, head=1)),
         (R(70), Stream(64, (8, 2, 8), rxcd=4, head=1)),
-        (R(138), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
+        (R(125), Prefill(2, ((256, 4), (256, 1)), wgs=64)),
         (None, Prefill(4, ((256, 4), (256, 1)), wgs=64)),
     ))),
     ModelLayer("DeepSeek-V4-Pro TP8", 8, 7168, 384, 6, 384, True, ("ar", "ag_rs"), ar=Table((
@@ -174,8 +174,8 @@ MODELS_MI308X = (
         (2, Decode()),
         (32, Stream(16, (4, 2, 4))),
         (R(25), Stream(32, (4, 2, 4), rxcd=4)),
-        (576, Stream(64, (4, 2, 4), rxcd=4, head=1)),
-        (1152, Prefill(2, ((256, 3), (128, 1)))),
+        (576, Stream(64, (4, 2, 8), rxcd=4, head=1, split=1)),
+        (R(125), Prefill(2, ((256, 3), (128, 1)))),
         (None, Prefill(4, ((256, 3), (128, 1)))),
     ))),
 )
@@ -186,9 +186,13 @@ class DeviceConfig:
     models: tuple
     sdma_engines: tuple = ()
     shared_xcd: bool = True
+    gateup_lm: tuple = ()
+    down_packs: int = 1
+    down_short: bool = False
 
 
-DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False)}
+DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False,
+                            gateup_lm=(("FINE", True), ("HALF", True)), down_packs=2, down_short=True)}
 
 
 def device_config(cus: int) -> DeviceConfig:
@@ -756,6 +760,7 @@ class Executor:
         cus, xcds = _cu_count(layer.device), model.xcds
         dev = device_config(cus)
         self.sdma_engines, self.gateup = dev.sdma_engines, {} if dev.shared_xcd else {"SXCD": False}
+        self.gateup_lm, self.down_packs, self.down_short = dict(dev.gateup_lm), dev.down_packs, dev.down_short
         unmet = [premise for ok, premise in device_premises(cus, xcds) if not ok]
         if unmet:
             raise ValueError(f"MegaMoeTPGfx942: {model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
@@ -796,7 +801,7 @@ class Executor:
         M = m if ar else sp.W * m
         assert L._sw2d[0].shape[2] == decode.shared_kp(sp.I), (L._sw2d[0].shape, sp.I)
         st = c.take("decode")
-        kernel = self._kernel(decode.compile_decode, sp, **({"MODE": "ar", **dict(st.kw)} if ar else {}))
+        kernel = self._kernel(decode.compile_decode, sp, **({"MODE": "ar"} if ar else {}), **dict(st.kw))
         w1 = (w.w1, w.w1_delta, w.w1_scale, w.shared_w1, w.shared_w1_scale)
         sync = (dh.land, dh.ltab, dh.xtab, L._err, L.cfg.rank, L._limit_of(M), dh.gpar, dh.dpar)
         ent = () if ar else (e.etab, e.ecnt, e.pcnt, m)
@@ -849,16 +854,46 @@ class Executor:
                 cap * sp.SROWB, limit, cs, *L._sw2s, blocks)
         L._launch(st.label, down, *args)
         ws.add_push(cfg.max_local_tokens * hn * 2)
-        stage, wgs, stride = ws.gstage[: M * hn].view(M, hn), 4 * sp.CUS, ws.gpush.shape[1]
-        rs = self._kernel(xfer.compile_route_sum, N=hn, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, TW=False)
-        L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
-        push = self._kernel(xfer.compile_push, sp, GROUP=0)
-        L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * hn * 2, stride, 0)
-        groups = ((0, hn, 0, xfer.push_flag(world, 0)),)
+        wgs, stride = 4 * sp.CUS, ws.gpush.shape[1]
+        if "NG" in dict(st.kw):
+            groups = self._stream_split(c, st, args, routes, loc, M, m, bm, wgs, stride)
+        else:
+            stage = ws.gstage[: M * hn].view(M, hn)
+            rs = self._kernel(xfer.compile_route_sum, N=hn, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, TW=False)
+            L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
+            push = self._kernel(xfer.compile_push, sp, GROUP=0)
+            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * hn * 2,
+                      stride, 0)
+            groups = ((0, hn, 0, xfer.push_flag(world, 0)),)
         y = self._kernel(xfer.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=groups, TOPK=cols, COLS=cols,
                          TW=False, SH=False, WGS=wgs)
         args = (ws.gpush, home, home, ws.gflags, ws.gepoch, L._err, routes, loc, routes, M, rank, limit)
         L._launch(c.take("y").label, y, *args)
+
+    def _stream_split(self, c, st, args, routes, loc, M, m, bm, wgs, stride):
+        """The Down of the column groups one launch each, each followed by its route_sum and push: a group's SDMA push
+        runs while the next group's Down computes, so only the last (narrow) group's push is left before y."""
+        L, sp = self.layer, self.spec
+        ws, rank, world, hn, cols = L._ws, L.cfg.rank, sp.W, sp.HN, sp.COLS
+        landed, off = [], 0
+        while True:
+            kw = dict(st.kw)
+            gcols = hn // stream.down_groups(sp, kw["DOWN_H"])
+            col0, ncols, gi = kw["G0"] * gcols, kw["NG"] * gcols, len(landed)
+            if gi:
+                L._launch(st.label, self._kernel(stream.compile_down_s, sp, BM=bm, **kw), *args)
+            stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
+            rs = self._kernel(xfer.compile_route_sum, N=ncols, TOPK=cols, COLS=cols, WGS=wgs, WORLD=world, PITCH=hn,
+                              COL0=col0, TW=False)
+            L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
+            push = self._kernel(xfer.compile_push, sp, GROUP=gi)
+            nb = m * ncols * 2
+            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride, off)
+            landed.append((col0, ncols, off, xfer.push_flag(world, gi)))
+            off += nb
+            if c.next != "down_s":
+                return tuple(landed)
+            st = c.take("down_s")
 
     def _stream_ar(self, c, x_all, tw_all, ids_all, out_all):
         L, sp, har = self.layer, self.spec, self._har
@@ -950,12 +985,15 @@ class Executor:
             L._gu_tick = torch.zeros((prefill.TICK_WORDS,), dtype=torch.int32, device=dev)
         gu = (xq, w.w1, w.w1_delta, land, ws.gcnt, sort[0], sort[2], sort[3], w.w1_scale, xs, L._gu_tick, ws.xrow,
               ws.xneed, ws.gflags, ws.gepoch, L._err, M, rank, limit)
-        L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp), *gu)
+        L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp, **self.gateup_lm), *gu)
         tiles = torch.empty((blocks,), dtype=torch.int32, device=dev)
-        n_tiles = torch.empty((1,), dtype=torch.int32, device=dev)
         st = c.take("lm_tiles")
         P = dict(st.kw)["P"]
-        L._launch(st.label, self._kernel(prefill.compile_lm_tiles, E=sp.E, P=P), sort[2], sort[3], tiles, n_tiles)
+        short = P == 4 and self.down_short
+        n_tiles = torch.empty((2 if short else 1,), dtype=torch.int32, device=dev)
+        split = {"SPLIT": True} if short else {}
+        L._launch(st.label, self._kernel(prefill.compile_lm_tiles, E=sp.E, P=P, **split), sort[2], sort[3], tiles,
+                  n_tiles)
         local.down()
         cout = routes[:rows].view(-1)[: rows * hn].view(rows, hn)
         w2, sync = L._w2, (ws.gflags, ws.gepoch, L._err)
@@ -966,7 +1004,10 @@ class Executor:
             st = c.take("down_lm")
             kw = dict(st.kw)
             gi, col0, ncols = len(landed), kw["CB0"] * kw["CB"], kw["NCB"] * kw["CB"]
-            lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw)
+            packs = {"PACKS": self.down_packs} if self.down_packs > 1 and kw["CB"] == 128 and P == 4 else {}
+            if short and not packs:
+                packs = {"SHORT": True}
+            lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw, **packs)
             args = (ws.gland, w2[0], w2[1], cout, sort[0], sort[2], w2[2], tiles, n_tiles, *sync, M, rank, ws.grows)
             L._launch(st.label, lm, *args, limit)
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)

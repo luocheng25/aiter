@@ -926,7 +926,7 @@ def _exit(partial, lane, jj, token, z, par, p_out, p_xtab, p_err, rank, limit, M
 
 
 @functools.cache
-def compile_decode(spec, MODE="ag_rs", PRE=False):
+def compile_decode(spec, MODE="ag_rs", PRE=False, JB=None, EU=None):
     assert MODE in ("ag_rs", "ar") and (MODE == "ar" or not PRE), (MODE, PRE)
     AR = MODE == "ar"
     W, H, I, COLS, HN = spec.W, spec.H, spec.I, spec.COLS, spec.HN
@@ -935,7 +935,7 @@ def compile_decode(spec, MODE="ag_rs", PRE=False):
     gu_body, NJ, SLOTS = _gateup_decode_parts(
         N=2 * I, K=H, TOPK=COLS, E=spec.E, SWIGLU_LIMIT=spec.LIMIT, ACT=spec.ACT, AG=0 if AR else W
     )
-    JB, KP = _down_blocks(HN, I, COLS), shared_kp(I)
+    JB, KP = JB or _down_blocks(HN, I, COLS), shared_kp(I)
     NJD = HN // (16 * JB)
     TASKS = NJ * SLOTS
     (GU_OFF, GU_BYTES), (DN_OFF, DN_BYTES) = (_fused_regions(r) for r in _lds_bytes(H, I, COLS, JB))
@@ -1007,4 +1007,5 @@ def compile_decode(spec, MODE="ag_rs", PRE=False):
 
         _when(b < M * TASKS, gateup, down)
 
-    return launcher(kernel, lambda a: (a["M"] * (TASKS + NJD * W), 1, 1), (THREADS, 1, 1))
+    return launcher(kernel, lambda a: (a["M"] * (TASKS + NJD * W), 1, 1), (THREADS, 1, 1),
+                    attrs={"rocdl.waves_per_eu": EU} if EU else None)
