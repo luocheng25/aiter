@@ -215,7 +215,8 @@ def _bench(rank, args):
 
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
-    tm._STATE["x_quant"] = args.x_quant  # the layers' x quant (tm._layer)
+    # the layers' x quant and SDMA exchange (tm._layer)
+    tm._STATE.update(x_quant=args.x_quant, sdma=args.sdma)
     weights, _ = _make_weights(rank)
     weights = MegaMoEGfx942.prepare_weights(*weights)
     copies = [weights] + [
@@ -520,6 +521,7 @@ def _report(args, steps, calls, times):
         "MegaMoEGfx942 in sglang's steps "
         + (f"(trace {args.trace})" if args.trace else "(synthetic)")
         + (", x quantized per token" if args.x_quant == "per_token" else "")
+        + (", sdma" if args.sdma else "")
     )
     log(
         "%s: %d decode and %d extend steps, %d calls, slowest rank, cold",
@@ -645,6 +647,11 @@ def main():
         default="per_1x128",
         help="x's (GEMM1 activation's) FP8 scales: per 1x128 or per token",
     )
+    parser.add_argument(
+        "--sdma",
+        action="store_true",
+        help="layers with sdma=True (--world 4, x per 1x128)",
+    )
     args = parser.parse_args()
     _use_model(args)
     if args.redundant < 0 or E % WORLD:
@@ -662,6 +669,8 @@ def main():
             else ["decode:4", "decode:16", "decode:24", "extend:512", "extend:2048"]
             + ["extend:" + ",".join(map(str, idle))]
         )
+    if args.sdma and (WORLD != 4 or args.x_quant != "per_1x128"):
+        parser.error("--sdma runs with --world 4 and x per 1x128")
     if args.tune and args.trace:
         parser.error("--tune times synthetic --cases, not a --trace")
     reason = _skip_reason(args.model)

@@ -270,16 +270,22 @@ def _mega_row_fn(E_GLOBAL, COUNTS, NPES):
     return _mega_row
 
 
+def queue_place(block, starts, at):
+    """The place of ``block`` in its queue; its rank's queues start at the blocks
+    ``starts[at]`` .. ``starts[at + 7]``."""
+    q = (block >= starts[at + 4]).select(fx.Int32(4), fx.Int32(0))
+    q = q + (block >= starts[at + q + 2]).select(fx.Int32(2), fx.Int32(0))
+    q = q + (block >= starts[at + q + 1]).select(fx.Int32(1), fx.Int32(0))
+    return block - starts[at + q]
+
+
 def _route_key(g, row, s_cap, lds, qstart, E_LOCAL, block_m):
     """Send key of a route to ``row`` of expert g: the block's position in its
     destination's queue (queue starts at LDS ``qstart``); MAX_KEYS - 1 past them."""
     dest = _div_pow2(g, E_LOCAL) if E_LOCAL & (E_LOCAL - 1) == 0 else g // E_LOCAL
     qs = qstart + dest * 9
     block = _div_pow2(row, block_m)
-    q = (block >= lds[qs + 4]).select(fx.Int32(4), fx.Int32(0))
-    q = q + (block >= lds[qs + q + 2]).select(fx.Int32(2), fx.Int32(0))
-    q = q + (block >= lds[qs + q + 1]).select(fx.Int32(1), fx.Int32(0))
-    key = _min(block - lds[qs + q], fx.Int32(MAX_KEYS - 1))
+    key = _min(queue_place(block, lds, qs), fx.Int32(MAX_KEYS - 1))
     return (row >= s_cap).select(fx.Int32(MAX_KEYS - 1), key)
 
 
@@ -503,14 +509,16 @@ def compile_ep_prep(E_LOCAL, NPES, *, block_m, tail_min=None):
     return kernel_launcher(ep_prep_kernel, threads=PREP_THREADS, grid=1)
 
 
-def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
+def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False, sdma=False):
     """Routing plan, a workgroup of 256 threads per slice of this rank's routes:
     send_route / send_info [T*TOPK] sorted by send key (the block's position in its
     destination's queue), each slice's routes at their key's base plus a range taken
     from the key's cursor; info = row | global expert << row_bits(E_GLOBAL, wide), -1
     for no route or past s_cap. Then this rank's blocks: gu_ids, expert_ids, the
     expected rows (sched) and down_ids -1 for padding rows. An expert's rows interleave
-    the sources (_mega_row). ``tasks``: also the hybrid path's task list (sched)."""
+    the sources (_mega_row). ``tasks``: also the hybrid path's task list (sched).
+    ``sdma``: gu_ids -1 for padding rows only (the producers of every rank write the
+    others), and route_idx becomes each route's info, for the exchange's sort."""
     o = layout(E_LOCAL, NPES)
     E_GLOBAL, PLAN_MIN, PLAN_BASE = o["E_GLOBAL"], o["PLAN_MIN"], o["PLAN_BASE"]
     PLAN_QSTART, PLAN_KEY_BASE = o["PLAN_QSTART"], o["PLAN_KEY_BASE"]
@@ -587,6 +595,8 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
                     )
                     key = _route_key(g, row, s_cap, lds, PLAN_QSTART, E_LOCAL, block_m)
                 rank = _latomic_add(lds, L_KEY_COUNT + key, 1)
+                if const_expr(sdma):
+                    _store(pRouteIdx, route, info)
             routes.append(route)
             infos.append(info)
             keys.append(key)
@@ -639,7 +649,11 @@ def compile_ep_plan(E_LOCAL, NPES, *, block_m, wide=False, tasks=False):
                     else:
                         _store(pSched, at + j - nl, entry)
             pos = first_row + tid
-            if const_expr(block_m < PLAN_THREADS):
+            if const_expr(sdma):
+                if (tid >= block_n) & (tid < block_m):
+                    _store(pGuIds, pos, -1)
+                    _store(pDownIds, pos, -1)
+            elif const_expr(block_m < PLAN_THREADS):
                 if tid < block_m:  # the threads past a block's rows write nothing
                     row_id = (tid < block_n).select(pos, fx.Int32(-1))
                     _store(pGuIds, pos, row_id)

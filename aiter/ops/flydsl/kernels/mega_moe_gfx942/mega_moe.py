@@ -8,13 +8,16 @@ kernel (``mega.py``) and finish per call, on shared row buffers; small_M
 (``small_m.py``) one kernel per decode-sized call, which needs the whole GPU.
 ``forward(..., counts=)`` takes the path ``route_policy`` (``routes.py``) picks for
 every rank's rows. Every rank builds the same instances in the same order and makes the
-same calls; a rank can receive every route, so none is dropped.
+same calls; a rank can receive every route, so none is dropped. With ``sdma=True`` (EP4)
+the copy engines move x and the experts' sums between the ranks while the GEMMs run
+(``exchange.py``), on main and the hybrid path.
 
 Buffers: the main path at max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8, top-6; EP4
 about half, top-8 about 4/3) takes 0.42 / 0.82 / 1.63 / 3.24 GiB of the MORI heap plus
 0.21 / 0.41 / 0.81 / 1.62 GiB of device memory; the hybrid path shares them and adds
 0.02 / 0.04 / 0.07 / 0.15 GiB of device memory (its transposed scales); small_M 0.18 GiB
-of the MORI heap at 128 tokens per rank. A capacity the kernels cannot address is
+of the MORI heap at 128 tokens per rank. ``sdma`` takes 0.82 instead of 0.87 GiB of the
+heap (EP4, top-6, max_tok_per_rank 8192). A capacity the kernels cannot address is
 refused before any allocation. Numerics: x is quantized to FP8 per 1x128
 (``x_quant="per_1x128"``) or per token (``"per_token"``: one scale per row, faster;
 values more than about 2^15 below their row's amax, not their 128-column group's, fall
@@ -125,7 +128,13 @@ class MegaMoEGfx942:
     ``forward_prequant`` then takes scales [T, 1]). ``check_route`` (debugging) has
     every call compare the ranks' paths first. The waits across XCDs invalidate only
     the L1: they need local VRAM mapped MTYPE_RW (amdgpu.mtype_local=0, the default),
-    whose L2 lines probes keep coherent."""
+    whose L2 lines probes keep coherent. ``sdma`` (off by default; EP4, x per 1x128): x
+    and the experts' sums cross the ranks' links by SDMA. Against the default (MI300X,
+    DeepSeek-V4.1-Flash, uniform routing, calls back to back) 8-15% faster at 3072 to
+    16384 tokens per rank, 24-27% with only one or two ranks prefilling 4096 or 8192,
+    but 1-2% slower at 1024 and 2048 and 6-7% at 128 to 512: the last sums cross after
+    the last GEMM. It needs a KFD that makes a queue on a given engine (one per peer and
+    instance); not run on MI308X."""
 
     # MegaMoEV2's bound weights (callers that assign them get an error, not a no-op)
     _s1_w1 = _bound("_s1_w1", "w1")
@@ -155,6 +164,7 @@ class MegaMoEGfx942:
         route_policy=None,
         check_route=False,
         x_quant="per_1x128",
+        sdma=False,
     ):
         if not eligible(
             world_size=world_size,
@@ -182,6 +192,11 @@ class MegaMoEGfx942:
             raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
         if x_quant not in X_QUANTS:
             raise ValueError(f"x_quant={x_quant!r}: expected one of {X_QUANTS}")
+        if sdma and (world_size != 4 or x_quant != "per_1x128"):
+            raise ValueError(
+                "sdma=True runs on 4 ranks with x_quant='per_1x128'; got "
+                f"world_size={world_size} x_quant={x_quant!r}"
+            )
         mtype = _mtype_local()
         if mtype not in (None, 0):
             warnings.warn(
@@ -212,7 +227,7 @@ class MegaMoEGfx942:
         self.route_policy = policy
         self.dev = torch.device("cuda", torch.cuda.current_device())
         self._check_routes = bool(check_route)
-        from .host import ExtendRuntime, Layer, RowBuffers
+        from .host import ExtendRuntime, Layer, RowBuffers, SdmaRows
 
         # As MegaMoEV2: a limit of 0 means no clamp.
         layer = Layer(
@@ -237,7 +252,12 @@ class MegaMoEGfx942:
         rows = self._check_capacities(layer, small_mtpr)
         tokens = 1 << layer.token_shift
         shared = RowBuffers(
-            rows, tokens, self.model_dim, self.inter_dim, layer.x_groups
+            rows,
+            tokens,
+            self.model_dim,
+            self.inter_dim,
+            layer.x_groups,
+            SdmaRows(layer, rows) if sdma else None,
         )
         self._main = ExtendRuntime(layer, "main", shared)
         self._hybrid = None
@@ -422,8 +442,8 @@ class MegaMoEGfx942:
 
     # ---- calls -------------------------------------------------------------------
 
-    def _routes(self, x, topk_ids, wts):
-        """The routes as int32 ids (out-of-range ids -1) and f32 weights."""
+    def _routes(self, x, topk_ids, wts, route):
+        """The routes as int32 ids and f32 weights for a call on ``route``."""
         # The kernels launch on the current device's stream with raw pointers.
         if torch.cuda.current_device() != self.dev.index:
             raise ValueError(
@@ -445,12 +465,30 @@ class MegaMoEGfx942:
                 f"[T, {self.topk}], [T, {self.topk}]"
             )
         # Out-of-range ids are no routes, as in MegaMoEV2 (sglang marks padding rows with
-        # id == experts); the kernels skip negative ids only. Wider ids are clamped
-        # first: narrowing would turn +-2^32 into expert 0.
+        # id == experts). Wider ids are clamped first: narrowing would turn +-2^32 into
+        # expert 0.
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.clamp(-1, self.experts).to(torch.int32)
-        ids = torch.where(topk_ids < self.experts, topk_ids, self._no_route)
-        return ids.contiguous(), wts.to(torch.float32).contiguous()
+        # small_M skips negative ids only; prep and plan skip every id out of range
+        if route == SMALL_M:
+            topk_ids = torch.where(topk_ids < self.experts, topk_ids, self._no_route)
+        return topk_ids.contiguous(), wts.to(torch.float32).contiguous()
+
+    def _check_add_in(self, add_in, rows):
+        """``add_in``: bf16 [rows, H] on the layer's device, or None -> contiguous."""
+        if add_in is None:
+            return None
+        want = (rows, self.model_dim)
+        if (
+            tuple(add_in.shape) != want
+            or add_in.dtype != torch.bfloat16
+            or add_in.device != self.dev
+        ):
+            raise ValueError(
+                f"add_in {add_in.dtype} {tuple(add_in.shape)} on {add_in.device}: "
+                f"expected bfloat16 {want} on {self.dev}"
+            )
+        return add_in.contiguous()
 
     def forward(
         self,
@@ -464,27 +502,43 @@ class MegaMoEGfx942:
         stream=None,
         slice_output=True,
         mask_invalid_slots=None,
+        add_in=None,
+        add_in_ready=None,
     ):
         """x bf16 [T, H], wts f32 [T, topk], topk_ids int32 (or int64) [T, topk] -> bf16
         [T, H], a view of a buffer the next call overwrites, on ``route`` or the path
         ``route(counts, max_tokens=)`` picks. Invalid ids are always skipped and the
-        output always sliced (``mask_invalid_slots`` / ``slice_output``: no effect)."""
+        output always sliced (``mask_invalid_slots`` / ``slice_output``: no effect).
+        ``add_in``: bf16 [T, H] added to the output, e.g. the shared expert's, once the
+        torch event ``add_in_ready`` (None: now) is done; with ``sdma`` in the sum of the
+        returned rows, so a shared expert on its own stream from the call's start hides
+        the wait for them."""
         T = int(x_bf16.shape[0])
         if T > self.mtpr:
             raise ValueError(f"{T} rows: at most max_tok_per_rank={self.mtpr}")
         if x_bf16.dtype != torch.bfloat16:
             raise TypeError(f"x is {x_bf16.dtype}, forward takes bfloat16")
         route, busiest = self._pick(T, counts, max_tokens, route, prequant=False)
+        add_in = self._check_add_in(add_in, T)
         if route == SMALL_M:
+            from .host import add_rows
+
             need = self._small_mtpr if busiest is None else busiest
-            return self.forward_small_m(
+            out = self.forward_small_m(
                 x_bf16, wts, topk_ids, max_tokens=need, stream=stream
             )
+            with _on(stream):
+                return add_rows(out, add_in, add_in_ready)
         with _on(stream):
-            ids, w = self._routes(x_bf16, topk_ids, wts)
-            main_only = self._main_only(route, counts, max_tokens)
+            ids, w = self._routes(x_bf16, topk_ids, wts, route)
             return self._extend(route).forward(
-                x_bf16, ids, w, self._W, main_only=main_only
+                x_bf16,
+                ids,
+                w,
+                self._W,
+                main_only=self._main_only(route, counts, max_tokens),
+                add_in=add_in,
+                add_in_ready=add_in_ready,
             )
 
     __call__ = forward
@@ -515,6 +569,8 @@ class MegaMoEGfx942:
         stream=None,
         slice_output=True,
         mask_invalid_slots=None,
+        add_in=None,
+        add_in_ready=None,
     ):
         """``forward`` on x already quantized (x_q float8_e4m3fnuz [T, H], ``scales``
         f32 [T, H / 128] per 1x128, or [T, 1] with ``x_quant="per_token"``), on the main
@@ -534,11 +590,18 @@ class MegaMoEGfx942:
                 f"{shape} on {self.dev}"
             )
         route, _ = self._pick(T, counts, max_tokens, route, prequant=True)
+        add_in = self._check_add_in(add_in, T)
         with _on(stream):
-            ids, w = self._routes(x_q, topk_ids, wts)
-            main_only = self._main_only(route, counts, max_tokens)
+            ids, w = self._routes(x_q, topk_ids, wts, route)
             return self._extend(route).forward(
-                x_q, ids, w, self._W, scales, main_only=main_only
+                x_q,
+                ids,
+                w,
+                self._W,
+                scales,
+                main_only=self._main_only(route, counts, max_tokens),
+                add_in=add_in,
+                add_in_ready=add_in_ready,
             )
 
     def forward_small_m(
@@ -559,5 +622,5 @@ class MegaMoEGfx942:
                 f"small-input path takes at most {self._small_mtpr}"
             )
         with _on(stream):
-            ids, w = self._routes(x_bf16, topk_ids, wts)
+            ids, w = self._routes(x_bf16, topk_ids, wts, SMALL_M)
             return self._small.forward(x_bf16, ids, w, self._W, max_tokens=need)

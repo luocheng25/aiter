@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """Host side: compiled launchers (one per builder, device and key), MORI symmetric
-buffers, and ``ExtendRuntime``, the main path or the hybrid path of one rank.
+buffers, the SDMA exchange's (``SdmaRows``), and ``ExtendRuntime``, the main path or the
+hybrid path of one rank.
 """
 
 import functools
@@ -20,6 +21,12 @@ from .mega import OOB_OFFSET, mega_grid
 # 512 tokens per rank and 2-4% slower at 8192 and all-to-one; lag 1 or 3 is within 1.5%
 # of 2.
 PRODUCERS, LAG = 16, 2
+# With the SDMA exchange a producer sends 64 routes at a time, without x: 8 workgroups (one
+# per queue) are 0 / 0.7 / 0.5% faster than 16 at 1024 / 4096 / 8192 tokens per rank. The
+# last GEMM2s' rows still have to cross the links when the GEMMs are done, so they start
+# earlier: lag 1 is 0 / 2 / 1.5% faster than 2. (MI300X, EP4 DeepSeek-V4.1-Flash, uniform
+# routing, calls back to back.)
+SDMA_PRODUCERS, SDMA_LAG = 8, 1
 # The hybrid path, by the GPU's CUs: an expert's tail (past its full 256s) of more than
 # tail_min rows runs as one large_M task, a shorter one as main tasks; tail_min of an
 # expert below 256 rows, of one past them. MI308X (EP4): with the main tasks' row
@@ -64,9 +71,10 @@ def launch(fn, *args, pointers=False):
     as an ``fx.Pointer``), None as 0."""
 
     def arg(a):
-        if isinstance(a, torch.Tensor):
-            return _pointer(a.data_ptr()) if pointers else a.data_ptr()
-        return 0 if a is None else a
+        if a is None or isinstance(a, torch.Tensor):
+            address = 0 if a is None else a.data_ptr()
+            return _pointer(address) if pointers else address
+        return a
 
     _run_compiled(fn, *map(arg, args), current_stream_arg())
 
@@ -75,6 +83,15 @@ def launch_named(fn, values):
     """Launch ``fn`` with its ``arg_names`` looked up in ``values`` (tensors as
     pointers)."""
     launch(fn, *[values[n] for n in fn.arg_names], pointers=True)
+
+
+def add_rows(out, rows, ready):
+    """``out`` += ``rows`` (None: as it is), once the event ``ready``, if any, is done."""
+    if rows is None:
+        return out
+    if ready is not None:
+        torch.cuda.current_stream().wait_event(ready)
+    return out.add_(rows)
 
 
 def symmetric(shape, dtype):
@@ -103,6 +120,23 @@ def barrier_all():
 
     torch.cuda.synchronize()
     ms.shmem_barrier_all()
+
+
+def every_rank(value, rank, world_size):
+    """[every rank's int ``value``] (collective), over the MORI heap: its ranks are the
+    layer's, those of torch.distributed's default group need not be."""
+    from .sdma import compile_read_peers
+
+    word = symmetric((1,), torch.int32).fill_(int(value))
+    barrier_all()
+    out = torch.zeros(world_size, dtype=torch.int32, device=word.device)
+    launch_named(
+        launcher(compile_read_peers, word.device.index, NPES=world_size),
+        {"pPeers": peer_table(word, rank, world_size), "pOut": out},
+    )
+    values = out.tolist()
+    barrier_all()  # every rank has read this one's word
+    return values
 
 
 @dataclass(frozen=True)
@@ -140,24 +174,27 @@ class Layer:
 
 class RowBuffers:
     """The extend paths' big buffers, shared by an instance's main and hybrid paths (a
-    call runs one path, between a count exchange and a finish barrier all ranks enter):
-    in the MORI heap the receive rows (fp8 x, scales, down ids, route weights) and the
-    bf16 output; in device memory fp8 x, GEMM1's fp8 output and its scales;
-    ``x_groups``: x scales per row. Collective.
+    call runs one path, between a count exchange and a finish barrier all ranks enter;
+    without that barrier with ``sdma``: exchange.py): in the MORI heap the receive rows
+    (fp8 x, scales, down ids, route weights) and the bf16 output; in device memory fp8 x,
+    GEMM1's fp8 output and its scales; ``x_groups``: x scales per row; ``sdma``: the
+    ``SdmaRows`` that hold x and its scales instead. Collective.
     """
 
-    def __init__(self, rows, tokens, model_dim, inter_dim, x_groups):
+    def __init__(self, rows, tokens, model_dim, inter_dim, x_groups, sdma=None):
         H, I = model_dim, inter_dim
         self.rows, self.tokens, self.groups = rows, tokens, I // 128
-        self.x_groups = x_groups
-        self.recv_a = symmetric((rows, H), torch.uint8)
-        self.recv_scale = symmetric((rows, x_groups), torch.float32)
+        self.x_groups, self.sdma = x_groups, sdma
+        if sdma is None:
+            self.recv_a = symmetric((rows, H), torch.uint8)
+            self.recv_scale = symmetric((rows, x_groups), torch.float32)
         self.down_ids = symmetric((rows,), torch.int32)
         self.recv_w = symmetric((rows,), torch.float32)
         self.out = symmetric((tokens, H), torch.bfloat16)
         dev = self.out.device
-        self.x8 = torch.empty((tokens, H), dtype=torch.uint8, device=dev)
-        self.xs = torch.empty((tokens, x_groups), dtype=torch.float32, device=dev)
+        if sdma is None:
+            self.x8 = torch.empty((tokens, H), dtype=torch.uint8, device=dev)
+            self.xs = torch.empty((tokens, x_groups), dtype=torch.float32, device=dev)
         self.a2 = torch.empty((rows, I), dtype=torch.uint8, device=dev)
         self.a2_scale = torch.empty(rows * self.groups, dtype=torch.float32, device=dev)
 
@@ -168,23 +205,112 @@ class RowBuffers:
                 f"{rows} receive rows / {tokens} tokens: the shared buffers hold "
                 f"{self.rows} / {self.tokens}"
             )
-        return {
-            "recv_a": self.recv_a[:rows],
-            "recv_scale": self.recv_scale[:rows],
+        views = {
             "down_ids": self.down_ids[:rows],
             "recv_w": self.recv_w[:rows],
             "out": self.out[:tokens],
-            "x8": self.x8[:tokens],
-            "xs": self.xs[:tokens],
             "a2": self.a2[:rows],
             "a2_scale": self.a2_scale[: rows * self.groups].view(rows, self.groups),
         }
+        if self.sdma is None:
+            views |= {
+                "recv_a": self.recv_a[:rows],
+                "recv_scale": self.recv_scale[:rows],
+                "x8": self.x8[:tokens],
+                "xs": self.xs[:tokens],
+            }
+        return views
+
+
+class SdmaRows:
+    """The SDMA exchange (``exchange.py``) of an instance, shared by its main and hybrid
+    paths as ``RowBuffers`` are: ``args``, its buffers and queues by the kernels' argument
+    names. In the MORI heap, uncached, what the other ranks or the copy engines access:
+    per rank and token an x row coming in and going out and a sum row going out and
+    coming in, ``rows`` receive rows' gu, the board and the counters. Collective; raises
+    on every rank if one gets no queue to a peer."""
+
+    def __init__(self, layer, rows):
+        from . import exchange, sdma
+
+        L, H, n = layer, layer.model_dim, layer.world_size
+        tcap = 1 << L.token_shift
+        assert n == exchange.NPES and tcap <= 1 << exchange.ROW_SHIFT, (n, tcap)
+        inbox, outbox = (symmetric((n, tcap, H), torch.uint8) for _ in range(2))
+        inbox_scale, outbox_scale = (
+            symmetric((n, tcap, L.x_groups), torch.float32) for _ in range(2)
+        )
+        acc, land = (symmetric((n, tcap, H), torch.bfloat16) for _ in range(2))
+        gu = symmetric((rows,), torch.int32)
+        board = symmetric((exchange.BOARD_INTS,), torch.int32)
+        counters = symmetric((exchange.COUNTER_INTS,), torch.int32)
+        barrier_all()
+        dev = acc.device
+
+        def table(t):
+            return peer_table(t, L.rank, n)
+
+        def zeros(*shape):
+            return torch.zeros(shape, dtype=torch.int32, device=dev)
+
+        self.queues = self._queues(sdma, dev, L.rank, n)
+        sums = torch.tensor([acc[s].data_ptr() for s in range(n)], device=dev)
+        self.args = {
+            "pRecvA": inbox,
+            "pRecvScale": inbox_scale,
+            "pPeerInbox": table(inbox),
+            "pPeerInboxScale": table(inbox_scale),
+            "pOutbox": outbox,
+            "pOutboxScale": outbox_scale,
+            "pAcc": acc,
+            "pOutTable": sums,
+            "pLand": land,
+            "pPeerLand": table(land),
+            "pGuIds": gu,
+            "pPeerGuIds": table(gu),
+            "pBoard": board,
+            "pPeerBoard": table(board),
+            "pCounters": counters,
+            "pQueues": self.queues.table,
+            "pXRow": zeros(n, tcap),
+            "pSumRow": zeros(n, tcap),
+            "pPackOrder": zeros(tcap),
+            "pPackRows": zeros(tcap, n),
+            "pSumOrder": zeros(tcap),
+            "pSumRows": zeros(tcap, n),
+            "tcap": tcap,
+        }
+
+    @staticmethod
+    def _queues(sdma, device, rank, world_size):
+        """Queue k to rank (rank + 1 + k) % world_size, each seen running a packet."""
+        nodes = every_rank(sdma.topology_node(device), rank, world_size)
+        peers = [nodes[(rank + 1 + k) % world_size] for k in range(world_size - 1)]
+        queues = error = None
+        try:
+            engines = sdma.link_engines(nodes[rank], peers)
+            queues = sdma.SdmaQueues(device, engines)
+            ok = torch.zeros(len(engines), dtype=torch.int32, device=device)
+            check = launcher(
+                sdma.compile_queue_check, device.index, queues=len(engines)
+            )
+            launch_named(check, {"pQueues": queues.table, "pOk": ok})
+            if not ok.all():
+                error = RuntimeError(f"engines {engines} ran a packet: {ok.tolist()}")
+        except (OSError, RuntimeError) as err:
+            error = err
+        failed = every_rank(error is not None, rank, world_size)
+        if any(failed):
+            ranks = [r for r, bad in enumerate(failed) if bad]
+            raise RuntimeError(f"no working SDMA queue on ranks {ranks}") from error
+        return queues
 
 
 class ExtendRuntime:
     """The main path or the hybrid path (``kind``, one of KINDS) of one rank: quant,
-    prep, plan, the mega kernel and finish per call on the current stream; ``rows``: a
-    ``RowBuffers`` shared with the other path. Construction is collective."""
+    prep, plan, the mega kernel and finish per call on the current stream (with
+    ``rows.sdma``: exchange.py's steps); ``rows``: a ``RowBuffers`` shared with the other
+    path. Construction is collective."""
 
     @staticmethod
     def block_m(kind):
@@ -225,20 +351,21 @@ class ExtendRuntime:
         self.nblk = S // bm
         # a hybrid task list entry: first block * 2 + large below the local expert
         assert not hybrid or 2 * self.nblk <= 1 << comm.TASK_EXPERT_SHIFT, self.nblk
+        sdma = self.sdma = rows.sdma
         # Rows or a2 past one descriptor's i32 offsets or send_info's row field: the
         # kernels address them per block and the plan packs wide rows.
-        self.wide = S > 1 << comm.ROW_BITS or S * max(H, I) >= OOB_OFFSET
+        row_bytes = max(H, I) if sdma is None else I
+        self.wide = S > 1 << comm.ROW_BITS or S * row_bytes >= OOB_OFFSET
         o = comm.layout(L.e_local, L.world_size)
         assert rows.x_groups == L.x_groups, (rows.x_groups, L.x_groups)
         shared = rows.take(S, tcap)
         self.ws = symmetric((o["ARRIVED"] + self.nblk,), torch.int32)
         barrier_all()
-        self.out, self.x8, self.xs = shared["out"], shared["x8"], shared["xs"]
-        peers = {n: shared[n] for n in ("recv_a", "recv_scale", "down_ids", "recv_w")}
-        tab = {
-            n: peer_table(t, L.rank, L.world_size)
-            for n, t in {**peers, "ws": self.ws, "out": self.out}.items()
-        }
+        self.out = shared["out"]
+
+        def table(t):
+            return peer_table(t, L.rank, L.world_size)
+
         dev = self.ws.device
 
         def zeros(n):
@@ -247,24 +374,19 @@ class ExtendRuntime:
         routes = tcap * L.topk
         # the kernels' arguments of every call, by name
         self.args = {
-            "pRecvA": peers["recv_a"],
-            "pRecvScale": peers["recv_scale"],
-            "pDownIds": peers["down_ids"],
-            "pRecvW": peers["recv_w"],
+            "pDownIds": shared["down_ids"],
+            "pRecvW": shared["recv_w"],
             "pA2": shared["a2"],
             "pA2Scale": shared["a2_scale"],
-            "pOutTable": tab["out"],
-            "pPeerA": tab["recv_a"],
-            "pPeerScale": tab["recv_scale"],
-            "pPeerIds": tab["down_ids"],
-            "pPeerW": tab["recv_w"],
-            "pPeerWs": tab["ws"],
+            "pOut": self.out,
+            "pPeerIds": table(shared["down_ids"]),
+            "pPeerW": table(shared["recv_w"]),
+            "pPeerWs": table(self.ws),
             "pWs": self.ws,
             # hybrid: also the queues' task ends and the task list
             "pSched": zeros(comm.SCHED_EXPECTED + (4 if hybrid else 3) * self.nblk),
             "pNumValid": zeros(1),
             "pExpertIds": zeros(self.nblk),
-            "pGuIds": zeros(S),
             "pSendRoute": zeros(routes),
             "pSendInfo": zeros(routes),
             "pRouteIdx": zeros(routes),
@@ -274,9 +396,19 @@ class ExtendRuntime:
             "num_blocks": self.nblk,
             "s_cap": S,
             "num_slices": PRODUCERS * 8,
-            # the hybrid path's prep: main tasks only (per call)
-            "main_only": 0,
         }
+        if sdma is None:
+            self.x8, self.xs = shared["x8"], shared["xs"]
+            self.args |= {
+                "pRecvA": shared["recv_a"],
+                "pRecvScale": shared["recv_scale"],
+                "pOutTable": table(self.out),
+                "pPeerA": table(shared["recv_a"]),
+                "pPeerScale": table(shared["recv_scale"]),
+                "pGuIds": zeros(S),
+            }
+        else:
+            self.args |= sdma.args
         if hybrid:
             # the large tasks' A scales, transposed block by block from recv_scale (per
             # token: read from recv_scale, unused), and their a2 scales [I/128, rows],
@@ -290,7 +422,6 @@ class ExtendRuntime:
         d, npes, e_local = dev.index, L.world_size, L.e_local
         ep = {"E_LOCAL": e_local, "NPES": npes}
         tasks = {"tail_min": HYBRID_TAIL_MIN[L.cus]} if hybrid else {}
-        self.quant_k = launcher(comm.mega_quant_kernel, d, H=H, per_token=L.a1_token)
         self.prep_k = launcher(comm.compile_ep_prep, d, **ep, block_m=bm, **tasks)
         self.plan_k = launcher(
             comm.compile_ep_plan,
@@ -299,21 +430,45 @@ class ExtendRuntime:
             block_m=bm,
             wide=self.wide,
             **({"tasks": True} if hybrid else {}),
+            **({"sdma": True} if sdma is not None else {}),
         )
-        self.finish_k = launcher(comm.mega_finish_kernel, d, **ep)
+        if sdma is None:
+            self.quant_k = launcher(
+                comm.mega_quant_kernel, d, H=H, per_token=L.a1_token
+            )
+            self.finish_k = launcher(comm.mega_finish_kernel, d, **ep)
+        else:
+            from . import exchange
+
+            row_bits = comm.row_bits(L.experts, self.wide)
+            e = {"E_LOCAL": e_local, **tasks}
+            self.sort_k = launcher(
+                exchange.compile_sort, d, **e, topk=L.topk, info_row_bits=row_bits
+            )
+            # of bf16 x, of x quantized beforehand
+            self.pack_k, self.pack_fp8_k = (
+                launcher(exchange.compile_pack, d, **e, H=H, quant=quant)
+                for quant in (True, False)
+            )
+            self.sum_k = launcher(exchange.compile_sum, d, H=H)
+            self.reset_k = launcher(exchange.compile_reset, d, H=H)
+        producers, lag = PRODUCERS, LAG
+        if sdma is not None:
+            producers, lag = SDMA_PRODUCERS, SDMA_LAG
         key = {
             "H": H,
             "I": I,
             "topk": L.topk,
             "e_local": e_local,
             "token_shift": L.token_shift,
-            "producers": PRODUCERS,
-            "lag": LAG,
+            "producers": producers,
+            "lag": lag,
             "xcds": L.xcds,
             "npes": npes,
             "swiglu_limit": float(L.swiglu_limit),
             "wide": self.wide,
             "a1_token": L.a1_token,
+            **({"sdma": True} if sdma is not None else {}),
         }
         if hybrid:
             from . import hybrid as engine
@@ -327,33 +482,27 @@ class ExtendRuntime:
         if kind == "main" or (hybrid and L.cus in HYBRID_CACHE_W):
             self.mega_big_k = launcher(engine.build_kernel, d, **key, bcm1=0, bcm2=1)
         # persistent: about one workgroup per CU
-        self.grid = min(L.cus, mega_grid(H, I, S, bm, PRODUCERS))
+        self.grid = min(L.cus, mega_grid(H, I, S, bm, producers))
 
-    def forward(self, x, ids, wts, W, x_scale=None, main_only=False):
+    def forward(
+        self,
+        x,
+        ids,
+        wts,
+        W,
+        x_scale=None,
+        main_only=False,
+        add_in=None,
+        add_in_ready=None,
+    ):
         """x bf16 [T, H] (or fp8 with ``x_scale``, [T, x_groups]), ids int32 / wts f32
         [T, topk] -> bf16 [T, H], a view of the output buffer (valid until the next
-        call); ``main_only``: the hybrid path runs main tasks only."""
-        L, T, H = self.layer, x.shape[0], self.layer.model_dim
-        quant = x_scale is None
-        if quant:
-            x8, xs = self.x8[:T], self.xs[:T]
-        else:
-            x8, xs = x.contiguous().view(torch.uint8), x_scale.contiguous()
-        out = self.out[:T]
-        # out zeroed: peers add into it only after this rank's prep signalled
-        if T:
-            # a wave per (token, 512 columns), or per token
-            waves = T if L.a1_token else T * (H // 512)
-            src = x.contiguous() if quant else None
-            launch(self.quant_k, src, x8, xs, out, T, int(quant), -(-waves // 4))
-        routes = T * L.topk
-        a = {**self.args, "pTopkIds": ids, "num_routes": routes}
-        a["main_only"] = int(main_only)
-        launch_named(self.prep_k, a)
-        launch_named(self.plan_k, a)
-        call = {
-            "pX": x8,
-            "pXScale": xs,
+        call); ``main_only``: the hybrid path runs main tasks only; ``add_in``: bf16 [T,
+        H] added to it, once the event ``add_in_ready``, if any, is done."""
+        L, T = self.layer, x.shape[0]
+        a = {
+            **self.args,
+            "pTopkIds": ids,
             "pTopkW": wts,
             "pW1": W["w1"],
             "pW1Scale": W["w1_scale"],
@@ -361,9 +510,58 @@ class ExtendRuntime:
             "pW2": W["w2"],
             "pW2Scale": W["w2_scale"],
             "pW2Exp": W["w2_exp"],
+            "num_routes": T * L.topk,
             "num_tokens": T,
+            "main_only": int(main_only),
             "i32_grid": self.grid,
         }
-        launch_named(self.mega_big_k if T >= self.big_tokens else self.mega_k, a | call)
+        mega_k = self.mega_big_k if T >= self.big_tokens else self.mega_k
+        if self.sdma is None:
+            self._call(mega_k, a, x, x_scale)
+            return add_rows(self.out[:T], add_in, add_in_ready)
+        self._call_sdma(mega_k, a, x, x_scale, add_in, add_in_ready)
+        return self.out[:T]
+
+    def _call(self, mega_k, a, x, x_scale):
+        L, T, H = self.layer, x.shape[0], self.layer.model_dim
+        quant = x_scale is None
+        if quant:
+            x8, xs = self.x8[:T], self.xs[:T]
+        else:
+            x8, xs = x.contiguous().view(torch.uint8), x_scale.contiguous()
+        # out zeroed: peers add into it only after this rank's prep signalled
+        if T:
+            # a wave per (token, 512 columns), or per token
+            waves = T if L.a1_token else T * (H // 512)
+            src = x.contiguous() if quant else None
+            out = self.out[:T]
+            launch(self.quant_k, src, x8, xs, out, T, int(quant), -(-waves // 4))
+        launch_named(self.prep_k, a)
+        launch_named(self.plan_k, a)
+        launch_named(mega_k, {**a, "pX": x8, "pXScale": xs})
         launch(self.finish_k, a["pWs"], a["pPeerWs"], a["pCalls"], L.rank)
-        return out
+
+    def _call_sdma(self, mega_k, a, x, x_scale, add_in, add_in_ready):
+        """The steps of exchange.py; no kernel reads a row count from the host but this
+        rank's, so a call needs no counts and a CUDA graph replays it."""
+        from .exchange import SORT_THREADS
+
+        T, groups = x.shape[0], 4 * self.layer.cus
+        launch_named(self.prep_k, a)
+        launch_named(self.plan_k, a)
+        a["num_groups"] = max(-(-T // SORT_THREADS), 1)
+        launch_named(self.sort_k, a)
+        if x_scale is None:
+            pack_k, scales = self.pack_k, None
+        else:
+            pack_k, scales = self.pack_fp8_k, x_scale.contiguous()
+        # a workgroup for the packets, then one per token
+        call = {"pX": x.contiguous(), "pXScale": scales, "i32_grid": T + 1}
+        launch_named(pack_k, a | call)
+        launch_named(mega_k, a)
+        if add_in is not None and add_in_ready is not None:
+            torch.cuda.current_stream().wait_event(add_in_ready)
+        address = 0 if add_in is None else add_in.data_ptr()
+        call = {"add_in": address, "num_groups": max(min(T, groups), 1)}
+        launch_named(self.sum_k, a | call)
+        launch_named(self.reset_k, {**a, "num_groups": groups})

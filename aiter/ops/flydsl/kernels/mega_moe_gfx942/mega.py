@@ -19,6 +19,7 @@ from .atomic import (
     _atomic_add_at,
     _home_queue,
     _latomic_add,
+    _sys_store_at,
     lane0_add,
     load_i32_global_agent,
 )
@@ -48,6 +49,12 @@ POINTERS = (
     + ["pX", "pXScale", "pTopkW", "pSendRoute", "pSendInfo", "pPeerA", "pPeerScale"]
     + ["pPeerIds", "pPeerW", "pPeerWs"]
 )
+# With the SDMA exchange (exchange.py): pRecvA / pRecvScale are the x rows by token
+# (inbox), pOutTable this rank's sums per source (acc); the producers write a receive
+# row's gu (its x row) in place of x.
+SDMA_POINTERS = [
+    p for p in POINTERS if p not in ("pX", "pXScale", "pPeerA", "pPeerScale")
+] + ["pGuIds", "pPeerGuIds", "pXRow", "pSumRow", "pPlan", "pBoard", "pCounters"]
 SCALARS = ("num_routes", "num_tokens", "me", "num_blocks")
 
 
@@ -88,6 +95,7 @@ def mega_kernel(
     tasks=False,
     attrs=None,
     a1_token=False,
+    sdma=False,
 ):
     """The mega kernel's launcher (512 threads per workgroup, about one per CU).
     ``shared``: the LDS struct, whose i32 array ``ab`` words 0 .. 4 the ticket scan and
@@ -98,7 +106,8 @@ def mega_kernel(
     took in its epilogue (-1: none). ``wide``: receive rows or a2 past 2 GiB.
     ``tasks`` (hybrid): a queue runs the tasks of sched's task list (``comm``) and
     ``block`` is a task (its first block * 2 + large), ``expert`` its first block's.
-    ``a1_token``: x has one scale per token (else one per 128 columns).
+    ``a1_token``: x has one scale per token (else one per 128 columns). ``sdma``: x
+    goes by the SDMA exchange, the producers send the rest of a route.
     """
     # A closure value: FlyDSL's cache key holds closure scalars but not the module
     # globals that nested functions read.
@@ -247,6 +256,47 @@ def mega_kernel(
                 return queue, ticket, first, own
             return queue, ticket
 
+        def peer_bases(tables):
+            """Per peer table: lane r < npes holds the (lo, hi) halves of rank r's
+            buffer base."""
+            peer_lane = (lane & (npes - 1)) * 8
+            bases = []
+            for table in tables:
+                table_rsrc = _rsrc_of(a[table], npes * 8)
+                bases.append(
+                    (
+                        _load_i32(table_rsrc, peer_lane),
+                        _load_i32(table_rsrc, peer_lane + 4),
+                    )
+                )
+            return bases
+
+        def token_slot(route):
+            """(token, slot) of a route index token * topk + slot (route >= 0)."""
+            if const_expr(topk_pow2):
+                return route >> topk_shift, route & (topk - 1)
+            token = fx.Int32(fx.Uint32(route) // topk)
+            return token, route - token * topk
+
+        def expert_rank(expert):
+            """Rank holding global expert ``expert`` (garbage for an id < 0)."""
+            if const_expr(e_pow2):
+                return expert >> e_shift
+            return fx.Int32(fx.Uint32(expert) // e_local)
+
+        def start_claims():
+            """LDS word 2 counts the chunks this producer's waves claim."""
+            if wave == 0:
+                _store(lds.ab, 2, 0)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            gpu.barrier()
+
+        def claim():
+            taken = fx.Int32(0)
+            if lane == 0:
+                taken = _latomic_add(lds.ab.ptr, 2, 1)
+            return taken
+
         def produce(index):
             num_routes = a["num_routes"]
             x_rsrc = _rsrc_of(a["pX"], a["num_tokens"] * H)
@@ -256,17 +306,9 @@ def mega_kernel(
             info_rsrc = _rsrc_of(a["pSendInfo"], num_routes * 4)
             oob = fx.Int32(OOB_OFFSET)
             scale_lane = lane < scale_lanes
-            # Lane r < npes holds the (lo, hi) halves of rank r's buffer bases.
-            peer_lane = (lane & (npes - 1)) * 8
-            bases = []
-            for table in ("pPeerA", "pPeerScale", "pPeerIds", "pPeerW", "pPeerWs"):
-                table_rsrc = _rsrc_of(a[table], npes * 8)
-                bases.append(
-                    (
-                        _load_i32(table_rsrc, peer_lane),
-                        _load_i32(table_rsrc, peer_lane + 4),
-                    )
-                )
+            bases = peer_bases(
+                ("pPeerA", "pPeerScale", "pPeerIds", "pPeerW", "pPeerWs")
+            )
 
             def peer_rsrc(which, rank, num_bytes, row=None):
                 """rank's buffer ``which``; with ``row`` (wave uniform), from that row of
@@ -279,19 +321,6 @@ def mega_kernel(
 
             def lane_value(values, j):
                 return _readlane(values, fx.Int32(j))
-
-            def token_slot(route):
-                """(token, slot) of a route index token * topk + slot (route >= 0)."""
-                if const_expr(topk_pow2):
-                    return route >> topk_shift, route & (topk - 1)
-                token = fx.Int32(fx.Uint32(route) // topk)
-                return token, route - token * topk
-
-            def expert_rank(expert):
-                """Rank holding global expert ``expert`` (garbage for an id < 0)."""
-                if const_expr(e_pow2):
-                    return expert >> e_shift
-                return fx.Int32(fx.Uint32(expert) // e_local)
 
             # Producer workgroup ``index`` sends chunks index, index + producers, ... of
             # the send list (sorted by when the destinations need the routes), its waves
@@ -307,17 +336,7 @@ def mega_kernel(
                 span = (span < CHUNK).select(span, fx.Int32(CHUNK))
                 span = (span > 0).select(span, fx.Int32(1))
                 chunks = (num_routes + (span - 1)) // span
-            if wave == 0:
-                _store(lds.ab, 2, 0)
-            rocdl.s_waitcnt(lgkmcnt=0)
-            gpu.barrier()
-
-            def claim():
-                taken = fx.Int32(0)
-                if lane == 0:
-                    taken = _latomic_add(lds.ab.ptr, 2, 1)
-                return taken
-
+            start_claims()
             chunk = index + producers * _uniform(claim())
             while chunk < chunks:
                 position = chunk * span + lane
@@ -413,6 +432,60 @@ def mega_kernel(
                     _atomic_add_at(arrived, 1, "one-as")
                 chunk = index + producers * _uniform(claimed)
 
+        def produce_ids(index):
+            """``produce`` with the SDMA exchange: a route per lane, its down id (this
+            rank and the token's sum row), weight and gu (this rank and its x row) into
+            the destination's receive row."""
+            num_routes = a["num_routes"]
+            w_rsrc = _rsrc_of(a["pTopkW"], num_routes * 4)
+            route_rsrc = _rsrc_of(a["pSendRoute"], num_routes * 4)
+            info_rsrc = _rsrc_of(a["pSendInfo"], num_routes * 4)
+            table_bytes = (npes << token_shift) * 4
+            sum_row_rsrc = _rsrc_of(a["pSumRow"], table_bytes)
+            x_row_rsrc = _rsrc_of(a["pXRow"], table_bytes)
+            oob = fx.Int32(OOB_OFFSET)
+            bases = peer_bases(("pPeerIds", "pPeerW", "pPeerGuIds", "pPeerWs"))
+
+            def peer_word(which, rank, word):
+                """Address of i32 ``word`` of rank ``rank``'s buffer (per lane; not
+                under a lane mask, which would hide the lanes holding the bases)."""
+                lo, hi = [
+                    fx.Uint32(fx.gpu.shuffle_idx(half, rank, 64))
+                    for half in bases[which]
+                ]
+                base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+                return base + fx.Int64(word) * 4
+
+            # chunks as in ``produce``, of a wave's 64 routes
+            chunks = (num_routes + 63) // 64
+            start_claims()
+            chunk = index + producers * _uniform(claim())
+            while chunk < chunks:
+                position = chunk * 64 + lane
+                claimed = claim()
+                offset = (position < num_routes).select(position * 4, oob)
+                route = _load_i32(route_rsrc, offset)
+                info = _load_i32(info_rsrc, offset)
+                send = (position < num_routes) & (info >= 0)
+                token, _ = token_slot(route)
+                row = info & ((1 << info_row_bits) - 1)
+                dest = send.select(expert_rank(info >> info_row_bits), fx.Int32(0))
+                at = send.select(((dest << token_shift) + token) * 4, oob)
+                weight = _load_i32(w_rsrc, send.select(route * 4, oob))
+                sum_row = _load_i32(sum_row_rsrc, at)
+                x_row = _load_i32(x_row_rsrc, at)
+                source = a["me"] << token_shift
+                ids_at, w_at, gu_at = [peer_word(i, dest, row) for i in range(3)]
+                arrived = peer_word(3, dest, ARRIVED + row // block_m)
+                if send:
+                    _sys_store_at(ids_at, source | sum_row)
+                    _sys_store_at(w_at, weight)
+                    _sys_store_at(gu_at, source | x_row)
+                rocdl.s_waitcnt(vmcnt=0)
+                if send:
+                    _atomic_add_at(arrived, 1, "one-as")
+                chunk = index + producers * _uniform(claimed)
+
         def prefetch_hook():
             """Epilog hook taking the home queue's next ticket (the task has no waits
             left) -> (hook, holder of wave 0's ticket). Without ``prefetch`` the hook
@@ -437,7 +510,10 @@ def mega_kernel(
             ``spread`` (tasks): the queue's (first task, tasks) from take_ticket."""
             next_ticket = fx.Int32(-1)
             if ticket < queue_producers:
-                produce(queue * queue_producers + ticket)
+                if const_expr(sdma):
+                    produce_ids(queue * queue_producers + ticket)
+                else:
+                    produce(queue * queue_producers + ticket)
             else:
                 index = ticket - queue_producers
                 if const_expr(tasks):

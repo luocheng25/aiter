@@ -16,8 +16,9 @@ from flydsl.expr.typing import Vector as Vec
 
 from .atomic import lane0_add, spin_ge
 from .comm import SCHED_EXPECTED, layout
+from .exchange import tile_done_fn, x_wait_fn
 from .hw import LDS_BYTES_MAX, NO_PACKED_FP32, _u
-from .mega import POINTERS, kernel_params, mega_kernel
+from .mega import POINTERS, SDMA_POINTERS, kernel_params, mega_kernel
 from .mem import (
     _global_base_ptr1,
     _rsrc_of,
@@ -38,6 +39,7 @@ NO = 256  # gemm2 out cols per task
 PF = 2  # W prefetch depth (K tiles)
 # The kernel's arguments: the W exponents (the tails of the scale tensors) last.
 PARAMS = kernel_params(POINTERS + ["pW1Exp", "pW2Exp"])
+SDMA_PARAMS = kernel_params(SDMA_POINTERS + ["pW1Exp", "pW2Exp"])
 # tasks.py's names of the arguments it reads (as i64 addresses)
 _TASK_ARGS = {
     "w1": "pW1",
@@ -60,6 +62,7 @@ def tasks(
     bcm2=2,
     split=False,
     a1_token=False,
+    sdma=False,
     **shape,
 ):
     """The main path's GEMM tasks for inter dim I -> SimpleNamespace(name, shared,
@@ -69,7 +72,8 @@ def tasks(
     ``wide``: receive rows or a2 of 2 GiB or more: A of both GEMMs and the a2 stores
     from a 64-bit base per block. ``split``: tasks.py's (the ratio tables' loads all
     before their stores). ``a1_token``: x has one scale per token (else per 128-K
-    group)."""
+    group). ``sdma``: with the SDMA exchange, gemm1 also waits for its x rows and reads
+    them at the rows' gu, gemm2 counts its tile for the queues (exchange.py)."""
     H, topk, e_local, npes = shape["H"], shape["topk"], shape["e_local"], shape["npes"]
     token_shift = shape["token_shift"]
     BM = BLOCK_M
@@ -85,6 +89,9 @@ def tasks(
     assert H % 1024 == 0 and I % NI == 0 and H % NO == 0
     assert LDS_BYTES <= LDS_BYTES_MAX, LDS_BYTES
     limit = float(swiglu_limit)
+    if sdma:
+        X_ROWS = npes << token_shift  # x rows of every rank's tokens
+        x_wait, tile_done = x_wait_fn(e_local), tile_done_fn(e_local)
 
     @fx.struct
     class Shared:
@@ -120,7 +127,13 @@ def tasks(
         a, th, n_valid, bx_m, rows_cap = task(t, block)
         ra = fx.Int64(fx.ptrtoint(t.a["pRecvA"]))
 
+        def x_row(row):  # sdma: the x row of a sorted row; padding: past the end
+            gu = t.a["pGuIds"][bx_m + fx.min(row, n_valid - 1)]
+            return (row < n_valid).select(gu, fx.Int32(X_ROWS))
+
         def row_base16(row):  # sorted rows of the block; padding: past the end
+            if const_expr(sdma):
+                return x_row(row) * (H // 16)
             if const_expr(wide):  # A's descriptor starts at the block
                 return (row < n_valid).select(row * (H // 16), fx.Int32(BM * (H // 16)))
             return (row < n_valid).select(
@@ -128,17 +141,33 @@ def tasks(
             )
 
         def srow_of(rr):  # a padding row's scales read past the end: 0
+            if const_expr(sdma):
+                return x_row(rr) * G1X
             return (rr < n_valid).select((bx_m + rr) * G1X, rows_cap * G1X)
 
         def wait():  # every route of the block arrived
             if t.wave == 0:
                 ws = fx.Int64(fx.ptrtoint(t.a["pWs"]))
                 spin_ge(ws + fx.Int64((ARRIVED + block) * 4), n_valid, "one-as")
+                if const_expr(sdma):
+                    x_wait(t.a, block)
             gpu.barrier()
 
         def done():
             done_at = (SCHED_EXPECTED + t.a["num_blocks"] + block) * 4
             lane0_add(t.lane, t.sched + fx.Int64(done_at), 1)
+
+        def a_src():
+            if const_expr(sdma):
+                return ra, fx.Int64(X_ROWS * H)
+            return (
+                (ra + fx.Int64(bx_m) * H if wide else ra),
+                (fx.Int64(BM * H) if wide else fx.Int64(rows_cap) * H),
+            )
+
+        def scale_src():
+            x_rows = fx.Int64(X_ROWS) if sdma else fx.Int64(rows_cap)
+            return fx.Int64(fx.ptrtoint(t.a["pRecvScale"])), x_rows * (G1X * 4)
 
         taken, after_k = next_ticket(t)
         gemm1_task(
@@ -150,15 +179,9 @@ def tasks(
             bx_m,
             th,
             bcm=bcm1,
-            a_src=lambda: (
-                (ra + fx.Int64(bx_m) * H if wide else ra),
-                (fx.Int64(BM * H) if wide else fx.Int64(rows_cap) * H),
-            ),
+            a_src=a_src,
             row_base16=row_base16,
-            scale_src=lambda: (
-                fx.Int64(fx.ptrtoint(t.a["pRecvScale"])),
-                fx.Int64(rows_cap) * (G1X * 4),
-            ),
+            scale_src=scale_src,
             srow_of=srow_of,
             wait=wait,
             split=split,
@@ -257,6 +280,8 @@ def tasks(
             raw_scales=True,
             after_k=after_k,
         )
+        if const_expr(sdma):
+            tile_done(t.a, tx, block)
         return fx.Int32(taken.load()[0])
 
     return SimpleNamespace(
@@ -269,6 +294,7 @@ def tasks(
             + f"_x{shape['xcds']}_n{npes}"
             + ("_wide" if wide else "")
             + ("_a1t" if a1_token else "")
+            + ("_sdma" if sdma else "")
         ),
         shared=Shared,
         setup=setup,
@@ -280,7 +306,15 @@ def tasks(
 
 
 def build_kernel(
-    *, I, swiglu_limit=0.0, wide=False, bcm1=2, bcm2=2, a1_token=False, **shape
+    *,
+    I,
+    swiglu_limit=0.0,
+    wide=False,
+    bcm1=2,
+    bcm2=2,
+    a1_token=False,
+    sdma=False,
+    **shape,
 ):
     """The main path's mega kernel launcher (``tasks``' arguments)."""
     # split ratio loads: DeepSeek-V4.1-Flash, uniform routing, 256 to 1024 rows per
@@ -294,11 +328,12 @@ def build_kernel(
         bcm2=bcm2,
         split=True,
         a1_token=a1_token,
+        sdma=sdma,
         **shape,
     )
     return mega_kernel(
         name=m.name,
-        params=PARAMS,
+        params=SDMA_PARAMS if sdma else PARAMS,
         shared=m.shared,
         block_m=BLOCK_M,
         gate=m.gemm1,
@@ -311,5 +346,6 @@ def build_kernel(
         attrs=NO_PACKED_FP32,
         wide=wide,
         a1_token=a1_token,
+        sdma=sdma,
         **shape,
     )

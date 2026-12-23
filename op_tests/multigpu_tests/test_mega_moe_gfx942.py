@@ -8,12 +8,13 @@ with none), padding rows, invalid slots and a NaN row, then the hybrid path's sp
 experts' rows into large_M and main tasks; a layer at full capacity closes the run. The
 default is CI's run, kept short: a kernel compiles on its first call, so the cases share
 their kernels and only full capacity adds its own (the wide and cached-W variants).
-``--world``, ``--model`` and ``--redundant`` take lists (one spawn per configuration),
-the other options add cases.
+``--world``, ``--model``, ``--redundant`` and ``--sdma`` take lists (one spawn per
+configuration), the other options add cases. ``--sdma 1`` (4 GPUs, x per 1x128) builds
+the layers with ``sdma=True`` and adds calls in a row without a wait between them.
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
-        --world 4 --model DeepSeek-V4.1-Flash MiMo-V2.6-Flash
+        --world 4 --model DeepSeek-V4.1-Flash MiMo-V2.6-Flash --sdma 0 1
 """
 
 import argparse
@@ -394,10 +395,60 @@ def test_hybrid_tails(x_quant):
     _run_paths(mega, tokens, ["main", "hybrid"], (x, wts, ids), stale, False, {})
 
 
-def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None):
+def test_calls_in_a_row(x_quant):
+    """Calls without a wait between them, as a model's layers make them, on the layer of
+    ``x_quant``: row counts (idle ranks, one rank's rows, all ranks full), inputs and
+    paths change from call to call, and every other one adds rows made on another stream
+    meanwhile (``add_in``). With ``sdma=True`` no barrier ends a call: one that left its
+    data to the next would show here only."""
+    rank, mega = _STATE["rank"], _STATE["layers"][x_quant]
+    one = tuple(MTPR if r == 1 else 2 * (r == 2) for r in range(WORLD))
+    counts = [WORLD_TOKENS[WORLD][-1], one, (MTPR,) * WORLD, (0,) * (WORLD - 1) + (9,)]
+    cases = []
+    for tokens in counts:
+        seed = _STATE["case"] = _STATE.get("case", 0) + 2
+        x, wts, ids = _make_inputs(tokens, rank, seed)
+        ref, _ = run_torch(x, wts, ids, tokens, rank, _STATE["ref_weights"])
+        _STATE["beat"] = time.monotonic()
+        quantized = _prequant(x, x_quant)
+        cases.append((tokens, x, quantized, wts, ids, ref))
+    side = torch.cuda.Stream()
+    results = []
+    for n in range(6 * len(cases)):
+        tokens, x, quantized, wts, ids, ref = cases[n % len(cases)]
+        path = ("main", "hybrid", "hybrid pq")[n // len(cases) % 3]
+        add = {}
+        if n % 2:
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                add["add_in"] = (x.flip(-1) * 3).nan_to_num()
+                add["add_in_ready"] = side.record_event()
+        if path == "hybrid pq":
+            out = mega.forward_prequant(*quantized, wts, ids, **add)
+        else:
+            out = mega.forward(x, wts, ids, route=path, **add)
+        # the next call overwrites it: copied on the stream
+        results.append((path, tokens, out.clone(), add.get("add_in"), ids, ref))
+    torch.cuda.synchronize()
+    for n, (path, tokens, out, added, ids, ref) in enumerate(results):
+        out = out.float() if added is None else out.float() - added.float()
+        routed = ((ids >= 0) & (ids < E)).any(dim=-1)
+        name = f"{x_quant} call {n} {path} {tokens}"
+        err, worst = _check(name, out, ref, routed)
+        assert err == 0, (
+            f"{name}: {err:.2%} of elements outside the tolerance, max |out - ref| / "
+            f"rms {worst:.3f} (atol {ATOL})"
+        )
+    _STATE["beat"] = time.monotonic()
+
+
+def _layer(
+    rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None, sdma=None
+):
     """``small_mtpr``: small_M's tokens per rank (0: none); ``policy``: the RoutePolicy
     the instance picks paths with (None: its layer's measured one); ``x_quant``: x's FP8
-    quant (None: _STATE's, else per 1x128)."""
+    quant (None: _STATE's, else per 1x128); ``sdma``: the SDMA exchange (None: _STATE's,
+    else off)."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
 
     w1, w1_scale, w2, w2_scale = weights
@@ -418,6 +469,7 @@ def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None
         small_m_mtprs=(small_mtpr,),
         route_policy=policy,
         x_quant=x_quant or _STATE.get("x_quant", "per_1x128"),
+        sdma=_STATE.get("sdma", False) if sdma is None else sdma,
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
     _STATE["beat"] = time.monotonic()
@@ -426,8 +478,9 @@ def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None
 
 def test_refusals(shuffled):
     """What the layer refuses before it allocates or launches anything: a
-    max_tok_per_rank past the plan kernels' routes, a call of more rows than
-    max_tok_per_rank, x of another width or dtype on small_M; and what prepare_weights
+    max_tok_per_rank past the plan kernels' routes, the SDMA exchange on 8 ranks or on x
+    per token, a call of more rows than max_tok_per_rank, an ``add_in`` of other rows, x
+    of another width or dtype on small_M; and what prepare_weights
     refuses of ``shuffled`` (this rank's a16w4 weights): NaN scales (e8m0 0xFF, which the
     fd2 form cannot hold; every scale, so that no other check can refuse them) and a
     32-K group of nonzero weights more than 11 binades below its channel's largest
@@ -450,9 +503,19 @@ def test_refusals(shuffled):
             ValueError,
             lambda: _layer(rank, _STATE["weights"], 32768, small_mtpr=0),
         ),
+        "sdma=True on 8 ranks or x per token": (
+            ValueError,
+            lambda: _layer(
+                rank, _STATE["weights"], MTPR, x_quant="per_token", sdma=True
+            ),
+        ),
         "forward past max_tok_per_rank": (
             ValueError,
             lambda: mega.forward(x, wts, ids),
+        ),
+        "forward with an add_in of more rows": (
+            ValueError,
+            lambda: mega.forward(x[:1], wts[:1], ids[:1], add_in=x[:2]),
         ),
         "forward_small_m with x of half width": (
             ValueError,
@@ -530,6 +593,7 @@ def _worker(rank, port, args):
         shuffled, ref_weights = _make_weights(rank)
         weights = MegaMoEGfx942.prepare_weights(*shuffled)
         _STATE.update(rank=rank, weights=weights, ref_weights=ref_weights)
+        _STATE["sdma"] = args.sdma
         # an instance per x quant, each with every path
         _STATE["layers"] = {
             q: _layer(rank, weights, MTPR, x_quant=q) for q in args.x_quant
@@ -541,9 +605,12 @@ def _worker(rank, port, args):
         title = f"MegaMoEGfx942 {args.model}" + (
             f" +{args.redundant} experts" if args.redundant else ""
         )
+        title += ", sdma" if args.sdma else ""
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
         for x_quant in args.x_quant:
             test_hybrid_tails(x_quant)
+            if args.sdma:
+                test_calls_in_a_row(x_quant)
         rows = []
         for mtpr in args.mtpr:
             # the main and hybrid paths on one instance's buffers, no small_M, x
@@ -639,12 +706,24 @@ def main():
         help="the layers' x (GEMM1 activation) FP8 quant, an instance each: per 1x128 "
         "or per token (at full capacity the first)",
     )
+    parser.add_argument(
+        "--sdma",
+        type=dtypes.str2bool,
+        nargs="*",
+        default=[False],
+        help="the layers' SDMA exchange, off (0) or on (1: --world 4 only, x per 1x128)",
+    )
     args = parser.parse_args()
     # one spawn of WORLD ranks per configuration
-    sweep = itertools.product(args.world, args.model, args.redundant)
-    for world, model, redundant in sweep:
+    sweep = itertools.product(args.world, args.model, args.redundant, args.sdma)
+    for world, model, redundant, sdma in sweep:
         run = argparse.Namespace(**vars(args))
         run.world, run.model, run.redundant = world, model, redundant
+        run.sdma = sdma
+        if sdma:
+            run.x_quant = ["per_1x128"]
+            if world != 4:
+                parser.error("--sdma 1 runs with --world 4")
         _use_model(model, world, redundant)
         if redundant < 0 or E % WORLD:
             parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")
