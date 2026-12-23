@@ -71,7 +71,7 @@ kernel：每个生成器收形状 Spec（common.py），常量由它推出；按
         xfer.py（x 定序、SDMA 发包与推送、路由和、Y、AR 拼列出口）、sdma.py（SDMA 队列）；共用原语、row_quant_fp8 与 shared 的 mid 在 common.py
 ```
 
-- 编译出的 launcher 按（生成器, 参数, 设备号）缓存：一份编译句柄只在一张卡上跑；张量参数按 dtype 定指针类型（沿用 gfx9_fp8 launcher 的约定，uint8 与 FP8 都按 `Uint8` 传）。
+- 编译出的 launcher 按（生成器, 参数, 设备号）缓存：一份编译句柄只在一张卡上跑；本层生成器的参数只随层的形状、档与卡变，不随批量变，同一档里没见过的 `M` 不再编译（侧流 shared GEMM 的 tile 另按 `M_r` 是否到 1024 各一份）；张量参数按 dtype 定指针类型（沿用 gfx9_fp8 launcher 的约定，uint8 与 FP8 都按 `Uint8` 传）。
 - planner 是纯函数（不碰张量、不看层状态）；计划按（`M`, graph）缓存，graph = AR 在 CUDA graph 捕获里或 `prepare()` 跑捕获档的预热；只在档表的 graph 窗口（捕获界 < `M` ≤ decode 末行）里才查当前流是否在捕获。
 
 **峰值与分母**：2614.9 TFLOPS = MI300X 的 FP8 稠密 spec 峰值、5.3 TB/s = HBM 峰值（「占峰值」）；1135 TFLOPS / 4.55 TB/s 是本机实测的 FP8 GEMM 与 HBM 读可达（折叠里「占可达」用它）；TB/s、TFLOPS = bench 给出的每次调用数据量 / 运算量 ÷ 中位耗时，字节与 FLOPs 按本卡 `I` 算。

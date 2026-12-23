@@ -864,7 +864,7 @@ class Executor:
             push = self._kernel(xfer.compile_push, sp, GROUP=0)
             L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * hn * 2,
                       stride, 0)
-            groups = ((0, hn, 0, xfer.push_flag(world, 0)),)
+            groups = ((0, hn, xfer.push_flag(world, 0)),)
         y = self._kernel(xfer.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=groups, TOPK=cols, COLS=cols,
                          TW=False, SH=False, WGS=wgs)
         args = (ws.gpush, home, home, ws.gflags, ws.gepoch, L._err, routes, loc, routes, M, rank, limit)
@@ -875,7 +875,7 @@ class Executor:
         runs while the next group's Down computes, so only the last (narrow) group's push is left before y."""
         L, sp = self.layer, self.spec
         ws, rank, world, hn, cols = L._ws, L.cfg.rank, sp.W, sp.HN, sp.COLS
-        landed, off = [], 0
+        landed = []
         while True:
             kw = dict(st.kw)
             gcols = hn // stream.down_groups(sp, kw["DOWN_H"])
@@ -887,10 +887,9 @@ class Executor:
                               COL0=col0, TW=False)
             L._launch(c.take("route_sum").label, rs, routes, loc, routes, stage, M, rank)
             push = self._kernel(xfer.compile_push, sp, GROUP=gi)
-            nb = m * ncols * 2
-            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride, off)
-            landed.append((col0, ncols, off, xfer.push_flag(world, gi)))
-            off += nb
+            L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, m * ncols * 2,
+                      stride, m * col0 * 2)
+            landed.append((col0, ncols, xfer.push_flag(world, gi)))
             if c.next != "down_s":
                 return tuple(landed)
             st = c.take("down_s")
@@ -998,7 +997,7 @@ class Executor:
         cout = routes[:rows].view(-1)[: rows * hn].view(rows, hn)
         w2, sync = L._w2, (ws.gflags, ws.gepoch, L._err)
         ws.add_push(cfg.max_local_tokens * hn * 2)
-        stride, groups, landed, off = ws.gpush.shape[1], c.plan.row.groups, [], 0
+        stride, groups, landed = ws.gpush.shape[1], c.plan.row.groups, []
         beside, last = groups[-2][0] != groups[-1][0], len(groups) - 1
         while c.next == "down_lm":
             st = c.take("down_lm")
@@ -1013,7 +1012,6 @@ class Executor:
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
             rs = self._kernel(xfer.compile_route_sum, N=ncols, TOPK=sp.TOPK, COLS=cols, WGS=4 * sp.CUS,
                               WORLD=world, PITCH=hn, COL0=col0)
-            nb = m * ncols * 2
             push = self._kernel(xfer.compile_push, sp, GROUP=gi)
             side = beside and gi < last
             if side:
@@ -1024,10 +1022,9 @@ class Executor:
                 local.current.wait_stream(local.side)
             with torch.cuda.stream(local.side if side else local.current):
                 L._launch(c.take("route_sum").label, rs, cout, loc, two, stage, M, rank)
-                L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank, nb, stride,
-                          off)
-            landed.append((col0, ncols, off, xfer.push_flag(world, gi)))
-            off += nb
+                L._launch(c.take("push").label, push, ws.gsdma.desc, stage, ws.gptab, ws.gepoch, rank,
+                          m * ncols * 2, stride, m * col0 * 2)
+            landed.append((col0, ncols, xfer.push_flag(world, gi)))
         y = self._kernel(xfer.compile_y, WORLD=world, NP=hn, STRIDE=stride, GROUPS=tuple(landed), TOPK=sp.TOPK,
                          COLS=cols, WGS=4 * sp.CUS)
         local.join()

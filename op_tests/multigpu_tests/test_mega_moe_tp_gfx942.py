@@ -76,7 +76,7 @@ PARTS |= {k: "a8w4_quant_ag_stream_head_sort_det>a8w4_gateup_stream_h_rs_bm64_sh
 ROWS = """
 ds_layer_tp4   1:bg:DAR 7:bglz:DAR 13:g:DAR 37:bglz:HAR16 101:bg:HAR32 201::HAR32 611::HAR32 1500:bg:HAR64
 ds_layer_tp4   2817:bg:HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 701:bgz:WS64 2049:bG701z:WP.WFD 4097:bz:WP.WFD4
+ds_dp4         3:bgdz:DRS 11:bgz:WS16 37:b:WS32 250:G3:WS32 701:bgz:WS64 2049:bG701zn:WP.WFD 4097:bz:WP.WFD4
 mtp_layer_tp4  1:b:DAR 7:blz:DAR 29:bglz:HAR16 61::HAR32 201::HAR32 333::HAR32 1195::HAR64 4096::HAR64
 mtp_layer_tp4  4097:g:HAR64.HAR64
 mtp_dp4        3:bgdz:DRS 23::WS16 37::WS16 53::WS32 129::WS32 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
@@ -87,8 +87,8 @@ pro_dp8        1:bgdz:DRS 7:b:WS16 23::WS16 101:b:WS32 353:bgz:WS64 577:bgz:WP.W
 ROWS_MI308X = """
 ds_layer_tp4   1:bg:DAR 4:g:DAR 7:bglz:HAR16 13:g:HAR16 37:bglz:HAR16 101:bg:HAR16 201::HAR16 611::HAR16 1500:bg:HAR32
 ds_layer_tp4   2048::HAR64 2817:bg:HAR32.HAR32 3713::HAR64.HAR32 4096::HAR64.HAR64 8192:b:HAR64.HAR64.HAR64
-ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgz:WS64F 1500:b:WP.WFD
-ds_dp4         2049:bG701z:WP.WFD4 4097:bz:WP.WFD4
+ds_dp4         1:bgdz:DRS 3:bgz:WS16 11:bgz:WS16 37:b:WS16 101::WS16H 250:G1:WS32H 701:bgzn:WS64F 1500:b:WP.WFD
+ds_dp4         2049:bG701zn:WP.WFD4 4097:bz:WP.WFD4
 mtp_layer_tp4  1:b:DAR 4:g:DAR 7:blz:HAR16 29:bglz:HAR16 61::HAR16 133::HAR16 201::HAR16 333::HAR32 1195::HAR32
 mtp_layer_tp4  4096::HAR64 4097:g:HAR64.HAR64
 mtp_dp4        1:bgdz:DRS 3:bgz:WS16 23::WS16 37::WS16 53::WS16 129::WS32H 517:bgz:WS64 1201:bgz:WP.WFD 1537::WP.WFD4
@@ -632,6 +632,11 @@ def _job_basic(state, shape, M, flags):
         row["dp"] = torch.equal(layer.forward(x1[mine], tw1[mine], ids1[mine]), want)
     if "l" in flags:
         row["borrow"] = _borrow(state, shape, M)
+    if "n" in flags:
+        from aiter.ops.flydsl.mega_moe_tp_gfx942 import _kernel
+        built = _kernel.cache_info().currsize
+        layer.forward(*_batch(state, shape, M + 1, 1)[1])
+        row["next"] = _kernel.cache_info().currsize == built
     if re.search("[gG]", flags):
         row["graph"] = _graph(state, shape, M, int(re.search(r"G(\d+)|$", flags)[1] or 0))
     return {**row, "err": row["err"] | layer.poll_errors()}
@@ -642,8 +647,8 @@ def _job_basic(state, shape, M, flags):
 def test_basic(pool, expect, shape, M):
     """ROWS (shape M:columns:path; on MI308X ROWS_MI308X), one per kernel set: path, FP32 acceptance, ar ranks equal,
     call 2 (int64 ids, BF16 weights, out) bitwise call 1, padding 0. Columns: b -m basic, z workspace garbage, d DP
-    decode bitwise ar, l weights_from (also after the lender's set_weights / close), g CUDA graph, G<n> on a new layer
-    after capturing n."""
+    decode bitwise ar, l weights_from (also after the lender's set_weights / close), n M + 1 builds no kernel, g CUDA
+    graph, G<n> on a new layer after capturing n."""
     row = next((r for r in expect.rows if r[:2] == (shape, M)), None)
     if row is None:
         pytest.skip(f"{shape} M{M}: a row of the other device's tables")
@@ -652,7 +657,7 @@ def test_basic(pool, expect, shape, M):
     for r in res:
         assert r["err"] == 0 and r["path"] == path and r["ok"] and r["identical"] and r["pad"], r
         assert r["same"] and r["returned"] and r["copied"] and not r["held"], r
-        assert all(r.get(k, True) for k in ("garbage", "dp", "borrow")), r
+        assert all(r.get(k, True) for k in ("garbage", "dp", "borrow", "next")), r
         if "graph" in r:
             gr = r["graph"]
             assert gr["err"] == 0 and gr["refused"] is ("G" in flags or None), r

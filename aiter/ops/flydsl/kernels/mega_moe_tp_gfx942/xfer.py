@@ -432,7 +432,9 @@ def compile_route_sum(*, N, TOPK, COLS, WGS, WORLD, PITCH=0, COL0=0, TW=True):
 
 @functools.cache
 def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
-    assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _, _ in GROUPS), (WORLD, GROUPS)
+    # GROUPS: (first column, columns, flag) of each push. It lands m * 2 * first column bytes in, computed from the
+    # runtime m: given as a constant here, every row count would compile a kernel of its own.
+    assert WORLD & (WORLD - 1) == 0 and NP % 8 == 0 and all(n % 8 == 0 for _, n, _ in GROUPS), (WORLD, GROUPS)
     CHO = NP // 8
 
     @flyc.kernel(name=Y_NAME + ("" if SH else "_s"), known_block_size=[256, 1, 1])
@@ -458,7 +460,7 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
         flags = _rsrc(_address(p_flags), flag_words(WORLD) * 4)
         want = _epoch(p_epoch)
         peer = (lane < WORLD) & (lane != rank)
-        for col0, cols, off, at in GROUPS:
+        for col0, cols, at in GROUPS:
             CH = cols // 8
 
             def pending(at=at):
@@ -471,13 +473,13 @@ def compile_y(*, WORLD, NP, STRIDE, GROUPS, TOPK, COLS, WGS, TW=True, SH=True):
             _when(wave == 0, wait)
             gpu.barrier()
 
-            def piece(i, col0=col0, off=off, CH=CH):
+            def piece(i, col0=col0, CH=CH):
                 k = i // (m * CH)
                 j = i - k * (m * CH)
                 q = (rank + 1 + k) & (WORLD - 1)
                 t = j // CH
                 c = j - t * CH
-                v = _load(land, q * STRIDE + off + j * 16, 0, 4, aux=SYS)
+                v = _load(land, q * STRIDE + m * (col0 * 2) + j * 16, 0, 4, aux=SYS)
                 hoff = t * (WORLD * NP * 2) + (q * NP + col0) * 2 + c * 16
                 _store(home, _add_bf16(v, _load(sh, hoff, 0, 4)) if SH else v, hoff)
 
