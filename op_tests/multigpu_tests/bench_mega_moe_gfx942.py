@@ -650,7 +650,7 @@ def main():
     parser.add_argument(
         "--sdma",
         action="store_true",
-        help="layers with sdma=True (--world 4, x per 1x128)",
+        help="layers with sdma=True (x per 1x128)",
     )
     args = parser.parse_args()
     _use_model(args)
@@ -669,8 +669,8 @@ def main():
             else ["decode:4", "decode:16", "decode:24", "extend:512", "extend:2048"]
             + ["extend:" + ",".join(map(str, idle))]
         )
-    if args.sdma and (WORLD != 4 or args.x_quant != "per_1x128"):
-        parser.error("--sdma runs with --world 4 and x per 1x128")
+    if args.sdma and args.x_quant != "per_1x128":
+        parser.error("--sdma runs with x per 1x128")
     if args.tune and args.trace:
         parser.error("--tune times synthetic --cases, not a --trace")
     reason = _skip_reason(args.model)

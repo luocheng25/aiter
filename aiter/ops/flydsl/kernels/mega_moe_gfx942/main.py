@@ -91,7 +91,7 @@ def tasks(
     limit = float(swiglu_limit)
     if sdma:
         X_ROWS = npes << token_shift  # x rows of every rank's tokens
-        x_wait, tile_done = x_wait_fn(e_local), tile_done_fn(e_local)
+        x_wait, tile_done = x_wait_fn(e_local, npes), tile_done_fn(e_local, npes)
 
     @fx.struct
     class Shared:

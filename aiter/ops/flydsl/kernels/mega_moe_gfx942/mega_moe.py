@@ -8,8 +8,8 @@ kernel (``mega.py``) and finish per call, on shared row buffers; small_M
 (``small_m.py``) one kernel per decode-sized call, which needs the whole GPU.
 ``forward(..., counts=)`` takes the path ``route_policy`` (``routes.py``) picks for
 every rank's rows. Every rank builds the same instances in the same order and makes the
-same calls; a rank can receive every route, so none is dropped. With ``sdma=True`` (EP4)
-the copy engines move x and the experts' sums between the ranks while the GEMMs run
+same calls; a rank can receive every route, so none is dropped. With ``sdma=True`` the
+copy engines move x and the experts' sums between the ranks while the GEMMs run
 (``exchange.py``), on main and the hybrid path.
 
 Buffers: the main path at max_tok_per_rank 2048 / 4096 / 8192 / 16384 (EP8, top-6; EP4
@@ -17,8 +17,8 @@ about half, top-8 about 4/3) takes 0.42 / 0.82 / 1.63 / 3.24 GiB of the MORI hea
 0.21 / 0.41 / 0.81 / 1.62 GiB of device memory; the hybrid path shares them and adds
 0.02 / 0.04 / 0.07 / 0.15 GiB of device memory (its transposed scales); small_M 0.18 GiB
 of the MORI heap at 128 tokens per rank. ``sdma`` takes 0.82 instead of 0.87 GiB of the
-heap (EP4, top-6, max_tok_per_rank 8192). A capacity the kernels cannot address is
-refused before any allocation. Numerics: x is quantized to FP8 per 1x128
+heap on EP4, 1.58 instead of 1.63 on EP8 (top-6, max_tok_per_rank 8192). A capacity the
+kernels cannot address is refused before any allocation. Numerics: x is quantized to FP8 per 1x128
 (``x_quant="per_1x128"``) or per token (``"per_token"``: one scale per row, faster;
 values more than about 2^15 below their row's amax, not their 128-column group's, fall
 into FP8's subnormals); per 1x128 the GEMM accumulators rescale by the ratio of
@@ -128,13 +128,16 @@ class MegaMoEGfx942:
     ``forward_prequant`` then takes scales [T, 1]). ``check_route`` (debugging) has
     every call compare the ranks' paths first. The waits across XCDs invalidate only
     the L1: they need local VRAM mapped MTYPE_RW (amdgpu.mtype_local=0, the default),
-    whose L2 lines probes keep coherent. ``sdma`` (off by default; EP4, x per 1x128): x
-    and the experts' sums cross the ranks' links by SDMA. Against the default (MI300X,
-    DeepSeek-V4.1-Flash, uniform routing, calls back to back) 8-15% faster at 3072 to
-    16384 tokens per rank, 24-27% with only one or two ranks prefilling 4096 or 8192,
-    but 1-2% slower at 1024 and 2048 and 6-7% at 128 to 512: the last sums cross after
-    the last GEMM. It needs a KFD that makes a queue on a given engine (one per peer and
-    instance); not run on MI308X."""
+    whose L2 lines probes keep coherent. ``sdma`` (off by default; x per 1x128): x and
+    the experts' sums cross the ranks' links by SDMA. Against the default (MI300X,
+    DeepSeek-V4.1-Flash, uniform routing, calls back to back), on 4 ranks 8-15% faster
+    at 3072 to 16384 tokens per rank, 24-27% with only one or two ranks prefilling 4096
+    or 8192, but 1-2% slower at 1024 and 2048 and 6-7% at 128 to 512: the last sums
+    cross after the last GEMM. On 8 ranks, where a rank has seven links instead of three
+    and the default's GEMMs hardly wait for them, 6-14% slower with every rank
+    prefilling, 4-11% faster with three of them at 4096 or 8192 and 8-21% with one or
+    two at 2048 to 8192. It needs a KFD that makes a queue on a given engine (one per
+    peer and instance); not run on MI308X."""
 
     # MegaMoEV2's bound weights (callers that assign them get an error, not a no-op)
     _s1_w1 = _bound("_s1_w1", "w1")
@@ -192,11 +195,8 @@ class MegaMoEGfx942:
             raise TypeError(f"route_policy {route_policy!r}: expected a RoutePolicy")
         if x_quant not in X_QUANTS:
             raise ValueError(f"x_quant={x_quant!r}: expected one of {X_QUANTS}")
-        if sdma and (world_size != 4 or x_quant != "per_1x128"):
-            raise ValueError(
-                "sdma=True runs on 4 ranks with x_quant='per_1x128'; got "
-                f"world_size={world_size} x_quant={x_quant!r}"
-            )
+        if sdma and x_quant != "per_1x128":
+            raise ValueError(f"sdma=True takes x_quant='per_1x128', got {x_quant!r}")
         mtype = _mtype_local()
         if mtype not in (None, 0):
             warnings.warn(

@@ -65,7 +65,7 @@ def tasks(
     NG = gateup.n_tiles
     X_ROWS = npes << token_shift  # sdma: x rows of every rank's tokens
     if sdma:
-        x_wait, tile_done = x_wait_fn(e_local), tile_done_fn(e_local)
+        x_wait, tile_done = x_wait_fn(e_local, npes), tile_done_fn(e_local, npes)
     # The transpose: each thread copies half a row's scales with dwordx4 loads.
     assert KB % 8 == 0
 

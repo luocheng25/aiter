@@ -235,7 +235,7 @@ class SdmaRows:
 
         L, H, n = layer, layer.model_dim, layer.world_size
         tcap = 1 << L.token_shift
-        assert n == exchange.NPES and tcap <= 1 << exchange.ROW_SHIFT, (n, tcap)
+        assert tcap <= 1 << exchange.ROW_SHIFT, tcap
         inbox, outbox = (symmetric((n, tcap, H), torch.uint8) for _ in range(2))
         inbox_scale, outbox_scale = (
             symmetric((n, tcap, L.x_groups), torch.float32) for _ in range(2)
@@ -440,18 +440,22 @@ class ExtendRuntime:
         else:
             from . import exchange
 
-            row_bits = comm.row_bits(L.experts, self.wide)
-            e = {"E_LOCAL": e_local, **tasks}
             self.sort_k = launcher(
-                exchange.compile_sort, d, **e, topk=L.topk, info_row_bits=row_bits
+                exchange.compile_sort,
+                d,
+                **ep,
+                **tasks,
+                topk=L.topk,
+                info_row_bits=comm.row_bits(L.experts, self.wide),
             )
             # of bf16 x, of x quantized beforehand
             self.pack_k, self.pack_fp8_k = (
-                launcher(exchange.compile_pack, d, **e, H=H, quant=quant)
+                launcher(exchange.compile_pack, d, **ep, **tasks, H=H, quant=quant)
                 for quant in (True, False)
             )
-            self.sum_k = launcher(exchange.compile_sum, d, H=H)
-            self.reset_k = launcher(exchange.compile_reset, d, H=H)
+            self.packet_groups = exchange.packet_groups(npes, H)
+            self.sum_k = launcher(exchange.compile_sum, d, NPES=npes, H=H)
+            self.reset_k = launcher(exchange.compile_reset, d, NPES=npes, H=H)
         producers, lag = PRODUCERS, LAG
         if sdma is not None:
             producers, lag = SDMA_PRODUCERS, SDMA_LAG
@@ -555,9 +559,9 @@ class ExtendRuntime:
             pack_k, scales = self.pack_k, None
         else:
             pack_k, scales = self.pack_fp8_k, x_scale.contiguous()
-        # a workgroup for the packets, then one per token
-        call = {"pX": x.contiguous(), "pXScale": scales, "i32_grid": T + 1}
-        launch_named(pack_k, a | call)
+        # the packets' workgroups, then one per token
+        call = {"pX": x.contiguous(), "pXScale": scales}
+        launch_named(pack_k, {**a, **call, "i32_grid": self.packet_groups + T})
         launch_named(mega_k, a)
         if add_in is not None and add_in_ready is not None:
             torch.cuda.current_stream().wait_event(add_in_ready)

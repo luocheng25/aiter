@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The SDMA exchange of the main and hybrid paths (``sdma=True``, 4 ranks): x rows and
-GEMM2's sums cross the links on the copy engines (``sdma.py``) while the GEMMs run,
+"""The SDMA exchange of the main and hybrid paths (``sdma=True``): x rows and GEMM2's
+sums cross the links on the copy engines (``sdma.py``) while the GEMMs run,
 instead of by the producers' stores and GEMM2's BF16 atomics into other ranks' memory. A
 token's x row goes once to every rank that needs it, and its sum over a rank's experts
 comes back as one row.
@@ -15,7 +15,7 @@ after prep and plan:
 1. sort: every token's x and sum row on every rank; their counts per key, to the ranks'
    boards.
 2. pack: x -> FP8 once per token, into inbox[me] and outbox[q] of every rank q that
-   needs it, in key order. Its first workgroup writes the packets of queue q: per key
+   needs it, in key order. Its first workgroups write the packets of queue q: per key
    POLL packed[q][key], COPY its x rows to q's inbox[me], FENCE q's X_FLAG; then per
    key POLL done[key], COPY the sum rows it finished from acc[q] to q's land[me], FENCE
    q's ROW_FLAG.
@@ -70,32 +70,31 @@ from .hw import _u, kernel_launcher
 from .large_m.util import pack_bf16x2_rne
 from .mega import OOB_OFFSET, P2P_AUX
 from .mem import _load_i32, _rsrc, _rsrc_of, _store, raw_load, raw_store
+from .protocol import EP_SIZES
 
-NPES = 4  # pack_rows and sum_rows hold a dword per rank
-QUEUES = NPES - 1  # queue k goes to rank (me + 1 + k) % NPES
+RANKS = max(EP_SIZES)  # what the board and the counters have room for
 ROW_SHIFT = 14  # X_FLAG, ROW_FLAG: at most 2^14 rows from a rank
 SORT_THREADS = 256  # tokens per workgroup of the sort
 RETURN_KEYS = 2  # keys whose sum rows go home in one COPY
 
 # A rank's board, the i32 words the other ranks write, by offset: X_COUNT and ROW_COUNT
-# [NPES][MAX_KEYS], the x rows source s sends for keys <= k and the sum rows it takes back
+# [RANKS][MAX_KEYS], the x rows source s sends for keys <= k and the sum rows it takes back
 # for keys <= k; a word per source, 256 bytes apart from the next flag, SORT_FLAG (its
 # counts are there: the epoch), X_FLAG and ROW_FLAG (rows landed).
-X_COUNT, ROW_COUNT = 0, NPES * MAX_KEYS
-SORT_FLAG = 2 * NPES * MAX_KEYS
+X_COUNT, ROW_COUNT = 0, RANKS * MAX_KEYS
+SORT_FLAG = 2 * RANKS * MAX_KEYS
 X_FLAG, ROW_FLAG = SORT_FLAG + 64, SORT_FLAG + 128
 BOARD_INTS = SORT_FLAG + 192
-# Its own counters: EPOCH, the calls done; PACKED [NPES][MAX_KEYS], x rows packed per
-# destination and key; DONE [MAX_KEYS], GEMM2 tiles done per key; the sort's HIST
-# [TABLES][MAX_KEYS] and SORTED; X_SENT [NPES][MAX_KEYS], x rows to rank q for keys <= k.
+# Its own counters: EPOCH, the calls done; PACKED [RANKS][MAX_KEYS], x rows packed per
+# destination and key; DONE [MAX_KEYS], GEMM2 tiles done per key; the sort's HIST [2 RANKS
+# + 2][MAX_KEYS] and SORTED; X_SENT [RANKS][MAX_KEYS], x rows to rank q for keys <= k.
 # reset zeroes PACKED up to X_SENT.
-TABLES = 2 * NPES + 2
 EPOCH, PACKED = 0, 64
-DONE = PACKED + NPES * MAX_KEYS
+DONE = PACKED + RANKS * MAX_KEYS
 HIST = DONE + MAX_KEYS
-SORTED = HIST + TABLES * MAX_KEYS
+SORTED = HIST + (2 * RANKS + 2) * MAX_KEYS
 X_SENT = SORTED + 64
-COUNTER_INTS = X_SENT + NPES * MAX_KEYS
+COUNTER_INTS = X_SENT + RANKS * MAX_KEYS
 
 
 def _reached(address, target):
@@ -121,13 +120,32 @@ def _key(block, starts, at):
     longest = (starts[at + 8] + 7) >> 3
     over = (longest - 1) >> (MAX_KEYS.bit_length() - 1)
     shift = fx.Int32(0)
-    # up to 520 blocks a queue (every route of 4 x 16384 tokens, top-8, to one rank)
-    for bit in range_constexpr(4):
+    # up to 1028 blocks a queue (every route of 8 x 16384 tokens, top-8, to one rank)
+    for bit in range_constexpr(5):
         shift = shift + (over >= 1 << bit).select(fx.Int32(1), fx.Int32(0))
     return queue_place(block, starts, at) >> shift
 
 
-def x_wait_fn(E_LOCAL):
+def _load_ranks(ptr, tcap, NPES, place):
+    """Row ``place`` (wave uniform) of an i32 [tcap][NPES] table, a value per rank."""
+    rsrc = _rsrc_of(ptr, tcap * (NPES * 4))
+    rows = [
+        Vec(raw_load(T.i32x4, rsrc, place * (NPES * 4) + part * 16))
+        for part in range(NPES // 4)
+    ]
+    return [_u(fx.Int32(rows[q // 4][q % 4])) for q in range(NPES)]
+
+
+def _store_ranks(ptr, tcap, place, values):
+    """``values``, one per rank, into row ``place`` (per lane) of such a table."""
+    NPES = len(values)
+    rsrc = _rsrc_of(ptr, tcap * (NPES * 4))
+    for i in range(0, NPES, 4):
+        row = Vec.from_elements(values[i : i + 4], fx.Int32).ir_value()
+        raw_store(row, rsrc, place * (NPES * 4) + i * 4)
+
+
+def x_wait_fn(E_LOCAL, NPES):
     """x_wait(a, block): wave 0 of a GEMM1 task whose first block is ``block`` waits for
     its x rows from the other ranks (``a``: the mega kernel's arguments)."""
     PLAN_QSTART = layout(E_LOCAL, NPES)["PLAN_QSTART"]
@@ -146,7 +164,7 @@ def x_wait_fn(E_LOCAL):
     return x_wait
 
 
-def tile_done_fn(E_LOCAL):
+def tile_done_fn(E_LOCAL, NPES):
     """tile_done(a, tid, block): the end of a GEMM2 tile of the task whose first block is
     ``block``: once its adds landed, one more tile of its key done."""
     PLAN_QSTART = layout(E_LOCAL, NPES)["PLAN_QSTART"]
@@ -174,7 +192,7 @@ def _task_first_block(row, base, total, tail_min, main_only):
     return (within < large * 256).select((base >> 7) + 2 * (within >> 8), block)
 
 
-def compile_sort(E_LOCAL, *, topk, info_row_bits, tail_min=None):
+def compile_sort(E_LOCAL, NPES, *, topk, info_row_bits, tail_min=None):
     """The tokens' order per destination (a workgroup per SORT_THREADS tokens, a token
     per thread): x_row / sum_row [NPES][tcap] (a token's x / sum row at rank q, -1: none;
     at this rank the token itself), pack_order [tcap] (tokens by the first key any
@@ -189,7 +207,7 @@ def compile_sort(E_LOCAL, *, topk, info_row_bits, tail_min=None):
     PLAN_WORDS = PLAN_QSTART + NPES * 9
     # The tables: per destination the last key and the first key, the packing order, the
     # summing order.
-    FIRST, PACK, SUM = NPES, 2 * NPES, 2 * NPES + 1
+    FIRST, PACK, SUM, TABLES = NPES, 2 * NPES, 2 * NPES + 1, 2 * NPES + 2
     WORDS = TABLES * MAX_KEYS
     L_HIST, L_OFFSET, L_TOTAL, L_START = (PLAN_WORDS + i * WORDS for i in range(4))
     NT, WAVES = SORT_THREADS, SORT_THREADS // 64
@@ -336,16 +354,10 @@ def compile_sort(E_LOCAL, *, topk, info_row_bits, tail_min=None):
                 sums.append((me == q).select(token, sent[q].select(place[q], none)))
                 _store(pXRow, q * tcap + token, (me == q).select(token, x_row))
                 _store(pSumRow, q * tcap + token, sums[q])
-            for rows, table_rows, order, j in (
-                (packs, pPackRows, pPackOrder, PACK),
-                (sums, pSumRows, pSumOrder, SUM),
-            ):
-                raw_store(
-                    Vec.from_elements(rows, fx.Int32).ir_value(),
-                    _rsrc_of(table_rows, num_tokens * (NPES * 4)),
-                    place[j] * (NPES * 4),
-                )
-                _store(order, place[j], token)
+            _store_ranks(pPackRows, tcap, place[PACK], packs)
+            _store_ranks(pSumRows, tcap, place[SUM], sums)
+            _store(pPackOrder, place[PACK], token)
+            _store(pSumOrder, place[SUM], token)
 
     return kernel_launcher(sdma_sort_kernel, threads=NT, grid="num_groups")
 
@@ -363,7 +375,7 @@ def _slots(n, lane):
     return (upto - n) * sdma.SLOT, _u(fx.Int32(last))
 
 
-def _packet_writers(E_LOCAL, *, H, tail_min):
+def _packet_writers(E_LOCAL, NPES, *, H, tail_min):
     """-> (put_x_rows, put_sum_rows, count_tiles). The first two write a wave's queue's
     packets from ``wptr`` on, a lane per key; ``q``: the arguments ``a``, the ``lane``,
     the queue's ``peer`` rank and that rank's ``board``, the call's ``epoch``, the
@@ -480,31 +492,38 @@ def _packet_writers(E_LOCAL, *, H, tail_min):
     return put_x_rows, put_sum_rows, count_tiles
 
 
-def compile_pack(E_LOCAL, *, H, tail_min=None, quant=True):
-    """Workgroup 0 writes the queues' packets, a wave per queue: the x rows first, in a
-    submission of their own (GEMM1's first tasks wait for them), the sum rows once every
-    peer's sort is over. Workgroup 1 + i packs token pack_order[i]: its bf16 row (or,
-    ``quant`` False, its FP8 row and scales) -> the FP8 row and scales in inbox[me] at the
-    token and in outbox[q] at its x row there, then packed[q][key] += 1. One dispatch: the
-    packets need the sort's counts only, so the first rows leave while others are
-    packed."""
-    WAVES = H // 1024
+def packet_groups(NPES, H):
+    """The workgroups of the pack kernel that write packets, a wave per queue (queue k
+    goes to rank (me + 1 + k) % NPES)."""
+    return -(-(NPES - 1) // (H // 1024))
+
+
+def compile_pack(E_LOCAL, NPES, *, H, tail_min=None, quant=True):
+    """The first ``packet_groups`` workgroups write the queues' packets: the x rows
+    first, in a submission of their own (GEMM1's first tasks wait for them), the sum rows
+    once every peer's sort is over. Workgroup i after them packs token pack_order[i]: its
+    bf16 row (or, ``quant`` False, its FP8 row and scales) -> the FP8 row and scales in
+    inbox[me] at the token and in outbox[q] at its x row there, then packed[q][key] += 1.
+    One dispatch: the packets need the sort's counts only, so the first rows leave while
+    others are packed."""
+    WAVES, WRITERS = H // 1024, packet_groups(NPES, H)
     scale_bytes = H // 128 * 4
     put_x_rows, put_sum_rows, count_tiles = _packet_writers(
-        E_LOCAL, H=H, tail_min=tail_min
+        E_LOCAL, NPES, H=H, tail_min=tail_min
     )
-    assert H % 1024 == 0 and WAVES >= QUEUES and E_LOCAL <= 64 * WAVES
+    assert H % 1024 == 0 and max(E_LOCAL, MAX_KEYS) <= 64 * WAVES
 
     @fx.struct
     class Shared:
         words: fx.Array[fx.Int32, MAX_KEYS, 16]
 
     @flyc.jit
-    def write_packets(a, lds):
+    def write_packets(a, lds, wg):
         tid = fx.Int32(fx.thread_idx.x)
-        lane, wave = tid % 64, _u(tid // 64)
-        # the waves past the queues only meet the barriers
-        k = fx.min(wave, fx.Int32(QUEUES - 1))
+        lane = tid % 64
+        k = wg * WAVES + _u(tid // 64)
+        writes = k < NPES - 1  # the waves past the queues only meet the barriers
+        k = fx.min(k, fx.Int32(NPES - 2))
         ring, page, bell, done, wptr = sdma.open_queue(_addr(a["pQueues"], 0), k)
         peer = (a["me"] + 1 + k) & (NPES - 1)
         q = SimpleNamespace(
@@ -517,10 +536,10 @@ def compile_pack(E_LOCAL, *, H, tail_min=None, quant=True):
             page=page,
             bell=bell,
         )
-        if wave < QUEUES:
+        if writes:
             wptr = put_x_rows(q, wptr)
         count_tiles(a, tid, lds)
-        if wave < QUEUES:
+        if writes:
             _reached(_addr(a["pBoard"], SORT_FLAG + peer), q.epoch)
             put_sum_rows(q, wptr, lds[lane], done)
 
@@ -529,10 +548,9 @@ def compile_pack(E_LOCAL, *, H, tail_min=None, quant=True):
         tid = fx.Int32(fx.thread_idx.x)
         lane, wave = tid % 64, _u(tid // 64)
         me, tcap = a["me"], a["tcap"]
-        token = _u(a["pPackOrder"][place])
-        rows_rsrc = _rsrc_of(a["pPackRows"], tcap * (NPES * 4))
-        cells = Vec(raw_load(T.i32x4, rows_rsrc, place * (NPES * 4)))
-        cells = [_u(fx.Int32(cells[q])) for q in range(NPES)]
+        token = a["pPackOrder"][place]
+        cells = _load_ranks(a["pPackRows"], tcap, NPES, place)
+        token = _u(token)
         # 16 columns per lane, 8 lanes per 128-column group
         col = wave * 1024 + lane * 16
         group = wave * 8 + lane // 8
@@ -585,10 +603,10 @@ def compile_pack(E_LOCAL, *, H, tail_min=None, quant=True):
     def sdma_pack_kernel(**a):
         wg = fx.Int32(fx.block_idx.x)
         lds = fx.SharedAllocator().allocate(Shared).peek().words.ptr
-        if wg == 0:
-            write_packets(a, lds)
+        if wg < WRITERS:
+            write_packets(a, lds, wg)
         else:
-            pack(a, wg - 1)
+            pack(a, wg - WRITERS)
 
     # The packing needs fewer than 64 VGPRs, 8 waves per SIMD; the packets' code would
     # take 80 and leave every workgroup 6.
@@ -602,7 +620,7 @@ def compile_pack(E_LOCAL, *, H, tail_min=None, quant=True):
     )
 
 
-def compile_sum(*, H):
+def compile_sum(NPES, *, H):
     """out[t] = acc[me][t] + the landed rows of t + add_in[t] (an i64 address, 0: none;
     LLVM takes a pointer argument for non-null), summed in FP32 and rounded once to BF16:
     ``num_groups`` persistent workgroups take the tokens in sum_order, the order the rows
@@ -623,7 +641,6 @@ def compile_sum(*, H):
         me, tcap, num_groups = a["me"], a["tcap"], a["num_groups"]
         epoch = _epoch(a)
         acc, land, add_in = _addr(a["pAcc"], 0), _addr(a["pLand"], 0), a["add_in"]
-        rows_rsrc = _rsrc_of(a["pSumRows"], tcap * (NPES * 4))
         # Every load of a token before the first wait, and a lane's 16 B beside its
         # neighbours' (1 KiB a load): with the lane's 32 B in a row instead, both its
         # loads touch every cache line and the sum reads 2.8 rather than 3.9 TB/s
@@ -632,9 +649,8 @@ def compile_sum(*, H):
         for i in range(fx.Int32(fx.block_idx.x), a["num_tokens"], num_groups):
             place = fx.Int32(i)
             token = a["pSumOrder"][place]
-            cells = Vec(raw_load(T.i32x4, rows_rsrc, place * (NPES * 4)))
+            rows = _load_ranks(a["pSumRows"], tcap, NPES, place)
             token = _u(token)
-            rows = [_u(fx.Int32(cells[q])) for q in range(NPES)]
             if wave == 0:
                 rows_landed(a, epoch, rows)
             # No L1 invalidation: a landed row is read once, here, after its flag, and
@@ -664,9 +680,12 @@ def compile_sum(*, H):
         # One poller per queue: with every workgroup of the reset (1216) polling its
         # page the copies still running crawled, and calls took 1.3 to 3 times as long
         # (MI300X).
-        if (fx.Int32(fx.block_idx.x) == 0) & (wave < QUEUES):
-            page = load_i64_global(_addr(a["pQueues"], wave * 4 + 1, 8))
-            _reached(page + sdma.DONE, _sys_load_at(page + sdma.WPTR))
+        if fx.Int32(fx.block_idx.x) == 0:
+            for r in range_constexpr(packet_groups(NPES, H)):
+                k = r * WAVES + wave
+                if k < NPES - 1:
+                    page = load_i64_global(_addr(a["pQueues"], k * 4 + 1, 8))
+                    _reached(page + sdma.DONE, _sys_load_at(page + sdma.WPTR))
 
     pointers = ("pOut", "pAcc", "pLand", "pSumOrder", "pSumRows", "pBoard", "pQueues")
     return kernel_launcher(
@@ -679,7 +698,7 @@ def compile_sum(*, H):
     )
 
 
-def compile_reset(*, H):
+def compile_reset(NPES, *, H):
     """The end of a call, this rank's queues idle: ``num_groups`` persistent workgroups
     zero the rows of acc the call used; workgroup 0 zeroes the counters, sets the flags
     the other ranks' queues wrote (the call's last ones landed: a task or a token waited
