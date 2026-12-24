@@ -34,8 +34,7 @@ Q_SET = 64 * 8 * 4
 Q_LDS = 2 * Q_SET
 NW = 10
 E_MAX = 512
-TW_MAX = 1024
-T_LDS = (3 * E_MAX + 16 + TW_MAX) * 4
+T_LDS = (4 * E_MAX + 16) * 4
 TICK_Q = 16
 XCDS_MAX = 8
 TICK_WORDS = TICK_Q * (XCDS_MAX + 1)
@@ -54,6 +53,13 @@ def _pin(value):
     raw = _raw(value)
     out = llvm.inline_asm(raw.type, [raw], "", "=v,0", has_side_effects=True)
     return Vec(out) if isinstance(value, Vec) else type(value)(out)
+
+
+def _own(address):
+    """The address in scalar registers of its own: a kernel argument else stays part of the 16 registers loaded at once,
+    and where one of them is spilled, all 16 come back for every use."""
+    lo, hi = [fx.Uint32(_uniform(_pin(fx.Int32(v)))) for v in (address, address >> fx.Int64(32))]
+    return fx.Int64(hi) * fx.Int64(1 << 32) + fx.Int64(lo)
 
 
 def _bf16_rne_bits(value):
@@ -134,7 +140,10 @@ def _decode_half(nib, lut, h):
 
 def compile_gateup_lm(spec):
     """The VALU work of a stage (W decode, epilogue) comes in units of 1-7 instructions, so 1-3 of them follow each
-    MFMA. In the K loop of a one-block tile the second pack's stages write and read no x and issue no MFMA."""
+    MFMA. In the K loop of a one-block tile the second pack's stages write and read no x and issue no MFMA.
+    An expert's last block with at most 16 rows (few) is not a block of a tile: its one 16-row slice runs beside the
+    expert's last tile, its MFMAs after the second pack's on the weights that tile holds anyway. A tile of its own
+    would read and decode all of the weights once more for these rows."""
     N, K, E, WORLD, XCDS, CUS = 2 * spec.I, spec.H, spec.E, spec.W, spec.XCDS, spec.CUS
     SWIGLU_LIMIT, P, PF, WPF = spec.LIMIT, 2, 2, 2
     assert E <= E_MAX and CUS % XCDS == 0, (E, CUS)
@@ -168,30 +177,33 @@ def compile_gateup_lm(spec):
     NH = 16
     NDYN = 4
     KEYS = [(p, r, gu) for p in range(P) for r in range(4) for gu in range(2)]
+    FEW_KEYS = [(P, 0, gu) for gu in range(2)]
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
     XR_AT = TM + T_LDS
+    FEW_AT = XR_AT + WORLD * (E + 1) * 4
     act_clamp, act_fn = ACTS[spec.ACT].clamp, ACTS[spec.ACT].act
     XAG_AT = xag_flag(WORLD)
 
     def body(tid, lane, wave, L, lds, ptrs, M, xr):
         p_x, p_w, p_d, p_land, p_cnt, p_ids, p_se, p_nv, p_ws, p_xs, p_tk = ptrs
-        grp = wave >> 2
+        grp, tid_ = wave >> 2, tid
         g4, r16 = lane >> 4, lane & 15
-        nv = _uniform(fx.Int32(_load(_rsrc(_address(p_nv), 4), 0, 0, 1)[0]))
+        nv = _uniform(fx.Int32(_load(_rsrc(p_nv, 4), 0, 0, 1)[0]))
         nblk = (nv + 63) // 64
-        x_rsrc = _rsrc(_address(p_x), M * K)
-        xs_rsrc = _rsrc(_address(p_xs), M * 4)
-        ids_rsrc = _rsrc(_address(p_ids), nblk * 256)
-        se_rsrc = _rsrc(_address(p_se), nblk * 4)
+        x_rsrc = _rsrc(p_x, M * K)
+        xs_rsrc = _rsrc(p_xs, M * 4)
+        ids_rsrc = _rsrc(p_ids, nblk * 256)
+        se_rsrc = _rsrc(p_se, nblk * 4)
         zero = Vec.filled(4, 0.0, fx.Float32)
         a_row = tid >> 3
-        a_col = (tid & 7) * 16
         a_w = lds + a_row * 128 + ((a_row ^ (tid & 7)) & 7) * 16
         a_r = [lds + r16 * 128 + ((r16 ^ (2 * g4 + h)) & 7) * 16 for h in range(2)]
+        few_w = lds + FEW_AT + (tid >> 5) * 128 + (((tid >> 5) ^ ((tid & 31) >> 2)) & 7) * 16 + (tid & 3) * 4
 
         first_at, last_at, before_at = lds + TM, lds + TM + 4 * E_MAX, lds + TM + 8 * E_MAX
         wtot_at, dummy = lds + TM + 12 * E_MAX, lds + TM + 12 * E_MAX + 32
+        few_at = lds + TM + 12 * E_MAX + 64
         _lds_put(first_at + tid * 4, 0)
         _lds_put(last_at + tid * 4, -1)
         gpu.barrier()
@@ -206,10 +218,16 @@ def compile_gateup_lm(spec):
                 tail = ok & ((b + i + 1 == nblk) | (v[i + 2] != e))
                 _lds_put(head.select(first_at + e * 4, dummy), b + i)
                 _lds_put(tail.select(last_at + e * 4, dummy), b + i)
+                row16 = _load_if(ids_rsrc, tail, (b + i) * 256 + 64, 1)[0]
+                _lds_put(tail.select(few_at + e * 4, dummy), fx.Int32(row16) & 0xFFFFFF)
 
         _loop(0, nblk, 512 * 8, bounds)
         gpu.barrier()
-        tiles = (_lds_word(last_at + tid * 4) - _lds_word(first_at + tid * 4) + P) // P
+        first_, last_ = _lds_word(first_at + tid * 4), _lds_word(last_at + tid * 4)
+        few_ = ((last_ > first_) & (_lds_word(few_at + tid * 4) >= M)).select(fx.Int32(1), fx.Int32(0))
+        _lds_put(few_at + tid * 4, few_)
+        _lds_put(last_at + tid * 4, last_ - few_)
+        tiles = (last_ - few_ - first_ + P) // P
         incl = tiles
         for d in (1, 2, 4, 8, 16, 32):
             other = _bpermute(((lane - d) & 63) * 4, incl)
@@ -240,22 +258,25 @@ def compile_gateup_lm(spec):
         gpu.barrier()
 
         def tile_of(t, e, uni=lambda v: v):
+            """The tile's first block, and its blocks (1 .. P) + 4 if few rows run beside it."""
             b0 = uni(_lds_word(first_at + e * 4) + P * (t - _lds_word(before_at + e * 4)))
             left = uni(_lds_word(last_at + e * 4)) - b0 + 1
-            return b0, (left < P).select(left, fx.Int32(P))
+            few = (left <= P).select(uni(_lds_word(few_at + e * 4)), fx.Int32(0))
+            return b0, (left < P).select(left, fx.Int32(P)) + 4 * few
 
         def search_wave(t):
             def last(ok):
                 m = rocdl.ballot(T.i64, _raw(ok))
                 return fx.Int32(llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [m], [], [])) - 1
 
-            e8 = _uniform(last(_lds_word(before_at + lane * 32) <= t) * 8)
-            return _uniform(e8 + last((lane < 8) & (_lds_word(before_at + (e8 + (lane & 7)) * 4) <= t)))
+            ln = _pin(lane)
+            e8 = _uniform(last(_lds_word(before_at + ln * 32) <= t) * 8)
+            return _uniform(e8 + last((ln < 8) & (_lds_word(before_at + (e8 + (ln & 7)) * 4) <= t)))
 
         p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit = xr
-        xrow_rsrc = _rsrc(_address(p_xrow), M * 4)
-        need_rsrc = _rsrc(_address(p_xneed), WORLD * E * 4)
-        base = x_tag(_uniform(fx.Int32(_load(_rsrc(_address(p_epoch), 4), 0, 0, 1, aux=SYS)[0])), 0)
+        xrow_rsrc = _rsrc(p_xrow, M * 4)
+        need_rsrc = _rsrc(p_xneed, WORLD * E * 4)
+        base = x_tag(_uniform(fx.Int32(_load(_rsrc(p_epoch, 4), 0, 0, 1, aux=SYS)[0])), 0)
         xr_need, xr_seen = lds + XR_AT, lds + XR_AT + WORLD * E * 4
         _loop(tid, WORLD * E, 512, lambda i: _lds_put(xr_need + ((i % E) * WORLD + i // E) * 4,
                                                       _load(need_rsrc, i * 4, 0, 1)[0]))
@@ -271,9 +292,9 @@ def compile_gateup_lm(spec):
                     need, seen = (lane == src).select(nv[src], need), (lane == src).select(sv[src], seen)
 
                 def spin():
-                    err = _rsrc(_address(p_err), 4)
+                    err = _rsrc(p_err, 4)
                     failed = fx.Int32(_load(err, 0, 0, 1, aux=SYS)[0]) != 0
-                    flags = _rsrc(_address(p_flags), (XAG_AT + WORLD) * 4)
+                    flags = _rsrc(p_flags, (XAG_AT + WORLD) * 4)
 
                     def poll():
                         got = fx.Int32(_load(flags, live.select(lane * 4, fx.Int32(_DROP)), XAG_AT * 4, 1, aux=SYS)[0])
@@ -282,13 +303,13 @@ def compile_gateup_lm(spec):
                     late, (got,) = _spin(poll, failed.select(fx.Int32(0), limit), carry=1)
                     _lds_store(xr_seen, [fx.Int32(rocdl.readlane(T.i32, _raw(got), fx.Int32(src).ir_value()))
                                          for src in range(WORLD)])
-                    _when(late & (lane == 0), lambda: atomic_or_global_at(_address(p_err), ERR_ENTRY))
+                    _when(late & (lane == 0), lambda: atomic_or_global_at(p_err, ERR_ENTRY))
 
                 _when(_ballot_any(live & (seen < need)), spin)
 
             _when(wave == 0, wave0)
 
-        tk = _address(p_tk)
+        tk = p_tk
         tk_rsrc = _rsrc(tk, TICK_WORDS * 4)
         tk_at = wtot_at
 
@@ -329,15 +350,17 @@ def compile_gateup_lm(spec):
 
             _when(tid == 0, fn)
 
-        def sid_loads(b0):
-            return [_load(ids_rsrc, (b0 * 64 + 64 * p + a_row) * 4, 0, 1)[0] for p in range(P)]
+        def sid_loads(b0, nb):
+            t = _pin(tid)
+            at = [b0 * 64 + 64 * p + (t >> 3) for p in range(P)] + [(b0 + (nb & 3)) * 64 + (t >> 5)]
+            return [_load(ids_rsrc, i * 4, 0, 1)[0] for i in at]
 
         def a_live(nb, sids):
             out = []
-            for p in range(P):
+            for p in range(P + 1):
                 token = fx.Int32(sids[p]) & 0xFFFFFF
                 ok = token < M
-                out.append((token, ok & (fx.Int32(p) < nb) if p > 0 else ok))
+                out.append((token, ok & (nb >= 4) if p == P else ok & (fx.Int32(p) < (nb & 3)) if p > 0 else ok))
             return out
 
         def row_loads(nb, sids):
@@ -346,36 +369,42 @@ def compile_gateup_lm(spec):
         def a_offs(nb, sids, rows=None):
             live = a_live(nb, sids)
             rows = [token for token, _ in live] if rows is None else [fx.Int32(r) for r in rows]
-            return [ok.select(r * K + a_col, fx.Int32(_DROP)) for (_, ok), r in zip(live, rows)]
+            t = _pin(tid)
+            cols = [(t & 7) * 16] * P + [(t & 31) * 4]
+            return [ok.select(r * K + col, fx.Int32(_DROP)) for (_, ok), r, col in zip(live, rows, cols)]
 
         def context(nt, b0, nb, e):
             cb = nt * BNC + wave
             okc = cb < I16
             return dict(
                 nb=nb,
+                few=nb >= 4,
                 okc=okc,
-                w=_rsrc(_address(p_w) + fx.Int64(e) * W_BYTES, W_BYTES),
-                d=_rsrc(_address(p_d) + fx.Int64(e) * D_BYTES, D_BYTES),
+                w=_rsrc(p_w + fx.Int64(e) * W_BYTES, W_BYTES),
+                d=_rsrc(p_d + fx.Int64(e) * D_BYTES, D_BYTES),
                 wvo=okc.select(lane * 16, fx.Int32(_DROP)),
                 dvo=okc.select(lane * 4, fx.Int32(_DROP)),
                 wg=cb * (NBLK * W16_BLOCK_BYTES),
                 wu=(cb + I16) * (NBLK * W16_BLOCK_BYTES),
                 dg=cb * (KD * W16_D_BLOCK_BYTES),
                 du=(cb + I16) * (KD * W16_D_BLOCK_BYTES),
-                ws=_rsrc(_address(p_ws) + fx.Int64(e) * (N * 4), N * 4),
+                ws=_rsrc(p_ws + fx.Int64(e) * (N * 4), N * 4),
             )
 
         def out_of(nt, b0, nb):
+            nb, few = nb & 3, nb >> 2
+            ln = _pin(lane)
+            r16, g4 = ln & 15, ln >> 4
             cb = nt * BNC + wave
             okc = cb < I16
-            rs = _rsrc(_address(p_land) + fx.Int64(b0) * GBLK, P * GBLK)
+            rs = _rsrc(p_land + fx.Int64(b0) * GBLK, (P + 1) * GBLK)
             qvo, svo = [], []
-            for p in range(P):
-                live = fx.Int32(p) < nb
-                qvo.append((live & okc).select(p * GBLK + r16 * I + 16 * cb + 4 * g4, fx.Int32(_DROP)))
+            for p in range(P + 1):
+                live, at = (fx.Int32(p) < nb, p * GBLK) if p < P else (few > 0, nb * GBLK)
+                qvo.append((live & okc).select(at + r16 * I + 16 * cb + 4 * g4, fx.Int32(_DROP)))
                 sok = live & (wave == 0) & (g4 == 0)
-                svo.append(sok.select(p * GBLK + 64 * I + nt * 256 + r16 * 8, fx.Int32(_DROP)))
-            return dict(rs=rs, qvo=qvo, svo=svo, b0=b0, nb=nb)
+                svo.append(sok.select(at + 64 * I + nt * 256 + r16 * 8, fx.Int32(_DROP)))
+            return dict(rs=rs, qvo=qvo, svo=svo, b0=b0, nb=nb + few)
 
         def load_w(cx, j):
             g = _load(cx["w"], cx["wvo"], cx["wg"] + j * W16_BLOCK_BYTES, 4)
@@ -411,7 +440,8 @@ def compile_gateup_lm(spec):
             return units
 
         def ep_tab(old, p):
-            tab = old[1]
+            tab, ln = old[1], _pin(lane)
+            r16, g4 = ln & 15, ln >> 4
             return (_lds_vec(tab + (64 * p + 4 * r16) * 4, 4, fx.Float32),
                     _lds_vec(tab + 1024 + (16 * wave + 4 * g4) * 4, 4, fx.Float32),
                     _lds_vec(tab + 1536 + (16 * wave + 4 * g4) * 4, 4, fx.Float32))
@@ -499,6 +529,16 @@ def compile_gateup_lm(spec):
         def load_a(aoff, kb, p):
             return _load(x_rsrc, aoff[p], kb * 128, 4)
 
+        def few_x(cx, aoff, kb, store=None):
+            """The few rows' x of K block kb, a dword a thread. No load without such rows: even dropped ones, in every K
+            block, cost 1% of the kernel."""
+            def go():
+                if store:
+                    store()
+                return _u32s(_load(x_rsrc, aoff[P], kb * 128, 1))
+
+            return fx.Uint32(_if_vals(cx["few"], go, lambda: _u32s([0]), [T.i32])[0])
+
         def read_a(slot):
             return [[w for h in range(2) for w in _lds_vec(a_r[h] + slot * PB + r * 2048, 4)] for r in range(4)]
 
@@ -531,18 +571,21 @@ def compile_gateup_lm(spec):
                     fn()
 
         def count(o):
-            cnt = _address(p_cnt)
+            cnt = p_cnt
             _when(tid < o["nb"], lambda: atomic_add_global_at(cnt + fx.Int64(((o["b0"] + tid) // CHB) * 4), 1))
 
-        def etab_load(b0, nt, e_ws):
+        def etab_load(b0, nb, nt, e_ws):
+            tid = _pin(tid_)
             c = tid - 256
             ch = (c & 127) + nt * 128
             ok = (tid >= 256) & (ch < I)
-            sid = _load(ids_rsrc, (tid < 64 * P).select((b0 * 64 + tid) * 4, fx.Int32(_DROP)), 0, 1)[0]
+            at = b0 * 64 + tid - (tid >= 64 * P).select((P - (nb & 3)) * 64, fx.Int32(0))
+            sid = _load(ids_rsrc, (tid < 64 * P + 16).select(at * 4, fx.Int32(_DROP)), 0, 1)[0]
             cs = _load(e_ws, ok.select((ch + (c >> 7) * I) * 4, fx.Int32(_DROP)), 0, 1)[0]
             return sid, cs
 
         def etab_addr(tab):
+            tid = _pin(tid_)
             rw = tid & 255
             xs_at = tab + ((rw & ~63) + 4 * (rw & 15) + ((rw >> 4) & 3)) * 4
             return (tid < 256).select(xs_at, tab + 1024 + (tid - 256) * 4)
@@ -575,8 +618,34 @@ def compile_gateup_lm(spec):
                     rocdl.sched_group_barrier(0x402, n, 0)
             st["acc"].update(new)
 
-        def stage(st, kb, p, cx, aoff, nxt, kn, old=None, tail=None, act=None):
+        def few_mfmas(st, cx, slot, first):
+            had = [zero if first else st["acc"][k] for k in FEW_KEYS]
+
+            def go():
+                aw = [w for h in range(2) for w in _lds_vec(a_r[h] + FEW_AT + slot * 2048, 4)]
+                rocdl.sched_barrier(0)
+                acc = list(had)
+                for c in range(4):
+                    for gu, h in enumerate(st["held"]):
+                        acc[gu] = _mfma(_pack64(h[2 * c], h[2 * c + 1]), _pack64(aw[2 * c], aw[2 * c + 1]), acc[gu])
+                return [_raw(a) for a in acc]
+
+            out = _if_vals(cx["okc"] & cx["few"], go, lambda: [_raw(a) for a in had], [T.f32x4] * 2)
+            st["acc"].update({k: Vec(v) for k, v in zip(FEW_KEYS, out)})
+
+        def few_out(old):
+            d = {}
+            for fn, _ in ep1_units(old, P, 0, ep_tab(old, P), d):
+                fn()
+            ep_x(P, 0, d["m"])
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _stage_end()
+            for fn, _ in ep2_units(old, P, 0, d["xb"], ep_rd(P, 0)):
+                fn()
+
+        def stage(st, kb, p, cx, aoff, nxt, kn, old=None, tail=None, act=None, odd=None):
             first = isinstance(kb, int) and kb == 0
+            odd = kb % 2 if odd is None else odd
             s_g = kb * P + p if isinstance(kb, int) else None
             last = tail == TAIL - 1 and p == P - 1
             half = act == "half"
@@ -591,6 +660,14 @@ def compile_gateup_lm(spec):
                 st["a_q"].append(load_a(nxt["aoff"], t // P, t % P))
             else:
                 st["a_q"].append(load_a(aoff, kb + (p + PF + 1) // P, (p + PF + 1) % P))
+            if p == 0:
+                word = st["few_q"].pop(0)
+                put = lambda: _lds_store(few_w + odd * 2048, [word])
+                if tail is not None and tail >= TAIL - 2:
+                    _when(cx["few"], put)
+                    st["few_q"].append(few_x(nxt["cx"], nxt["aoff"], 2 - TAIL + tail))
+                else:
+                    st["few_q"].append(few_x(cx, aoff, kb + 2, put))
             rocdl.sched_barrier(0)
             if p == 0:
                 if tail is not None and NBLK - TAIL + tail + RS >= NBLK:
@@ -614,7 +691,7 @@ def compile_gateup_lm(spec):
                 nxt["nt"] = nxt["item"] - t_n * NT
             elif s_g == tk_tile:
                 nxt["e"] = _load(se_rsrc, nxt["b0"] * 4, 0, 1)[0]
-                nxt["sids"] = sid_loads(nxt["b0"])
+                nxt["sids"] = sid_loads(nxt["b0"], nxt["nb"])
             elif s_g == tk_ctx:
                 nxt["e"] = _uniform(fx.Int32(nxt["e"]))
                 nxt["rows"] = row_loads(nxt["nb"], nxt["sids"])
@@ -622,11 +699,12 @@ def compile_gateup_lm(spec):
             elif s_g == tk_ctx + 1:
                 nxt["aoff"] = a_offs(nxt["nb"], nxt["sids"], nxt.pop("rows"))
             if tail == TAIL - 2 and p == 0:
-                st["e1"] = etab_load(st["b0"], st["nt"], cx["ws"])
+                st["e1"] = etab_load(st["b0"], cx["nb"], st["nt"], cx["ws"])
             if tail == TAIL - 1 and p == 0:
                 sid, cs = st.pop("e1")
-                xs = _load(xs_rsrc, (tid < 64 * P).select((fx.Int32(sid) & 0xFFFFFF) * 4, fx.Int32(_DROP)), 0, 1)[0]
-                st["e2"] = (tid < 256).select(fx.Int32(xs), fx.Int32(cs))
+                t = _pin(tid)
+                xs = _load(xs_rsrc, (t < 64 * P + 16).select((fx.Int32(sid) & 0xFFFFFF) * 4, fx.Int32(_DROP)), 0, 1)[0]
+                st["e2"] = (t < 256).select(fx.Int32(xs), fx.Int32(cs))
             if tail == TAIL - 1 and p == 1:
                 _lds_store(etab_addr(st["tab"]), [st.pop("e2")])
             if old is not None:
@@ -658,6 +736,8 @@ def compile_gateup_lm(spec):
             if old is not None and s_g < 4 * P:
                 e1 = st["ep"][s_g]
                 e1["m"], e1["xb"] = _pin(e1["m"]), [_pin(x) for x in e1["xb"]]
+            if p == 1 and dec:  # after the pins, else the VALU work above sinks below this branch, behind all MFMAs
+                few_mfmas(st, cx, odd, first)
             if p == P - 1:
                 st["raw"].pop(0)
                 st["held"] = tuple(st.pop("held_n"))
@@ -665,16 +745,16 @@ def compile_gateup_lm(spec):
             _stage_end()
 
         def pack_loop(st):
-            out = [_raw(st["acc"][k]) for k in KEYS]
+            out = [_raw(st["acc"][k]) for k in KEYS + FEW_KEYS] + _u32s(st["few_q"])
             out += _u32s([w for raw in st["raw"] for w in raw])
             out += _u32s([w for a in st["a_q"] for w in a])
             out += _u32s([w for h in st["held"] for w in h])
             return out
 
         def unpack_loop(st, vals):
-            n = len(KEYS)
-            st["acc"] = {k: Vec(v) for k, v in zip(KEYS, vals[:n])}
-            w = [fx.Uint32(v) for v in vals[n:]]
+            n = len(KEYS + FEW_KEYS)
+            st["acc"] = {k: Vec(v) for k, v in zip(KEYS + FEW_KEYS, vals[:n])}
+            st["few_q"], w = [fx.Uint32(v) for v in vals[n : n + 2]], [fx.Uint32(v) for v in vals[n + 2 :]]
             st["raw"] = [w[NW * q : NW * q + NW] for q in range(NR)]
             i = NW * NR
             st["a_q"] = [w[i + 4 * q : i + 4 * q + 4] for q in range(PF)]
@@ -683,11 +763,12 @@ def compile_gateup_lm(spec):
 
         def item(k, vals):
             nt, b0, nb, e = [_uniform(fx.Int32(v)) for v in vals[:4]]
-            aoff = [fx.Int32(v) for v in vals[4 : 4 + P]]
-            i = 4 + P
+            aoff = [fx.Int32(v) for v in vals[4 : 5 + P]]
+            i = 7 + P
             w = [fx.Uint32(v) for v in vals[i : i + 4 * NA + NW * NR + NH]]
             st = dict(
                 acc={},
+                few_q=[fx.Uint32(v) for v in vals[5 + P : i]],
                 a_q=[w[4 * q : 4 * q + 4] for q in range(NA)],
                 raw=[w[4 * NA + NW * q : 4 * NA + NW * q + NW] for q in range(NR)],
                 b0=b0,
@@ -716,7 +797,7 @@ def compile_gateup_lm(spec):
                     kb0 = HEAD + it * RS
                     for jj in range(RS):
                         for p in range(P):
-                            stage(st2, kb0 + jj, p, cx, aoff, nxt, kn, act=act)
+                            stage(st2, kb0 + jj, p, cx, aoff, nxt, kn, act=act, odd=(HEAD + jj) % 2)
                     return pack_loop(st2)
 
                 return _carry(0, MID // RS, pack_loop(st), mid)
@@ -724,7 +805,7 @@ def compile_gateup_lm(spec):
             types = [v.type for v in pack_loop(st)]
 
             def mfma_loop():
-                return _if_vals(nb > 1, lambda: mid_loop(None), lambda: mid_loop("half"), types)
+                return _if_vals((nb & 3) > 1, lambda: mid_loop(None), lambda: mid_loop("half"), types)
 
             unpack_loop(st, _if_vals(cx["okc"], mfma_loop, lambda: mid_loop(0), types))
             for t in range(TAIL):
@@ -734,8 +815,10 @@ def compile_gateup_lm(spec):
             assert len(st["a_q"]) == NA and len(st["raw"]) == NR and not st.get("ep")
             rocdl.s_waitcnt(lgkmcnt=0)
             _stage_end()
+            _when(cx["few"], lambda: few_out((st["acc"], st["tab"], out_of(nt, b0, nb))))
             out = [_raw(fx.Int32(nxt[kk])) for kk in ("nt", "b0", "nb", "e")]
             out += [_raw(fx.Int32(v)) for v in nxt["aoff"]]
+            out += _u32s(st["few_q"])
             out += _u32s([w for a in st["a_q"] for w in a])
             out += _u32s([w for raw in st["raw"] for w in raw])
             out += _u32s([w for h in st["held"] for w in h])
@@ -760,11 +843,12 @@ def compile_gateup_lm(spec):
             b00, nb0 = tile_of(t0, e0, _uniform)
             nt0 = it0 - t0 * NT
             e0 = _uniform(fx.Int32(_load(se_rsrc, b00 * 4, 0, 1)[0]))
-            sids0 = sid_loads(b00)
+            sids0 = sid_loads(b00, nb0)
             aoff0 = a_offs(nb0, sids0, row_loads(nb0, sids0))
             cx0 = context(nt0, b00, nb0, e0)
             raws = [load_w(cx0, j) for j in range(RS)]
             init = [_raw(fx.Int32(v)) for v in (nt0, b00, nb0, e0)] + [_raw(v) for v in aoff0]
+            init += _u32s([few_x(cx0, aoff0, kb) for kb in range(2)])
             for t in range(NA):
                 init += _u32s(load_a(aoff0, t // P, t % P))
             held = [w for gu in range(2) for w in decode(raws[0], gu, 0)]
@@ -776,7 +860,8 @@ def compile_gateup_lm(spec):
             init += [_raw(fx.Int32(v)) for v in (it0, q0, 0, 1)]
             vals = _while(init, lambda v: fx.Int32(v[-1]) != 0, lambda v: item(fx.Int32(v[-2]), v))
             last = fx.Int32(vals[-2]) - 1
-            old = unpack_old(vals[4 + P + 4 * NA + NW * NR + NH : len(vals) - NDYN], lds + A_LDS + (last & 1) * E_SET)
+            old = unpack_old(vals[7 + P + 4 * NA + NW * NR + NH : len(vals) - NDYN],
+                             lds + A_LDS + (last & 1) * E_SET)
             for p in range(P):
                 xb = q_phase1(old, p)
                 rocdl.s_waitcnt(lgkmcnt=0)
@@ -795,7 +880,7 @@ def compile_gateup_lm(spec):
 
     def entry(ptrs, M, xr):
         tid, lane, wave = _tid_lane_wave()
-        lds = _lds_base(XR_AT + WORLD * (E + 1) * 4)
+        lds = _lds_base(FEW_AT + 2 * 2048)
         L = fx.Int32(gpu.block_id("x"))
         body(tid, lane, wave, L, lds, ptrs, M, xr)
 
@@ -807,7 +892,8 @@ def compile_gateup_lm(spec):
                           rank: fx.Int32, limit: fx.Int32):
         ptrs = (p_x, p_w, p_d, p_land, p_cnt, p_sorted_ids, p_sorted_experts, p_num_valid, p_w_scale, p_x_scale,
                 p_tick)
-        entry(ptrs, M, (p_xrow, p_xneed, p_flags, p_epoch, p_err, rank, limit))
+        ptrs, xr = [[_own(_address(p)) for p in ps] for ps in (ptrs, (p_xrow, p_xneed, p_flags, p_epoch, p_err))]
+        entry(ptrs, M, (*xr, rank, limit))
 
     return launcher(a8w4_gateup_lm_xr, lambda a: (CUS, 1, 1), (512, 1, 1), packed_fp32=False)
 
