@@ -16,7 +16,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from ..communication_ops_utils import _to_ptr_global, atomic_add_global_at, atomic_or_global_at
 from .common import _DROP, _EPOCH_BITS, _LOG2E, ACTS, CB_CHOICES, CHB, ERR_ENTRY, SYS, W16_BLOCK_BYTES
-from .common import W16_D_BLOCK_BYTES, _address, _ballot_any, _bpermute, _decode_word, _decode_words, _div_240
+from .common import W16_D_BLOCK_BYTES, _address, _ballot_any, _bpermute, _decode_words, _div_240
 from .common import _lds_base, _lds_put, _lds_store, _lds_vec, _lds_word, _load, _load_if, _loop, _mfma, _nibbles
 from .common import _pack64, _pack_fp8x4, _perm, _recip, _rsrc, _spin, _store, _store_if, _tid_lane_wave, _uniform
 from .common import _when, delta_bytes_w16, delta_dwords_w16, fp8_lut, launcher, weight_bytes
@@ -132,13 +132,13 @@ def _decode_half(nib, lut, h):
     return (left & sign) | _perm(hi, lo, r & mag) if h == 0 else (r & sign) | _perm(hi, lo, right & mag)
 
 
-def compile_gateup_lm(spec, *, FINE=False, HALF=False):
-    """FINE: the VALU work of a stage (W decode, epilogue) in units of 1-7 instructions, so 1-3 of them follow each
-    MFMA. HALF: in the K loop of a one-block tile the second pack's stages write and read no x and issue no MFMA."""
+def compile_gateup_lm(spec):
+    """The VALU work of a stage (W decode, epilogue) comes in units of 1-7 instructions, so 1-3 of them follow each
+    MFMA. In the K loop of a one-block tile the second pack's stages write and read no x and issue no MFMA."""
     N, K, E, WORLD, XCDS, CUS = 2 * spec.I, spec.H, spec.E, spec.W, spec.XCDS, spec.CUS
     SWIGLU_LIMIT, P, PF, WPF = spec.LIMIT, 2, 2, 2
     assert E <= E_MAX and CUS % XCDS == 0, (E, CUS)
-    assert not FINE or spec.ACT == "swiglu", spec.ACT
+    assert spec.ACT == "swiglu", spec.ACT
     assert E_MAX == 64 * 8
     assert XCDS <= XCDS_MAX and XCDS & (XCDS - 1) == 0, XCDS
     I = N // 2
@@ -171,7 +171,7 @@ def compile_gateup_lm(spec, *, FINE=False, HALF=False):
     QP = A_LDS + E_LDS
     TM = QP + Q_LDS
     XR_AT = TM + T_LDS
-    act_clamp, act_fn, lm_valu = ACTS[spec.ACT].clamp, ACTS[spec.ACT].act, ACTS[spec.ACT].lm_valu
+    act_clamp, act_fn = ACTS[spec.ACT].clamp, ACTS[spec.ACT].act
     XAG_AT = xag_flag(WORLD)
 
     def body(tid, lane, wave, L, lds, ptrs, M, xr):
@@ -395,29 +395,20 @@ def compile_gateup_lm(spec, *, FINE=False, HALF=False):
             def table():
                 lut["t"] = fp8_lut(d, fx.Uint32(j & 3) * fx.Uint32(0x01010101))
 
-            def word(c):
+            def nibbles(c):
                 def fn():
-                    if c % 2 == 0:
-                        nib[c // 2] = _nibbles(w4[c : c + 2])
-                    out[2 * c : 2 * c + 2] = _decode_word(nib[c // 2][c % 2], lut["t"])
+                    nib[c // 2] = _nibbles(w4[c : c + 2])
                 return fn
 
-            if FINE:
-                def nibbles(c):
-                    def fn():
-                        nib[c // 2] = _nibbles(w4[c : c + 2])
-                    return fn
+            def half(c, h):
+                def fn():
+                    out[2 * c + h] = _decode_half(nib[c // 2][c % 2], lut["t"], h)
+                return fn
 
-                def half(c, h):
-                    def fn():
-                        out[2 * c + h] = _decode_half(nib[c // 2][c % 2], lut["t"], h)
-                    return fn
-
-                fine = [(table, 4)]
-                for c in range(4):
-                    fine += [(nibbles(c), 2)] * (c % 2 == 0) + [(half(c, h), 3) for h in range(2)]
-                return fine
-            return [(table, 4)] + [(word(c), 8 if c % 2 == 0 else 6) for c in range(4)]
+            units = [(table, 4)]
+            for c in range(4):
+                units += [(nibbles(c), 2)] * (c % 2 == 0) + [(half(c, h), 3) for h in range(2)]
+            return units
 
         def ep_tab(old, p):
             tab = old[1]
@@ -429,52 +420,38 @@ def compile_gateup_lm(spec, *, FINE=False, HALF=False):
             acc = old[0]
             xsv, sg, su = tv
             g, u = acc[(p, r, 0)], acc[(p, r, 1)]
-            vals = [None] * 4
+            pre, ex, vals, xb = {}, {}, [None] * 4, [None] * 4
 
-            def one(v):
+            def clamp(v):
                 def fn():
                     xs = xsv[r]
-                    gg, uu = act_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
-                    vals[v] = act_fn(gg, uu)
+                    pre[v] = act_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
                 return fn
 
-            def fin():
-                d["xb"], d["m"] = bf16_max(vals)
+            def expo(v):
+                def fn():
+                    ex[v] = rocdl.exp2(T.f32, _raw(pre[v][0] * (-_LOG2E)))
+                return fn
 
-            if FINE:
-                pre, ex, xb = {}, {}, [None] * 4
+            def silu(v):
+                def fn():
+                    gate, up = pre.pop(v)
+                    vals[v] = (gate * rocdl.rcp(T.f32, 1.0 + ex.pop(v))) * up
+                return fn
 
-                def clamp(v):
-                    def fn():
-                        xs = xsv[r]
-                        pre[v] = act_clamp(g[v] * sg[v] * xs, u[v] * su[v] * xs, SWIGLU_LIMIT)
-                    return fn
+            def bf16(v):
+                def fn():
+                    xb[v] = (_bf16_rne_bits(vals[v]) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)
+                return fn
 
-                def expo(v):
-                    def fn():
-                        ex[v] = rocdl.exp2(T.f32, _raw(pre[v][0] * (-_LOG2E)))
-                    return fn
+            def peak():
+                m = abs(xb[0])
+                for x in xb[1:]:
+                    m = fx.maxnumf(m, abs(x))
+                d["xb"], d["m"] = list(xb), m
 
-                def silu(v):
-                    def fn():
-                        gate, up = pre.pop(v)
-                        vals[v] = (gate * rocdl.rcp(T.f32, 1.0 + ex.pop(v))) * up
-                    return fn
-
-                def bf16(v):
-                    def fn():
-                        xb[v] = (_bf16_rne_bits(vals[v]) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32)
-                    return fn
-
-                def peak():
-                    m = abs(xb[0])
-                    for x in xb[1:]:
-                        m = fx.maxnumf(m, abs(x))
-                    d["xb"], d["m"] = list(xb), m
-
-                units = [u_ for v in range(4) for u_ in ((clamp(v), 6), (expo(v), 5), (silu(v), 7))]
-                return units + [(bf16(v), 5) for v in range(4)] + [(peak, 4)]
-            return [(one(v), lm_valu) for v in range(4)] + [(fin, 24)]
+            units = [u_ for v in range(4) for u_ in ((clamp(v), 6), (expo(v), 5), (silu(v), 7))]
+            return units + [(bf16(v), 5) for v in range(4)] + [(peak, 4)]
 
         def bf16_max(vals):
             xb = [(_bf16_rne_bits(x) & fx.Uint32(0xFFFF0000)).bitcast(fx.Float32) for x in vals]
@@ -496,42 +473,28 @@ def compile_gateup_lm(spec, *, FINE=False, HALF=False):
             o = old[2]
             d = {}
 
-            def amax():
+            def peak():
                 part = [vec[i] for vec in vecs for i in range(4)]
                 a = part[0]
                 for v in part[1:]:
                     a = fx.maxnumf(a, v)
-                scale = _div_240(a)
-                d["s"] = (scale == 0.0).select(fx.Float32(1.0), scale)
+                d["a"] = a
+
+            def scale():
+                s_ = _div_240(d.pop("a"))
+                d["s"] = (s_ == 0.0).select(fx.Float32(1.0), s_)
 
             def recip():
                 d["y"] = fx.minnumf(_recip(d["s"]), fx.Float32(G128_CLAMP))
 
-            def store():
-                _store(o["rs"], [_pack_fp8x4([v * d["y"] for v in xb])], o["qvo"][p], soffset=16 * r * I)
+            def quant():
+                d["q"] = _pack_fp8x4([v * d["y"] for v in xb])
+
+            def put():
+                _store(o["rs"], [d.pop("q")], o["qvo"][p], soffset=16 * r * I)
                 _store(o["rs"], [d["s"].bitcast(fx.Uint32)], o["svo"][p], soffset=(32 * (r % 2) + r // 2) * 4)
 
-            if FINE:
-                def peak():
-                    part = [vec[i] for vec in vecs for i in range(4)]
-                    a = part[0]
-                    for v in part[1:]:
-                        a = fx.maxnumf(a, v)
-                    d["a"] = a
-
-                def scale():
-                    s_ = _div_240(d.pop("a"))
-                    d["s"] = (s_ == 0.0).select(fx.Float32(1.0), s_)
-
-                def quant():
-                    d["q"] = _pack_fp8x4([v * d["y"] for v in xb])
-
-                def put():
-                    _store(o["rs"], [d.pop("q")], o["qvo"][p], soffset=16 * r * I)
-                    _store(o["rs"], [d["s"].bitcast(fx.Uint32)], o["svo"][p], soffset=(32 * (r % 2) + r // 2) * 4)
-
-                return [(peak, 6), (scale, 7), (recip, 5), (quant, 7), (put, 4)]
-            return [(amax, 13), (recip, 5), (store, 10)]
+            return [(peak, 6), (scale, 7), (recip, 5), (quant, 7), (put, 4)]
 
         def load_a(aoff, kb, p):
             return _load(x_rsrc, aoff[p], kb * 128, 4)
@@ -759,13 +722,11 @@ def compile_gateup_lm(spec, *, FINE=False, HALF=False):
                 return _carry(0, MID // RS, pack_loop(st), mid)
 
             types = [v.type for v in pack_loop(st)]
-            if HALF:
-                def mfma_loop():
-                    return _if_vals(nb > 1, lambda: mid_loop(None), lambda: mid_loop("half"), types)
 
-                unpack_loop(st, _if_vals(cx["okc"], mfma_loop, lambda: mid_loop(0), types))
-            else:
-                unpack_loop(st, _if_vals(cx["okc"], lambda: mid_loop(None), lambda: mid_loop(0), types))
+            def mfma_loop():
+                return _if_vals(nb > 1, lambda: mid_loop(None), lambda: mid_loop("half"), types)
+
+            unpack_loop(st, _if_vals(cx["okc"], mfma_loop, lambda: mid_loop(0), types))
             for t in range(TAIL):
                 for p in range(P):
                     stage(st, NBLK - TAIL + t, p, cx, aoff, nxt, kn, tail=t)
@@ -862,16 +823,17 @@ def down_name(P, CB, CB0, NCB):
     return f"a8w4_down_lm{64 * P}_rs_bn{CB}_c{CB0}{NCB}"
 
 
-def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", PACKS=1, SHORT=False):
-    """PACKS 2 (P 4): a stage takes two 64-row packs, so a 128-column item has the MFMAs of a 256-column one per
-    stage (two stages a K block). SHORT (P 4, PACKS 1; tiles from compile_lm_tiles SPLIT): the tiles of at most two
+def compile_down_lm(spec, *, P, CB, CB0, NCB, WHOLE="", SHORT=False):
+    """PACKS 2 (P 4, 128 columns): a stage takes two 64-row packs, so it has the MFMAs of a 256-column item's stage
+    (two stages a K block). SHORT (P 4, 256 columns; tiles from compile_lm_tiles SPLIT): the tiles of at most two
     64-row blocks come last in the tile list and run in a second item loop with two stages a K block (the P 2
     schedule: weights loaded at pack 0, decoded at pack 1); both loops keep the item-to-item carry (next item's first
     two A loads, first scales, its K block 0 weights in LDS)."""
     N, K, WORLD, XCDS, CUS = spec.HN, spec.W * spec.I, spec.W, spec.XCDS, spec.CUS
     PF, EPI_NEXT = (2, 1) if P == 2 else (1, 0)
-    assert CB in CB_CHOICES and WHOLE in WHOLES and PACKS in (1, 2) and (PACKS == 1 or P == 4), (CB, WHOLE, PACKS)
-    assert not SHORT or (P == 4 and PACKS == 1), (P, PACKS)
+    assert CB in CB_CHOICES and WHOLE in WHOLES, (CB, WHOLE)
+    PACKS = 2 if (P, CB) == (4, 128) else 1
+    assert not SHORT or (P == 4 and PACKS == 1), (P, CB)
     PS = P // PACKS
     EXTRA, TRIM = (CB0 + NCB if WHOLE == "extra" else -1), WHOLE == "trim"
     NS = CB // 64

@@ -314,13 +314,12 @@ class Act:
     clamp: object
     act: object
     suffix: str
-    lm_valu: int
 
     def kernel_name(self, base, limit):
         return base + self.suffix if limit > 0 else None
 
 
-ACTS = {"swiglu": Act(swiglu_clamp, _silu_mul, "_swiglu", 13)}
+ACTS = {"swiglu": Act(swiglu_clamp, _silu_mul, "_swiglu")}
 
 
 def _div_fixup(q, den, num):

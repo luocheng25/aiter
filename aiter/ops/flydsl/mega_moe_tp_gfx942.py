@@ -187,13 +187,10 @@ class DeviceConfig:
     models: tuple
     sdma_engines: tuple = ()
     shared_xcd: bool = True
-    gateup_lm: tuple = ()
-    down_packs: int = 1
     down_short: bool = False
 
 
-DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False,
-                            gateup_lm=(("FINE", True), ("HALF", True)), down_packs=2, down_short=True)}
+DEVICES = {80: DeviceConfig(MODELS_MI308X, sdma_engines=(2, 4, 6), shared_xcd=False, down_short=True)}
 
 
 def device_config(cus: int) -> DeviceConfig:
@@ -772,7 +769,7 @@ class Executor:
         cus, xcds = _cu_count(layer.device), model.xcds
         dev = device_config(cus)
         self.sdma_engines, self.gateup = dev.sdma_engines, {} if dev.shared_xcd else {"SXCD": False}
-        self.gateup_lm, self.down_packs, self.down_short = dict(dev.gateup_lm), dev.down_packs, dev.down_short
+        self.down_short = dev.down_short
         unmet = [premise for ok, premise in device_premises(cus, xcds) if not ok]
         if unmet:
             raise ValueError(f"MegaMoeTPGfx942: {model.name} on {cus} CUs / {xcds} XCDs: {'; '.join(unmet)}")
@@ -996,7 +993,7 @@ class Executor:
             L._gu_tick = torch.zeros((prefill.TICK_WORDS,), dtype=torch.int32, device=dev)
         gu = (xq, w.w1, w.w1_delta, land, ws.gcnt, sort[0], sort[2], sort[3], w.w1_scale, xs, L._gu_tick, ws.xrow,
               ws.xneed, ws.gflags, ws.gepoch, L._err, M, rank, limit)
-        L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp, **self.gateup_lm), *gu)
+        L._launch(c.take("gateup_lm").label, self._kernel(prefill.compile_gateup_lm, sp), *gu)
         tiles = torch.empty((blocks,), dtype=torch.int32, device=dev)
         st = c.take("lm_tiles")
         P = dict(st.kw)["P"]
@@ -1015,10 +1012,9 @@ class Executor:
             st = c.take("down_lm")
             kw = dict(st.kw)
             gi, col0, ncols = len(landed), kw["CB0"] * kw["CB"], kw["NCB"] * kw["CB"]
-            packs = {"PACKS": self.down_packs} if self.down_packs > 1 and kw["CB"] == 128 and P == 4 else {}
-            if short and not packs:
-                packs = {"SHORT": True}
-            lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw, **packs)
+            if short and kw["CB"] == 256:
+                kw["SHORT"] = True
+            lm = self._kernel(prefill.compile_down_lm, sp, P=P, **kw)
             args = (ws.gland, w2[0], w2[1], cout, sort[0], sort[2], w2[2], tiles, n_tiles, *sync, M, rank, ws.grows)
             L._launch(st.label, lm, *args, limit)
             stage = ws.gstage[M * col0 : M * (col0 + ncols)].view(M, ncols)
